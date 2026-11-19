@@ -61,9 +61,11 @@ pub enum MoveMode {
     Burn,
     /// `from.availablePkn -= amount`, `from.lockedPkn += amount`.
     Lock,
-    /// `from.lockedPkn -= amount` (payout settled).
+    /// A settled payout: the lock gives up what it holds, up to `amount`, and
+    /// what it could not give is recorded on the entry (`lockedShortfallPkn`).
     UnlockBurn,
-    /// `from.lockedPkn -= amount`, `from.availablePkn += amount`.
+    /// A returned hold: `from.lockedPkn -= amount`,
+    /// `from.availablePkn += amount`, and never more than that lock holds.
     UnlockRelease,
     /// Ledger-only entry (no balance change).
     RecordOnly,
@@ -84,10 +86,23 @@ pub struct LedgerOp {
     pub mode: MoveMode,
     /// Reject when the sender balance is short (default `true`).
     pub require_available: bool,
+    /// What the guarded request is, committed with the marker so a replay of
+    /// the key can be compared with the request sent under it.
+    pub fingerprint: Option<String>,
+    /// A document created by the same commit as the balances, the ledger
+    /// entries and the marker: the request record and its money move together,
+    /// and an id whose record already exists moves nothing.
+    pub create: Option<(String, Value)>,
 }
 
 impl LedgerOp {
-    fn base(from: Option<&str>, to: Option<&str>, amount: i64, reason: &str, mode: MoveMode) -> Self {
+    fn base(
+        from: Option<&str>,
+        to: Option<&str>,
+        amount: i64,
+        reason: &str,
+        mode: MoveMode,
+    ) -> Self {
         Self {
             idem_key: None,
             reason: reason.to_string(),
@@ -101,6 +116,8 @@ impl LedgerOp {
             meta: json!({}),
             mode,
             require_available: true,
+            fingerprint: None,
+            create: None,
         }
     }
 
@@ -149,6 +166,18 @@ impl LedgerOp {
         self
     }
 
+    pub fn with_fingerprint(mut self, fingerprint: impl Into<String>) -> Self {
+        self.fingerprint = Some(fingerprint.into());
+        self
+    }
+
+    /// Add a document that this commit creates at `path`, beside the balances,
+    /// the ledger entries and the marker.
+    pub fn with_create(mut self, path: impl Into<String>, value: Value) -> Self {
+        self.create = Some((path.into(), value));
+        self
+    }
+
     pub fn with_ref(mut self, reference: impl Into<String>) -> Self {
         self.ref_id = Some(reference.into());
         self
@@ -159,7 +188,11 @@ impl LedgerOp {
         self
     }
 
-    pub fn with_counterparty(mut self, uid: impl Into<String>, username: impl Into<String>) -> Self {
+    pub fn with_counterparty(
+        mut self,
+        uid: impl Into<String>,
+        username: impl Into<String>,
+    ) -> Self {
         self.counterparty = Some(uid.into());
         self.counterparty_username = Some(username.into());
         self
@@ -172,6 +205,13 @@ pub struct LedgerOutcome {
     pub from_available: i64,
     pub to_available: i64,
     pub ledger_ids: Vec<String>,
+    /// What the guarded request is: this call's own when it committed, the
+    /// marker's when the key was already committed, so the handler can tell the
+    /// same request from a different one under one key.
+    pub fingerprint: Option<String>,
+    /// A replay: the response the first call stored under the key, when it
+    /// stored one. `applied` by this call is `None` — this call answers itself.
+    pub result: Option<Value>,
 }
 
 /// Firestore document ids cannot contain `/`, so a caller-provided key is
@@ -270,14 +310,18 @@ pub async fn apply_all(
 
     let mut uids: Vec<String> = Vec::new();
     for op in ops {
-        for uid in [op.from_uid.as_ref(), op.to_uid.as_ref()].into_iter().flatten() {
+        for uid in [op.from_uid.as_ref(), op.to_uid.as_ref()]
+            .into_iter()
+            .flatten()
+        {
             if !uid.is_empty() && !uids.contains(uid) {
                 uids.push(uid.clone());
             }
         }
     }
     uids.sort();
-    if uids.len() + 2 * ops.len() + 1 > MAX_WRITES_PER_COMMIT {
+    let creates = ops.iter().filter(|op| op.create.is_some()).count();
+    if uids.len() + 2 * ops.len() + 1 + creates > MAX_WRITES_PER_COMMIT {
         return Err(StoreError::Invalid(
             "Too many parties in one ledger op.".into(),
         ));
@@ -296,16 +340,25 @@ pub async fn apply_all(
     let result = fs
         .run_transaction(move |transaction| {
             let client = client_for_tx.clone();
-            let ops = ops_for_tx.clone();
+            let mut ops = ops_for_tx.clone();
             let uids = uids_for_tx.clone();
             let key = key_for_tx.clone();
             let apply_id = apply_id_for_tx.clone();
             let seen = seen_for_tx.clone();
             Box::pin(async move {
                 *seen.lock().unwrap() = None;
-                let mut paths = Vec::with_capacity(uids.len() + 1);
+                let mut paths = Vec::with_capacity(uids.len() + 2);
                 for uid in &uids {
                     paths.push(client.document_path(BALANCES, uid)?);
+                }
+                // The record each op creates, read in the same transaction as
+                // the balances and written in the same commit as the marker.
+                let creates = ops
+                    .iter()
+                    .filter_map(|op| op.create.clone())
+                    .collect::<Vec<_>>();
+                for (path, _) in &creates {
+                    paths.push(path.clone());
                 }
                 let marker_path = match &key {
                     Some(key) => Some(client.document_path(IDEMPOTENCY, &idempotency_doc_id(key))?),
@@ -336,22 +389,37 @@ pub async fn apply_all(
                         )
                     })
                     .collect();
-                for op in &ops {
-                    apply_mode(&mut balances, op)?;
-                }
-                let mut writes = build_writes(&client, &uids, &balances, &ops)?;
+                // A record already written under this path is a request that
+                // exists: this call starts nothing, so nothing of it is
+                // committed. Otherwise the record is created in this same
+                // commit, beside the balances and the ledger entries. A
+                // settled payout that asked for more than the lock held
+                // records that remainder on the entry.
+                let mut writes = writes_for_unrecorded_request(
+                    &client,
+                    &uids,
+                    &mut balances,
+                    &mut ops,
+                    &documents[uids.len()..],
+                )?;
                 if let (Some(path), Some(key)) = (marker_path, key) {
                     let (from_available, to_available) = party_balances(&balances, &ops[0]);
+                    let mut marker = json!({
+                        "key": key,
+                        "applyId": apply_id,
+                        "fromAvailable": from_available,
+                        "toAvailable": to_available,
+                        "applied": true,
+                        "createdAt": now_iso(),
+                    });
+                    if let (Some(object), Some(fingerprint)) =
+                        (marker.as_object_mut(), ops[0].fingerprint.as_deref())
+                    {
+                        object.insert("fingerprint".into(), json!(fingerprint));
+                    }
                     writes.push(FirestoreWrite::Create {
                         path,
-                        value: json!({
-                            "key": key,
-                            "applyId": apply_id,
-                            "fromAvailable": from_available,
-                            "toAvailable": to_available,
-                            "applied": true,
-                            "createdAt": now_iso(),
-                        }),
+                        value: marker,
                     });
                 }
                 *seen.lock().unwrap() = Some(TxSeen::Applied(balances));
@@ -371,9 +439,13 @@ pub async fn apply_all(
                     from_available,
                     to_available,
                     ledger_ids: Vec::new(),
+                    fingerprint: first.fingerprint.clone(),
+                    result: None,
                 })
             }
-            None => Err(StoreError::Cache("Ledger transaction returned no result.".into())),
+            None => Err(StoreError::Cache(
+                "Ledger transaction returned no result.".into(),
+            )),
         },
         Err(error) => {
             // A racing caller committed the marker first (precondition
@@ -395,13 +467,19 @@ fn party_balances(balances: &[(String, FirestoreBalance)], op: &LedgerOp) -> (i6
             .map(|(_, balance)| balance.available_pkn)
             .unwrap_or(0)
     };
-    (available(op.from_uid.as_ref()), available(op.to_uid.as_ref()))
+    (
+        available(op.from_uid.as_ref()),
+        available(op.to_uid.as_ref()),
+    )
 }
 
+/// Apply one operation to the balances. The `Ok` value is the PKN the
+/// operation asked for beyond the lock it found — only a settled payout
+/// accepts that, and the entry records it; every other operation reports zero.
 fn apply_mode(
     balances: &mut [(String, FirestoreBalance)],
     op: &LedgerOp,
-) -> Result<(), StoreError> {
+) -> Result<i64, StoreError> {
     let from_uid = op.from_uid.clone().filter(|uid| !uid.is_empty());
     let to_uid = op.to_uid.clone().filter(|uid| !uid.is_empty());
     let index_of = |balances: &[(String, FirestoreBalance)], uid: &str| {
@@ -453,19 +531,70 @@ fn apply_mode(
                 return Err(StoreError::Invalid("Unlock needs a source.".into()));
             };
             let index = index_of(balances, from).expect("locked");
-            balances[index].1.locked_pkn = (balances[index].1.locked_pkn - op.amount).max(0);
+            // The payout or the purchase settled outside the ledger, so this
+            // cannot be refused: the lock gives up what it holds and the
+            // remainder is reported for the entry to record.
+            let burned = op.amount.min(balances[index].1.locked_pkn);
+            balances[index].1.locked_pkn -= burned;
+            return Ok(op.amount - burned);
         }
         MoveMode::UnlockRelease => {
             let Some(from) = from_uid.as_ref() else {
                 return Err(StoreError::Invalid("Unlock needs a source.".into()));
             };
             let index = index_of(balances, from).expect("locked");
-            balances[index].1.locked_pkn = (balances[index].1.locked_pkn - op.amount).max(0);
+            if balances[index].1.locked_pkn < op.amount {
+                return Err(StoreError::ReleaseExceedsLock);
+            }
+            balances[index].1.locked_pkn -= op.amount;
             balances[index].1.available_pkn += op.amount;
         }
         MoveMode::RecordOnly => {}
     }
-    Ok(())
+    Ok(0)
+}
+
+/// The money writes for a request whose record is not already present.
+///
+/// A present record refuses the commit before any balance moves, so that
+/// request's money stays where it was. A new record is a create in the same
+/// write list as the balances and the ledger entries: one commit carries both.
+/// A settled payout that asked for more than its lock held records the
+/// remainder on the operation, so the ledger entry of this same commit says so.
+fn writes_for_unrecorded_request(
+    client: &FirestoreClient,
+    uids: &[String],
+    balances: &mut [(String, FirestoreBalance)],
+    ops: &mut [LedgerOp],
+    create_documents: &[Option<Value>],
+) -> Result<Vec<FirestoreWrite>, StoreError> {
+    let creates: Vec<(String, Value)> = ops.iter().filter_map(|op| op.create.clone()).collect();
+    if let Some(foreign) = create_documents
+        .iter()
+        .position(|document| document.is_some())
+    {
+        if let Some((path, _)) = creates.get(foreign) {
+            return Err(StoreError::Conflict(format!(
+                "That request is already recorded: {path}"
+            )));
+        }
+    }
+    for op in ops.iter_mut() {
+        let locked_shortfall = apply_mode(balances, op)?;
+        if locked_shortfall > 0 {
+            if !op.meta.is_object() {
+                op.meta = json!({});
+            }
+            if let Some(object) = op.meta.as_object_mut() {
+                object.insert("lockedShortfallPkn".into(), json!(locked_shortfall));
+            }
+        }
+    }
+    let mut writes = build_writes(client, uids, balances, ops)?;
+    for (path, value) in creates {
+        writes.push(FirestoreWrite::Create { path, value });
+    }
+    Ok(writes)
 }
 
 fn build_writes(
@@ -559,8 +688,16 @@ fn outcome_from_record(record: &Value, apply_id: &str) -> LedgerOutcome {
             .get("fromAvailable")
             .and_then(Value::as_i64)
             .unwrap_or(0),
-        to_available: record.get("toAvailable").and_then(Value::as_i64).unwrap_or(0),
+        to_available: record
+            .get("toAvailable")
+            .and_then(Value::as_i64)
+            .unwrap_or(0),
         ledger_ids: Vec::new(),
+        fingerprint: record
+            .get("fingerprint")
+            .and_then(Value::as_str)
+            .map(str::to_string),
+        result: record.get("result").cloned(),
     }
 }
 
@@ -618,7 +755,9 @@ pub async fn idempotency_result(
     key: &str,
 ) -> Result<Option<Value>, StoreError> {
     let id = idempotency_doc_id(key);
-    let document = fs.get_document(&fs.document_path(IDEMPOTENCY, &id)?).await?;
+    let document = fs
+        .get_document(&fs.document_path(IDEMPOTENCY, &id)?)
+        .await?;
     Ok(document.map(merged_record))
 }
 
@@ -651,6 +790,20 @@ pub async fn update_idempotency(
 ) -> Result<(), StoreError> {
     let path = fs.document_path(IDEMPOTENCY, &idempotency_doc_id(key))?;
     fs.set_document(&path, fields).await?;
+    Ok(())
+}
+
+/// Attach the body this key answered to the claim, after the commit that
+/// landed the money, so a later replay can read it. Only a replay needs it:
+/// the call that committed already holds its own answer.
+pub async fn record_result(
+    fs: &FirestoreClient,
+    key: &str,
+    result: &Value,
+) -> Result<(), StoreError> {
+    let path = fs.document_path(IDEMPOTENCY, &idempotency_doc_id(key))?;
+    fs.update_document(&path, &json!({ "result": result }), Some(&["result"]))
+        .await?;
     Ok(())
 }
 
@@ -706,7 +859,10 @@ pub async fn uid_for_username(
     if crate::firestore::validate_document_id(&clean).is_err() {
         return Ok(None);
     }
-    if let Some(document) = fs.get_document(&fs.document_path(USERNAMES, &clean)?).await? {
+    if let Some(document) = fs
+        .get_document(&fs.document_path(USERNAMES, &clean)?)
+        .await?
+    {
         let uid = document
             .get("uid")
             .and_then(Value::as_str)
@@ -916,7 +1072,11 @@ mod tests {
         assert!(amounts.contains(&250));
         let kinds: Vec<&str> = ledger
             .iter()
-            .map(|json| json["update"]["fields"]["type"]["stringValue"].as_str().unwrap())
+            .map(|json| {
+                json["update"]["fields"]["type"]["stringValue"]
+                    .as_str()
+                    .unwrap()
+            })
             .collect();
         assert!(kinds.contains(&"account_transfer_sent"));
         assert!(kinds.contains(&"account_transfer_received"));
@@ -944,6 +1104,82 @@ mod tests {
     }
 
     #[test]
+    fn a_request_record_is_created_in_the_same_commit_as_its_money() {
+        let client = test_client();
+        let request = "6b1f2a34-0000-4c9d-8f1e-0a1b2c3d4e5f";
+        let path = client.document_path(WITHDRAW_REQUESTS, request).unwrap();
+        let record = json!({ "uid": "a", "status": "pending", "amountPkn": 250 });
+        let mut op = LedgerOp::lock("a", 250, "withdraw_requested")
+            .with_ref(request)
+            .with_create(path, record);
+        let uids = vec!["a".to_string()];
+        let mut state = balances(&[("a", 1_000, 0)]);
+        let writes = writes_for_unrecorded_request(
+            &client,
+            &uids,
+            &mut state,
+            std::slice::from_mut(&mut op),
+            &[None],
+        )
+        .unwrap();
+        assert_eq!(state[0].1.available_pkn, 750);
+        assert_eq!(state[0].1.locked_pkn, 250);
+        let body = commit_body_for(Some("tx"), &writes);
+        let committed = body["writes"].as_array().unwrap();
+        let names: Vec<&str> = committed
+            .iter()
+            .filter_map(|write| write["update"]["name"].as_str())
+            .collect();
+        assert!(
+            names.iter().any(|name| name.contains("/balances/")),
+            "{names:?}"
+        );
+        assert!(
+            names.iter().any(|name| name.contains("/ledger_entries/")),
+            "{names:?}"
+        );
+        assert!(
+            names
+                .iter()
+                .any(|name| name.contains("/withdraw_requests/")),
+            "{names:?}"
+        );
+        let created = committed
+            .iter()
+            .find(|write| {
+                write["update"]["name"]
+                    .as_str()
+                    .is_some_and(|name| name.contains("/withdraw_requests/"))
+            })
+            .expect("record create");
+        assert_eq!(created["currentDocument"]["exists"], json!(false));
+        assert_eq!(body["transaction"], json!("tx"));
+    }
+
+    #[test]
+    fn a_request_record_that_already_exists_moves_nothing() {
+        let client = test_client();
+        let request = "6b1f2a34-0000-4c9d-8f1e-0a1b2c3d4e5f";
+        let path = client.document_path(WITHDRAW_REQUESTS, request).unwrap();
+        let record = json!({ "uid": "a", "status": "pending" });
+        let mut op = LedgerOp::lock("a", 250, "withdraw_requested").with_create(path, record);
+        let uids = vec!["a".to_string()];
+        let mut state = balances(&[("a", 1_000, 0)]);
+        let existing = json!({ "uid": "a", "status": "pending" });
+        let error = writes_for_unrecorded_request(
+            &client,
+            &uids,
+            &mut state,
+            std::slice::from_mut(&mut op),
+            &[Some(existing)],
+        )
+        .unwrap_err();
+        assert!(matches!(error, StoreError::Conflict(_)), "{error:?}");
+        assert_eq!(state[0].1.available_pkn, 1_000);
+        assert_eq!(state[0].1.locked_pkn, 0);
+    }
+
+    #[test]
     fn collection_names_match_the_node_contract() {
         assert_eq!(BALANCES, "balances");
         assert_eq!(LEDGER_ENTRIES, "ledger_entries");
@@ -959,5 +1195,450 @@ mod tests {
             "order_seller_sale_notifications"
         );
         assert_eq!(MONEY_REQUESTS, "money_requests");
+    }
+}
+
+/// The rules `apply_mode` holds for any sequence of operations: total PKN rises
+/// only through a Mint, a release returns no more than its lock held, a refusal
+/// changes nothing, and no accepted operation leaves a balance below zero.
+#[cfg(test)]
+mod properties {
+    use super::*;
+    use proptest::prelude::*;
+
+    const BALANCE_MAX: i64 = 10_000;
+    const AMOUNT_MAX: i64 = 20_000;
+
+    /// Where an operation's amount comes from: a plain figure, or an edge of
+    /// the balance the operation is measured against.
+    #[derive(Clone, Copy, Debug)]
+    enum Amount {
+        Plain(i64),
+        WholeBalance,
+        JustAboveBalance,
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    struct Planned {
+        mode: MoveMode,
+        from: usize,
+        to: usize,
+        amount: Amount,
+    }
+
+    /// A transfer between two accounts, its amount within the sender's
+    /// available balance or beyond it.
+    #[derive(Clone, Copy, Debug)]
+    struct Transfer {
+        sender_available: i64,
+        sender_locked: i64,
+        receiver_available: i64,
+        receiver_locked: i64,
+        amount: i64,
+    }
+
+    /// The balance an operation is measured against.
+    fn measured(balance: FirestoreBalance, mode: MoveMode) -> i64 {
+        match mode {
+            MoveMode::UnlockBurn | MoveMode::UnlockRelease => balance.locked_pkn,
+            _ => balance.available_pkn,
+        }
+    }
+
+    fn accounts_of(values: &[(i64, i64)]) -> Vec<(String, FirestoreBalance)> {
+        values
+            .iter()
+            .enumerate()
+            .map(|(index, (available, locked))| {
+                (
+                    format!("account-{index}"),
+                    FirestoreBalance {
+                        available_pkn: *available,
+                        locked_pkn: *locked,
+                    },
+                )
+            })
+            .collect()
+    }
+
+    /// Total PKN across every account: what a Mint alone is allowed to raise.
+    fn supply(state: &[(String, FirestoreBalance)]) -> i64 {
+        state
+            .iter()
+            .map(|(_, balance)| balance.available_pkn + balance.locked_pkn)
+            .sum()
+    }
+
+    /// One operation as it met the balances.
+    struct Step {
+        mode: MoveMode,
+        amount: i64,
+        /// The account the operation acted on, as an index into the state.
+        subject: usize,
+        /// The lock of the account the operation acted on, before it ran.
+        locked_before: i64,
+        accepted: bool,
+        /// What `apply_mode` reported beyond the balance it took: a settled
+        /// payout names the PKN its lock could not give.
+        shortfall: i64,
+        supply_before: i64,
+        before: Vec<(String, FirestoreBalance)>,
+        after: Vec<(String, FirestoreBalance)>,
+    }
+
+    /// Build one operation the way the handlers build it, with its amount read
+    /// from the balance it will meet, and apply it.
+    fn run_step(state: &mut [(String, FirestoreBalance)], plan: &Planned) -> Step {
+        let from = plan.from % state.len();
+        let to = plan.to % state.len();
+        let subject = if plan.mode == MoveMode::Mint {
+            to
+        } else {
+            from
+        };
+        let subject_before = state[subject].1;
+        let amount = match plan.amount {
+            Amount::Plain(value) => value,
+            Amount::WholeBalance => measured(subject_before, plan.mode),
+            Amount::JustAboveBalance => measured(subject_before, plan.mode) + 1,
+        };
+        let uid = |index: usize| state[index].0.clone();
+        let op = match plan.mode {
+            MoveMode::Transfer => {
+                LedgerOp::transfer(&uid(from), &uid(to), amount, "account_transfer_sent")
+            }
+            MoveMode::Mint => LedgerOp::mint(&uid(to), amount, "account_top_up"),
+            MoveMode::Burn => LedgerOp::burn(&uid(from), amount, "crypto_pkn_sale"),
+            MoveMode::Lock => LedgerOp::lock(&uid(from), amount, "withdraw_requested"),
+            MoveMode::UnlockBurn => LedgerOp::unlock(&uid(from), amount, "withdraw_paid", false),
+            MoveMode::UnlockRelease => {
+                LedgerOp::unlock(&uid(from), amount, "wpkn_exchange_released", true)
+            }
+            MoveMode::RecordOnly => LedgerOp::record(&uid(from), amount, "crypto_pkn_sale_deposit"),
+        };
+        let before = state.to_vec();
+        let supply_before = supply(&before);
+        let outcome = apply_mode(state, &op);
+        let accepted = outcome.is_ok();
+        let shortfall = outcome.unwrap_or(0);
+        Step {
+            mode: plan.mode,
+            amount,
+            subject,
+            locked_before: subject_before.locked_pkn,
+            accepted,
+            shortfall,
+            supply_before,
+            before,
+            after: state.to_vec(),
+        }
+    }
+
+    /// The change in total PKN that an accepted operation of this mode is
+    /// allowed to make.
+    fn allowed_supply_change(mode: MoveMode, amount: i64, locked_before: i64) -> i64 {
+        match mode {
+            MoveMode::Mint => amount,
+            MoveMode::Burn => -amount,
+            // A settled payout burns what is locked, and never more of it.
+            MoveMode::UnlockBurn => -amount.min(locked_before.max(0)),
+            MoveMode::Transfer
+            | MoveMode::Lock
+            | MoveMode::UnlockRelease
+            | MoveMode::RecordOnly => 0,
+        }
+    }
+
+    fn plan_strategy() -> impl Strategy<Value = Planned> {
+        let mode = prop_oneof![
+            Just(MoveMode::Transfer),
+            Just(MoveMode::Mint),
+            Just(MoveMode::Burn),
+            Just(MoveMode::Lock),
+            Just(MoveMode::UnlockBurn),
+            Just(MoveMode::UnlockRelease),
+            Just(MoveMode::RecordOnly),
+        ];
+        (mode, 0usize..4, 0usize..4, amount_strategy()).prop_map(|(mode, from, to, amount)| {
+            Planned {
+                mode,
+                from,
+                to,
+                amount,
+            }
+        })
+    }
+
+    fn amount_strategy() -> impl Strategy<Value = Amount> {
+        prop_oneof![
+            (0i64..=AMOUNT_MAX).prop_map(Amount::Plain),
+            Just(Amount::WholeBalance),
+            Just(Amount::JustAboveBalance),
+        ]
+    }
+
+    fn sequence_strategy() -> impl Strategy<Value = (Vec<(i64, i64)>, Vec<Planned>)> {
+        (
+            prop::collection::vec((0i64..=BALANCE_MAX, 0i64..=BALANCE_MAX), 1..=4),
+            prop::collection::vec(plan_strategy(), 0..=16),
+        )
+    }
+
+    fn transfer_strategy() -> impl Strategy<Value = Transfer> {
+        (0i64..=BALANCE_MAX).prop_flat_map(|sender_available| {
+            (
+                Just(sender_available),
+                0i64..=sender_available,
+                0i64..=BALANCE_MAX,
+                0i64..=BALANCE_MAX,
+                0i64..=BALANCE_MAX,
+                any::<bool>(),
+            )
+                .prop_map(
+                    |(
+                        sender_available,
+                        amount,
+                        sender_locked,
+                        receiver_available,
+                        receiver_locked,
+                        overspend,
+                    )| Transfer {
+                        sender_available,
+                        sender_locked,
+                        receiver_available,
+                        receiver_locked,
+                        amount: if overspend {
+                            amount + sender_available + 1
+                        } else {
+                            amount
+                        },
+                    },
+                )
+        })
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(512))]
+
+        /// Total PKN rises with a Mint and falls with a burn; every other
+        /// accepted operation leaves the total where it was. A settled payout
+        /// reports the PKN its lock held short of the amount, and no other
+        /// operation reports a difference at all.
+        #[test]
+        fn supply_changes_only_by_mint_and_burn(sequence in sequence_strategy()) {
+            let (accounts, plans) = sequence;
+            let mut state = accounts_of(&accounts);
+            for plan in &plans {
+                let step = run_step(&mut state, plan);
+                if !step.accepted {
+                    continue;
+                }
+                let expected = allowed_supply_change(step.mode, step.amount, step.locked_before);
+                let delta = supply(&step.after) - step.supply_before;
+                prop_assert_eq!(
+                    delta,
+                    expected,
+                    "{:?} of {} against a lock of {}",
+                    step.mode,
+                    step.amount,
+                    step.locked_before
+                );
+                // The total fell by what the burn removed, so the amount over
+                // that fall is what the lock could not give.
+                if matches!(step.mode, MoveMode::UnlockBurn) {
+                    prop_assert_eq!(
+                        step.shortfall,
+                        step.amount + delta,
+                        "a payout of {} against a lock of {} reported its difference wrongly",
+                        step.amount,
+                        step.locked_before
+                    );
+                } else {
+                    prop_assert_eq!(
+                        step.shortfall,
+                        0,
+                        "{:?} of {} reported a difference it cannot have",
+                        step.mode,
+                        step.amount
+                    );
+                }
+            }
+        }
+
+        /// No accepted operation leaves a balance below zero. These are the
+        /// balances the transaction computed, before any write is prepared.
+        #[test]
+        fn accepted_operations_leave_no_balance_below_zero(sequence in sequence_strategy()) {
+            let (accounts, plans) = sequence;
+            let mut state = accounts_of(&accounts);
+            for plan in &plans {
+                let step = run_step(&mut state, plan);
+                if !step.accepted {
+                    continue;
+                }
+                for (uid, balance) in &step.after {
+                    prop_assert!(
+                        balance.available_pkn >= 0,
+                        "{uid} available below zero after {:?} of {}",
+                        step.mode,
+                        step.amount
+                    );
+                    prop_assert!(
+                        balance.locked_pkn >= 0,
+                        "{uid} lock below zero after {:?} of {}",
+                        step.mode,
+                        step.amount
+                    );
+                }
+            }
+        }
+
+        /// A lock gives up only what it holds. A release returns exactly the
+        /// amount it asked for; a settled payout burns the smaller of its
+        /// amount and the lock, and the total falls by just that much.
+        #[test]
+        fn a_lock_gives_up_only_what_it_holds(sequence in sequence_strategy()) {
+            let (accounts, plans) = sequence;
+            let mut state = accounts_of(&accounts);
+            for plan in &plans {
+                let step = run_step(&mut state, plan);
+                if !step.accepted {
+                    continue;
+                }
+                let before = step.before[step.subject].1;
+                let after = step.after[step.subject].1;
+                match step.mode {
+                    MoveMode::UnlockRelease => {
+                        prop_assert_eq!(
+                            before.locked_pkn - after.locked_pkn,
+                            step.amount,
+                            "a release of {} against a lock of {} gave up something else",
+                            step.amount,
+                            step.locked_before
+                        );
+                        prop_assert_eq!(
+                            after.available_pkn - before.available_pkn,
+                            step.amount,
+                            "a release of {} moved something else into available",
+                            step.amount
+                        );
+                        prop_assert_eq!(supply(&step.after), step.supply_before);
+                    }
+                    MoveMode::UnlockBurn => {
+                        let burned = before.locked_pkn - after.locked_pkn;
+                        prop_assert_eq!(
+                            burned,
+                            step.amount.min(before.locked_pkn),
+                            "a settled payout of {} against a lock of {} burned something else",
+                            step.amount,
+                            step.locked_before
+                        );
+                        prop_assert_eq!(
+                            supply(&step.after) - step.supply_before,
+                            -burned,
+                            "a settled payout of {} changed the total by something else",
+                            step.amount
+                        );
+                    }
+                    MoveMode::Lock => {
+                        prop_assert_eq!(
+                            after.locked_pkn - before.locked_pkn,
+                            step.amount,
+                            "a lock of {} moved something else into the lock",
+                            step.amount
+                        );
+                        prop_assert_eq!(supply(&step.after), step.supply_before);
+                    }
+                    _ => {
+                        prop_assert_eq!(after.locked_pkn, before.locked_pkn);
+                    }
+                }
+            }
+        }
+
+        /// An operation the ledger refuses leaves every balance as it found
+        /// them.
+        #[test]
+        fn a_refused_operation_leaves_every_balance_unchanged(sequence in sequence_strategy()) {
+            let (accounts, plans) = sequence;
+            let mut state = accounts_of(&accounts);
+            for plan in &plans {
+                let step = run_step(&mut state, plan);
+                if step.accepted {
+                    continue;
+                }
+                prop_assert_eq!(
+                    &step.after,
+                    &step.before,
+                    "a refused {:?} of {} changed the balances",
+                    step.mode,
+                    step.amount
+                );
+            }
+        }
+
+        /// A transfer moves the amount from the sender to the receiver and
+        /// touches nothing else: neither lock, and no new PKN anywhere.
+        #[test]
+        fn a_transfer_moves_exactly_the_amount_between_the_two_parties(case in transfer_strategy()) {
+            let mut state = accounts_of(&[
+                (case.sender_available, case.sender_locked),
+                (case.receiver_available, case.receiver_locked),
+            ]);
+            let total = supply(&state);
+            let op = LedgerOp::transfer(
+                "account-0",
+                "account-1",
+                case.amount,
+                "account_transfer_sent",
+            );
+            let accepted = apply_mode(&mut state, &op).is_ok();
+            if accepted {
+                prop_assert!(
+                    case.amount <= case.sender_available,
+                    "a transfer of {} out of {} available was accepted",
+                    case.amount,
+                    case.sender_available
+                );
+                prop_assert_eq!(state[0].1.available_pkn, case.sender_available - case.amount);
+                prop_assert_eq!(state[0].1.locked_pkn, case.sender_locked);
+                prop_assert_eq!(state[1].1.available_pkn, case.receiver_available + case.amount);
+                prop_assert_eq!(state[1].1.locked_pkn, case.receiver_locked);
+                prop_assert_eq!(supply(&state), total);
+            } else {
+                prop_assert_eq!(&state, &accounts_of(&[
+                    (case.sender_available, case.sender_locked),
+                    (case.receiver_available, case.receiver_locked),
+                ]));
+            }
+        }
+
+        /// An operation that stays within the balance it is measured against
+        /// is accepted, at the boundary and below it.
+        #[test]
+        fn an_operation_within_its_balance_is_accepted(
+            available in 0i64..=BALANCE_MAX,
+            locked in 0i64..=BALANCE_MAX,
+        ) {
+            let state = accounts_of(&[(available, locked), (available, locked)]);
+            let ops = vec![
+                LedgerOp::lock("account-0", available, "withdraw_requested"),
+                LedgerOp::burn("account-0", available, "crypto_pkn_sale"),
+                LedgerOp::transfer("account-0", "account-1", available, "account_transfer_sent"),
+                LedgerOp::unlock("account-0", locked, "wpkn_exchange_released", true),
+                LedgerOp::unlock("account-0", locked, "withdraw_paid", false),
+                LedgerOp::mint("account-0", 1, "account_top_up"),
+                LedgerOp::record("account-0", available, "crypto_pkn_sale_deposit"),
+            ];
+            for op in &ops {
+                let mut step_state = state.clone();
+                prop_assert!(
+                    apply_mode(&mut step_state, op).is_ok(),
+                    "{:?} of {} within its balance was refused",
+                    op.mode,
+                    op.amount
+                );
+            }
+        }
     }
 }
