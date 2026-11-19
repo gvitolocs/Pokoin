@@ -54,6 +54,11 @@ struct Db {
     /// list was deleted while your transaction was in flight* and have the retry
     /// really read it gone.
     vanish_on_abort: Option<String>,
+    /// Documents every query answers *besides* what its `where_eq` asked for. The
+    /// real store's index is not a guarantee, so a test can hand back another
+    /// seller's list, or one with no owner, and see whether the route reads the
+    /// equality as a fact or checks the document.
+    stray: Vec<Json>,
 }
 
 /// The read-set key of a query, which has no document of its own.
@@ -268,13 +273,18 @@ fn store_state(
                 .or_default()
                 .push((QUERY_READ.to_string(), version));
         }
-        let documents: Vec<Json> = db
+        let mut documents: Vec<Json> = db
             .docs
             .values()
             .map(|(document, _)| document)
             .filter(|document| document["fields"]["uid"]["stringValue"].as_str() == Some(wanted))
             .map(|document| json!({ "document": document }))
             .collect();
+        documents.extend(
+            db.stray
+                .iter()
+                .map(|document| json!({ "document": document.clone() })),
+        );
         HttpResponse::json(200, Json::Array(documents))
     });
 
@@ -1784,5 +1794,76 @@ async fn a_replace_commits_an_update_and_a_new_list_a_create() {
         created[0]["currentDocument"],
         json!({ "exists": false }),
         "a new list is a create, so it cannot land on top of one already there"
+    );
+}
+
+#[tokio::test]
+async fn a_document_the_query_was_not_asked_for_is_never_answered_as_yours() {
+    // The `where_eq` is a request, and the store answers it however its index likes:
+    // every document of a listing query passes the same ownership check a read-by-id
+    // applies. Three paths read a listing — the GET, a save's read of this seller's
+    // lists, a delete's — and all three answer the seller's documents alone.
+    let (state, store, _transport) = store_state(vec![stored(
+        "mine",
+        SELLER,
+        "Vault",
+        "2026-09-01T10:00:00Z",
+    )]);
+    let app = router(state);
+    let (_key, foreign) = document(
+        "theirs",
+        OTHER,
+        "Their vault",
+        "2026-08-01T10:00:00Z",
+        vec![card("11", 4)],
+    );
+    let (_key, mut ownerless) = document(
+        "ownerless",
+        SELLER,
+        "Ownerless",
+        "2026-07-01T10:00:00Z",
+        vec![card("12", 1)],
+    );
+    ownerless["fields"]
+        .as_object_mut()
+        .expect("the fixture writes fields")
+        .remove("uid");
+    store.lock().unwrap().stray = vec![foreign, ownerless];
+
+    let (status, body, _) = get(&app, Some(SELLER)).await;
+    assert_eq!(status, StatusCode::OK, "body={body}");
+    assert_eq!(
+        names_of(&body),
+        vec!["Vault".to_string()],
+        "another seller's list and a list with no owner are not drawn here"
+    );
+
+    // A save counts its caps and its names over the seller's own lists only, so the
+    // name a stranger holds is free and the answer carries nothing of the two strays.
+    let (status, body, _) = post(
+        &app,
+        "save",
+        json!({ "name": "Their vault", "items": [ { "cardId": "11", "quantity": 1 } ] }),
+        SELLER,
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "a name another seller holds is free here: {body}"
+    );
+    assert_eq!(
+        names_of(&body),
+        vec!["Vault".to_string(), "Their vault".to_string()],
+        "the saved list is the seller's own, oldest first: {body}"
+    );
+
+    // The delete's read of the lists that remain is the same check.
+    let (status, body, _) = post(&app, "delete", json!({ "id": "mine" }), SELLER).await;
+    assert_eq!(status, StatusCode::OK, "body={body}");
+    assert_eq!(
+        names_of(&body),
+        vec!["Their vault".to_string()],
+        "a delete answers only what the seller owns: {body}"
     );
 }

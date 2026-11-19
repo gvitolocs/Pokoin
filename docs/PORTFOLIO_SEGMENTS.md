@@ -221,6 +221,14 @@ off, so `0012` is stored, answered, merged and looked up as `12` rather than
 becoming two lines of one card that each price. The read of a stored list merges by
 the same rule a write uses: a document written before some rule existed still
 answers one line per slice, with the copies added.
+Every document a listing query hands back then passes the same check a read-by-id
+applies — its `uid` is a string equal to the uid the token verified — on all three
+paths that read a listing (the `GET`, a save's read of this seller's lists, and a
+delete's). The `where_eq` is a request the store answers however its index likes, and
+a document that slipped into the answer would otherwise be drawn as this seller's
+list, counted against their cap, refused a name for colliding with it, and priced out
+of their market reads. What fails is left out and the query logs it once, because a
+store answering what it was not asked for is not something the seller can act on.
 `?action=` outside those two writes is a 400 too: there is no third verb. An unknown
 id and someone else's id answer byte-identically, so no read of the store can tell a
 list that exists from one that does not. A name the store reserves for its own

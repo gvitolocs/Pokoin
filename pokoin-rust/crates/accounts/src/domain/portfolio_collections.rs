@@ -724,6 +724,34 @@ pub fn owned_document<'a>(document: Option<&'a Document>, uid: &str) -> Option<&
     document.filter(|document| document.get_str("uid") == uid)
 }
 
+/// The documents of a listing query that pass the very check [`owned_document`]
+/// applies to a read-by-id. The equality the store was asked for is not evidence:
+/// `where_eq("uid", …)` answers whatever its index holds, and a document that got
+/// into this seller's answer would be drawn as their list, counted against their cap,
+/// refused a name for colliding with it, and priced from their market reads. What
+/// fails is left out, and the query says so once — a store handing back what it was
+/// not asked for is not something a seller can act on, and not something to log sixty
+/// times for one request. The uid is always one this route verified from the token,
+/// never the empty string that is what a document with no `uid` reads as.
+fn owned_documents<'a>(documents: &'a [Document], uid: &str) -> Vec<&'a Document> {
+    let mut kept = Vec::with_capacity(documents.len());
+    let mut skipped = 0usize;
+    for document in documents {
+        match owned_document(Some(document), uid) {
+            Some(document) => kept.push(document),
+            None => skipped += 1,
+        }
+    }
+    if skipped > 0 {
+        tracing::warn!(
+            skipped,
+            uid,
+            "a portfolio collections query answered documents whose uid is not the caller's; they are left out of the answer"
+        );
+    }
+    kept
+}
+
 /// What a `?action=save` body asks for: the list to write, already cleaned and
 /// merged, and the id it replaces when the client sent one.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -796,7 +824,9 @@ pub fn names_collide(a: &str, b: &str) -> bool {
 
 /// This seller's collections, oldest first — the order the graph draws them in.
 /// Firestore answers a `where_eq` query in document-id order and the auto ids are
-/// not monotonic, so the stored creation time is what orders them.
+/// not monotonic, so the stored creation time is what orders them. Whatever the
+/// query answers goes through [`owned_documents`] first: the equality is what the
+/// store was asked for, not what this seller owns.
 pub async fn list_collections(firestore: &Firestore, uid: &str) -> Result<Vec<Collection>> {
     let documents = firestore
         .run_query(
@@ -806,7 +836,9 @@ pub async fn list_collections(firestore: &Firestore, uid: &str) -> Result<Vec<Co
         )
         .await?;
     Ok(sorted_collections(
-        documents.iter().map(collection_from_document),
+        owned_documents(&documents, uid)
+            .into_iter()
+            .map(collection_from_document),
     ))
 }
 
@@ -963,8 +995,11 @@ pub async fn apply_save(
                             .limit(READ_LIMIT),
                     )
                     .await?;
-                let mut collections =
-                    sorted_collections(documents.iter().map(collection_from_document));
+                let mut collections = sorted_collections(
+                    owned_documents(&documents, &uid)
+                        .into_iter()
+                        .map(collection_from_document),
+                );
                 check_save(&collections, existing.as_ref(), &save).map_err(|error| *error)?;
                 let created_at_ms = existing
                     .as_ref()
@@ -1028,8 +1063,11 @@ pub async fn delete_collection(
                             .limit(READ_LIMIT),
                     )
                     .await?;
-                let mut collections =
-                    sorted_collections(documents.iter().map(collection_from_document));
+                let mut collections = sorted_collections(
+                    owned_documents(&documents, &uid)
+                        .into_iter()
+                        .map(collection_from_document),
+                );
                 transaction.delete(&reference);
                 collections.retain(|collection| collection.id != id);
                 Ok(collections)
@@ -2408,6 +2446,41 @@ mod tests {
         assert_eq!(
             missing.body(),
             json!({ "error": "Collection not found.", "code": "collection_not_found" })
+        );
+    }
+
+    #[test]
+    fn a_query_answer_is_owned_or_left_out() {
+        // The where_eq is what the store was asked for, not what this seller owns:
+        // every document of a listing query passes the read-by-id check.
+        let mut no_uid = document("seller-1", "Ownerless", "2026-09-02T10:00:00", Vec::new());
+        no_uid
+            .fields
+            .as_mut()
+            .expect("the helper writes fields")
+            .remove("uid");
+        let mut number_uid = document("seller-1", "Numbered", "2026-09-03T10:00:00", Vec::new());
+        number_uid
+            .fields
+            .as_mut()
+            .expect("the helper writes fields")
+            .insert("uid".into(), json!({ "integerValue": "17" }));
+        let documents = vec![
+            document("seller-1", "Vault", "2026-09-01T10:00:00", Vec::new()),
+            document("seller-2", "Theirs", "2026-09-04T10:00:00", Vec::new()),
+            no_uid,
+            number_uid,
+        ];
+        let kept = owned_documents(&documents, "seller-1");
+        assert_eq!(
+            kept.len(),
+            1,
+            "three of four documents are nobody's or someone else's"
+        );
+        assert_eq!(
+            collection_from_document(kept[0]).name,
+            "Vault",
+            "the kept document is the seller's own"
         );
     }
 
