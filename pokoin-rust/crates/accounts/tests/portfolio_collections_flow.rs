@@ -493,6 +493,188 @@ async fn price_a_wishlist(app: &axum::Router, token: &str, store: &Store) {
     }
 }
 
+/// A game database that has a catalog and no sold book, which is what a platform
+/// that never traded that game looks like from the inside. Only the game's own
+/// candidate table is created: the read that resolves the card's blueprint answers,
+/// and the sold query below it has no table to read.
+const GAME_CATALOG_ONLY: &str = "
+create table public.marketplace_search_candidates (
+  card_id bigint primary key, ct_id bigint not null, name text not null,
+  set_name text not null default '', expansion_name text not null default '',
+  item_kind text not null default 'single', product_type text not null default 'card',
+  rarity text not null default 'Card', card_type text not null default 'Card',
+  projected_at timestamptz not null default now());
+insert into public.marketplace_search_candidates
+  (card_id, ct_id, name, set_name, expansion_name, product_type) values
+  (9001, 777, 'Caitlyn, Sheriff of Piltover', 'Dawn of a New Era', 'dawn-of-a-new-era', 'card');
+";
+
+/// The name part of a test database URL, which is how the game's own database is
+/// named beside it. An identifier cannot be a bind parameter, so anything that is not
+/// plainly a name is a reason to stop rather than to interpolate.
+fn database_name(url: &str) -> String {
+    let tail = url.rsplit('/').next().unwrap_or_default();
+    let named = !tail.is_empty()
+        && !tail.contains('?')
+        && tail
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_');
+    assert!(
+        named,
+        "the test URL does not end in a plain database name: {url}"
+    );
+    tail.to_string()
+}
+
+/// A second database on the same server, holding only a game's catalog. `create
+/// database` is the one statement that cannot run inside a transaction, which is how
+/// `raw_sql` runs it. The pools made here are closed on the way out: the route builds
+/// its own pool for the URL it is told to read.
+async fn a_database_with_only_a_game_catalog(url: &str) -> String {
+    let game = format!("{}_nosold", database_name(url));
+    let admin = PgPoolOptions::new()
+        .max_connections(1)
+        .connect(url)
+        .await
+        .expect("the throwaway server is reachable");
+    sqlx::raw_sql(&format!("drop database if exists {game} with (force)"))
+        .execute(&admin)
+        .await
+        .ok();
+    sqlx::raw_sql(&format!("create database {game}"))
+        .execute(&admin)
+        .await
+        .unwrap_or_else(|error| panic!("a second database for the game: {error}"));
+    admin.close().await;
+
+    // Everything before the last slash stays exactly as it was, credentials and
+    // port included: the name is only ever the part after it.
+    let game_url = {
+        let (prefix, _) = url.rsplit_once('/').expect("a database URL has a path");
+        format!("{prefix}/{game}")
+    };
+    let pool = PgPoolOptions::new()
+        .max_connections(2)
+        .connect(&game_url)
+        .await
+        .expect("the game database is reachable");
+    sqlx::raw_sql(GAME_CATALOG_ONLY)
+        .execute(&pool)
+        .await
+        .expect("the game catalog table is created");
+    pool.close().await;
+    game_url
+}
+
+/// The other database is a fixture of this test and nothing else's: left behind it
+/// would be dropped by the next run, but a run that cannot create it again is a run
+/// that says nothing about the verdict it was made for.
+async fn drop_the_game_database(url: &str, game_url: &str) {
+    let game = database_name(game_url);
+    let admin = PgPoolOptions::new()
+        .max_connections(1)
+        .connect(url)
+        .await
+        .expect("the throwaway server is reachable");
+    if let Err(error) = sqlx::raw_sql(&format!("drop database if exists {game} with (force)"))
+        .execute(&admin)
+        .await
+    {
+        eprintln!("the game database is left behind: {error}");
+    }
+    admin.close().await;
+}
+
+/// One list's item by the name the seller gave it: by the time these phases run the
+/// answer carries every list this seller has saved, oldest first.
+fn list(answer: &Json, name: &str) -> Json {
+    answer["collections"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default()
+        .into_iter()
+        .find(|collection| collection["name"] == json!(name))
+        .unwrap_or_else(|| panic!("no list named {name} in {answer}"))
+}
+
+/// The two ways a card of another game comes back unpriced, against databases that
+/// really answer: one whose sold book does not exist, and one that is not there at
+/// all.
+///
+/// Both leave that card with no price and the answer says the opposite about the
+/// market, and only this binary can tell them apart honestly. The first is decided by
+/// asking the database whether the table is there — `to_regclass` — while an error's
+/// text, which is what a library unit test would have to read instead, belongs to
+/// libpq and to a connection that test is not allowed to make. Both lists hold a card
+/// of another game only, which asks nothing of the Pokémon database, and they run last
+/// because the second of them leaves the game with no database at all.
+async fn a_game_with_no_sold_book_and_a_game_that_never_answered(
+    app: &axum::Router,
+    token: &str,
+    game_url: &str,
+) {
+    std::env::set_var("RIFTBOUND_MARKETPLACE_DATABASE_URL", game_url);
+    let (status, answer) = write(
+        app,
+        "save",
+        json!({ "name": "Riftbound with no sold book", "items": [ { "game": "riftbound", "cardId": "9001" } ] }),
+        token,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "body={answer}");
+    assert_eq!(
+        answer["seriesError"],
+        Json::Null,
+        "a game with no sold prices on this platform was reported as a market that failed: body={answer}"
+    );
+    assert!(
+        answer["days"]
+            .as_array()
+            .is_some_and(|days| !days.is_empty()),
+        "an answer that had a series to draw suppressed it: body={answer}"
+    );
+    assert_eq!(
+        list(&answer, "Riftbound with no sold book")["items"][0]["pricePkn"],
+        Json::Null,
+        "a card of a game with no sold table was priced by something: body={answer}"
+    );
+    // The control, in the same body: a game this platform cannot price did not reach
+    // the Pokémon half of the valuation.
+    assert_eq!(
+        list(&answer, "Tournament legal")["items"][0]["pricePkn"]
+            .as_f64()
+            .unwrap_or_default(),
+        RAW_FROM_SIXTH,
+        "a game with no sold book took the Pokémon prices with it: body={answer}"
+    );
+
+    // The same card against a game database that is not there: now the read is what
+    // failed, and a valuation missing a piece of the market draws no total.
+    std::env::set_var(
+        "RIFTBOUND_MARKETPLACE_DATABASE_URL",
+        "postgres://pokoin:pokoin@127.0.0.1:1/riftbound",
+    );
+    let (status, answer) = write(
+        app,
+        "save",
+        json!({ "name": "Riftbound with no database", "items": [ { "game": "riftbound", "cardId": "9001" } ] }),
+        token,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "body={answer}");
+    assert_eq!(
+        answer["seriesError"],
+        json!("prices_unavailable"),
+        "a game whose read failed answered as a market that did not: body={answer}"
+    );
+    assert_eq!(answer["days"], json!([]), "body={answer}");
+    assert_eq!(
+        list(&answer, "Riftbound with no database")["items"][0]["pricePkn"],
+        Json::Null,
+        "a price offered beside a reported seriesError: body={answer}"
+    );
+}
+
 #[tokio::test]
 async fn a_wishlist_is_priced_by_the_market_not_by_what_the_seller_owns() {
     let Ok(url) = std::env::var("POKOIN_TEST_DATABASE_URL") else {
@@ -532,6 +714,11 @@ async fn a_wishlist_is_priced_by_the_market_not_by_what_the_seller_owns() {
         chrono::Utc::now().timestamp(),
     ));
 
+    // The game's own database, made before the assertions and dropped after them
+    // whatever they conclude: the last two phases need one that has a catalog and no
+    // sold book, which this server cannot be at the same time as everything else.
+    let game_url = a_database_with_only_a_game_catalog(&url).await;
+
     // The assertions run in a task of their own, so a failed one still leaves this
     // database as it found it: the three tables it made are the same names the other
     // flow binaries use.
@@ -539,12 +726,18 @@ async fn a_wishlist_is_priced_by_the_market_not_by_what_the_seller_owns() {
         let app = app.clone();
         let token = token.clone();
         let store = store.clone();
-        tokio::spawn(async move { price_a_wishlist(&app, &token, &store).await }).await
+        let game_url = game_url.clone();
+        tokio::spawn(async move {
+            price_a_wishlist(&app, &token, &store).await;
+            a_game_with_no_sold_book_and_a_game_that_never_answered(&app, &token, &game_url).await;
+        })
+        .await
     };
     if let Err(error) = sqlx::raw_sql(DROP_SQL).execute(&pool).await {
         eprintln!("the throwaway tables are left behind: {error}");
     }
     pool.close().await;
+    drop_the_game_database(&url, &game_url).await;
     checked.expect("the wishlist assertions ran, whatever they concluded");
 }
 

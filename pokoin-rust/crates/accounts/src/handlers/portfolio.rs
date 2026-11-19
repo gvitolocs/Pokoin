@@ -132,6 +132,162 @@ pub(crate) struct GamePrices {
     pub(crate) sold: Vec<Json>,
 }
 
+/// The table every sold median lives in, per game database. Its absence is what
+/// says a game's sales are not on this platform at all.
+const SOLD_TABLE: &str = "public.cardtrader_sold_daily";
+
+/// The table that names a held card of a game — the CardTrader blueprint it is, its set
+/// and its product type. Its absence says none of that game is on the platform, which is
+/// as final a fact as having no sold prices and nothing like a read that failed.
+const CATALOG_TABLE: &str = "public.marketplace_search_candidates";
+
+/// One of the two tables a game's own database is read out of, which is what a failed
+/// query of it probes before deciding why the game did not answer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum GameTable {
+    Catalog,
+    Sold,
+}
+
+impl GameTable {
+    /// The qualified table name the probe asks the database for.
+    fn name(self) -> &'static str {
+        match self {
+            Self::Catalog => CATALOG_TABLE,
+            Self::Sold => SOLD_TABLE,
+        }
+    }
+
+    /// What it means for this table to be gone: nothing about this game is on the
+    /// platform, and no later read changes that.
+    fn absent_miss(self) -> GameMiss {
+        match self {
+            Self::Catalog => GameMiss::NoCatalog,
+            Self::Sold => GameMiss::NoSoldTable,
+        }
+    }
+}
+
+/// Why a query of one game's own database failed, from what the probe of that table
+/// answered (`None` when the probe itself could not be asked). Only a probe that found the
+/// table actually gone is a verdict that the game is unpriceable; a probe that failed to
+/// answer leaves the table in place, because a question nobody could ask says nothing
+/// about what this game is worth.
+fn miss_of_query(table: GameTable, probe: Option<bool>, error: String) -> GameMiss {
+    if probe.unwrap_or(true) {
+        return GameMiss::Transient(error);
+    }
+    table.absent_miss()
+}
+
+/// Whether this database has `table`, or why the probe could not say.
+async fn probe_table(db: &MarketplaceDb, table: GameTable) -> Option<bool> {
+    relation_exists(db, table.name())
+        .await
+        .map_err(
+            |error| tracing::debug!(table = table.name(), %error, "portfolio table probe failed"),
+        )
+        .ok()
+}
+
+/// Why a game's own database did not answer, or that it did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum GameMiss {
+    /// Nothing resolves a database for this game: its cards are held and unpriced,
+    /// and no read could have changed that.
+    NoDatabase,
+    /// The game's own database has no catalog to name its held cards from: none of this
+    /// game is on the platform, so its cards are held and unpriced for good.
+    NoCatalog,
+    /// The database answered for its catalog but has no sold table: what this game
+    /// sold for is not on the platform either.
+    NoSoldTable,
+    /// A read that could have answered and did not — it timed out, or its
+    /// connection or its query failed. Nothing about the collection follows from it.
+    Transient(String),
+}
+
+impl GameMiss {
+    /// Whether this miss leaves the answer *incomplete* rather than merely
+    /// unanswered: only a read that could have answered and did not is a fact about
+    /// this request. It is what stops a valuation from drawing a total over a game
+    /// that did not answer, and what stops a stored document from being marked as
+    /// covering its games. A game this platform never prices is not half a market;
+    /// it is a game with no prices.
+    fn blocks_backfill(&self) -> bool {
+        !matches!(self, Self::NoDatabase | Self::NoCatalog | Self::NoSoldTable)
+    }
+
+    /// The miss as one line of log text.
+    fn reason(&self) -> &str {
+        match self {
+            Self::NoDatabase => "no database is configured for this game",
+            Self::NoCatalog => "its database has no card catalog",
+            Self::NoSoldTable => "its database has no sold prices",
+            Self::Transient(error) => error,
+        }
+    }
+}
+
+/// How the price read of one game ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum GamePricing {
+    /// Its catalog and its sold medians answered — including when nothing sold.
+    Priced,
+    /// This platform never prices it, and never will.
+    NotPriceable,
+    /// It should have answered, and did not.
+    Failed,
+}
+
+/// One game's read as [`price_other_games`] saw it: the read itself, or the fact
+/// that it never came back. The timeout is the caller's, so the verdict is a
+/// function of something a test can hand it directly.
+#[derive(Debug)]
+enum GameLookup {
+    Answered(std::result::Result<(), GameMiss>),
+    TimedOut,
+}
+
+/// The verdict of one lookup.
+fn pricing_of(lookup: GameLookup) -> GamePricing {
+    match lookup {
+        GameLookup::Answered(Ok(())) => GamePricing::Priced,
+        GameLookup::Answered(Err(miss)) => {
+            if miss.blocks_backfill() {
+                GamePricing::Failed
+            } else {
+                GamePricing::NotPriceable
+            }
+        }
+        GameLookup::TimedOut => GamePricing::Failed,
+    }
+}
+
+/// How every game of one collection answered, and so whether a recompute may
+/// record that its stored days now cover them all, or whether a valuation may
+/// draw a total at all.
+#[derive(Debug, Default)]
+pub(crate) struct GamesReport {
+    pricing: BTreeMap<String, GamePricing>,
+}
+
+impl GamesReport {
+    pub(crate) fn record(&mut self, game: &str, pricing: GamePricing) {
+        self.pricing.insert(game.to_string(), pricing);
+    }
+
+    /// Whether nothing was left unanswered: every game either priced or was one this
+    /// platform never prices. A seller who holds no other game at all is in here,
+    /// because there was no game to ask.
+    pub(crate) fn complete(&self) -> bool {
+        !self
+            .pricing
+            .values()
+            .any(|pricing| *pricing == GamePricing::Failed)
+    }
+}
+
 /// How long one game's own database may take. A seller with a Riftbound collection
 /// must not watch their history wait on a Riftbound server: past this the game's
 /// cards are held and unpriced, the way they are when its database errors.
@@ -154,7 +310,12 @@ pub(crate) type BoxFuture<'a, T> =
     std::pin::Pin<Box<dyn std::future::Future<Output = T> + Send + 'a>>;
 
 /// What one game's database answered, or the reason it did not.
-pub(crate) type GameOutcome = std::result::Result<GamePrices, String>;
+///
+/// The failure is the reason alone, not an [`ApiError`]: the callers hold that game's
+/// cards unpriced and one of them decides whether that leaves the answer incomplete
+/// (see [`GamesReport`]), so which of the reasons it was matters more than any
+/// message.
+pub(crate) type GameOutcome = std::result::Result<GamePrices, GameMiss>;
 
 /// What the task that asked one game answers with: the game, whether it answered
 /// inside [`OTHER_GAME_TIMEOUT`], and what its database said.
@@ -172,6 +333,12 @@ type GameAnswer = (
 /// runs its tests on parallel threads over one shared process environment and one
 /// shared host, so neither the configuration of a game's database nor the time a
 /// request spent waiting is something it may assert on.
+///
+/// What an implementation decides for itself is *which* games it can answer for.
+/// [`read_game_prices`] asks the deployment's own configuration, and a test's source
+/// answers for every game it is handed: the verdict of a report is about the reads
+/// that were asked for, so replacing the configuration with a stub would turn "this
+/// platform never prices that game" into a fact a test could claim to have proven.
 pub(crate) trait GamePriceSource: Send + Sync + 'static {
     fn read<'a>(&'a self, game: String, card_ids: Vec<i64>) -> BoxFuture<'a, GameOutcome>;
 }
@@ -196,18 +363,38 @@ async fn read_game_prices(
     state: &DomainState,
     game: &str,
     card_ids: &[i64],
-) -> std::result::Result<GamePrices, String> {
+) -> std::result::Result<GamePrices, GameMiss> {
     if card_ids.is_empty() {
         return Ok(GamePrices {
             catalog: Vec::new(),
             sold: Vec::new(),
         });
     }
-    let db = game_db(state, game).map_err(|error| error.message().to_string())?;
-    let catalog = db
+    // Asked with nothing to ask is the platform's answer, not this request's, and it
+    // is decided before the pool: `game_db` would report the same fact as an
+    // [`ApiError`] whose message a caller is not allowed to read as a verdict.
+    if !game_has_database(game) {
+        return Err(GameMiss::NoDatabase);
+    }
+    let db =
+        game_db(state, game).map_err(|error| GameMiss::Transient(error.message().to_string()))?;
+    let catalog = match db
         .query_json(GAME_CATALOG_SQL, &[SqlParam::IntArray(card_ids.to_vec())])
         .await
-        .map_err(|error| error.to_string())?;
+    {
+        Ok(rows) => rows,
+        Err(error) => {
+            // Ask the database whether it has the catalog table at all, the same way its
+            // sold table is asked: a game whose cards are not on the platform is never
+            // priceable, and that must not be mistaken for a read that could have
+            // answered and did not.
+            return Err(miss_of_query(
+                GameTable::Catalog,
+                probe_table(&db, GameTable::Catalog).await,
+                error.to_string(),
+            ));
+        }
+    };
     let blueprints: BTreeSet<i64> = catalog
         .iter()
         .filter_map(|row| numeric_id(&row_text(row, "blueprint_id")))
@@ -215,23 +402,40 @@ async fn read_game_prices(
     let sold = if blueprints.is_empty() {
         Vec::new()
     } else {
-        db.query_json(
-            SOLD_BY_BLUEPRINT_SQL,
-            &[SqlParam::IntArray(blueprints.into_iter().collect())],
-        )
-        .await
-        .map_err(|error| error.to_string())?
+        match db
+            .query_json(
+                SOLD_BY_BLUEPRINT_SQL,
+                &[SqlParam::IntArray(blueprints.into_iter().collect())],
+            )
+            .await
+        {
+            Ok(rows) => rows,
+            Err(error) => {
+                return Err(miss_of_query(
+                    GameTable::Sold,
+                    probe_table(&db, GameTable::Sold).await,
+                    error.to_string(),
+                ));
+            }
+        }
     };
     Ok(GamePrices { catalog, sold })
+}
+
+/// Whether anything resolves a database for this game, which is the same question
+/// [`game_db`] asks before it builds a pool.
+fn game_has_database(game: &str) -> bool {
+    use crate::domain::marketplace_game::{database_url_for_game, env_pairs};
+    !database_url_for_game(game, &env_pairs()).is_empty()
 }
 
 /// Every game but Pokémon, priced out of its own database: its catalog says which
 /// CardTrader blueprint, set and product type a held card is, and its
 /// `cardtrader_sold_daily` says what that blueprint sold for.
 ///
-/// A game whose database is not configured, has no catalog table, answers with an
-/// error, or answers later than [`OTHER_GAME_TIMEOUT`] keeps its cards **held and
-/// unpriced**: it is logged once with its id, its rows lose the blueprint id the
+/// A game whose database is not configured, has no catalog or no sold table, answers
+/// with an error, or answers later than [`OTHER_GAME_TIMEOUT`] keeps its cards **held
+/// and unpriced**: it is logged once with its id, its rows lose the blueprint id the
 /// Pokémon join matched on their card id, and neither the series nor any other game
 /// is affected. [`games_to_price`] lists the games that never get asked at all, and
 /// they are cleared the same way.
@@ -246,12 +450,17 @@ async fn read_game_prices(
 /// than in a detached one; and the games are awaited by name, so a task that dies is
 /// the one line above and not also the timeout line.
 ///
+/// What the caller gets back is the same story per game as a verdict, because "held
+/// and unpriced" covers two very different facts: a game this platform never prices,
+/// and a read that failed *this time*. Only the second leaves the answer incomplete
+/// (see [`GamesReport`]).
+///
 /// [`price_other_games`] is this with the real, database-backed source.
 pub(crate) async fn price_other_games(
     state: &DomainState,
     rows: &mut [Json],
     sold: &mut Vec<Json>,
-) {
+) -> GamesReport {
     price_other_games_from(
         &Arc::new(DatabaseGames {
             state: state.clone(),
@@ -259,20 +468,23 @@ pub(crate) async fn price_other_games(
         rows,
         sold,
     )
-    .await;
+    .await
 }
 
 pub(crate) async fn price_other_games_from<S: GamePriceSource>(
     source: &Arc<S>,
     rows: &mut [Json],
     sold: &mut Vec<Json>,
-) {
+) -> GamesReport {
     let (priced, cleared) = games_to_price(rows);
+    let mut report = GamesReport::default();
     for game in cleared {
         // This game's database was never asked, so the blueprint, set and product
         // type the Pokémon catalog join matched on its card ids describe another
         // game's card. Without them the cards are held and unpriced.
         apply_catalog_rows(&game, rows, &[]);
+        // Not asked is not a failed read: this platform is choosing not to price it.
+        report.record(&game, GamePricing::NotPriceable);
     }
     // What one spawned game read, kept beside the game's own name: a task that dies
     // cannot hand its name back, and the name is what its rows are cleared by.
@@ -298,7 +510,9 @@ pub(crate) async fn price_other_games_from<S: GamePriceSource>(
             // Logged once, with the name this side kept: there is no second pass over
             // the games that never answered, so a death is not also reported as a
             // timeout. Its rows are still cleared — no card keeps an unconfirmed
-            // blueprint because a spawn failed.
+            // blueprint because a spawn failed — and the read is recorded as failed,
+            // because a task that can no longer be polled answered nothing of what it
+            // was asked.
             Err(error) => {
                 tracing::error!(
                     %error,
@@ -306,21 +520,24 @@ pub(crate) async fn price_other_games_from<S: GamePriceSource>(
                     "a portfolio game pricing task did not answer; its cards stay unpriced"
                 );
                 apply_catalog_rows(&game, rows, &[]);
+                report.record(&game, GamePricing::Failed);
                 continue;
             }
         };
-        match outcome {
+        let lookup = match outcome {
             Ok(Ok(prices)) => {
                 apply_catalog_rows(&game, rows, &prices.catalog);
                 sold.extend(prices.sold);
+                GameLookup::Answered(Ok(()))
             }
-            Ok(Err(error)) => {
+            Ok(Err(miss)) => {
                 tracing::warn!(
-                    %error,
+                    reason = %miss.reason(),
                     game = %game,
                     "portfolio game prices are unavailable; its cards stay unpriced"
                 );
                 apply_catalog_rows(&game, rows, &[]);
+                GameLookup::Answered(Err(miss))
             }
             Err(_elapsed) => {
                 tracing::warn!(
@@ -328,9 +545,12 @@ pub(crate) async fn price_other_games_from<S: GamePriceSource>(
                     "portfolio game prices timed out; its cards stay unpriced"
                 );
                 apply_catalog_rows(&game, rows, &[]);
+                GameLookup::TimedOut
             }
-        }
+        };
+        report.record(&game, pricing_of(lookup));
     }
+    report
 }
 
 /// A card of another game has no Pokémon blueprint to move and no Pokémon picture
@@ -367,7 +587,12 @@ async fn read_card_book(
     // their own catalog has confirmed one, and the sold query below reads them.
     let mut other_sold: Vec<Json> = Vec::new();
     if scope == GameScope::AllGames {
-        price_other_games(state, &mut held, &mut other_sold).await;
+        // How the games answered is reported here and not acted on: the stored series
+        // is a daily graph whose line for today is drawn from what answered, and it
+        // has priced partial books since before this report existed. The collections
+        // valuation is the read that refuses to draw over a game that failed
+        // (see [`GamesReport`] and `read_collection_book`).
+        let _games = price_other_games(state, &mut held, &mut other_sold).await;
     } else {
         keep_pokemon_rows(&mut held);
     }
@@ -1543,6 +1768,72 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn the_report_says_which_games_answered_and_which_were_never_asked() {
+        // The verdict a caller reads, on the two ways a game ends up held and
+        // unpriced. `one_card_per_game_across_thirteen` is more games than
+        // OTHER_GAME_MAX, so the tail was never asked for a database at all — this
+        // platform declining to price it — while one game that was asked spent its
+        // window without answering, which is a read missing from this request and
+        // leaves the answer incomplete.
+        let source = Arc::new(SlowGames {
+            spent: std::time::Duration::ZERO,
+            silent: ["lorcana".to_string()].into_iter().collect(),
+            panicking: BTreeSet::new(),
+        });
+        let mut rows = one_card_per_game_across_thirteen();
+        let mut sold = Vec::new();
+        let report = price_other_games_from(&source, &mut rows, &mut sold).await;
+
+        for game in &THIRTEEN_GAMES[..OTHER_GAME_MAX] {
+            let expected = if *game == "lorcana" {
+                GamePricing::Failed
+            } else {
+                GamePricing::Priced
+            };
+            assert_eq!(report.pricing[*game], expected, "{game}");
+        }
+        for game in &THIRTEEN_GAMES[OTHER_GAME_MAX..] {
+            assert_eq!(
+                report.pricing[*game],
+                GamePricing::NotPriceable,
+                "{game} was never asked and is not this platform's to price"
+            );
+        }
+        assert!(
+            !report.complete(),
+            "a game that was asked and did not answer left a complete report"
+        );
+        // A game that timed out still costs only its own window: the others priced.
+        assert_eq!(
+            sold.len(),
+            THIRTEEN_GAMES[..OTHER_GAME_MAX]
+                .iter()
+                .filter(|game| **game != "lorcana")
+                .count(),
+            "{sold:?}"
+        );
+
+        // The same rows with every game answering: nothing failed, so a caller that
+        // acts on the report acts as if nothing else had been held.
+        let source = Arc::new(SlowGames {
+            spent: std::time::Duration::ZERO,
+            silent: BTreeSet::new(),
+            panicking: BTreeSet::new(),
+        });
+        let mut rows = one_card_per_game_across_thirteen();
+        let mut sold = Vec::new();
+        let report = price_other_games_from(&source, &mut rows, &mut sold).await;
+        assert!(report.complete(), "{:?}", report.pricing);
+        for game in &THIRTEEN_GAMES[OTHER_GAME_MAX..] {
+            assert_eq!(
+                report.pricing[*game],
+                GamePricing::NotPriceable,
+                "{game} is past the cap either way"
+            );
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn a_game_whose_read_panics_is_cleared_and_the_others_are_applied() {
         // A task that dies takes its own answer with it and no other: the games that
         // did answer are still priced, the one that died is cleared like any game that
@@ -1943,6 +2234,119 @@ mod tests {
             set["label"],
             json!("Outcast"),
             "the name stored beside the days titles the line"
+        );
+    }
+}
+
+/// The per-game verdicts that decide whether a valuation draws a total (see
+/// [`GamesReport`]).
+#[cfg(test)]
+mod game_pricing_verdict {
+    use super::*;
+
+    fn verdict_of(miss: GameMiss) -> GamePricing {
+        pricing_of(GameLookup::Answered(Err(miss)))
+    }
+
+    #[test]
+    fn a_game_with_nothing_to_price_is_priceable_not_failed() {
+        // The verdict comes out of whether the two queries ran, not out of what they
+        // returned: a game whose sold table holds no matching day answered anyway, and
+        // those holdings are simply worth zero.
+        assert_eq!(
+            pricing_of(GameLookup::Answered(Ok(()))),
+            GamePricing::Priced,
+            "an empty book is an answer"
+        );
+        let mut report = GamesReport::default();
+        report.record("riftbound", GamePricing::Priced);
+        assert!(
+            report.complete(),
+            "zero sold rows do not hold the pricing back"
+        );
+    }
+
+    #[test]
+    fn only_a_game_that_could_not_answer_holds_the_pricing_back() {
+        for (case, miss) in [
+            ("no database configured", GameMiss::NoDatabase),
+            (
+                "no catalog of its own to name its cards from",
+                GameMiss::NoCatalog,
+            ),
+            ("no sold table to price out of", GameMiss::NoSoldTable),
+        ] {
+            assert!(!miss.blocks_backfill(), "{case}");
+            assert_eq!(
+                verdict_of(miss),
+                GamePricing::NotPriceable,
+                "{case} is not a reason to leave the valuation unjudged"
+            );
+        }
+        let transient = GameMiss::Transient("connection refused".to_string());
+        assert!(transient.blocks_backfill());
+        assert_eq!(
+            verdict_of(transient),
+            GamePricing::Failed,
+            "a query that merely failed says nothing about what that game is worth"
+        );
+        assert_eq!(
+            pricing_of(GameLookup::TimedOut),
+            GamePricing::Failed,
+            "a game that did not answer in time is the same"
+        );
+    }
+
+    #[test]
+    fn a_query_that_failed_is_a_verdict_only_when_the_probe_found_its_table_gone() {
+        let error = "failed query".to_string();
+        for (table, probe, miss) in [
+            (GameTable::Catalog, Some(false), GameMiss::NoCatalog),
+            (GameTable::Sold, Some(false), GameMiss::NoSoldTable),
+            (
+                GameTable::Catalog,
+                Some(true),
+                GameMiss::Transient(error.clone()),
+            ),
+            (
+                GameTable::Sold,
+                Some(true),
+                GameMiss::Transient(error.clone()),
+            ),
+            // A probe that could not be answered leaves the table in place. This is the
+            // line that decides whether a database that merely refused the question fails
+            // transiently — retried on the next visit — or is pronounced unpriceable for
+            // good, with its seller's cards held at nought forever.
+            (GameTable::Catalog, None, GameMiss::Transient(error.clone())),
+            (GameTable::Sold, None, GameMiss::Transient(error)),
+        ] {
+            assert_eq!(
+                miss_of_query(table, probe, "failed query".to_string()),
+                miss,
+                "{table:?} with a probe of {probe:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn one_failing_game_makes_the_whole_book_incomplete() {
+        let mut report = GamesReport::default();
+        assert!(
+            report.complete(),
+            "a collection of Pokémon only has no game left unanswered"
+        );
+        report.record("riftbound", GamePricing::Priced);
+        report.record("lotg", GamePricing::NotPriceable);
+        assert!(
+            report.complete(),
+            "priced and by-design-unpriceable games are a full answer"
+        );
+        report.record("swu", GamePricing::Failed);
+        assert!(!report.complete(), "one game that did not answer is enough");
+        report.record("swu", GamePricing::Priced);
+        assert!(
+            report.complete(),
+            "the next request, retrying that game, can be complete"
         );
     }
 }

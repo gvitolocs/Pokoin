@@ -1643,10 +1643,17 @@ async fn a_thai_and_a_vietnamese_card_are_answered_and_saved_again_as_written() 
     assert_eq!(languages, ["TH", "VI"], "body={body}");
 }
 
-/// A list of another game's card, with the Pokémon database up a dead port: the
-/// Pokémon queries are not asked for it, so nothing that happens to that database can
-/// reach the answer. Which queries the read makes is the handler's test; what a client
-/// must never see is a `seriesError` for a market the list never needed.
+/// A list of another game's card, with the Pokémon database up a dead port. The
+/// Pokémon queries are not asked for it, so nothing that happens to that database
+/// can reach the answer — and the answer says no `seriesError` for a reason this test
+/// can show rather than one it has to assume: a game's own database comes from the
+/// process environment, which no test of this binary may set, so on this deployment
+/// the held game is one the platform has no pool for. That is *not priceable by
+/// design*, which is why the card comes back with no price and the series still
+/// draws. A game whose read was asked for and **failed** is the other half of that
+/// rule and cannot be reached from here: the handler tests it with its own market
+/// (`a_game_whose_read_failed_leaves_the_lists_unpriced`), and the flow test prices a
+/// Riftbound card for real over live Postgres.
 #[tokio::test]
 async fn a_list_of_another_game_answers_with_the_pokemon_database_down() {
     let (state, _store, _transport) = store_state(vec![document(
@@ -1671,16 +1678,20 @@ async fn a_list_of_another_game_answers_with_the_pokemon_database_down() {
     assert_eq!(
         body.get("seriesError"),
         None,
-        "a Pokémon database this list never asked was reported as a missing series: body={body}"
+        "a market this list never asked was reported as a missing series: body={body}"
     );
     assert!(
         body["days"].as_array().is_some_and(|days| !days.is_empty()),
         "an answer that suppressed the series it did not need: body={body}"
     );
-    // The card itself stays held: a game's database URL comes from the process
-    // environment, which the parallel tests of this binary may not set, so pricing the
-    // Riftbound card for real is the flow test's job over live Postgres and the
-    // handler's with its own market.
+    // The price this absence of an error is paid with: no pool for the game means no
+    // verdict of *failed*, and the card is held and unpriced instead. Asserting the
+    // missing error without this would be asserting a market that never answered.
+    assert_eq!(
+        body["collections"][0]["items"][0]["pricePkn"],
+        Json::Null,
+        "a card of a game with no database here was priced by something: body={body}"
+    );
     assert_eq!(body["collections"][0]["items"][0]["cardId"], json!("11"));
 }
 

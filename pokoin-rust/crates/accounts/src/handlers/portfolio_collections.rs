@@ -31,7 +31,7 @@ use crate::error::ApiError;
 use crate::sql::{row_text, SqlParam};
 use crate::state::DomainState;
 
-use super::portfolio::{numeric_id, price_other_games, BoxFuture};
+use super::portfolio::{numeric_id, price_other_games, BoxFuture, GamesReport};
 use super::{json_cached, method_not_allowed, parse_body, require_claims};
 
 /// `ApiError` is wide, so the refusals of this route travel boxed, as
@@ -174,15 +174,16 @@ pub(crate) trait Market: Send + Sync {
     ) -> BoxFuture<'_, std::result::Result<Vec<Json>, String>>;
 
     /// Every game but Pokémon, out of its own database: its catalog corrects its
-    /// rows' blueprints in place and its sold medians are added to `sold`. There is
-    /// no error to report — a game that did not answer leaves its cards held and
-    /// unpriced, which is what [`price_other_games`] already does for the main
-    /// series, on its own window.
+    /// rows' blueprints in place and its sold medians are added to `sold`. What it
+    /// answers with is the report [`price_other_games`] gives the main series — how
+    /// each game ended, not an error — because "held and unpriced" covers two very
+    /// different facts: a game this platform never prices, and a read that failed
+    /// this time. Only the second makes this answer the prices-unavailable one.
     fn other_games<'a>(
         &'a self,
         rows: &'a mut Vec<Json>,
         sold: &'a mut Vec<Json>,
-    ) -> BoxFuture<'a, ()>;
+    ) -> BoxFuture<'a, GamesReport>;
 }
 
 /// The real market: the marketplace pool of this state for Pokémon, the per-game
@@ -235,7 +236,7 @@ impl Market for DatabaseMarket<'_> {
         &'a self,
         rows: &'a mut Vec<Json>,
         sold: &'a mut Vec<Json>,
-    ) -> BoxFuture<'a, ()> {
+    ) -> BoxFuture<'a, GamesReport> {
         Box::pin(async move { price_other_games(self.state, rows, sold).await })
     }
 }
@@ -259,6 +260,16 @@ impl Market for DatabaseMarket<'_> {
 /// card still shows the card. What it cannot do is pretend the series it then draws
 /// is the seller's worth, so a failed read is reported to the answer as well as the
 /// log.
+///
+/// The other games report themselves the way the main series reads them, through
+/// [`price_other_games`], and their report is what decides whether their half of that
+/// rule applies: a game whose read **failed** this time is a missing piece of the
+/// valuation, so the answer is the prices-unavailable one, while a game this platform
+/// never prices — no database configured for it, no sold table in the one it has, or
+/// one of the games past the cap that keeps one request from opening a hundred pools —
+/// is a card with no price on Pokoin and nothing wrong with this request. The lists
+/// then answer with their items held and unpriced, exactly as a Pokémon card the
+/// catalog does not name a blueprint for.
 async fn read_collection_book(market: &impl Market, rows: &mut Rows) -> PriceRead {
     if rows.rows().is_empty() {
         return PriceRead::complete(Vec::new());
@@ -270,8 +281,11 @@ async fn read_collection_book(market: &impl Market, rows: &mut Rows) -> PriceRea
     // their series is missing because a database they never use was unwell.
     if ids.is_empty() {
         let mut sold = Vec::new();
-        market.other_games(rows.rows_mut(), &mut sold).await;
-        return PriceRead::complete(sold);
+        let games = market.other_games(rows.rows_mut(), &mut sold).await;
+        return PriceRead {
+            sold,
+            unavailable: !games.complete(),
+        };
     }
     if !market.is_configured() {
         tracing::warn!("portfolio collections have no marketplace database to price from");
@@ -334,11 +348,14 @@ async fn read_collection_book(market: &impl Market, rows: &mut Rows) -> PriceRea
             }
         }
     };
-    let ((by_card, pokemon_sold, unavailable), ()) =
+    let ((by_card, pokemon_sold, unavailable), games) =
         tokio::join!(pokemon, market.other_games(rows.rows_mut(), &mut sold));
     apply_pokemon_blueprints(rows.rows_mut(), &by_card);
     sold.extend(pokemon_sold);
-    PriceRead { sold, unavailable }
+    PriceRead {
+        sold,
+        unavailable: unavailable || !games.complete(),
+    }
 }
 
 /// The sold rows this answer is priced out of, and whether all of the market read
@@ -588,6 +605,7 @@ mod tests {
     use super::*;
     use crate::domain::portfolio_collections::{collections_json, Collection, Item};
     use crate::domain::portfolio_history::holding_slices;
+    use crate::handlers::portfolio::GamePricing;
     use serde_json::json;
 
     fn item(value: Json) -> Item {
@@ -755,17 +773,22 @@ mod tests {
 
         /// Every non-Pokémon row of these rows names one blueprint of its own and
         /// brings one sale with it, which is what the real games' catalogs answer.
+        /// Every game it is handed it therefore records as priced: recording one as
+        /// failed while still pricing it would make the report a second, contradicting
+        /// account of what this fake did.
         fn other_games<'a>(
             &'a self,
             rows: &'a mut Vec<Json>,
             sold: &'a mut Vec<Json>,
-        ) -> BoxFuture<'a, ()> {
+        ) -> BoxFuture<'a, GamesReport> {
             let spent = self.games;
             Box::pin(async move {
                 tokio::time::sleep(spent).await;
+                let mut report = GamesReport::default();
                 for row in rows.iter_mut() {
                     if game_of(row) != POKEMON {
                         set_blueprint(row, "1777");
+                        report.record(&game_of(row), GamePricing::Priced);
                     }
                 }
                 sold.push(json!({
@@ -779,6 +802,7 @@ mod tests {
                     "observed_day": "2026-10-04",
                     "median_pkn": 40.0,
                 }));
+                report
             })
         }
     }
@@ -1042,11 +1066,13 @@ mod tests {
             &'a self,
             rows: &'a mut Vec<Json>,
             sold: &'a mut Vec<Json>,
-        ) -> BoxFuture<'a, ()> {
+        ) -> BoxFuture<'a, GamesReport> {
             Box::pin(async move {
+                let mut report = GamesReport::default();
                 for row in rows.iter_mut() {
                     if game_of(row) != POKEMON {
                         set_blueprint(row, "1777");
+                        report.record(&game_of(row), GamePricing::Priced);
                     }
                 }
                 sold.push(json!({
@@ -1060,6 +1086,69 @@ mod tests {
                     "observed_day": "2026-10-04",
                     "median_pkn": 40.0,
                 }));
+                report
+            })
+        }
+    }
+
+    /// A market that answers both Pokémon reads with a normal, empty answer and
+    /// reports the games it was handed exactly what the test says. This is the fake
+    /// the report needs: [`FakeMarket`] prices every row it is given, so the only
+    /// verdict it can honestly record is `Priced`, and the two outcomes a report tells
+    /// apart — a game this platform never prices and a read that failed this time —
+    /// are what the answer now turns on.
+    #[derive(Clone)]
+    struct VerdictMarket {
+        /// Each game's verdict, by the name the rows hold it under. A game recorded
+        /// as priced corrects its rows' blueprints and brings one of its sales, like
+        /// a real catalog; one that was not leaves them held and unpriced.
+        games: Vec<(&'static str, GamePricing)>,
+    }
+
+    impl Market for VerdictMarket {
+        fn is_configured(&self) -> bool {
+            true
+        }
+
+        fn pokemon_blueprints(
+            &self,
+            _card_ids: Vec<i64>,
+        ) -> BoxFuture<'_, std::result::Result<HashMap<String, String>, String>> {
+            Box::pin(async { Ok(HashMap::new()) })
+        }
+
+        fn pokemon_sold(
+            &self,
+            _blueprints: Vec<i64>,
+        ) -> BoxFuture<'_, std::result::Result<Vec<Json>, String>> {
+            Box::pin(async { Ok(Vec::new()) })
+        }
+
+        fn other_games<'a>(
+            &'a self,
+            rows: &'a mut Vec<Json>,
+            sold: &'a mut Vec<Json>,
+        ) -> BoxFuture<'a, GamesReport> {
+            let games = self.games.clone();
+            Box::pin(async move {
+                let mut report = GamesReport::default();
+                for (game, pricing) in games {
+                    if pricing == GamePricing::Priced {
+                        for row in rows.iter_mut() {
+                            if game_of(row) == game {
+                                set_blueprint(row, "1777");
+                            }
+                        }
+                        sold.push(json!({
+                            "game": game, "blueprint_id": "1777", "condition": "NM",
+                            "language": "en", "reverse": false, "first_edition": false,
+                            "graded": false, "observed_day": "2026-10-04",
+                            "median_pkn": 40.0,
+                        }));
+                    }
+                    report.record(game, pricing);
+                }
+                report
             })
         }
     }
@@ -1121,6 +1210,91 @@ mod tests {
         assert!(
             body["days"].as_array().is_some_and(|days| !days.is_empty()),
             "a read that answered drew no series: {body}"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_game_whose_read_failed_leaves_the_lists_unpriced() {
+        // The sequence the report exists for: a Riftbound-only list whose card priced
+        // at 40 PKN, and this time its own database does not answer. No Pokémon read is
+        // involved — the list asks none — so before there was a report to read this
+        // answered 200 with a graph and no word about the market that was missing. A
+        // piece of the valuation is missing, which is what
+        // `a_market_that_answered_partly_prices_nothing` already says of a missing
+        // Pokémon half, and the answer can only be the same one.
+        let market = VerdictMarket {
+            games: vec![("riftbound", GamePricing::Failed)],
+        };
+        let collections = a_riftbound_only();
+        let mut rows = Rows::new(&collections);
+        let read = read_collection_book(&market, &mut rows).await;
+
+        assert!(
+            read.unavailable,
+            "a game whose read failed was reported as a market that answered"
+        );
+        assert!(read.sold.is_empty(), "{:?}", read.sold);
+        let body = price_body(
+            &rows,
+            &read.sold,
+            &collections,
+            "2026-10-05",
+            read.unavailable,
+            None,
+        );
+        assert_eq!(body["seriesError"], json!(SERIES_ERROR), "{body}");
+        assert_eq!(body["days"], json!([]), "{body}");
+        assert_eq!(
+            body["collections"][0]["items"][0]["pricePkn"],
+            Json::Null,
+            "a price offered beside a reported seriesError: {body}"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_game_this_platform_never_prices_is_not_a_missing_market() {
+        // The other half of the report, and the half that decides what a seller is
+        // told: no database configured for their game, no sold table in the one it has,
+        // or one of the games past the cap this platform declines to open pools for.
+        // Those cards are held and unpriced, the same shape as a Pokémon card no
+        // catalog named, and the rest of the collection is still worth something.
+        let market = VerdictMarket {
+            games: vec![("riftbound", GamePricing::NotPriceable)],
+        };
+        let collections = a_pokemon_and_a_riftbound();
+        let mut rows = Rows::new(&collections);
+        let read = read_collection_book(&market, &mut rows).await;
+
+        assert!(
+            !read.unavailable,
+            "a game this platform never prices was reported as a market that failed"
+        );
+        // Nothing was asked of it, so its row keeps the blueprint it was built with:
+        // empty, which files a holding no sold price can be answered for.
+        assert_eq!(rows.rows()[1]["blueprint_id"], json!(""), "{rows:?}");
+        assert!(read.sold.is_empty(), "{:?}", read.sold);
+
+        let body = price_body(
+            &rows,
+            &read.sold,
+            &collections,
+            "2026-10-05",
+            read.unavailable,
+            None,
+        );
+        assert_eq!(body["seriesError"], Json::Null, "{body}");
+        let items = body["collections"][0]["items"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default();
+        for item in &items {
+            assert_eq!(item["pricePkn"], Json::Null, "nothing priced here: {body}");
+        }
+        // Held, both of them, and not counted as priced: the segment line of the list.
+        assert_eq!(
+            body["days"][0]["segments"]["collection:a1"],
+            json!([0, 0, 2]),
+            "{body}"
         );
     }
 

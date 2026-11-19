@@ -312,6 +312,22 @@ the series is computed on the blocking pool, and a task that goes down there aft
 write committed would otherwise turn a save that *did* happen into a 500 the client
 retries into a duplicate. It is logged, and the lists are answered without prices.
 
+**Each game answers, is never priced here, or failed.** "Held and unpriced" for a card of
+another game covers two very different facts, so the read of those games reports one of
+three verdicts per game. *Priced* — its catalog and its sold medians answered; zero sold
+rows is still an answer, since a card nobody traded is the market working rather than a
+market missing. *Not priceable by design* — this platform never reads that game: it has no
+database configured, its database has no card catalog or no sold prices table, or the
+seller holds more than eight games and that game fell past the cap. *Failed* — a read that
+was asked and did not answer: out of its window, its connection or its query at fault, its
+task dead or cancelled. A missing table is judged by asking the database for it
+(`to_regclass`), never by reading an error's text — that text belongs to libpq, and a
+probe nobody could answer leaves the table in place rather than pronouncing the game
+unpriceable for good. Only a **failed** game makes the answer the prices-unavailable one; a
+game this platform never prices does not, or every Riftbound list on a Pokémon-only
+platform would draw no line. The history route keeps drawing what it drew and ignores the
+verdicts for now.
+
 **What the reads may cost.** The two Pokémon queries of one request share a single
 eight-second deadline; the other games are asked **beside them**, never between them, each
 inside its own four-second window, so a seller who collects several games waits on their
