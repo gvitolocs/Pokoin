@@ -11,7 +11,9 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use pokoin_accounts::config::AccountsConfig;
-use pokoin_accounts::http::{HttpRequest, HttpResponse, HttpTransport, SharedTransport, TransportError};
+use pokoin_accounts::http::{
+    HttpRequest, HttpResponse, HttpTransport, SharedTransport, TransportError,
+};
 use pokoin_accounts::state::DomainState;
 
 /// Test RSA private key (PKCS#8 PEM), 2048-bit. Tests only.
@@ -31,10 +33,35 @@ pub const TEST_CLIENT_EMAIL: &str = "test@pokoin-test.iam.gserviceaccount.com";
 
 type Handler = Box<dyn Fn(&HttpRequest) -> HttpResponse + Send + Sync>;
 
+/// A route whose answer is produced by a *future*, so a test can hold one request in
+/// flight while another runs. Without it a scripted handler returns at once, and
+/// `ScriptedTransport::execute` never suspends, so two callers that a test joins are
+/// really served one after the other: the interleaving a race test claims is then
+/// whatever the poll order happened to be rather than what the test forced.
+type AsyncHandler = Box<
+    dyn Fn(HttpRequest) -> std::pin::Pin<Box<dyn std::future::Future<Output = HttpResponse> + Send>>
+        + Send
+        + Sync,
+>;
+
 struct Route {
     url_contains: String,
     method: Option<String>,
-    handler: Handler,
+    /// One of the two is set: a route either answers at once or answers when the
+    /// test releases it.
+    handler: Option<Handler>,
+    parked: Option<AsyncHandler>,
+}
+
+impl Route {
+    fn answers(&self, request: &HttpRequest) -> bool {
+        request.url.contains(&self.url_contains)
+            && self
+                .method
+                .as_ref()
+                .map(|method| method.eq_ignore_ascii_case(&request.method))
+                .unwrap_or(true)
+    }
 }
 
 /// A transport that answers from an in-process routing table. Every request is
@@ -58,28 +85,56 @@ impl ScriptedTransport {
     where
         F: Fn(&HttpRequest) -> HttpResponse + Send + Sync + 'static,
     {
-        self.routes.lock().unwrap().push(Route {
-            url_contains: url_contains.to_string(),
-            method: None,
-            handler: Box::new(handler),
-        });
-        self
+        self.route(url_contains, None, Some(Box::new(handler)), None)
     }
 
     pub fn on_method<F>(&self, method: &str, url_contains: &str, handler: F) -> &Self
     where
         F: Fn(&HttpRequest) -> HttpResponse + Send + Sync + 'static,
     {
+        self.route(
+            url_contains,
+            Some(method.to_ascii_uppercase()),
+            Some(Box::new(handler)),
+            None,
+        )
+    }
+
+    /// A route that answers only when the test lets it, so one request can be held
+    /// mid-call while another runs.
+    pub fn on_async<F, Fut>(&self, url_contains: &str, handler: F) -> &Self
+    where
+        F: Fn(HttpRequest) -> Fut + Send + Sync + 'static,
+        Fut: std::future::Future<Output = HttpResponse> + Send + 'static,
+    {
+        self.route(
+            url_contains,
+            None,
+            None,
+            Some(Box::new(move |request| Box::pin(handler(request)))),
+        )
+    }
+
+    fn route(
+        &self,
+        url_contains: &str,
+        method: Option<String>,
+        handler: Option<Handler>,
+        parked: Option<AsyncHandler>,
+    ) -> &Self {
         self.routes.lock().unwrap().push(Route {
             url_contains: url_contains.to_string(),
-            method: Some(method.to_ascii_uppercase()),
-            handler: Box::new(handler),
+            method,
+            handler,
+            parked,
         });
         self
     }
 
     pub fn on_json(&self, url_contains: &str, status: u16, body: serde_json::Value) -> &Self {
-        self.on(url_contains, move |_| HttpResponse::json(status, body.clone()))
+        self.on(url_contains, move |_| {
+            HttpResponse::json(status, body.clone())
+        })
     }
 
     pub fn set_fallback<F>(&self, handler: F) -> &Self
@@ -117,21 +172,26 @@ impl ScriptedTransport {
 #[async_trait::async_trait]
 impl HttpTransport for ScriptedTransport {
     async fn execute(&self, request: HttpRequest) -> Result<HttpResponse, TransportError> {
+        let pending = {
+            let routes = self.routes.lock().unwrap();
+            routes
+                .iter()
+                .find(|route| route.parked.is_some() && route.answers(&request))
+                .map(|route| (route.parked.as_ref().unwrap())(request.clone()))
+        };
+        // Recorded before the answer, so a test can see a request that is parked in
+        // the transport and know the caller really got that far.
+        self.requests.lock().unwrap().push(request.clone());
+        if let Some(pending) = pending {
+            return Ok(pending.await);
+        }
         let response = {
             let routes = self.routes.lock().unwrap();
             routes
                 .iter()
-                .find(|route| {
-                    request.url.contains(&route.url_contains)
-                        && route
-                            .method
-                            .as_ref()
-                            .map(|method| method.eq_ignore_ascii_case(&request.method))
-                            .unwrap_or(true)
-                })
-                .map(|route| (route.handler)(&request))
+                .find(|route| route.handler.is_some() && route.answers(&request))
+                .map(|route| (route.handler.as_ref().unwrap())(&request))
         };
-        self.requests.lock().unwrap().push(request.clone());
         if let Some(response) = response {
             return Ok(response);
         }
@@ -241,10 +301,8 @@ pub fn test_timeout() -> Duration {
 /// A test that never reaches a SQL query needs no database at all.
 pub fn test_state_with_db(transport: &Arc<ScriptedTransport>) -> DomainState {
     let state = test_state(transport);
-    let db = pokoin_accounts::sql::MarketplaceDb::connect_lazy(
-        "postgres://127.0.0.1:1/pokoin_test",
-        1,
-    )
-    .expect("a lazy pool never connects");
+    let db =
+        pokoin_accounts::sql::MarketplaceDb::connect_lazy("postgres://127.0.0.1:1/pokoin_test", 1)
+            .expect("a lazy pool never connects");
     state.with_marketplace_db(Some(db))
 }

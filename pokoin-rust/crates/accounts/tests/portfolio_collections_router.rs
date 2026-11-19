@@ -16,7 +16,7 @@
 
 mod common;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
 
 use axum::body::Body;
@@ -59,6 +59,91 @@ struct Db {
     /// seller's list, or one with no owner, and see whether the route reads the
     /// equality as a fact or checks the document.
     stray: Vec<Json>,
+    /// Hold every commit at the door until this many of them have arrived, so a race
+    /// test knows each transaction finished its *reads* before any write landed — the
+    /// `tokio::join!` alone proves nothing, because a scripted handler that answers at
+    /// once lets one caller read, write and commit inside one poll before the other
+    /// starts. Zero is no holding, which is how every other test leaves it.
+    commit_herd: usize,
+    /// The order a test then demands the commits land in, front first: which of two
+    /// parked commits goes in first is named here rather than left to whichever the
+    /// runtime polled first. A commit whose kind is not at the front keeps waiting.
+    commit_order: VecDeque<String>,
+    /// Commits standing at the door.
+    at_door: usize,
+    /// The most that ever stood there at once: a test that demands a herd asserts on
+    /// this, because it is the only proof the two transactions overlapped rather than
+    /// one of them running, landing and finishing before the other started.
+    peak_at_door: usize,
+    /// Wakes the commits waiting for their turn.
+    turns: Arc<tokio::sync::Notify>,
+    /// Answer every commit with this status and body instead of looking at the read
+    /// set at all: a refusal that is not the store's `ABORTED`, which the client must
+    /// not retry and the route must not report as a stored write.
+    commit_refusal: Option<(u16, Json)>,
+}
+
+/// What one commit of this route is, named so a test can put the write forms in an
+/// order beside each other.
+fn commit_kind(body: &Json) -> String {
+    let write = body["writes"]
+        .as_array()
+        .and_then(|writes| writes.first())
+        .cloned()
+        .unwrap_or(Json::Null);
+    if write["delete"].is_string() {
+        "delete".to_string()
+    } else if write["currentDocument"]["exists"].as_bool() == Some(false) {
+        "create".to_string()
+    } else {
+        "update".to_string()
+    }
+}
+
+/// Stand at the door of [`Db::commit_herd`] until the crowd is complete, then take
+/// this kind's turn out of [`Db::commit_order`]. The `Notify` is armed *before* the
+/// state is read, so a turn handed over in between is not lost, and the store lock is
+/// never held across the wait — another commit has to be able to arrive meanwhile.
+async fn hold_commit(store: &Arc<Mutex<Db>>, kind: &str) {
+    let mut counted = false;
+    loop {
+        let turns = store.lock().unwrap().turns.clone();
+        let waiter = turns.notified();
+        tokio::pin!(waiter);
+        waiter.as_mut().enable();
+        let (mine, completed) = {
+            let mut db = store.lock().unwrap();
+            if db.commit_herd == 0 && db.commit_order.is_empty() {
+                return;
+            }
+            if !counted {
+                counted = true;
+                db.at_door += 1;
+                db.peak_at_door = db.peak_at_door.max(db.at_door);
+            }
+            // The arrival that completes the herd is the one that wakes the others:
+            // from here on every waiter is only waiting for its turn in the order.
+            let completed = db.commit_herd != 0 && db.at_door >= db.commit_herd;
+            if completed {
+                db.commit_herd = 0;
+            }
+            let ready = db.commit_herd == 0;
+            let mine = ready && db.commit_order.front().is_none_or(|front| front == kind);
+            if mine {
+                db.commit_order.pop_front();
+                db.at_door = db.at_door.saturating_sub(1);
+            }
+            (mine, completed)
+        };
+        if mine {
+            turns.notify_waiters();
+            return;
+        }
+        if completed {
+            turns.notify_waiters();
+        }
+        waiter.await;
+    }
 }
 
 /// The read-set key of a query, which has no document of its own.
@@ -289,46 +374,54 @@ fn store_state(
     });
 
     // `:commit` — abort on anything the transaction read having moved, else apply
-    // every `update` and `delete` of the write.
+    // every `update` and `delete` of the write. It answers from an async route so a
+    // race test can hold two of them at the door and release them in its order.
     let writes = store.clone();
-    transport.on(":commit", move |request| {
-        let body: Json = serde_json::from_slice(&request.body).unwrap_or(Json::Null);
-        let mut db = writes.lock().unwrap();
-        let transaction = body["transaction"].as_str().unwrap_or_default();
-        let reads = db.reads.remove(transaction).unwrap_or_default();
-        if db.aborts > 0 {
-            db.aborts -= 1;
-            return db.abort();
-        }
-        for (key, version) in reads {
-            let now = if key == QUERY_READ {
-                db.version
-            } else {
-                db.docs.get(&key).map(|(_, v)| *v).unwrap_or_default()
-            };
-            if now != version {
+    transport.on_async(":commit", move |request| {
+        let store = writes.clone();
+        async move {
+            let body: Json = serde_json::from_slice(&request.body).unwrap_or(Json::Null);
+            hold_commit(&store, &commit_kind(&body)).await;
+            let mut db = store.lock().unwrap();
+            if let Some((status, refusal)) = db.commit_refusal.clone() {
+                return HttpResponse::json(status, refusal);
+            }
+            let transaction = body["transaction"].as_str().unwrap_or_default();
+            let reads = db.reads.remove(transaction).unwrap_or_default();
+            if db.aborts > 0 {
+                db.aborts -= 1;
                 return db.abort();
             }
-        }
-        let mut results = Vec::new();
-        for write in body["writes"].as_array().cloned().unwrap_or_default() {
-            if let Some(name) = write["delete"].as_str() {
-                db.remove(name);
-                results.push(json!({}));
-                continue;
+            for (key, version) in reads {
+                let now = if key == QUERY_READ {
+                    db.version
+                } else {
+                    db.docs.get(&key).map(|(_, v)| *v).unwrap_or_default()
+                };
+                if now != version {
+                    return db.abort();
+                }
             }
-            if write["update"].is_null() {
-                results.push(json!({}));
-                continue;
+            let mut results = Vec::new();
+            for write in body["writes"].as_array().cloned().unwrap_or_default() {
+                if let Some(name) = write["delete"].as_str() {
+                    db.remove(name);
+                    results.push(json!({}));
+                    continue;
+                }
+                if write["update"].is_null() {
+                    results.push(json!({}));
+                    continue;
+                }
+                let name = write["update"]["name"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_string();
+                db.write(&name, write["update"]["fields"].clone());
+                results.push(json!({ "transformResults": {} }));
             }
-            let name = write["update"]["name"]
-                .as_str()
-                .unwrap_or_default()
-                .to_string();
-            db.write(&name, write["update"]["fields"].clone());
-            results.push(json!({ "transformResults": {} }));
+            HttpResponse::json(200, json!({ "writeResults": results }))
         }
-        HttpResponse::json(200, json!({ "writeResults": results }))
     });
 
     // `:rollback` — the read set is dropped with the transaction.
@@ -1338,11 +1431,22 @@ async fn two_writes_that_would_each_fit_alone_do_not_both_land() {
             )
         })
         .collect();
-    let (state, store, _transport) = store_state(seed);
+    let (state, store, transport) = store_state(seed);
     let app = router(state);
+    // Hold both commits until the two of them have arrived, so neither list is stored
+    // while the other is still counting. Without the gate these two saves could each
+    // read, write and commit in one poll of the runtime and the test would pass for the
+    // wrong reason: it would prove that a sequential pair of writes respects the cap,
+    // which no transaction is needed for.
+    store.lock().unwrap().commit_herd = 2;
     let (first, second) = tokio::join!(
         post(&app, "save", json!({ "name": "Nineteen" }), SELLER),
         post(&app, "save", json!({ "name": "Twenty" }), SELLER),
+    );
+    assert_eq!(
+        store.lock().unwrap().peak_at_door,
+        2,
+        "the two commits never stood at the door together, so the reads never overlapped"
     );
     let answers = [(first.0, first.1.clone()), (second.0, second.1.clone())];
     assert_eq!(
@@ -1364,15 +1468,31 @@ async fn two_writes_that_would_each_fit_alone_do_not_both_land() {
         20,
         "the cap is the cap whatever the interleaving"
     );
+    assert_eq!(
+        commits(&transport),
+        2,
+        "one commit landed and the other lost the read set; the retry counted the twenty \
+         lists and was refused before it wrote"
+    );
 }
 
 #[tokio::test]
 async fn two_creates_of_one_name_do_not_both_land() {
-    let (state, store, _transport) = store_state(Vec::new());
+    let (state, store, transport) = store_state(Vec::new());
     let app = router(state);
+    // Both transactions read an empty collection before either writes it, the same
+    // gate as the cap race above: without it the winner could finish the whole write
+    // before the loser had read anything, and a unique-name check that runs against
+    // a stale read would look correct.
+    store.lock().unwrap().commit_herd = 2;
     let (first, second) = tokio::join!(
         post(&app, "save", json!({ "name": "Twin" }), SELLER),
         post(&app, "save", json!({ "name": "twin" }), SELLER),
+    );
+    assert_eq!(
+        store.lock().unwrap().peak_at_door,
+        2,
+        "the two commits never stood at the door together, so the reads never overlapped"
     );
     let answers = [(first.0, first.1.clone()), (second.0, second.1.clone())];
     assert_eq!(
@@ -1397,6 +1517,11 @@ async fn two_creates_of_one_name_do_not_both_land() {
         stored_names(&store).len(),
         1,
         "one name is one list, whichever of the two wrote it"
+    );
+    assert_eq!(
+        commits(&transport),
+        2,
+        "the loser re-read the stored name and refused itself rather than writing twice"
     );
 }
 
@@ -1423,6 +1548,178 @@ async fn a_delete_of_a_document_gone_at_commit_answers_404() {
     assert_eq!(status, StatusCode::NOT_FOUND, "answer={answer}");
     assert_eq!(answer["code"], json!("collection_not_found"));
     assert_eq!(commits(&transport), 1, "no delete was committed twice");
+}
+
+/// One list, replaced and deleted by two requests whose commits the fake is told to
+/// land in a named order. `kinds` is that order, front first.
+struct Race {
+    save: (StatusCode, Json),
+    gone: (StatusCode, Json),
+    commits: usize,
+    at_the_door: usize,
+    stored: bool,
+}
+
+/// Run [`Race`]: both transactions are made to finish their reads before either
+/// writes, and then the commit that lands is the one the test named, not whichever the
+/// runtime happened to poll first. Which of the two writes went in first is the whole
+/// difference between a delete that has to retry and a replace that has to give up, so
+/// leaving it to the scheduler would test one of the two orders by luck.
+async fn replace_against_delete(kinds: &[&str]) -> Race {
+    let (state, store, transport) = store_state(vec![stored(
+        "mine",
+        SELLER,
+        "Vault",
+        "2026-09-01T10:00:00Z",
+    )]);
+    let app = router(state);
+    {
+        let mut db = store.lock().unwrap();
+        db.commit_herd = kinds.len();
+        db.commit_order = kinds.iter().map(|kind| (*kind).to_string()).collect();
+    }
+    let (save, gone) = tokio::join!(
+        post(
+            &app,
+            "save",
+            json!({ "id": "mine", "name": "Vault again" }),
+            SELLER,
+        ),
+        post(&app, "delete", json!({ "id": "mine" }), SELLER),
+    );
+    let db = store.lock().unwrap();
+    Race {
+        save: (save.0, save.1),
+        gone: (gone.0, gone.1),
+        commits: commits(&transport),
+        at_the_door: db.peak_at_door,
+        stored: db.document("mine").is_some(),
+    }
+}
+
+#[tokio::test]
+async fn a_replace_and_a_delete_of_one_list_land_whichever_committed_first() {
+    // The replace goes in first. The delete read the list before that write, so its
+    // commit conflicts, and its retry re-reads a document that is still there and
+    // deletes it: a lost race costs the delete a round trip, not its answer.
+    let race = replace_against_delete(&["update", "delete"]).await;
+    assert_eq!(
+        race.at_the_door, 2,
+        "the two commits never stood at the door together, so the reads never overlapped"
+    );
+    assert_eq!(race.save.0, StatusCode::OK, "answer={}", race.save.1);
+    assert_eq!(
+        race.gone.0,
+        StatusCode::OK,
+        "answer={answer}",
+        answer = race.gone.1
+    );
+    assert!(
+        !race.stored,
+        "a delete that lost the race still deletes on its retry"
+    );
+    assert_eq!(
+        race.commits, 3,
+        "one landed, one conflicted, the delete wrote once more"
+    );
+
+    // The delete goes in first. The replace's commit conflicts and its retry reads a
+    // document that is gone, so it is refused — and the list it would have written
+    // stays deleted rather than being brought back by a stale request.
+    let race = replace_against_delete(&["delete", "update"]).await;
+    assert_eq!(
+        race.at_the_door, 2,
+        "the two commits never stood at the door together, so the reads never overlapped"
+    );
+    assert_eq!(race.gone.0, StatusCode::OK, "answer={}", race.gone.1);
+    assert_eq!(race.save.0, StatusCode::NOT_FOUND, "answer={}", race.save.1);
+    assert_eq!(race.save.1["code"], json!("collection_not_found"));
+    assert!(
+        !race.stored,
+        "a replace whose list was deleted first must not resurrect it"
+    );
+    assert_eq!(
+        race.commits, 2,
+        "the retried replace refused itself before committing again"
+    );
+}
+
+#[tokio::test]
+async fn a_commit_the_store_refuses_for_another_reason_stores_nothing() {
+    let (state, store, transport) = store_state(Vec::new());
+    let app = router(state);
+
+    // Not contention: the store saying no to this caller, in a shape that carries no
+    // `ABORTED` to retry on. The caller has to learn the write did not happen, and a
+    // retry loop here would turn one refusal into five.
+    store.lock().unwrap().commit_refusal = Some((
+        403,
+        json!({
+            "error": {
+                "code": 7,
+                "status": "PERMISSION_DENIED",
+                "message": "The user does not have access to this document.",
+            }
+        }),
+    ));
+    let (status, answer, _) = post(
+        &app,
+        "save",
+        json!({ "name": "Vault", "items": [card_plain("11")] }),
+        SELLER,
+    )
+    .await;
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "answer={answer}");
+    assert_eq!(
+        answer["error"].as_str(),
+        Some("The user does not have access to this document."),
+        "answer={answer}"
+    );
+    assert_eq!(
+        commits(&transport),
+        1,
+        "a refusal that is not a conflict is not something to retry"
+    );
+    assert!(
+        store.lock().unwrap().docs.is_empty(),
+        "a refused commit leaves no list behind"
+    );
+}
+
+#[tokio::test]
+async fn a_save_that_never_clears_contention_answers_500_and_stores_nothing() {
+    let (state, store, transport) = store_state(Vec::new());
+    let app = router(state);
+
+    // Contention that never clears: the client has five attempts and then gives up.
+    // The last abort has to reach the caller as a failure, because a 200 would answer
+    // with a list that is not in the store, and every one of those attempts was
+    // refused before it wrote anything.
+    store.lock().unwrap().aborts = 99;
+    let (status, answer, _) = post(
+        &app,
+        "save",
+        json!({ "name": "Vault", "items": [card_plain("11")] }),
+        SELLER,
+    )
+    .await;
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "answer={answer}");
+    assert!(
+        answer["error"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("aborted"),
+        "answer={answer}"
+    );
+    assert_eq!(
+        commits(&transport),
+        5,
+        "the client's five attempts, no sixth"
+    );
+    assert!(
+        store.lock().unwrap().docs.is_empty(),
+        "an exhausted save stores nothing"
+    );
 }
 
 #[tokio::test]
