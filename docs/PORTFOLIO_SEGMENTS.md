@@ -221,6 +221,14 @@ off, so `0012` is stored, answered, merged and looked up as `12` rather than
 becoming two lines of one card that each price. The read of a stored list merges by
 the same rule a write uses: a document written before some rule existed still
 answers one line per slice, with the copies added.
+Every document a listing query hands back then passes the same check a read-by-id
+applies — its `uid` is a string equal to the uid the token verified — on all three
+paths that read a listing (the `GET`, a save's read of this seller's lists, and a
+delete's). The `where_eq` is a request the store answers however its index likes, and
+a document that slipped into the answer would otherwise be drawn as this seller's
+list, counted against their cap, refused a name for colliding with it, and priced out
+of their market reads. What fails is left out and the query logs it once, because a
+store answering what it was not asked for is not something the seller can act on.
 `?action=` outside those two writes is a 400 too: there is no third verb. An unknown
 id and someone else's id answer byte-identically, so no read of the store can tell a
 list that exists from one that does not. A name the store reserves for its own
@@ -234,6 +242,23 @@ forgot its name and a body of garbage is not a delete of a list that does not ex
 An absent body is not malformed input: it is the empty object, which each write then
 refuses for what it actually is. Every answer of the route, refusals included, is
 `private, no-store`.
+
+The same strictness runs one level down, at the *type* of each field: a field a body
+sends in another type than this route stores is refused instead of coerced, because a
+coercion silently changes what the seller asked for. `game`, `condition`, `language`,
+`name` and `setName` must be strings; `reverse`, `firstEdition` and `graded` booleans;
+`cardId` digits in a string or a whole non-negative number; `items` a list; and the
+save's `id` a string — `{"id": {}}` is a 400, never the create that would leave a
+second list where the seller meant to replace one. `{"graded": "true"}` is refused
+rather than stored as `false`, and `{"game": ["riftbound"]}` rather than as the game
+nobody named. Absent and JSON null stay the documented defaults, and `quantity` keeps
+the value rules it has always had. A card's refusal is `collection_item_invalid`
+naming its position and its field; a name that is not text is the refusal a missing
+name already gave. A *stored* document is still read leniently, so a line written under
+an older or a wider rule keeps drawing, with one exception: a stored `game` that is not
+text names no game the platform knows, so that card reads as `unknown` — held and
+unpriced — instead of Pokémon, whose catalog a card id of the same number would be
+looked up in.
 
 **A write is one Firestore transaction.** Its reads — the document being replaced
 and every other list of this seller — its checks (ownership, the name, the cap) and
@@ -312,6 +337,25 @@ the series is computed on the blocking pool, and a task that goes down there aft
 write committed would otherwise turn a save that *did* happen into a 500 the client
 retries into a duplicate. It is logged, and the lists are answered without prices.
 
+**Each game answers, is never priced here, or failed.** "Held and unpriced" for a card of
+another game covers two very different facts, so the read of those games reports one of
+three verdicts per game. *Priced* — its catalog and its sold medians answered; zero sold
+rows is still an answer, since a card nobody traded is the market working rather than a
+market missing. *Not priceable by design* — this platform never reads that game: it has no
+database configured, its database has no card catalog or no sold prices table, or the
+seller holds more than eight games and that game fell past the cap. *Failed* — a read that
+was asked and did not answer: out of its window, its connection or its query at fault, its
+task cancelled. A task that died of a *panic* answers no verdict at all: the panic is
+raised again in the caller, on both routes, because it is a bug here rather than a market
+condition, and a day stored from a book that quietly lost a game would be remembered as one
+that covered it. A missing table is judged by asking the database for it
+(`to_regclass`), never by reading an error's text — that text belongs to libpq, and a
+probe nobody could answer leaves the table in place rather than pronouncing the game
+unpriceable for good. Only a **failed** game makes the answer the prices-unavailable one; a
+game this platform never prices does not, or every Riftbound list on a Pokémon-only
+platform would draw no line. The history route keeps drawing what it drew and ignores the
+verdicts for now.
+
 **What the reads may cost.** The two Pokémon queries of one request share a single
 eight-second deadline; the other games are asked **beside them**, never between them, each
 inside its own four-second window, so a seller who collects several games waits on their
@@ -321,3 +365,49 @@ its rows losing the blueprint the Pokémon join matched on their card ids. The d
 maths — every list against every day of the window, at the full allowance of 20 lists and
 300 cards — runs on the blocking pool, and a slice key, being a fact about a row rather
 than about a day, is built once per collection instead of once per day.
+
+That arithmetic is what no query timeout bounds, so it has bounds of its own: at most
+**four** valuations run at a time process-wide, and one has **twelve seconds** from start to
+finish. A valuation that finds no slot does not queue — it returns the prices-unavailable
+answer in the same poll, rather than standing behind a line of computations its own client
+stopped waiting for; and the slot is held until the arithmetic itself ends, so a valuation
+that runs past its twelve seconds gives up on the request without handing its slot to the
+next one, which would turn a slow computation into as many concurrent copies of itself as
+there are reloads. The ceiling is a bound on the *work*, not on the input a read accepts: a
+stored document that holds more than 300 cards — one written before the write cap, or made
+by hand — is cut at 300 after the merge, because every number here is sized for that.
+
+What still grows with the data is the sold read itself. It has **no lower date bound**: it
+is the same query the main graph runs (`SOLD_BY_BLUEPRINT_SQL`), every historical sold day
+and every facet of each requested blueprint, and the 400-day limit is on the *output*, not
+on the rows read. Trimming it to the window would need a different query from the one the
+rest of the platform prices from, so it stays; it is the remaining cost of this route that
+rises with the sold history rather than with what a seller holds.
+
+**Three limits stay, knowingly.** The first is in the client these writes inherited: it
+retries a commit the transport lost or that came back retryable, and reruns the whole
+transaction on a conflict, but it never asks whether a write whose acknowledgement went
+missing had landed. A save Firestore stored and could not answer — or answered with a body
+this side cannot decode — still reaches the seller as a 500, and the retry that follows
+reads its own work back as `collection_name_taken` on a create or 404 on a delete. Nothing
+here reconciles a committed outcome; `pokoin-rust/crates/accounts/src/firestore.rs`
+retries, and the ambiguity is its own, older than this route.
+
+The second is the listing read's ceiling. A query answers at most `READ_LIMIT` — 64 —
+documents in Firestore's document-id order, and only *that* subset is sorted by creation
+time, so a seller holding more than 64 lists has documents this route never sees: the
+global name check cannot compare a name it was not shown, and the oldest-20 answer can omit
+the oldest list. No save can build that state — the write cap is 20 — but a store written
+under an older, looser rule, or written by hand, holds it.
+
+The third is outside this handler. Production refuses a body before authentication and
+before the accounts router ever runs: unreadable JSON as 400 `Invalid JSON request body.`,
+more than `JSON_LIMIT_BYTES` (10 MB) as 413 `Request body too large.`, from
+`pokoin-rust/apps/api/src/body_validation.rs`; and
+`pokoin-rust/crates/api-common/src/security.rs` answers the `OPTIONS` preflight as 204 with
+the CORS headers. Neither carries
+`Cache-Control`, because neither response passes `collections_error`, and a structurally
+invalid query value escapes the same way. Every answer this route itself gives, refusals
+and the unsupported-method fallback included, is `private, no-store`; the accounts-router
+tests can only speak for that half, since they mount this router alone and not the
+production stack that wraps it.

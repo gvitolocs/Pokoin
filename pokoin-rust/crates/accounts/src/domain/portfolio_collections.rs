@@ -29,7 +29,7 @@ use super::portfolio_history::{
     add_utc_days, condition_key, holding_slices, language_key, last_sold_for, num, round2,
     sold_slice_key, value_holdings_on, Holding, PricePoint, HISTORY_DAYS, PRICE_BASIS,
 };
-use super::portfolio_segments::POKEMON;
+use super::portfolio_segments::{POKEMON, UNKNOWN_GAME};
 
 /// `ApiError` is wide, so every fallible function here hands the refusal over
 /// boxed and the handler answers from the unboxed error, as
@@ -147,6 +147,31 @@ fn facet_error(facet: &str, index: usize) -> Box<ApiError> {
     )
 }
 
+/// A field of a body card that is not the type this route reads: refused, not
+/// coerced, so `{"graded": "true"}` cannot quietly mean `false` and `{"game":
+/// ["riftbound"]}` cannot mean the default game. The card is named by position and
+/// the field by name, like [`facet_error`], and the code is the one every card
+/// refusal of a save carries.
+fn item_field_type_error(field: &str, index: usize) -> Box<ApiError> {
+    Box::new(
+        ApiError::bad_request(format!(
+            "Collection card {} has a {field} that is not the type a collection stores.",
+            index + 1
+        ))
+        .with_code("collection_item_invalid"),
+    )
+}
+
+/// The id of the list a save replaces, sent as something other than a string. It is
+/// not read as a create: a body that means to replace one list must not write a
+/// second one because its client serialized the id wrong.
+fn save_id_type_error() -> Box<ApiError> {
+    Box::new(
+        ApiError::bad_request("A collection save names the list it replaces with an id string.")
+            .with_code("collection_item_invalid"),
+    )
+}
+
 /// An unknown id, an already-deleted id and another seller's id answer this, so a
 /// collection id never leaks through an error.
 fn missing_error() -> Box<ApiError> {
@@ -187,6 +212,71 @@ fn text_of(value: Option<&Json>) -> String {
 
 fn bool_of(object: &Map<String, Json>, key: &str) -> bool {
     object.get(key).and_then(Json::as_bool).unwrap_or(false)
+}
+
+/// A field a body must find as text, or not at all.
+fn not_text(value: Option<&Json>) -> bool {
+    !matches!(value, None | Some(Json::Null) | Some(Json::String(_)))
+}
+
+/// The JSON type a field of a save body is read as. Absent and JSON null are the
+/// documented defaults and pass; a value of another type is refused by
+/// [`require_body_types`] rather than coerced into a text or a flag it does not
+/// mean.
+#[derive(Clone, Copy)]
+enum FieldType {
+    /// Text, or nothing.
+    Text,
+    /// A JSON `true` or `false`, or nothing.
+    Flag,
+    /// Digits in a string, or a whole number that is not negative.
+    Id,
+}
+
+impl FieldType {
+    fn fits(self, value: &Json) -> bool {
+        match (self, value) {
+            (FieldType::Text, Json::String(_)) | (FieldType::Flag, Json::Bool(_)) => true,
+            (FieldType::Id, Json::String(_)) => true,
+            (FieldType::Id, Json::Number(number)) => {
+                number.as_i64().is_some_and(|whole| whole >= 0)
+            }
+            _ => false,
+        }
+    }
+}
+
+/// Every field of a body card whose type is checked, aliases included. `quantity`
+/// is deliberately absent: it already reads numbers, digit strings and nothing
+/// else, and refuses the rest by value.
+const BODY_FIELDS: &[(&str, FieldType)] = &[
+    ("game", FieldType::Text),
+    ("cardId", FieldType::Id),
+    ("card_id", FieldType::Id),
+    ("condition", FieldType::Text),
+    ("language", FieldType::Text),
+    ("reverse", FieldType::Flag),
+    ("firstEdition", FieldType::Flag),
+    ("first_edition", FieldType::Flag),
+    ("graded", FieldType::Flag),
+    ("name", FieldType::Text),
+    ("setName", FieldType::Text),
+    ("set_name", FieldType::Text),
+];
+
+/// Refuse a body card that carries one of [`BODY_FIELDS`] as a type this route does
+/// not read it as. Only a body is checked: a stored document is read leniently
+/// whatever type a field happens to have, so a line written before this rule, or by
+/// another writer, still draws instead of vanishing from the seller's list.
+fn require_body_types(object: &Map<String, Json>, index: usize) -> Result<()> {
+    for (field, kind) in BODY_FIELDS {
+        if let Some(value) = object.get(*field) {
+            if !matches!(value, Json::Null) && !kind.fits(value) {
+                return Err(item_field_type_error(field, index));
+            }
+        }
+    }
+    Ok(())
 }
 
 /// A collection name: cleaned, and 1 to [`MAX_NAME_LEN`] characters.
@@ -366,6 +456,16 @@ impl Where {
 /// unpriced, never looked up in the Pokémon catalog by a card id that only looks
 /// alike.
 fn sanitize_game(value: Option<&Json>, at: Where) -> Result<String> {
+    if not_text(value) {
+        return match at {
+            Where::Body(index) => Err(item_field_type_error("game", index)),
+            // A stored game that is not text names no game the platform knows, and
+            // the lenient reading must not be the one a body means by saying
+            // nothing: `unknown`, so the card is held and unpriced rather than
+            // looked up in the Pokémon catalog by an id that only looks alike.
+            Where::Stored => Ok(UNKNOWN_GAME.to_string()),
+        };
+    }
     let raw = text_of(value);
     if clean_text(&raw).is_empty() {
         return Ok(POKEMON.to_string());
@@ -421,6 +521,9 @@ impl Item {
     }
 
     fn read(object: &Map<String, Json>, at: Where) -> Result<Self> {
+        if let Where::Body(index) = at {
+            require_body_types(object, index)?;
+        }
         let card_id = sanitize_card_id(object.get("cardId").or_else(|| object.get("card_id")))
             .ok_or_else(|| at.unusable())?;
         let quantity = sanitize_quantity(object.get("quantity")).ok_or_else(|| at.unusable())?;
@@ -564,8 +667,13 @@ fn stored_iso(document: &Document, field: &str) -> String {
 /// before the zeros came off, or two copies one later sanitiser folds into one
 /// facet. Read apart they price the same sales twice and the graph counts the card
 /// twice; merged they are one line with the copies added.
+///
+/// The merged list is then cut at [`MAX_ITEMS`]. A write cannot store past it, so a
+/// document that holds more is an old or a hand-made one, and the ceiling the pricing,
+/// the day maths and the answer body are all sized for is a promise this read keeps
+/// whatever the document says.
 pub fn collection_from_document(document: &Document) -> Collection {
-    let items = match document.get("items") {
+    let mut items = match document.get("items") {
         Some(Value::Array(values)) => merge_items(
             values
                 .iter()
@@ -574,6 +682,7 @@ pub fn collection_from_document(document: &Document) -> Collection {
         ),
         _ => Vec::new(),
     };
+    items.truncate(MAX_ITEMS);
     Collection {
         id: document.id(),
         name: clean_text(&document.get_str("name"))
@@ -615,6 +724,34 @@ pub fn owned_document<'a>(document: Option<&'a Document>, uid: &str) -> Option<&
     document.filter(|document| document.get_str("uid") == uid)
 }
 
+/// The documents of a listing query that pass the very check [`owned_document`]
+/// applies to a read-by-id. The equality the store was asked for is not evidence:
+/// `where_eq("uid", …)` answers whatever its index holds, and a document that got
+/// into this seller's answer would be drawn as their list, counted against their cap,
+/// refused a name for colliding with it, and priced from their market reads. What
+/// fails is left out, and the query says so once — a store handing back what it was
+/// not asked for is not something a seller can act on, and not something to log sixty
+/// times for one request. The uid is always one this route verified from the token,
+/// never the empty string that is what a document with no `uid` reads as.
+fn owned_documents<'a>(documents: &'a [Document], uid: &str) -> Vec<&'a Document> {
+    let mut kept = Vec::with_capacity(documents.len());
+    let mut skipped = 0usize;
+    for document in documents {
+        match owned_document(Some(document), uid) {
+            Some(document) => kept.push(document),
+            None => skipped += 1,
+        }
+    }
+    if skipped > 0 {
+        tracing::warn!(
+            skipped,
+            uid,
+            "a portfolio collections query answered documents whose uid is not the caller's; they are left out of the answer"
+        );
+    }
+    kept
+}
+
 /// What a `?action=save` body asks for: the list to write, already cleaned and
 /// merged, and the id it replaces when the client sent one.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -625,12 +762,21 @@ pub struct Save {
 }
 
 impl Save {
+    /// The body of a `?action=save`, read strictly: every field it carries must be
+    /// the type this route stores, so nothing is defaulted into meaning something
+    /// else. See [`require_body_types`] for the cards and [`save_id_type_error`]
+    /// for the id.
     pub fn from_body(body: &Json) -> Result<Self> {
+        // A name sent as anything but text names no list; it is the refusal the
+        // seller gets for a missing one, because this route reads no name out of it.
+        if not_text(body.get("name")) {
+            return Err(name_missing_error());
+        }
         let name = sanitize_name(body.get("name"))?;
         let id = match body.get("id") {
             None | Some(Json::Null) => None,
-            Some(value) => {
-                let text = clean_text(&text_of(Some(value)));
+            Some(Json::String(text)) => {
+                let text = clean_text(text);
                 if text.is_empty() {
                     None
                 } else if is_collection_id(&text) {
@@ -641,6 +787,8 @@ impl Save {
                     return Err(missing_error());
                 }
             }
+            // Not a string, so not an id: refused rather than read as a create.
+            Some(_) => return Err(save_id_type_error()),
         };
         let items = match body.get("items") {
             None | Some(Json::Null) => Vec::new(),
@@ -676,7 +824,9 @@ pub fn names_collide(a: &str, b: &str) -> bool {
 
 /// This seller's collections, oldest first — the order the graph draws them in.
 /// Firestore answers a `where_eq` query in document-id order and the auto ids are
-/// not monotonic, so the stored creation time is what orders them.
+/// not monotonic, so the stored creation time is what orders them. Whatever the
+/// query answers goes through [`owned_documents`] first: the equality is what the
+/// store was asked for, not what this seller owns.
 pub async fn list_collections(firestore: &Firestore, uid: &str) -> Result<Vec<Collection>> {
     let documents = firestore
         .run_query(
@@ -686,7 +836,9 @@ pub async fn list_collections(firestore: &Firestore, uid: &str) -> Result<Vec<Co
         )
         .await?;
     Ok(sorted_collections(
-        documents.iter().map(collection_from_document),
+        owned_documents(&documents, uid)
+            .into_iter()
+            .map(collection_from_document),
     ))
 }
 
@@ -843,8 +995,11 @@ pub async fn apply_save(
                             .limit(READ_LIMIT),
                     )
                     .await?;
-                let mut collections =
-                    sorted_collections(documents.iter().map(collection_from_document));
+                let mut collections = sorted_collections(
+                    owned_documents(&documents, &uid)
+                        .into_iter()
+                        .map(collection_from_document),
+                );
                 check_save(&collections, existing.as_ref(), &save).map_err(|error| *error)?;
                 let created_at_ms = existing
                     .as_ref()
@@ -908,8 +1063,11 @@ pub async fn delete_collection(
                             .limit(READ_LIMIT),
                     )
                     .await?;
-                let mut collections =
-                    sorted_collections(documents.iter().map(collection_from_document));
+                let mut collections = sorted_collections(
+                    owned_documents(&documents, &uid)
+                        .into_iter()
+                        .map(collection_from_document),
+                );
                 transaction.delete(&reference);
                 collections.retain(|collection| collection.id != id);
                 Ok(collections)
@@ -1750,6 +1908,218 @@ mod tests {
     }
 
     #[test]
+    fn a_body_card_field_of_the_wrong_type_is_refused_not_defaulted() {
+        // A field present with another type says something else than the default the
+        // route would read out of it: `{"graded": "true"}` is not `graded: false`, and
+        // `{"game": ["riftbound"]}` is not "the client said nothing, so Pokémon".
+        let not_text = [
+            json!(7),
+            json!(true),
+            json!(["riftbound"]),
+            json!({ "v": 1 }),
+        ];
+        for field in [
+            "game",
+            "condition",
+            "language",
+            "name",
+            "setName",
+            "set_name",
+        ] {
+            for value in &not_text {
+                let mut card = Map::new();
+                card.insert("cardId".into(), json!("11"));
+                card.insert("quantity".into(), json!(1));
+                card.insert(field.into(), value.clone());
+                let error = Item::from_input(&Json::Object(card), 2).unwrap_err();
+                assert_eq!(
+                    error.code(),
+                    Some("collection_item_invalid"),
+                    "{field}: {value}"
+                );
+                assert_eq!(
+                    error.status(),
+                    axum::http::StatusCode::BAD_REQUEST,
+                    "{field}"
+                );
+                let message = error.message();
+                assert!(message.contains(field), "{message} names no field");
+                assert!(
+                    message.contains('3'),
+                    "the card is named by position: {message}"
+                );
+            }
+        }
+        let not_flag = [
+            json!("true"),
+            json!(1),
+            json!(["true"]),
+            json!({ "v": true }),
+        ];
+        for field in ["reverse", "firstEdition", "first_edition", "graded"] {
+            for value in &not_flag {
+                let mut card = Map::new();
+                card.insert("cardId".into(), json!("11"));
+                card.insert(field.into(), value.clone());
+                let error = Item::from_input(&Json::Object(card), 0).unwrap_err();
+                assert_eq!(
+                    error.code(),
+                    Some("collection_item_invalid"),
+                    "{field}: {value}"
+                );
+                assert!(
+                    error.message().contains(field),
+                    "{} names no field",
+                    error.message()
+                );
+            }
+        }
+        let not_id = [
+            json!(true),
+            json!(["11"]),
+            json!({ "v": 11 }),
+            json!(-3),
+            json!(1.5),
+        ];
+        for field in ["cardId", "card_id"] {
+            for value in &not_id {
+                let error =
+                    Item::from_input(&json!({ field: value, "quantity": 1 }), 0).unwrap_err();
+                assert_eq!(
+                    error.code(),
+                    Some("collection_item_invalid"),
+                    "{field}: {value}"
+                );
+                assert!(
+                    error.message().contains(field),
+                    "{} names no field",
+                    error.message()
+                );
+            }
+        }
+
+        // The body that carries two of them names the first field the route reads.
+        let both = Item::from_input(
+            &json!({ "cardId": "11", "quantity": 1, "game": ["riftbound"], "graded": "true" }),
+            2,
+        )
+        .unwrap_err();
+        assert_eq!(both.code(), Some("collection_item_invalid"));
+        assert!(
+            both.message().contains("game"),
+            "{} names the game it refuses",
+            both.message()
+        );
+
+        // Absent and JSON null stay the documented defaults, not refusals.
+        let defaults = Item::from_input(
+            &json!({
+                "cardId": "11",
+                "game": Json::Null,
+                "condition": Json::Null,
+                "language": Json::Null,
+                "reverse": Json::Null,
+                "graded": Json::Null,
+                "name": Json::Null,
+                "quantity": Json::Null,
+            }),
+            0,
+        )
+        .unwrap();
+        assert_eq!(defaults.game, POKEMON);
+        assert_eq!(defaults.condition, DEFAULT_CONDITION);
+        assert_eq!(defaults.language, DEFAULT_LANGUAGE);
+        assert_eq!(defaults.name, "");
+        assert!(!defaults.reverse);
+        assert!(!defaults.graded);
+        assert_eq!(defaults.quantity, 1);
+        assert_eq!(
+            Item::from_input(&json!({ "cardId": 11, "quantity": 1 }), 0)
+                .unwrap()
+                .card_id,
+            "11",
+            "a whole number id is the digits it spells"
+        );
+    }
+
+    #[test]
+    fn a_stored_field_of_another_type_still_draws_and_is_never_pokemon() {
+        // A stored document is read leniently, except the one field whose wrong type
+        // would price the card somewhere it was never printed: a game that is not text
+        // names no game, so it is held and unpriced rather than Pokémon.
+        for value in [
+            json!(7),
+            json!(true),
+            json!(["riftbound"]),
+            json!({ "v": "a" }),
+        ] {
+            let item = Item::stored(&json!({ "cardId": "11", "quantity": 1, "game": value }))
+                .expect("a stored line is kept whatever its game field says");
+            assert_eq!(item.game, UNKNOWN_GAME, "{value}");
+            assert_ne!(item.game, POKEMON, "{value} read as a Pokémon card");
+        }
+        let lenient = Item::stored(
+            &json!({ "cardId": 11, "quantity": "2", "condition": 7, "graded": "true", "language": Json::Null }),
+        )
+        .expect("the line the earlier rule wrote still draws");
+        assert_eq!(lenient.card_id, "11");
+        assert_eq!(lenient.quantity, 2);
+        assert_eq!(
+            lenient.condition, "7",
+            "a stored facet the price book has no slice for is kept, unpriced"
+        );
+        assert!(
+            !lenient.graded,
+            "a stored flag that is not a flag stays false"
+        );
+        assert_eq!(lenient.language, DEFAULT_LANGUAGE);
+    }
+
+    #[test]
+    fn a_save_body_of_another_type_is_never_read_as_a_create() {
+        for name in [
+            json!(12),
+            json!(true),
+            json!(["Vault"]),
+            json!({ "v": "Vault" }),
+        ] {
+            let error = Save::from_body(&json!({ "name": name })).unwrap_err();
+            assert_eq!(error.code(), Some("collection_name_required"), "{name}");
+        }
+        for id in [json!({}), json!([]), json!(42), json!(true)] {
+            let error =
+                Save::from_body(&json!({ "name": "Vault", "items": [], "id": id })).unwrap_err();
+            assert_eq!(error.code(), Some("collection_item_invalid"), "{id}");
+            assert_eq!(
+                error.status(),
+                axum::http::StatusCode::BAD_REQUEST,
+                "{id} must not become a create"
+            );
+        }
+        // A string id is read exactly as it was: cleaned, and shaped.
+        assert_eq!(
+            Save::from_body(&json!({ "name": "Vault", "id": " Ab3_ " }))
+                .unwrap()
+                .id
+                .as_deref(),
+            Some("Ab3_")
+        );
+        assert_eq!(
+            Save::from_body(&json!({ "name": "Vault", "id": Json::Null }))
+                .unwrap()
+                .id,
+            None,
+            "nothing sent is still a create"
+        );
+        let unshaped = Save::from_body(&json!({ "name": "Vault", "id": "has space" })).unwrap_err();
+        assert_eq!(
+            unshaped.code(),
+            Some("collection_not_found"),
+            "a string that addresses no list still answers 404, not the store"
+        );
+    }
+
+    #[test]
     fn a_twelve_digit_id_and_a_quantity_at_the_cap_are_kept() {
         let saved = Item::from_input(
             &json!({ "cardId": "123456789012", "quantity": MAX_QUANTITY }),
@@ -1845,6 +2215,38 @@ mod tests {
             1
         );
         assert_eq!(sanitize_items(&[]).unwrap().len(), 0);
+    }
+
+    #[test]
+    fn a_stored_document_past_the_item_ceiling_is_read_at_the_ceiling() {
+        // A write cannot store past `collection_items_limit`, so a document holding
+        // more than 300 cards was written before the cap or made by hand. The read cuts
+        // it at the cap the pricing, the day maths and the answer body are sized for,
+        // after the merge, so folding two spellings of one slice cannot be what puts a
+        // list back under the ceiling.
+        let over = (1..=MAX_ITEMS + 1)
+            .map(|n| stored_item(&n.to_string(), 1))
+            .collect();
+        let cut = collection_from_document(&document("u1", "Vault", "2026-10-08", over));
+        assert_eq!(
+            cut.items.len(),
+            MAX_ITEMS,
+            "a stored list read past what an answer is sized for"
+        );
+        assert_eq!(
+            cut.items[0].card_id, "1",
+            "the cut keeps the earliest lines"
+        );
+        let exactly = (1..=MAX_ITEMS)
+            .map(|n| stored_item(&n.to_string(), 1))
+            .collect();
+        assert_eq!(
+            collection_from_document(&document("u1", "Vault", "2026-10-08", exactly))
+                .items
+                .len(),
+            MAX_ITEMS,
+            "the ceiling itself is still read whole"
+        );
     }
 
     #[test]
@@ -2044,6 +2446,41 @@ mod tests {
         assert_eq!(
             missing.body(),
             json!({ "error": "Collection not found.", "code": "collection_not_found" })
+        );
+    }
+
+    #[test]
+    fn a_query_answer_is_owned_or_left_out() {
+        // The where_eq is what the store was asked for, not what this seller owns:
+        // every document of a listing query passes the read-by-id check.
+        let mut no_uid = document("seller-1", "Ownerless", "2026-09-02T10:00:00", Vec::new());
+        no_uid
+            .fields
+            .as_mut()
+            .expect("the helper writes fields")
+            .remove("uid");
+        let mut number_uid = document("seller-1", "Numbered", "2026-09-03T10:00:00", Vec::new());
+        number_uid
+            .fields
+            .as_mut()
+            .expect("the helper writes fields")
+            .insert("uid".into(), json!({ "integerValue": "17" }));
+        let documents = vec![
+            document("seller-1", "Vault", "2026-09-01T10:00:00", Vec::new()),
+            document("seller-2", "Theirs", "2026-09-04T10:00:00", Vec::new()),
+            no_uid,
+            number_uid,
+        ];
+        let kept = owned_documents(&documents, "seller-1");
+        assert_eq!(
+            kept.len(),
+            1,
+            "three of four documents are nobody's or someone else's"
+        );
+        assert_eq!(
+            collection_from_document(kept[0]).name,
+            "Vault",
+            "the kept document is the seller's own"
         );
     }
 

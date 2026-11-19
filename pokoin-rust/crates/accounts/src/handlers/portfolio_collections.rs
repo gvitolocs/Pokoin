@@ -31,7 +31,7 @@ use crate::error::ApiError;
 use crate::sql::{row_text, SqlParam};
 use crate::state::DomainState;
 
-use super::portfolio::{numeric_id, price_other_games, BoxFuture};
+use super::portfolio::{numeric_id, price_other_games, BoxFuture, GamesReport};
 use super::{json_cached, method_not_allowed, parse_body, require_claims};
 
 /// `ApiError` is wide, so the refusals of this route travel boxed, as
@@ -56,6 +56,20 @@ pub const POKEMON_BLUEPRINTS_SQL: &str = "\
 /// leaves its cards held and unpriced and the answer saying so, never a request that
 /// waits forever.
 const POKEMON_READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(8);
+
+/// How many collections valuations run at a time, **process-wide**. Nothing else bounds
+/// them: the windows above stop a *read* from costing the request, and no SQL timeout
+/// says anything about the arithmetic after them, which is every valued list against
+/// every day of its window out of a sold book read in full — a cost one seller's reload
+/// can ask for as often as they like.
+const MAX_CONCURRENT_VALUATIONS: usize = 4;
+
+/// What one valuation has from start to finish, on top of its permit.
+const VALUATION_DEADLINE: std::time::Duration = std::time::Duration::from_secs(12);
+
+/// The pool those permits come from, shared by every request of the process.
+static VALUATIONS: tokio::sync::Semaphore =
+    tokio::sync::Semaphore::const_new(MAX_CONCURRENT_VALUATIONS);
 
 /// A `?action=` that is not one of the two writes, or a write attempted with the
 /// wrong method: the contract has no third verb.
@@ -174,15 +188,16 @@ pub(crate) trait Market: Send + Sync {
     ) -> BoxFuture<'_, std::result::Result<Vec<Json>, String>>;
 
     /// Every game but Pokémon, out of its own database: its catalog corrects its
-    /// rows' blueprints in place and its sold medians are added to `sold`. There is
-    /// no error to report — a game that did not answer leaves its cards held and
-    /// unpriced, which is what [`price_other_games`] already does for the main
-    /// series, on its own window.
+    /// rows' blueprints in place and its sold medians are added to `sold`. What it
+    /// answers with is the report [`price_other_games`] gives the main series — how
+    /// each game ended, not an error — because "held and unpriced" covers two very
+    /// different facts: a game this platform never prices, and a read that failed
+    /// this time. Only the second makes this answer the prices-unavailable one.
     fn other_games<'a>(
         &'a self,
         rows: &'a mut Vec<Json>,
         sold: &'a mut Vec<Json>,
-    ) -> BoxFuture<'a, ()>;
+    ) -> BoxFuture<'a, GamesReport>;
 }
 
 /// The real market: the marketplace pool of this state for Pokémon, the per-game
@@ -235,7 +250,7 @@ impl Market for DatabaseMarket<'_> {
         &'a self,
         rows: &'a mut Vec<Json>,
         sold: &'a mut Vec<Json>,
-    ) -> BoxFuture<'a, ()> {
+    ) -> BoxFuture<'a, GamesReport> {
         Box::pin(async move { price_other_games(self.state, rows, sold).await })
     }
 }
@@ -259,6 +274,16 @@ impl Market for DatabaseMarket<'_> {
 /// card still shows the card. What it cannot do is pretend the series it then draws
 /// is the seller's worth, so a failed read is reported to the answer as well as the
 /// log.
+///
+/// The other games report themselves the way the main series reads them, through
+/// [`price_other_games`], and their report is what decides whether their half of that
+/// rule applies: a game whose read **failed** this time is a missing piece of the
+/// valuation, so the answer is the prices-unavailable one, while a game this platform
+/// never prices — no database configured for it, no sold table in the one it has, or
+/// one of the games past the cap that keeps one request from opening a hundred pools —
+/// is a card with no price on Pokoin and nothing wrong with this request. The lists
+/// then answer with their items held and unpriced, exactly as a Pokémon card the
+/// catalog does not name a blueprint for.
 async fn read_collection_book(market: &impl Market, rows: &mut Rows) -> PriceRead {
     if rows.rows().is_empty() {
         return PriceRead::complete(Vec::new());
@@ -270,8 +295,11 @@ async fn read_collection_book(market: &impl Market, rows: &mut Rows) -> PriceRea
     // their series is missing because a database they never use was unwell.
     if ids.is_empty() {
         let mut sold = Vec::new();
-        market.other_games(rows.rows_mut(), &mut sold).await;
-        return PriceRead::complete(sold);
+        let games = market.other_games(rows.rows_mut(), &mut sold).await;
+        return PriceRead {
+            sold,
+            unavailable: !games.complete(),
+        };
     }
     if !market.is_configured() {
         tracing::warn!("portfolio collections have no marketplace database to price from");
@@ -334,11 +362,14 @@ async fn read_collection_book(market: &impl Market, rows: &mut Rows) -> PriceRea
             }
         }
     };
-    let ((by_card, pokemon_sold, unavailable), ()) =
+    let ((by_card, pokemon_sold, unavailable), games) =
         tokio::join!(pokemon, market.other_games(rows.rows_mut(), &mut sold));
     apply_pokemon_blueprints(rows.rows_mut(), &by_card);
     sold.extend(pokemon_sold);
-    PriceRead { sold, unavailable }
+    PriceRead {
+        sold,
+        unavailable: unavailable || !games.complete(),
+    }
 }
 
 /// The sold rows this answer is priced out of, and whether all of the market read
@@ -447,8 +478,8 @@ impl Priced {
     }
 }
 
-/// `maths` on the blocking pool, and `fallback` on this thread when the task never
-/// answered.
+/// `maths` on the blocking pool and inside one [`valued`] budget, `fallback` on this
+/// thread when the budget or the maths refused it.
 ///
 /// A panic there is arithmetic dying over data this request already holds, and the
 /// seller's lists *are* that data: what is lost is the series, which is exactly what a
@@ -460,12 +491,56 @@ async fn on_blocking(
     maths: impl FnOnce() -> Json + Send + 'static,
     fallback: impl FnOnce() -> Json,
 ) -> Json {
-    match tokio::task::spawn_blocking(maths).await {
-        Ok(body) => body,
-        Err(error) => {
+    valued(&VALUATIONS, VALUATION_DEADLINE, maths, fallback).await
+}
+
+/// The arithmetic of one answer inside a budget: a permit for the whole of it, and
+/// [`VALUATION_DEADLINE`] — here the arguments rather than the constants, so a test can
+/// hold a pool and time a deadline on a clock it controls; every request of the process
+/// shares [`VALUATIONS`].
+///
+/// A valuation that finds no permit does not queue: it answers `fallback` in the same
+/// poll it was called in, which is the answer for a market the request cannot see, and
+/// a line of waiting computations is a seller's reload making the next request slower
+/// than the one it is reloading behind.
+///
+/// The permit **travels into** the blocking task and returns when the arithmetic ends,
+/// not when the request stopped waiting for it. A deadline that gave the permit back
+/// would let every timed-out request start that same computation again, so the pool
+/// would be holding far more of them than the limit promises; instead a valuation that
+/// runs past its deadline answers `fallback` while its computation finishes beside the
+/// request it was made for, still holding the slot it took.
+async fn valued(
+    permits: &'static tokio::sync::Semaphore,
+    deadline: std::time::Duration,
+    maths: impl FnOnce() -> Json + Send + 'static,
+    fallback: impl FnOnce() -> Json,
+) -> Json {
+    let Ok(permit) = permits.try_acquire() else {
+        tracing::warn!(
+            slots = MAX_CONCURRENT_VALUATIONS,
+            "every portfolio collections valuation slot is busy; this one answers unpriced"
+        );
+        return fallback();
+    };
+    let computation = tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        maths()
+    });
+    match tokio::time::timeout(deadline, computation).await {
+        Ok(Ok(body)) => body,
+        // The task died of a panic, or of its thread pool shutting down.
+        Ok(Err(error)) => {
             tracing::error!(
                 %error,
                 "the portfolio collections series could not be computed; the lists answer without it"
+            );
+            fallback()
+        }
+        Err(_elapsed) => {
+            tracing::error!(
+                seconds = deadline.as_secs(),
+                "the portfolio collections series ran past its deadline; the lists answer without it"
             );
             fallback()
         }
@@ -588,6 +663,7 @@ mod tests {
     use super::*;
     use crate::domain::portfolio_collections::{collections_json, Collection, Item};
     use crate::domain::portfolio_history::holding_slices;
+    use crate::handlers::portfolio::GamePricing;
     use serde_json::json;
 
     fn item(value: Json) -> Item {
@@ -755,17 +831,22 @@ mod tests {
 
         /// Every non-Pokémon row of these rows names one blueprint of its own and
         /// brings one sale with it, which is what the real games' catalogs answer.
+        /// Every game it is handed it therefore records as priced: recording one as
+        /// failed while still pricing it would make the report a second, contradicting
+        /// account of what this fake did.
         fn other_games<'a>(
             &'a self,
             rows: &'a mut Vec<Json>,
             sold: &'a mut Vec<Json>,
-        ) -> BoxFuture<'a, ()> {
+        ) -> BoxFuture<'a, GamesReport> {
             let spent = self.games;
             Box::pin(async move {
                 tokio::time::sleep(spent).await;
+                let mut report = GamesReport::default();
                 for row in rows.iter_mut() {
                     if game_of(row) != POKEMON {
                         set_blueprint(row, "1777");
+                        report.record(&game_of(row), GamePricing::Priced);
                     }
                 }
                 sold.push(json!({
@@ -779,6 +860,7 @@ mod tests {
                     "observed_day": "2026-10-04",
                     "median_pkn": 40.0,
                 }));
+                report
             })
         }
     }
@@ -1042,11 +1124,13 @@ mod tests {
             &'a self,
             rows: &'a mut Vec<Json>,
             sold: &'a mut Vec<Json>,
-        ) -> BoxFuture<'a, ()> {
+        ) -> BoxFuture<'a, GamesReport> {
             Box::pin(async move {
+                let mut report = GamesReport::default();
                 for row in rows.iter_mut() {
                     if game_of(row) != POKEMON {
                         set_blueprint(row, "1777");
+                        report.record(&game_of(row), GamePricing::Priced);
                     }
                 }
                 sold.push(json!({
@@ -1060,6 +1144,69 @@ mod tests {
                     "observed_day": "2026-10-04",
                     "median_pkn": 40.0,
                 }));
+                report
+            })
+        }
+    }
+
+    /// A market that answers both Pokémon reads with a normal, empty answer and
+    /// reports the games it was handed exactly what the test says. This is the fake
+    /// the report needs: [`FakeMarket`] prices every row it is given, so the only
+    /// verdict it can honestly record is `Priced`, and the two outcomes a report tells
+    /// apart — a game this platform never prices and a read that failed this time —
+    /// are what the answer now turns on.
+    #[derive(Clone)]
+    struct VerdictMarket {
+        /// Each game's verdict, by the name the rows hold it under. A game recorded
+        /// as priced corrects its rows' blueprints and brings one of its sales, like
+        /// a real catalog; one that was not leaves them held and unpriced.
+        games: Vec<(&'static str, GamePricing)>,
+    }
+
+    impl Market for VerdictMarket {
+        fn is_configured(&self) -> bool {
+            true
+        }
+
+        fn pokemon_blueprints(
+            &self,
+            _card_ids: Vec<i64>,
+        ) -> BoxFuture<'_, std::result::Result<HashMap<String, String>, String>> {
+            Box::pin(async { Ok(HashMap::new()) })
+        }
+
+        fn pokemon_sold(
+            &self,
+            _blueprints: Vec<i64>,
+        ) -> BoxFuture<'_, std::result::Result<Vec<Json>, String>> {
+            Box::pin(async { Ok(Vec::new()) })
+        }
+
+        fn other_games<'a>(
+            &'a self,
+            rows: &'a mut Vec<Json>,
+            sold: &'a mut Vec<Json>,
+        ) -> BoxFuture<'a, GamesReport> {
+            let games = self.games.clone();
+            Box::pin(async move {
+                let mut report = GamesReport::default();
+                for (game, pricing) in games {
+                    if pricing == GamePricing::Priced {
+                        for row in rows.iter_mut() {
+                            if game_of(row) == game {
+                                set_blueprint(row, "1777");
+                            }
+                        }
+                        sold.push(json!({
+                            "game": game, "blueprint_id": "1777", "condition": "NM",
+                            "language": "en", "reverse": false, "first_edition": false,
+                            "graded": false, "observed_day": "2026-10-04",
+                            "median_pkn": 40.0,
+                        }));
+                    }
+                    report.record(game, pricing);
+                }
+                report
             })
         }
     }
@@ -1124,6 +1271,91 @@ mod tests {
         );
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn a_game_whose_read_failed_leaves_the_lists_unpriced() {
+        // The sequence the report exists for: a Riftbound-only list whose card priced
+        // at 40 PKN, and this time its own database does not answer. No Pokémon read is
+        // involved — the list asks none — so before there was a report to read this
+        // answered 200 with a graph and no word about the market that was missing. A
+        // piece of the valuation is missing, which is what
+        // `a_market_that_answered_partly_prices_nothing` already says of a missing
+        // Pokémon half, and the answer can only be the same one.
+        let market = VerdictMarket {
+            games: vec![("riftbound", GamePricing::Failed)],
+        };
+        let collections = a_riftbound_only();
+        let mut rows = Rows::new(&collections);
+        let read = read_collection_book(&market, &mut rows).await;
+
+        assert!(
+            read.unavailable,
+            "a game whose read failed was reported as a market that answered"
+        );
+        assert!(read.sold.is_empty(), "{:?}", read.sold);
+        let body = price_body(
+            &rows,
+            &read.sold,
+            &collections,
+            "2026-10-05",
+            read.unavailable,
+            None,
+        );
+        assert_eq!(body["seriesError"], json!(SERIES_ERROR), "{body}");
+        assert_eq!(body["days"], json!([]), "{body}");
+        assert_eq!(
+            body["collections"][0]["items"][0]["pricePkn"],
+            Json::Null,
+            "a price offered beside a reported seriesError: {body}"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_game_this_platform_never_prices_is_not_a_missing_market() {
+        // The other half of the report, and the half that decides what a seller is
+        // told: no database configured for their game, no sold table in the one it has,
+        // or one of the games past the cap this platform declines to open pools for.
+        // Those cards are held and unpriced, the same shape as a Pokémon card no
+        // catalog named, and the rest of the collection is still worth something.
+        let market = VerdictMarket {
+            games: vec![("riftbound", GamePricing::NotPriceable)],
+        };
+        let collections = a_pokemon_and_a_riftbound();
+        let mut rows = Rows::new(&collections);
+        let read = read_collection_book(&market, &mut rows).await;
+
+        assert!(
+            !read.unavailable,
+            "a game this platform never prices was reported as a market that failed"
+        );
+        // Nothing was asked of it, so its row keeps the blueprint it was built with:
+        // empty, which files a holding no sold price can be answered for.
+        assert_eq!(rows.rows()[1]["blueprint_id"], json!(""), "{rows:?}");
+        assert!(read.sold.is_empty(), "{:?}", read.sold);
+
+        let body = price_body(
+            &rows,
+            &read.sold,
+            &collections,
+            "2026-10-05",
+            read.unavailable,
+            None,
+        );
+        assert_eq!(body["seriesError"], Json::Null, "{body}");
+        let items = body["collections"][0]["items"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default();
+        for item in &items {
+            assert_eq!(item["pricePkn"], Json::Null, "nothing priced here: {body}");
+        }
+        // Held, both of them, and not counted as priced: the segment line of the list.
+        assert_eq!(
+            body["days"][0]["segments"]["collection:a1"],
+            json!([0, 0, 2]),
+            "{body}"
+        );
+    }
+
     /// One list of two cards and a market that answered, as the answer's maths holds
     /// them — so a fallback can be read off the same data.
     fn priced_vault() -> Priced {
@@ -1185,6 +1417,115 @@ mod tests {
         )
         .await;
         assert_eq!(body, json!({ "answered": "without prices" }));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_valuation_with_no_slot_answers_at_once_and_queues_nothing() {
+        // The bound the arithmetic runs under, and the rule that a request which cannot
+        // enter does not line up: it answers the unpriced answer in the same poll it was
+        // called in, having started no computation at all. A pool of one of its own,
+        // because the requests themselves share [`VALUATIONS`], which no test may empty
+        // while the others are answering.
+        static ONE_FREE_SLOT: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
+        assert_eq!(
+            MAX_CONCURRENT_VALUATIONS, 4,
+            "the number of valuations one process runs at a time"
+        );
+        let held = ONE_FREE_SLOT
+            .try_acquire()
+            .expect("the test's own pool starts free");
+        let started = tokio::time::Instant::now();
+        let body = valued(
+            &ONE_FREE_SLOT,
+            VALUATION_DEADLINE,
+            || panic!("a valuation that found no slot started its arithmetic anyway"),
+            || json!({ "answered": "without prices" }),
+        )
+        .await;
+        assert_eq!(body, json!({ "answered": "without prices" }));
+        assert_eq!(
+            started.elapsed(),
+            std::time::Duration::ZERO,
+            "the request waited for a slot instead of answering without one"
+        );
+        assert_eq!(
+            ONE_FREE_SLOT.available_permits(),
+            0,
+            "the refused valuation took a slot it never had, or queued one for later"
+        );
+        drop(held);
+        // The control: the same call, with the slot free, is the maths and not the
+        // fallback, so what the assertions above read was the pool and not the helper.
+        let body = valued(
+            &ONE_FREE_SLOT,
+            VALUATION_DEADLINE,
+            || json!({ "answered": "with prices" }),
+            || panic!("a valuation with a free slot answered the fallback"),
+        )
+        .await;
+        assert_eq!(body, json!({ "answered": "with prices" }));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_valuation_past_its_deadline_holds_its_slot_until_the_arithmetic_ends() {
+        // The maths here is a computation that ends when the test says so, out of a
+        // channel, so the deadline passes on a paused clock while a blocking thread is
+        // parked — nothing sleeps. What the request gets is the fallback, and what the
+        // pool keeps is the slot: giving it back at the deadline would let every retry
+        // start the same arithmetic again and fill the process with computations nobody
+        // is waiting for any more.
+        static ONE_HELD_SLOT: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
+        let (gate_tx, gate_rx) = std::sync::mpsc::channel::<()>();
+        let answering = tokio::spawn(valued(
+            &ONE_HELD_SLOT,
+            VALUATION_DEADLINE,
+            move || {
+                // Parked until the test opens the gate, which is the only way this
+                // computation ends.
+                gate_rx.recv().expect("the test ends the arithmetic");
+                json!({ "answered": "with prices" })
+            },
+            || json!({ "answered": "without prices" }),
+        ));
+        // Let the valuation take its slot before the clock moves.
+        tokio::task::yield_now().await;
+        assert_eq!(
+            ONE_HELD_SLOT.available_permits(),
+            0,
+            "the valuation never entered the slot it was given"
+        );
+        // The clock is moved by hand rather than left to run itself out: a paused clock
+        // waits for every task of the runtime, and one of them is parked here.
+        tokio::time::advance(VALUATION_DEADLINE).await;
+        let body = answering
+            .await
+            .expect("the task running the valuation died");
+        assert_eq!(
+            body,
+            json!({ "answered": "without prices" }),
+            "a valuation that ran past its deadline answered something else"
+        );
+        assert_eq!(
+            ONE_HELD_SLOT.available_permits(),
+            0,
+            "the deadline returned the slot of an arithmetic that is still running"
+        );
+        // Let it end, and the slot comes back on its own: a request that waits for it
+        // rather than trying its luck is what proves it was returned. The guard beside it
+        // is the failure, not a wait: nothing sleeps while the clock runs out.
+        gate_tx
+            .send(())
+            .expect("the arithmetic is still listening for the gate");
+        let _taken =
+            tokio::time::timeout(std::time::Duration::from_secs(60), ONE_HELD_SLOT.acquire())
+                .await
+                .expect("the slot of a valuation whose arithmetic ended was never returned");
+
+        assert_eq!(
+            ONE_HELD_SLOT.available_permits(),
+            0,
+            "the slot that came back is not the one this test now holds"
+        );
     }
 
     #[tokio::test]
