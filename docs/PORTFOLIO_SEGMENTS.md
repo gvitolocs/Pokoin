@@ -235,6 +235,23 @@ An absent body is not malformed input: it is the empty object, which each write 
 refuses for what it actually is. Every answer of the route, refusals included, is
 `private, no-store`.
 
+The same strictness runs one level down, at the *type* of each field: a field a body
+sends in another type than this route stores is refused instead of coerced, because a
+coercion silently changes what the seller asked for. `game`, `condition`, `language`,
+`name` and `setName` must be strings; `reverse`, `firstEdition` and `graded` booleans;
+`cardId` digits in a string or a whole non-negative number; `items` a list; and the
+save's `id` a string — `{"id": {}}` is a 400, never the create that would leave a
+second list where the seller meant to replace one. `{"graded": "true"}` is refused
+rather than stored as `false`, and `{"game": ["riftbound"]}` rather than as the game
+nobody named. Absent and JSON null stay the documented defaults, and `quantity` keeps
+the value rules it has always had. A card's refusal is `collection_item_invalid`
+naming its position and its field; a name that is not text is the refusal a missing
+name already gave. A *stored* document is still read leniently, so a line written under
+an older or a wider rule keeps drawing, with one exception: a stored `game` that is not
+text names no game the platform knows, so that card reads as `unknown` — held and
+unpriced — instead of Pokémon, whose catalog a card id of the same number would be
+looked up in.
+
 **A write is one Firestore transaction.** Its reads — the document being replaced
 and every other list of this seller — its checks (ownership, the name, the cap) and
 its write commit together, so two saves that would each be legal alone cannot both
