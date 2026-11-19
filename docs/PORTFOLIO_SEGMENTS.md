@@ -383,3 +383,31 @@ and every facet of each requested blueprint, and the 400-day limit is on the *ou
 on the rows read. Trimming it to the window would need a different query from the one the
 rest of the platform prices from, so it stays; it is the remaining cost of this route that
 rises with the sold history rather than with what a seller holds.
+
+**Three limits stay, knowingly.** The first is in the client these writes inherited: it
+retries a commit the transport lost or that came back retryable, and reruns the whole
+transaction on a conflict, but it never asks whether a write whose acknowledgement went
+missing had landed. A save Firestore stored and could not answer — or answered with a body
+this side cannot decode — still reaches the seller as a 500, and the retry that follows
+reads its own work back as `collection_name_taken` on a create or 404 on a delete. Nothing
+here reconciles a committed outcome; `pokoin-rust/crates/accounts/src/firestore.rs`
+retries, and the ambiguity is its own, older than this route.
+
+The second is the listing read's ceiling. A query answers at most `READ_LIMIT` — 64 —
+documents in Firestore's document-id order, and only *that* subset is sorted by creation
+time, so a seller holding more than 64 lists has documents this route never sees: the
+global name check cannot compare a name it was not shown, and the oldest-20 answer can omit
+the oldest list. No save can build that state — the write cap is 20 — but a store written
+under an older, looser rule, or written by hand, holds it.
+
+The third is outside this handler. Production refuses a body before authentication and
+before the accounts router ever runs: unreadable JSON as 400 `Invalid JSON request body.`,
+more than `JSON_LIMIT_BYTES` (10 MB) as 413 `Request body too large.`, from
+`pokoin-rust/apps/api/src/body_validation.rs`; and
+`pokoin-rust/crates/api-common/src/security.rs` answers the `OPTIONS` preflight as 204 with
+the CORS headers. Neither carries
+`Cache-Control`, because neither response passes `collections_error`, and a structurally
+invalid query value escapes the same way. Every answer this route itself gives, refusals
+and the unsupported-method fallback included, is `private, no-store`; the accounts-router
+tests can only speak for that half, since they mount this router alone and not the
+production stack that wraps it.
