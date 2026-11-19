@@ -564,8 +564,13 @@ fn stored_iso(document: &Document, field: &str) -> String {
 /// before the zeros came off, or two copies one later sanitiser folds into one
 /// facet. Read apart they price the same sales twice and the graph counts the card
 /// twice; merged they are one line with the copies added.
+///
+/// The merged list is then cut at [`MAX_ITEMS`]. A write cannot store past it, so a
+/// document that holds more is an old or a hand-made one, and the ceiling the pricing,
+/// the day maths and the answer body are all sized for is a promise this read keeps
+/// whatever the document says.
 pub fn collection_from_document(document: &Document) -> Collection {
-    let items = match document.get("items") {
+    let mut items = match document.get("items") {
         Some(Value::Array(values)) => merge_items(
             values
                 .iter()
@@ -574,6 +579,7 @@ pub fn collection_from_document(document: &Document) -> Collection {
         ),
         _ => Vec::new(),
     };
+    items.truncate(MAX_ITEMS);
     Collection {
         id: document.id(),
         name: clean_text(&document.get_str("name"))
@@ -1845,6 +1851,38 @@ mod tests {
             1
         );
         assert_eq!(sanitize_items(&[]).unwrap().len(), 0);
+    }
+
+    #[test]
+    fn a_stored_document_past_the_item_ceiling_is_read_at_the_ceiling() {
+        // A write cannot store past `collection_items_limit`, so a document holding
+        // more than 300 cards was written before the cap or made by hand. The read cuts
+        // it at the cap the pricing, the day maths and the answer body are sized for,
+        // after the merge, so folding two spellings of one slice cannot be what puts a
+        // list back under the ceiling.
+        let over = (1..=MAX_ITEMS + 1)
+            .map(|n| stored_item(&n.to_string(), 1))
+            .collect();
+        let cut = collection_from_document(&document("u1", "Vault", "2026-10-08", over));
+        assert_eq!(
+            cut.items.len(),
+            MAX_ITEMS,
+            "a stored list read past what an answer is sized for"
+        );
+        assert_eq!(
+            cut.items[0].card_id, "1",
+            "the cut keeps the earliest lines"
+        );
+        let exactly = (1..=MAX_ITEMS)
+            .map(|n| stored_item(&n.to_string(), 1))
+            .collect();
+        assert_eq!(
+            collection_from_document(&document("u1", "Vault", "2026-10-08", exactly))
+                .items
+                .len(),
+            MAX_ITEMS,
+            "the ceiling itself is still read whole"
+        );
     }
 
     #[test]

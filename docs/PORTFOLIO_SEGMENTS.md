@@ -340,3 +340,21 @@ its rows losing the blueprint the Pokémon join matched on their card ids. The d
 maths — every list against every day of the window, at the full allowance of 20 lists and
 300 cards — runs on the blocking pool, and a slice key, being a fact about a row rather
 than about a day, is built once per collection instead of once per day.
+
+That arithmetic is what no query timeout bounds, so it has bounds of its own: at most
+**four** valuations run at a time process-wide, and one has **twelve seconds** from start to
+finish. A valuation that finds no slot does not queue — it returns the prices-unavailable
+answer in the same poll, rather than standing behind a line of computations its own client
+stopped waiting for; and the slot is held until the arithmetic itself ends, so a valuation
+that runs past its twelve seconds gives up on the request without handing its slot to the
+next one, which would turn a slow computation into as many concurrent copies of itself as
+there are reloads. The ceiling is a bound on the *work*, not on the input a read accepts: a
+stored document that holds more than 300 cards — one written before the write cap, or made
+by hand — is cut at 300 after the merge, because every number here is sized for that.
+
+What still grows with the data is the sold read itself. It has **no lower date bound**: it
+is the same query the main graph runs (`SOLD_BY_BLUEPRINT_SQL`), every historical sold day
+and every facet of each requested blueprint, and the 400-day limit is on the *output*, not
+on the rows read. Trimming it to the window would need a different query from the one the
+rest of the platform prices from, so it stays; it is the remaining cost of this route that
+rises with the sold history rather than with what a seller holds.

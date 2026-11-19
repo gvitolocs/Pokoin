@@ -57,6 +57,20 @@ pub const POKEMON_BLUEPRINTS_SQL: &str = "\
 /// waits forever.
 const POKEMON_READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(8);
 
+/// How many collections valuations run at a time, **process-wide**. Nothing else bounds
+/// them: the windows above stop a *read* from costing the request, and no SQL timeout
+/// says anything about the arithmetic after them, which is every valued list against
+/// every day of its window out of a sold book read in full — a cost one seller's reload
+/// can ask for as often as they like.
+const MAX_CONCURRENT_VALUATIONS: usize = 4;
+
+/// What one valuation has from start to finish, on top of its permit.
+const VALUATION_DEADLINE: std::time::Duration = std::time::Duration::from_secs(12);
+
+/// The pool those permits come from, shared by every request of the process.
+static VALUATIONS: tokio::sync::Semaphore =
+    tokio::sync::Semaphore::const_new(MAX_CONCURRENT_VALUATIONS);
+
 /// A `?action=` that is not one of the two writes, or a write attempted with the
 /// wrong method: the contract has no third verb.
 fn unknown_action_error() -> Box<ApiError> {
@@ -464,8 +478,8 @@ impl Priced {
     }
 }
 
-/// `maths` on the blocking pool, and `fallback` on this thread when the task never
-/// answered.
+/// `maths` on the blocking pool and inside one [`valued`] budget, `fallback` on this
+/// thread when the budget or the maths refused it.
 ///
 /// A panic there is arithmetic dying over data this request already holds, and the
 /// seller's lists *are* that data: what is lost is the series, which is exactly what a
@@ -477,12 +491,56 @@ async fn on_blocking(
     maths: impl FnOnce() -> Json + Send + 'static,
     fallback: impl FnOnce() -> Json,
 ) -> Json {
-    match tokio::task::spawn_blocking(maths).await {
-        Ok(body) => body,
-        Err(error) => {
+    valued(&VALUATIONS, VALUATION_DEADLINE, maths, fallback).await
+}
+
+/// The arithmetic of one answer inside a budget: a permit for the whole of it, and
+/// [`VALUATION_DEADLINE`] — here the arguments rather than the constants, so a test can
+/// hold a pool and time a deadline on a clock it controls; every request of the process
+/// shares [`VALUATIONS`].
+///
+/// A valuation that finds no permit does not queue: it answers `fallback` in the same
+/// poll it was called in, which is the answer for a market the request cannot see, and
+/// a line of waiting computations is a seller's reload making the next request slower
+/// than the one it is reloading behind.
+///
+/// The permit **travels into** the blocking task and returns when the arithmetic ends,
+/// not when the request stopped waiting for it. A deadline that gave the permit back
+/// would let every timed-out request start that same computation again, so the pool
+/// would be holding far more of them than the limit promises; instead a valuation that
+/// runs past its deadline answers `fallback` while its computation finishes beside the
+/// request it was made for, still holding the slot it took.
+async fn valued(
+    permits: &'static tokio::sync::Semaphore,
+    deadline: std::time::Duration,
+    maths: impl FnOnce() -> Json + Send + 'static,
+    fallback: impl FnOnce() -> Json,
+) -> Json {
+    let Ok(permit) = permits.try_acquire() else {
+        tracing::warn!(
+            slots = MAX_CONCURRENT_VALUATIONS,
+            "every portfolio collections valuation slot is busy; this one answers unpriced"
+        );
+        return fallback();
+    };
+    let computation = tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        maths()
+    });
+    match tokio::time::timeout(deadline, computation).await {
+        Ok(Ok(body)) => body,
+        // The task died of a panic, or of its thread pool shutting down.
+        Ok(Err(error)) => {
             tracing::error!(
                 %error,
                 "the portfolio collections series could not be computed; the lists answer without it"
+            );
+            fallback()
+        }
+        Err(_elapsed) => {
+            tracing::error!(
+                seconds = deadline.as_secs(),
+                "the portfolio collections series ran past its deadline; the lists answer without it"
             );
             fallback()
         }
@@ -1359,6 +1417,115 @@ mod tests {
         )
         .await;
         assert_eq!(body, json!({ "answered": "without prices" }));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_valuation_with_no_slot_answers_at_once_and_queues_nothing() {
+        // The bound the arithmetic runs under, and the rule that a request which cannot
+        // enter does not line up: it answers the unpriced answer in the same poll it was
+        // called in, having started no computation at all. A pool of one of its own,
+        // because the requests themselves share [`VALUATIONS`], which no test may empty
+        // while the others are answering.
+        static ONE_FREE_SLOT: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
+        assert_eq!(
+            MAX_CONCURRENT_VALUATIONS, 4,
+            "the number of valuations one process runs at a time"
+        );
+        let held = ONE_FREE_SLOT
+            .try_acquire()
+            .expect("the test's own pool starts free");
+        let started = tokio::time::Instant::now();
+        let body = valued(
+            &ONE_FREE_SLOT,
+            VALUATION_DEADLINE,
+            || panic!("a valuation that found no slot started its arithmetic anyway"),
+            || json!({ "answered": "without prices" }),
+        )
+        .await;
+        assert_eq!(body, json!({ "answered": "without prices" }));
+        assert_eq!(
+            started.elapsed(),
+            std::time::Duration::ZERO,
+            "the request waited for a slot instead of answering without one"
+        );
+        assert_eq!(
+            ONE_FREE_SLOT.available_permits(),
+            0,
+            "the refused valuation took a slot it never had, or queued one for later"
+        );
+        drop(held);
+        // The control: the same call, with the slot free, is the maths and not the
+        // fallback, so what the assertions above read was the pool and not the helper.
+        let body = valued(
+            &ONE_FREE_SLOT,
+            VALUATION_DEADLINE,
+            || json!({ "answered": "with prices" }),
+            || panic!("a valuation with a free slot answered the fallback"),
+        )
+        .await;
+        assert_eq!(body, json!({ "answered": "with prices" }));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_valuation_past_its_deadline_holds_its_slot_until_the_arithmetic_ends() {
+        // The maths here is a computation that ends when the test says so, out of a
+        // channel, so the deadline passes on a paused clock while a blocking thread is
+        // parked — nothing sleeps. What the request gets is the fallback, and what the
+        // pool keeps is the slot: giving it back at the deadline would let every retry
+        // start the same arithmetic again and fill the process with computations nobody
+        // is waiting for any more.
+        static ONE_HELD_SLOT: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
+        let (gate_tx, gate_rx) = std::sync::mpsc::channel::<()>();
+        let answering = tokio::spawn(valued(
+            &ONE_HELD_SLOT,
+            VALUATION_DEADLINE,
+            move || {
+                // Parked until the test opens the gate, which is the only way this
+                // computation ends.
+                gate_rx.recv().expect("the test ends the arithmetic");
+                json!({ "answered": "with prices" })
+            },
+            || json!({ "answered": "without prices" }),
+        ));
+        // Let the valuation take its slot before the clock moves.
+        tokio::task::yield_now().await;
+        assert_eq!(
+            ONE_HELD_SLOT.available_permits(),
+            0,
+            "the valuation never entered the slot it was given"
+        );
+        // The clock is moved by hand rather than left to run itself out: a paused clock
+        // waits for every task of the runtime, and one of them is parked here.
+        tokio::time::advance(VALUATION_DEADLINE).await;
+        let body = answering
+            .await
+            .expect("the task running the valuation died");
+        assert_eq!(
+            body,
+            json!({ "answered": "without prices" }),
+            "a valuation that ran past its deadline answered something else"
+        );
+        assert_eq!(
+            ONE_HELD_SLOT.available_permits(),
+            0,
+            "the deadline returned the slot of an arithmetic that is still running"
+        );
+        // Let it end, and the slot comes back on its own: a request that waits for it
+        // rather than trying its luck is what proves it was returned. The guard beside it
+        // is the failure, not a wait: nothing sleeps while the clock runs out.
+        gate_tx
+            .send(())
+            .expect("the arithmetic is still listening for the gate");
+        let _taken =
+            tokio::time::timeout(std::time::Duration::from_secs(60), ONE_HELD_SLOT.acquire())
+                .await
+                .expect("the slot of a valuation whose arithmetic ended was never returned");
+
+        assert_eq!(
+            ONE_HELD_SLOT.available_permits(),
+            0,
+            "the slot that came back is not the one this test now holds"
+        );
     }
 
     #[tokio::test]
