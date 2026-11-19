@@ -320,7 +320,10 @@ market missing. *Not priceable by design* — this platform never reads that gam
 database configured, its database has no card catalog or no sold prices table, or the
 seller holds more than eight games and that game fell past the cap. *Failed* — a read that
 was asked and did not answer: out of its window, its connection or its query at fault, its
-task dead or cancelled. A missing table is judged by asking the database for it
+task cancelled. A task that died of a *panic* answers no verdict at all: the panic is
+raised again in the caller, on both routes, because it is a bug here rather than a market
+condition, and a day stored from a book that quietly lost a game would be remembered as one
+that covered it. A missing table is judged by asking the database for it
 (`to_regclass`), never by reading an error's text — that text belongs to libpq, and a
 probe nobody could answer leaves the table in place rather than pronouncing the game
 unpriceable for good. Only a **failed** game makes the answer the prices-unavailable one; a

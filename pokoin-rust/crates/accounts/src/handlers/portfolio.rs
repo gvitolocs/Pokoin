@@ -264,6 +264,30 @@ fn pricing_of(lookup: GameLookup) -> GamePricing {
     }
 }
 
+/// What the death of one game's pricing task says about that read.
+///
+/// A task that died of a panic is a bug in this crate rather than a condition of the
+/// market, and the panic is raised again in the caller: the read used to be awaited
+/// where it is now spawned, and an unwinding request is what kept a recompute from
+/// storing a day that is missing a game. A task that was cancelled is the other case —
+/// it answered nothing of what it was asked, which is precisely what [`GamePricing`]
+/// records, and it is logged once with the name this side kept, because there is no
+/// second pass over the games that never answered and a death must not also be reported
+/// as a timeout.
+fn verdict_of_task_death(game: &str, error: tokio::task::JoinError) -> GamePricing {
+    match error.try_into_panic() {
+        Ok(payload) => std::panic::resume_unwind(payload),
+        Err(error) => {
+            tracing::error!(
+                %error,
+                game = %game,
+                "a portfolio game pricing task did not answer; its cards stay unpriced"
+            );
+            GamePricing::Failed
+        }
+    }
+}
+
 /// How every game of one collection answered, and so whether a recompute may
 /// record that its stored days now cover them all, or whether a valuation may
 /// draw a total at all.
@@ -448,7 +472,10 @@ fn game_has_database(game: &str) -> bool {
 /// not about a machine's speed. Each read runs in the **request's own span**, so what
 /// a game's database logs lands in the trace the edge prints for that request rather
 /// than in a detached one; and the games are awaited by name, so a task that dies is
-/// the one line above and not also the timeout line.
+/// the one line above and not also the timeout line. A task that died of a panic is not
+/// answered at all — the panic is raised again in the caller, exactly as it unwound the
+/// request when the read was awaited in place of being spawned (see
+/// [`verdict_of_task_death`]).
 ///
 /// What the caller gets back is the same story per game as a verdict, because "held
 /// and unpriced" covers two very different facts: a game this platform never prices,
@@ -507,20 +534,15 @@ pub(crate) async fn price_other_games_from<S: GamePriceSource>(
         // still known when the task has nothing to say.
         let (_, outcome) = match answer.await {
             Ok(done) => done,
-            // Logged once, with the name this side kept: there is no second pass over
-            // the games that never answered, so a death is not also reported as a
-            // timeout. Its rows are still cleared — no card keeps an unconfirmed
-            // blueprint because a spawn failed — and the read is recorded as failed,
-            // because a task that can no longer be polled answered nothing of what it
-            // was asked.
+            // A game read that died of a panic is a bug in this crate, not a condition
+            // of the market, and it is raised again rather than answered: a read that
+            // is awaited directly unwinds the whole request, and only that stops a
+            // history recompute from storing — and the collections route from
+            // answering — a book that is silently missing a game.
             Err(error) => {
-                tracing::error!(
-                    %error,
-                    game = %game,
-                    "a portfolio game pricing task did not answer; its cards stay unpriced"
-                );
+                let pricing = verdict_of_task_death(&game, error);
                 apply_catalog_rows(&game, rows, &[]);
-                report.record(&game, GamePricing::Failed);
+                report.record(&game, pricing);
                 continue;
             }
         };
@@ -1834,37 +1856,73 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn a_game_whose_read_panics_is_cleared_and_the_others_are_applied() {
-        // A task that dies takes its own answer with it and no other: the games that
-        // did answer are still priced, the one that died is cleared like any game that
-        // did not answer, and this request does not wait on a task that is gone.
+    async fn a_game_whose_read_panics_raises_again_rather_than_answering_short() {
+        // A game read that panics is a bug in this crate rather than a condition of the
+        // market, and it used to unwind the request at the very line it is now spawned
+        // from. Spawning must keep that: the caller never gets a book back, so nothing is
+        // stored and the seller sees a request that died rather than a total that quietly
+        // omits a game.
         let source = Arc::new(SlowGames {
             spent: std::time::Duration::from_secs(1),
             silent: BTreeSet::new(),
             panicking: ["lorcana".to_string()].into_iter().collect(),
         });
-        let mut rows = one_card_across_three_games();
-        let mut sold = Vec::new();
-        let started = tokio::time::Instant::now();
-        price_other_games_from(&source, &mut rows, &mut sold).await;
-
-        assert_eq!(
-            started.elapsed(),
-            std::time::Duration::from_secs(1),
-            "the games that answered were held up by a task that can no longer answer"
-        );
-        assert_eq!(sold.len(), 2, "{sold:?}");
+        let answered = tokio::spawn(async move {
+            let mut rows = one_card_across_three_games();
+            let mut sold = Vec::new();
+            price_other_games_from(&source, &mut rows, &mut sold).await
+        })
+        .await;
+        let error = match answered {
+            Ok(report) => panic!(
+                "the pricing answered over a game whose read died: {:?}",
+                report.pricing
+            ),
+            Err(error) => error,
+        };
         assert!(
-            held_slice(&rows, "lorcana").starts_with("unpriced|"),
-            "a game whose task died is priced by {}",
-            held_slice(&rows, "lorcana")
+            error.is_panic(),
+            "the dead game read came back as {error} rather than as the panic it was"
         );
-        for game in ["riftbound", "gundam"] {
-            assert!(
-                !held_slice(&rows, game).starts_with("unpriced|"),
-                "{game} lost its prices to a task that died"
-            );
-        }
+        let payload = error
+            .try_into_panic()
+            .unwrap_or_else(|_| unreachable!("is_panic was checked above"));
+        let message = payload
+            .downcast_ref::<String>()
+            .cloned()
+            .or_else(|| {
+                payload
+                    .downcast_ref::<&str>()
+                    .map(|text| (*text).to_string())
+            })
+            .unwrap_or_default();
+        assert!(
+            message.contains("the lorcana read died on the way out"),
+            "some other panic came out of the pricing: {message}"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_cancelled_game_task_is_a_failed_read() {
+        // The other half of a dead task: nothing blew up, the task simply never ran to an
+        // answer. That is a read that did not answer rather than a bug here, so the report
+        // says so and the valuation of that game is what a failed read makes it.
+        let handle = tokio::spawn(async {
+            tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+        });
+        handle.abort();
+        let error = handle
+            .await
+            .expect_err("an aborted task ends with a JoinError, not with a value");
+        assert!(
+            error.is_cancelled(),
+            "the abort did not read as a cancellation: {error}"
+        );
+        assert_eq!(
+            verdict_of_task_death("riftbound", error),
+            GamePricing::Failed,
+            "a task that was cancelled answered something it never answered"
+        );
     }
 
     #[test]
