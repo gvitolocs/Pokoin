@@ -886,7 +886,7 @@ fn refresh_claims() -> &'static Mutex<HashSet<String>> {
 
 /// One uid held in the in-flight set while its refresh runs. Releasing happens
 /// in `Drop`, so an error return and a panic both free the uid.
-struct RefreshClaim<'a>(&'a Mutex<HashSet<String>>, String);
+pub(super) struct RefreshClaim<'a>(&'a Mutex<HashSet<String>>, String);
 
 impl Drop for RefreshClaim<'_> {
     fn drop(&mut self) {
@@ -903,7 +903,10 @@ fn lock_claims(claims: &Mutex<HashSet<String>>) -> MutexGuard<'_, HashSet<String
 }
 
 /// The uid, when no refresh for it is already running.
-fn claim_uid<'a>(claims: &'a Mutex<HashSet<String>>, uid: &str) -> Option<RefreshClaim<'a>> {
+pub(super) fn claim_uid<'a>(
+    claims: &'a Mutex<HashSet<String>>,
+    uid: &str,
+) -> Option<RefreshClaim<'a>> {
     if !lock_claims(claims).insert(uid.to_string()) {
         return None;
     }

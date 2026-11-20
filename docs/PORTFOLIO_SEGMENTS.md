@@ -367,17 +367,22 @@ maths — every list against every day of the window, at the full allowance of 2
 than about a day, is built once per collection instead of once per day.
 
 That arithmetic is what no query timeout bounds, so it has bounds of its own: at most
-**four** valuations run at a time process-wide, and one has **twelve seconds** from the slot
-it took to the body it answered with — its market reads and its arithmetic together, not the
-arithmetic alone. The slot is therefore taken **before the first read**: a valuation that
-finds none free does not queue and does not query, it returns the prices-unavailable answer in
-the same poll, rather than spending eight seconds of someone else's database on a result it
-was never going to use and then discovering it had no room for the maths. Standing behind such
+**four** valuations run at a time process-wide and **one per seller**, and one has **twelve
+seconds** from the slot it took to the body it answered with — its market reads and its
+arithmetic together, not the arithmetic alone. The slot and the seller's one-in-flight are
+therefore taken **before the first read**: a valuation that finds none free does not queue and
+does not query, it returns the prices-unavailable answer in the same poll, rather than spending
+eight seconds of someone else's database on a result it was never going to use and then
+discovering it had no room for the maths. A seller who reloads while their own collection is
+being priced is answered the same way: the second read would price the same rows and take a
+slot from the four someone else was waiting for. Standing behind such
 a line is what a client stopped waiting for anyway. The slot is held until the arithmetic
 itself ends, so a valuation that runs past its twelve seconds gives up on the request without
 handing its slot to the next one, which would turn a slow computation into as many concurrent
 copies of itself as there are reloads; a deadline that fires during the reads returns the slot
-with them, because no arithmetic was started to pay for. The ceiling is a bound on the *work*,
+with them, because no arithmetic was started to pay for. The seller's claim travels with the
+slot, so a valuation that panics or runs out of time gives it back with the rest and never
+locks its seller out of the next request. The ceiling is a bound on the *work*,
 not on the input a read accepts: a stored document that holds more than 300 cards — one
 written before the write cap, or made by hand — is cut at 300 after the merge, because every
 number here is sized for that.

@@ -12,8 +12,8 @@
 //! catalog; every other game by its *own* database, through the same
 //! [`price_other_games`] the main series uses, with its caps and its timeouts.
 
-use std::collections::{BTreeSet, HashMap};
-use std::sync::Arc;
+use std::collections::{BTreeSet, HashMap, HashSet};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use axum::body::Bytes;
 use axum::extract::{Query, State};
@@ -31,7 +31,9 @@ use crate::error::ApiError;
 use crate::sql::{row_text, SqlParam};
 use crate::state::DomainState;
 
-use super::portfolio::{numeric_id, price_other_games, BoxFuture, GamesReport};
+use super::portfolio::{
+    claim_uid, numeric_id, price_other_games, BoxFuture, GamesReport, RefreshClaim,
+};
 use super::{json_cached, method_not_allowed, parse_body, require_claims};
 
 /// `ApiError` is wide, so the refusals of this route travel boxed, as
@@ -78,21 +80,56 @@ const VALUATION_DEADLINE: std::time::Duration = std::time::Duration::from_secs(1
 static VALUATIONS: tokio::sync::Semaphore =
     tokio::sync::Semaphore::const_new(MAX_CONCURRENT_VALUATIONS);
 
-/// The two bounds above as one value, so that the code which enforces them and the test
+/// How many valuations **one seller** has running. One, because the process-wide pool
+/// is no defence against a single client: four overlapping requests of one seller take
+/// all four slots and hold them for the full, unbounded length of their arithmetic, and
+/// every other seller's prices are the prices-unavailable answer for as long as that
+/// lasts. A seller who reloads, or whose dashboard fires a read beside a write, is
+/// refused the second valuation in the same moment and keeps the slot of the first.
+const MAX_CONCURRENT_VALUATIONS_PER_SELLER: usize = 1;
+
+/// Sellers with a valuation running in this process. The history route keeps the same
+/// kind of set for its own detached refresh and for the same reason — one client's
+/// reload pattern is not a budget — but the two sets are separate, because what they
+/// hold back is different work: a refresh nobody is waiting for, and a valuation a
+/// request is standing in. A `OnceLock` rather than a `static` because a `HashSet` is
+/// not built in a `static`; [`super::portfolio::refresh_claims`] is the same shape for
+/// the same reason.
+fn valuation_claims() -> &'static Mutex<HashSet<String>> {
+    static CLAIMS: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
+    CLAIMS.get_or_init(Default::default)
+}
+
+/// The bounds above as one value, so that the code which enforces them and the test
 /// that proves they are enforced are the same code. Every request uses
-/// [`PROCESS_BOUNDS`]; a test hands its own pool, because the pool every request shares
-/// belongs to the other tests answering in this process as well, and none of them may
-/// empty it.
+/// [`PROCESS_BOUNDS`]; a test hands its own pool and its own set, because what every
+/// request shares belongs to the other tests answering in this process as well, and none
+/// of them may empty it.
 struct Bounds {
     permits: &'static tokio::sync::Semaphore,
+    claims: &'static Mutex<HashSet<String>>,
     deadline: std::time::Duration,
 }
 
-/// The bounds of every real request of this process.
-const PROCESS_BOUNDS: Bounds = Bounds {
-    permits: &VALUATIONS,
-    deadline: VALUATION_DEADLINE,
-};
+/// The bounds of every real request of this process: the pool and the set the process
+/// shares, and the deadline it was given.
+fn process_bounds() -> Bounds {
+    Bounds {
+        permits: &VALUATIONS,
+        claims: valuation_claims(),
+        deadline: VALUATION_DEADLINE,
+    }
+}
+
+/// What admission to a valuation buys, and what it holds for as long as the valuation is
+/// work rather than waiting: one permit of the process-wide pool, and this seller's claim
+/// on running one at all. Neither is read by anything — they are here to be dropped,
+/// together, when the arithmetic the task was handed ends, and on every other way out of
+/// [`priced`]: the answer, the deadline, and a panic unwinding through either.
+struct Admission<'a> {
+    _permit: tokio::sync::SemaphorePermit<'a>,
+    _claim: RefreshClaim<'a>,
+}
 
 /// A `?action=` that is not one of the two writes, or a write attempted with the
 /// wrong method: the contract has no third verb.
@@ -501,8 +538,8 @@ impl Priced {
     }
 }
 
-/// The arithmetic of one answer on the blocking pool, with the slot that admitted the
-/// valuation travelling into the task and coming back only when the arithmetic ends.
+/// The arithmetic of one answer on the blocking pool, with what admitted the valuation
+/// travelling into the task and coming back only when the arithmetic ends.
 ///
 /// A valuation that ran past its deadline stopped *waiting*, not *working*: [priced]
 /// hands this permit over and lets the task run on beside the request it was made for,
@@ -517,12 +554,12 @@ impl Priced {
 /// had failed after it had already committed. The `JoinError` is still logged as an
 /// error: this is a bug in this crate, not an outage, and it has to be findable.
 async fn compute(
-    permit: tokio::sync::SemaphorePermit<'static>,
+    admission: Admission<'static>,
     maths: impl FnOnce() -> Json + Send + 'static,
     fallback: impl FnOnce() -> Json,
 ) -> Json {
     let computation = tokio::task::spawn_blocking(move || {
-        let _permit = permit;
+        let _admission = admission;
         maths()
     });
     match computation.await {
@@ -562,16 +599,17 @@ fn unpriced_answer(today: &str, collections: &[Collection], saved: Option<&str>)
 async fn valuation(
     market: &impl Market,
     today: &str,
-    permit: tokio::sync::SemaphorePermit<'static>,
+    admission: Admission<'static>,
     collections: &[Collection],
     saved: Option<&str>,
 ) -> Response {
     let valued = valued_collections(collections);
     let mut rows = Rows::new(valued);
-    // The slot is held across these reads and handed into the arithmetic with them: it
-    // pays for the valuation as a whole. A deadline that fires in here drops this
-    // future, and the permit with it, which is the right moment for it — no arithmetic
-    // was started, and the reads that were in flight end on their own windows.
+    // The slot and the seller's claim are held across these reads and handed into the
+    // arithmetic with them: they pay for the valuation as a whole. A deadline that fires
+    // in here drops this future and both of them with it, which is the right moment for
+    // them — no arithmetic was started, and the reads that were in flight end on their
+    // own windows.
     let read = read_collection_book(market, &mut rows).await;
     let priced = Priced {
         rows: Arc::new(rows),
@@ -583,7 +621,7 @@ async fn valuation(
     };
     let task = priced.clone();
     let body = compute(
-        permit,
+        admission,
         move || task.body(),
         move || priced.without_prices().body(),
     )
@@ -594,14 +632,14 @@ async fn valuation(
 /// One valuation, bounded: admission first, then [`valuation`] under a deadline that
 /// runs from the moment of that admission over the reads and the arithmetic together.
 ///
-/// The order is the point. A market read costs the market the same whoever asks for it,
-/// and it is the arithmetic that costs this process; a request that read the market
-/// first and only then looked for a free slot had already spent somebody else's database
-/// time on a valuation it was not going to run, and still queued its arithmetic behind
-/// the four it was told not to start. So a request that finds no slot answers
-/// [`unpriced_answer`] in the same poll it was called in, having asked the market
-/// nothing, and a request that gets one cannot cost more than `deadline` for the two
-/// halves together.
+/// The order is the point, and it is the same for both bounds. A market read costs the
+/// market the same whoever asks for it, and it is the arithmetic that costs this process;
+/// a request that read the market first and only then looked for a free slot had already
+/// spent somebody else's database time on a valuation it was not going to run, and still
+/// queued its arithmetic behind the four it was told not to start. So a request that finds
+/// its seller already valuing, or finds no slot, answers [`unpriced_answer`] in the same
+/// poll it was called in, having asked the market nothing — and a request that gets both
+/// cannot cost more than `deadline` for its two halves together.
 ///
 /// Neither bound, and no failure inside either, changes what the seller is told about a
 /// write: `saved` is carried into the fallback body because a list that committed is a
@@ -611,9 +649,24 @@ async fn priced(
     market: &impl Market,
     bounds: &Bounds,
     today: &str,
+    uid: &str,
     collections: &[Collection],
     saved: Option<&str>,
 ) -> Response {
+    // One valuation per seller, asked for before the slot and before the first read:
+    // whoever is already valuing for this uid is holding a slot for the length of their
+    // own work, and a second valuation beside it is that work again. `Drop` is what
+    // gives the claim back — the answer, the deadline, and a panic on the way to either
+    // — and it travels into the blocking task with the slot, so a valuation that ran
+    // past its deadline keeps its seller out of a second one beside it for exactly as
+    // long as it is still arithmetic rather than already an answer.
+    let Some(claim) = claim_uid(bounds.claims, uid) else {
+        tracing::warn!(
+            per_seller = MAX_CONCURRENT_VALUATIONS_PER_SELLER,
+            "this seller already has a portfolio collections valuation running; this one answers unpriced"
+        );
+        return unpriced_answer(today, collections, saved);
+    };
     let Ok(permit) = bounds.permits.try_acquire() else {
         tracing::warn!(
             slots = MAX_CONCURRENT_VALUATIONS,
@@ -621,9 +674,13 @@ async fn priced(
         );
         return unpriced_answer(today, collections, saved);
     };
+    let admission = Admission {
+        _permit: permit,
+        _claim: claim,
+    };
     match tokio::time::timeout(
         bounds.deadline,
-        valuation(market, today, permit, collections, saved),
+        valuation(market, today, admission, collections, saved),
     )
     .await
     {
@@ -653,12 +710,19 @@ async fn priced(
 /// otherwise hold an I/O thread through it. That hop cannot fail the request either,
 /// which is why this returns a response rather than a [`Result`]: everything it needs
 /// to answer is already in hand, and the only thing left to lose is the series.
-async fn answer(state: &DomainState, collections: &[Collection], saved: Option<&str>) -> Response {
+async fn answer(
+    state: &DomainState,
+    uid: &str,
+    collections: &[Collection],
+    saved: Option<&str>,
+) -> Response {
     let today = utc_day_key_ms(state.clock().now().timestamp_millis());
+    let bounds = process_bounds();
     priced(
         &DatabaseMarket { state },
-        &PROCESS_BOUNDS,
+        &bounds,
         &today,
+        uid,
         collections,
         saved,
     )
@@ -700,7 +764,7 @@ async fn collections_inner(
         }
         _ => return Err(unknown_action_error()),
     };
-    Ok(answer(state, &collections, saved.as_deref()).await)
+    Ok(answer(state, uid, &collections, saved.as_deref()).await)
 }
 
 /// `GET /api/marketplace-portfolio-collections` reads; `POST ?action=save` and
@@ -1493,22 +1557,36 @@ mod tests {
         }
     }
 
-    /// The pool of the tests that need a slot of their own to hand to one helper. The
-    /// requests of this process share [`VALUATIONS`], which no test may empty while the
-    /// others are answering.
+    /// The pool of the test that hands an admission straight to one helper. The requests
+    /// of this process share [`VALUATIONS`] and [`valuation_claims`], which no test may
+    /// empty while the others are answering.
     static ONE_TEST_SLOT: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
+
+    /// The seller a test's valuation belongs to.
+    const SELLER: &str = "seller-1";
+
+    /// A claims set of a test's own. The process's set is what the valuations other
+    /// tests are answering share, and a test that claimed a uid there would refuse
+    /// whichever of them ran beside it.
+    fn claims_set() -> &'static Mutex<HashSet<String>> {
+        Box::leak(Box::new(Mutex::new(HashSet::new())))
+    }
 
     #[tokio::test]
     async fn a_blocking_task_that_dies_answers_the_fallback_and_not_an_error() {
         // The hop, with its maths failing: the request is still answered, out of the
-        // same data, by the fallback the caller kept a handle to. The slot comes back
-        // with the panic rather than going down with it, or a route whose arithmetic
-        // has one bug would end up priced by nobody ever again.
-        let permit = ONE_TEST_SLOT
-            .try_acquire()
-            .expect("the test's own pool starts free");
+        // same data, by the fallback the caller kept a handle to. Both halves of the
+        // admission come back with the panic rather than going down with it, or a route
+        // whose arithmetic has one bug would end up priced by nobody ever again.
+        let claims = claims_set();
+        let admission = Admission {
+            _permit: ONE_TEST_SLOT
+                .try_acquire()
+                .expect("the test's own pool starts free"),
+            _claim: claim_uid(claims, SELLER).expect("a fresh set has nothing claimed"),
+        };
         let body = compute(
-            permit,
+            admission,
             || panic!("the series arithmetic died"),
             || json!({ "answered": "without prices" }),
         )
@@ -1518,6 +1596,10 @@ mod tests {
             ONE_TEST_SLOT.available_permits(),
             1,
             "the panic took its slot down with it instead of returning it"
+        );
+        assert!(
+            claims.lock().unwrap().is_empty(),
+            "the panic took its seller's claim down with it, so that seller is priced by nobody ever again"
         );
     }
 
@@ -1647,9 +1729,13 @@ mod tests {
 
     /// The bounds of a test's own valuation: the process-wide deadline, over a pool the
     /// test can afford to empty.
-    fn bounds(permits: &'static tokio::sync::Semaphore) -> Bounds {
+    fn bounds(
+        permits: &'static tokio::sync::Semaphore,
+        claims: &'static Mutex<HashSet<String>>,
+    ) -> Bounds {
         Bounds {
             permits,
+            claims,
             deadline: VALUATION_DEADLINE,
         }
     }
@@ -1663,6 +1749,10 @@ mod tests {
         // reload making the next one slower than the reload it is reloading behind.
         static FOUR_SLOTS: tokio::sync::Semaphore =
             tokio::sync::Semaphore::const_new(MAX_CONCURRENT_VALUATIONS);
+        // Nobody is valuing in this set, so what refuses this request is the pool. That
+        // a seller who is already valuing is refused the same way, before the pool is
+        // even asked, is the test after this one.
+        let claims = claims_set();
         assert_eq!(
             MAX_CONCURRENT_VALUATIONS, 4,
             "the number of valuations one process runs at a time"
@@ -1681,8 +1771,9 @@ mod tests {
         let (status, body) = answered(
             priced(
                 &market,
-                &bounds(&FOUR_SLOTS),
+                &bounds(&FOUR_SLOTS, claims),
                 "2026-10-05",
+                SELLER,
                 &collections,
                 Some("a1"),
             )
@@ -1734,8 +1825,9 @@ mod tests {
         let (status, body) = answered(
             priced(
                 &market,
-                &bounds(&FOUR_SLOTS),
+                &bounds(&FOUR_SLOTS, claims),
                 "2026-10-05",
+                SELLER,
                 &collections,
                 Some("a1"),
             )
@@ -1770,15 +1862,23 @@ mod tests {
         // comes back with the dropped reads: no arithmetic was ever started, so there
         // is no work left to pay for.
         static ONE_SLOT: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
+        let claims = claims_set();
         let market = BoundedMarket::new(
             VALUATION_DEADLINE + std::time::Duration::from_secs(1),
             &ONE_SLOT,
         );
         let collections = a_riftbound_only();
-        let budget = bounds(&ONE_SLOT);
+        let budget = bounds(&ONE_SLOT, claims);
         let started = tokio::time::Instant::now();
         let (response, ()) = tokio::join!(
-            priced(&market, &budget, "2026-10-05", &collections, Some("a1")),
+            priced(
+                &market,
+                &budget,
+                "2026-10-05",
+                SELLER,
+                &collections,
+                Some("a1"),
+            ),
             async {
                 // The clock is moved by hand rather than left to run itself out: the one
                 // task of this runtime is parked on a read that has no timer but this
@@ -1830,13 +1930,17 @@ mod tests {
         // arithmetic again and fill the process with computations nobody is waiting for
         // any more. Nothing sleeps; the clock is a paused one and the gate is a channel.
         static ONE_HELD_SLOT: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
+        let held_claims = claims_set();
         let (gate_tx, gate_rx) = std::sync::mpsc::channel::<()>();
         let answering = tokio::spawn(async move {
-            let permit = ONE_HELD_SLOT
-                .try_acquire()
-                .expect("the test's own pool starts free");
+            let admission = Admission {
+                _permit: ONE_HELD_SLOT
+                    .try_acquire()
+                    .expect("the test's own pool starts free"),
+                _claim: claim_uid(held_claims, SELLER).expect("the test's own claims start empty"),
+            };
             let maths = compute(
-                permit,
+                admission,
                 move || {
                     // Parked until the test opens the gate, which is the only way this
                     // computation ends.
@@ -1873,6 +1977,10 @@ mod tests {
             0,
             "the deadline returned the slot of an arithmetic that is still running"
         );
+        assert!(
+            !held_claims.lock().unwrap().is_empty(),
+            "the deadline returned this seller while their arithmetic was still running"
+        );
         // Let it end, and the slot comes back on its own: a request that waits for it
         // rather than trying its luck is what proves it was returned. The guard beside it
         // is the failure, not a wait: nothing sleeps while the clock runs out.
@@ -1888,6 +1996,125 @@ mod tests {
             ONE_HELD_SLOT.available_permits(),
             0,
             "the slot that came back is not the one this test now holds"
+        );
+        assert!(
+            held_claims.lock().unwrap().is_empty(),
+            "the seller stayed claimed after the work that held the claim had ended"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn one_seller_has_one_valuation_at_a_time() {
+        // Four requests' worth of slots are free here, so nothing but this seller's own
+        // in-flight valuation can refuse this one — and it is refused the same way the
+        // pool refuses: before the slot, before the market, in the same poll. Without
+        // this bound, four overlapping requests of one seller take the whole pool and
+        // hold it for the full length of their arithmetic, and every other seller's
+        // prices are the prices-unavailable answer while that lasts.
+        static FOUR_FREE_SLOTS: tokio::sync::Semaphore =
+            tokio::sync::Semaphore::const_new(MAX_CONCURRENT_VALUATIONS);
+        let free_claims = claims_set();
+        let budget = bounds(&FOUR_FREE_SLOTS, free_claims);
+        let market = BoundedMarket::new(std::time::Duration::ZERO, &FOUR_FREE_SLOTS);
+        let collections = a_riftbound_only();
+        // The seller's first valuation: this test holds what that valuation's claim
+        // holds, and for the same reason — until its work has really ended.
+        let running = claim_uid(free_claims, SELLER).expect("the test's own claims start empty");
+
+        let started = tokio::time::Instant::now();
+        let (status, body) = answered(
+            priced(
+                &market,
+                &budget,
+                "2026-10-05",
+                SELLER,
+                &collections,
+                Some("a1"),
+            )
+            .await,
+        )
+        .await;
+
+        assert_eq!(
+            market.names(),
+            Vec::<String>::new(),
+            "a second valuation for a seller who already has one read the market anyway"
+        );
+        assert_eq!(
+            started.elapsed(),
+            std::time::Duration::ZERO,
+            "the seller's second request waited behind the first instead of answering at once"
+        );
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["seriesError"], json!(SERIES_ERROR), "{body}");
+        assert_eq!(
+            body["saved"],
+            json!("a1"),
+            "a save that committed keeps its id when the seller is already valuing: {body}"
+        );
+        assert_eq!(
+            FOUR_FREE_SLOTS.available_permits(),
+            MAX_CONCURRENT_VALUATIONS,
+            "a valuation refused for its seller still took one of the process's slots"
+        );
+
+        // The control: the same call once the first valuation is over does read, and
+        // giving the claim back is the answer's own doing, not this test's.
+        drop(running);
+        let (status, body) = answered(
+            priced(
+                &market,
+                &budget,
+                "2026-10-05",
+                SELLER,
+                &collections,
+                Some("a1"),
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(
+            market.names(),
+            vec!["other_games".to_string()],
+            "a seller with nothing running never reached their market"
+        );
+        assert_eq!(body["seriesError"], Json::Null, "{body}");
+        assert!(
+            free_claims.lock().unwrap().is_empty(),
+            "a valuation that answered left its seller claimed forever"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_valuation_that_ran_out_of_time_gives_its_seller_the_next_one() {
+        // The deadline half of the claim's life. A market that costs more than the
+        // valuation is allowed ends it at twelve seconds with its reads still in flight,
+        // and the seller must not be locked out by work that is no longer anybody's
+        // answer: the next request from the same uid reaches its market again.
+        static ONE_SLOT: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
+        let claims = claims_set();
+        let budget = bounds(&ONE_SLOT, claims);
+        let market = BoundedMarket::new(
+            VALUATION_DEADLINE + std::time::Duration::from_secs(1),
+            &ONE_SLOT,
+        );
+        let collections = a_riftbound_only();
+        let (_, first) =
+            answered(priced(&market, &budget, "2026-10-05", SELLER, &collections, None).await)
+                .await;
+        assert_eq!(first["seriesError"], json!(SERIES_ERROR), "{first}");
+        assert!(
+            claims.lock().unwrap().is_empty(),
+            "a valuation whose deadline fired still holds its seller"
+        );
+        let (_, second) =
+            answered(priced(&market, &budget, "2026-10-05", SELLER, &collections, None).await)
+                .await;
+        assert_eq!(
+            market.names().len(),
+            2,
+            "the seller of a valuation that timed out was refused a second read by a claim nobody holds: {second}"
         );
     }
 
