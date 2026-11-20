@@ -17,13 +17,17 @@
 mod common;
 
 use std::collections::{HashMap, VecDeque};
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 
 use axum::body::Body;
 use axum::http::{header, Method, Request, StatusCode};
 use common::*;
 use http_body_util::BodyExt;
-use pokoin_accounts::http::HttpResponse;
+use pokoin_accounts::http::{
+    HttpRequest, HttpResponse, HttpTransport, SharedTransport, TransportError,
+};
 use pokoin_accounts::router;
 use serde_json::{json, Value as Json};
 use tower::ServiceExt;
@@ -265,6 +269,152 @@ fn card_in(id: &str, quantity: i64, language: &str) -> Json {
     item
 }
 
+// ---------------------------------------------------------------------------
+// The transport of this binary
+// ---------------------------------------------------------------------------
+
+type Answer =
+    Box<dyn Fn(HttpRequest) -> Pin<Box<dyn Future<Output = HttpResponse> + Send>> + Send + Sync>;
+
+struct Route {
+    url_contains: String,
+    method: Option<String>,
+    answer: Answer,
+}
+
+impl Route {
+    fn answers(&self, request: &HttpRequest) -> bool {
+        request.url.contains(&self.url_contains)
+            && self
+                .method
+                .as_ref()
+                .map(|method| method.eq_ignore_ascii_case(&request.method))
+                .unwrap_or(true)
+    }
+}
+
+/// The routing table this binary scripts its Firestore onto. It is here rather than in
+/// the shared harness for one reason: a route of it may answer from a *future*, which is
+/// what lets a commit stand at the door of [`hold_commit`] until the test calls it. A
+/// harness route returns at once, so its `execute` never suspends and two callers a test
+/// joins are really served one after the other — the interleaving a race test claims
+/// would then be whatever the runtime happened to poll, not what the test forced.
+///
+/// A route is matched in the order it was registered, whether it answers at once or when
+/// it is let go: the table is read the way it was written.
+pub struct Gate {
+    routes: Mutex<Vec<Route>>,
+    requests: Mutex<Vec<HttpRequest>>,
+}
+
+impl Gate {
+    pub fn new() -> Arc<Self> {
+        Arc::new(Self {
+            routes: Mutex::new(Vec::new()),
+            requests: Mutex::new(Vec::new()),
+        })
+    }
+
+    /// A route that answers at once, from the closure shape the harness takes.
+    pub fn on<F>(&self, url_contains: &str, handler: F) -> &Self
+    where
+        F: Fn(&HttpRequest) -> HttpResponse + Send + Sync + 'static,
+    {
+        self.route(url_contains, None, move |request| {
+            let answered = handler(&request);
+            Box::pin(async move { answered })
+        })
+    }
+
+    /// [`Gate::on`] with the method pinned down, so the `GET` of a document path and the
+    /// `POST` of the same path can answer differently.
+    pub fn on_method<F>(&self, method: &str, url_contains: &str, handler: F) -> &Self
+    where
+        F: Fn(&HttpRequest) -> HttpResponse + Send + Sync + 'static,
+    {
+        self.route(
+            url_contains,
+            Some(method.to_ascii_uppercase()),
+            move |request| {
+                let answered = handler(&request);
+                Box::pin(async move { answered })
+            },
+        )
+    }
+
+    /// A route whose answer is a future the test holds. The request is recorded and the
+    /// routes lock is let go before anything is awaited, so the caller really is parked
+    /// inside the store while another request runs.
+    pub fn on_async<F, Fut>(&self, url_contains: &str, handler: F) -> &Self
+    where
+        F: Fn(HttpRequest) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = HttpResponse> + Send + 'static,
+    {
+        self.route(url_contains, None, move |request| {
+            Box::pin(handler(request))
+        })
+    }
+
+    fn route<A>(&self, url_contains: &str, method: Option<String>, answer: A) -> &Self
+    where
+        A: Fn(HttpRequest) -> Pin<Box<dyn Future<Output = HttpResponse> + Send>>
+            + Send
+            + Sync
+            + 'static,
+    {
+        self.routes.lock().unwrap().push(Route {
+            url_contains: url_contains.to_string(),
+            method,
+            answer: Box::new(answer),
+        });
+        self
+    }
+
+    pub fn requests(&self) -> Vec<HttpRequest> {
+        self.requests.lock().unwrap().clone()
+    }
+
+    pub fn requests_to(&self, url_contains: &str) -> Vec<HttpRequest> {
+        self.requests()
+            .into_iter()
+            .filter(|request| request.url.contains(url_contains))
+            .collect()
+    }
+
+    pub fn clear_requests(&self) {
+        self.requests.lock().unwrap().clear();
+    }
+
+    pub fn as_transport(self: &Arc<Self>) -> SharedTransport {
+        self.clone()
+    }
+}
+
+#[async_trait::async_trait]
+impl HttpTransport for Gate {
+    async fn execute(&self, request: HttpRequest) -> Result<HttpResponse, TransportError> {
+        // Recorded before anything is answered: a test that counts the calls while a
+        // commit is parked must count the commit it parked.
+        self.requests.lock().unwrap().push(request.clone());
+        let pending = {
+            let routes = self.routes.lock().unwrap();
+            routes
+                .iter()
+                .find(|route| route.answers(&request))
+                .map(|route| (route.answer)(request.clone()))
+        };
+        match pending {
+            Some(pending) => Ok(pending.await),
+            None => Ok(HttpResponse::json(
+                599,
+                json!({
+                    "error": { "message": format!("unscripted request: {} {}", request.method, request.url) }
+                }),
+            )),
+        }
+    }
+}
+
 /// A Firestore whose answers come from what it was last told, so a save really is
 /// read back and a foreign document really is another seller's — and whose commits
 /// really do fail when the state a transaction read has moved, which is the only
@@ -276,14 +426,14 @@ fn store_state(
 ) -> (
     pokoin_accounts::state::DomainState,
     Arc<Mutex<Db>>,
-    Arc<ScriptedTransport>,
+    Arc<Gate>,
 ) {
     let mut db = Db::default();
     for (key, document) in seed {
         db.insert(key, document);
     }
     let store = Arc::new(Mutex::new(db));
-    let transport = ScriptedTransport::new();
+    let transport = Gate::new();
     transport.on("/oauth", |_| {
         HttpResponse::json(200, json!({ "access_token": "t", "expires_in": 3600 }))
     });
@@ -445,12 +595,21 @@ fn store_state(
         }
     });
 
-    (test_state(&transport), store, transport)
+    // No Postgres behind it: every card of every list answers held and unpriced, which
+    // is what keeps these tests about the HTTP contract rather than the price book.
+    (
+        pokoin_accounts::state::DomainState::with_transport(
+            test_config(),
+            transport.as_transport(),
+        ),
+        store,
+        transport,
+    )
 }
 
 /// Every Firestore wire call a request made — document reads and writes, queries and
 /// commits — and nothing else. The token fetches are not the store.
-fn store_calls(transport: &ScriptedTransport) -> Vec<String> {
+fn store_calls(transport: &Gate) -> Vec<String> {
     transport
         .requests()
         .iter()
@@ -1278,14 +1437,14 @@ async fn a_delete_loses_the_list_and_its_line() {
 // ---------------------------------------------------------------------------
 
 /// How many times the route asked the store to commit.
-fn commits(transport: &ScriptedTransport) -> usize {
+fn commits(transport: &Gate) -> usize {
     transport.requests_to(":commit").len()
 }
 
 /// The document writes of every commit the route sent, in the wire shape the store
 /// was handed: this fake does not enforce `currentDocument`, so the precondition a
 /// commit carries is only observable here.
-fn committed_writes(transport: &ScriptedTransport) -> Vec<Json> {
+fn committed_writes(transport: &Gate) -> Vec<Json> {
     transport
         .requests_to(":commit")
         .iter()

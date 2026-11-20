@@ -367,15 +367,26 @@ maths — every list against every day of the window, at the full allowance of 2
 than about a day, is built once per collection instead of once per day.
 
 That arithmetic is what no query timeout bounds, so it has bounds of its own: at most
-**four** valuations run at a time process-wide, and one has **twelve seconds** from start to
-finish. A valuation that finds no slot does not queue — it returns the prices-unavailable
-answer in the same poll, rather than standing behind a line of computations its own client
-stopped waiting for; and the slot is held until the arithmetic itself ends, so a valuation
-that runs past its twelve seconds gives up on the request without handing its slot to the
-next one, which would turn a slow computation into as many concurrent copies of itself as
-there are reloads. The ceiling is a bound on the *work*, not on the input a read accepts: a
-stored document that holds more than 300 cards — one written before the write cap, or made
-by hand — is cut at 300 after the merge, because every number here is sized for that.
+**four** valuations run at a time process-wide and **one per seller**, and one has **twelve
+seconds** from the slot it took to the body it answered with — its market reads and its
+arithmetic together, not the arithmetic alone. The slot and the seller's one-in-flight are
+therefore taken **before the first read**: a valuation that finds none free does not queue and
+does not query, it returns the prices-unavailable answer in the same poll, rather than spending
+eight seconds of someone else's database on a result it was never going to use and then
+discovering it had no room for the maths. A seller who reloads while their own collection is
+being priced is answered the same way: the second read would price the same rows and take a
+slot from the four someone else was waiting for. Standing behind such
+a line is what a client stopped waiting for anyway. The slot is held until the arithmetic
+itself ends, so a valuation that runs past its twelve seconds gives up on the request without
+handing its slot to the next one, which would turn a slow computation into as many concurrent
+copies of itself as there are reloads; a deadline that fires during the reads returns the slot
+with them, because no arithmetic was started to pay for. The seller's claim travels with the
+slot, so a valuation that panics or runs out of time gives it back with the rest and never
+locks its seller out of the next request. The ceiling is a bound on the *work*,
+not on the input a read accepts: a stored document that holds more than 300 cards — one
+written before the write cap, or made by hand — is cut at 300 after the merge, because every
+number here is sized for that — and what a save then makes of the cards the answer never
+showed is the fourth of the limits below.
 
 What still grows with the data is the sold read itself. It has **no lower date bound**: it
 is the same query the main graph runs (`SOLD_BY_BLUEPRINT_SQL`), every historical sold day
@@ -384,7 +395,7 @@ on the rows read. Trimming it to the window would need a different query from th
 rest of the platform prices from, so it stays; it is the remaining cost of this route that
 rises with the sold history rather than with what a seller holds.
 
-**Three limits stay, knowingly.** The first is in the client these writes inherited: it
+**Five limits stay, knowingly.** The first is in the client these writes inherited: it
 retries a commit the transport lost or that came back retryable, and reruns the whole
 transaction on a conflict, but it never asks whether a write whose acknowledgement went
 missing had landed. A save Firestore stored and could not answer — or answered with a body
@@ -411,3 +422,21 @@ invalid query value escapes the same way. Every answer this route itself gives, 
 and the unsupported-method fallback included, is `private, no-store`; the accounts-router
 tests can only speak for that half, since they mount this router alone and not the
 production stack that wraps it.
+
+The fourth is that cut reaching the write. A document holding more cards than the 300 this
+route can write — one written before the cap, or made by hand — is answered as its first
+300, and the answer says nothing about the rest. A save writes the whole document from what
+the browser sent, so whoever opens such a list, changes one quantity, and saves loses every
+card the answer never showed, permanently: the retry sends the same 300. A save of the
+*complete* list is refused by that same 300, which is why this state is only ever a legacy
+or a hand-made document and never one a client of this route built.
+
+The fifth is a write that landed and an answer that did not. The games are priced before
+the arithmetic this route bounds, and a game read that dies is re-raised in the request task
+the way `origin/main` re-raised it, so `pokoin-rust/crates/api-common/src/panic.rs` answers
+500 `{"error":"Internal server error."}` — although the transaction had already committed
+and the list really is stored. A create retried against it then reads back as
+`collection_name_taken`, and a delete can be stored in the same way before the pricing of
+the lists it left behind fails. This is the price of not swallowing a panic, and it is not
+the first limit over again: there the acknowledgement went missing, here it was received and
+the answer that came after it is what broke.

@@ -214,15 +214,18 @@ fn bool_of(object: &Map<String, Json>, key: &str) -> bool {
     object.get(key).and_then(Json::as_bool).unwrap_or(false)
 }
 
-/// A field a body must find as text, or not at all.
+/// A field this route reads as text: a string, or the field absent. A `null` that is
+/// *present* is not the absence — it is a value of a type no reading of this field has,
+/// so it lands here as not-text and the caller answers it the way it answers a number or
+/// a flag in this place.
 fn not_text(value: Option<&Json>) -> bool {
-    !matches!(value, None | Some(Json::Null) | Some(Json::String(_)))
+    !matches!(value, None | Some(Json::String(_)))
 }
 
-/// The JSON type a field of a save body is read as. Absent and JSON null are the
-/// documented defaults and pass; a value of another type is refused by
-/// [`require_body_types`] rather than coerced into a text or a flag it does not
-/// mean.
+/// The JSON type a field of a save body is read as. Only a field that is *absent* is
+/// the documented default: one that is present — a JSON `null` included — must be of
+/// the type named here, or [`require_body_types`] refuses it rather than coercing it
+/// into a text or a flag it does not mean.
 #[derive(Clone, Copy)]
 enum FieldType {
     /// Text, or nothing.
@@ -231,6 +234,10 @@ enum FieldType {
     Flag,
     /// Digits in a string, or a whole number that is not negative.
     Id,
+    /// A count: a JSON number, or the digits of one in a string. A fraction is the
+    /// right type and the wrong value, so it fits here and is refused by value
+    /// afterwards.
+    Count,
 }
 
 impl FieldType {
@@ -241,14 +248,20 @@ impl FieldType {
             (FieldType::Id, Json::Number(number)) => {
                 number.as_i64().is_some_and(|whole| whole >= 0)
             }
+            (FieldType::Count, Json::Number(_)) => true,
+            (FieldType::Count, Json::String(text)) => {
+                let text = text.trim();
+                !text.is_empty() && text.bytes().all(|byte| byte.is_ascii_digit())
+            }
             _ => false,
         }
     }
 }
 
-/// Every field of a body card whose type is checked, aliases included. `quantity`
-/// is deliberately absent: it already reads numbers, digit strings and nothing
-/// else, and refuses the rest by value.
+/// Every field of a body card whose type is checked, aliases included. The order is
+/// the order a card that carries two wrong fields is reported in. `quantity` is here
+/// for its type alone: the value rules that read it are unchanged, so a fraction or a
+/// count past the cap stays the refusal by value it always was.
 const BODY_FIELDS: &[(&str, FieldType)] = &[
     ("game", FieldType::Text),
     ("cardId", FieldType::Id),
@@ -259,19 +272,22 @@ const BODY_FIELDS: &[(&str, FieldType)] = &[
     ("firstEdition", FieldType::Flag),
     ("first_edition", FieldType::Flag),
     ("graded", FieldType::Flag),
+    ("quantity", FieldType::Count),
     ("name", FieldType::Text),
     ("setName", FieldType::Text),
     ("set_name", FieldType::Text),
 ];
 
 /// Refuse a body card that carries one of [`BODY_FIELDS`] as a type this route does
-/// not read it as. Only a body is checked: a stored document is read leniently
+/// not read it as, a JSON `null` included: a field that is there and empty of a value
+/// is not a field that was left out, and the default it would take is a statement the
+/// seller never made. Only a body is checked: a stored document is read leniently
 /// whatever type a field happens to have, so a line written before this rule, or by
 /// another writer, still draws instead of vanishing from the seller's list.
 fn require_body_types(object: &Map<String, Json>, index: usize) -> Result<()> {
     for (field, kind) in BODY_FIELDS {
         if let Some(value) = object.get(*field) {
-            if !matches!(value, Json::Null) && !kind.fits(value) {
+            if !kind.fits(value) {
                 return Err(item_field_type_error(field, index));
             }
         }
@@ -449,9 +465,10 @@ impl Where {
 
 /// The game an item is stored, answered and priced by: the id the platform's own
 /// game table carries, so a listing written `one-piece` and one written
-/// `One Piece` find the `one_piece` database, and Pokémon when the client says
-/// nothing. A game the table does not list has no database to price from: a body
-/// is refused, and a stored row is kept because
+/// `One Piece` find the `one_piece` database, and Pokémon when the field is absent.
+/// A game the table does not list — and a `null`, which is a game that is there and
+/// names none — has no database to price from: a body is refused, and a stored row is
+/// kept because
 /// [`crate::domain::portfolio_segments::game_of`] reads it as `unknown` — held and
 /// unpriced, never looked up in the Pokémon catalog by a card id that only looks
 /// alike.
@@ -764,8 +781,9 @@ pub struct Save {
 impl Save {
     /// The body of a `?action=save`, read strictly: every field it carries must be
     /// the type this route stores, so nothing is defaulted into meaning something
-    /// else. See [`require_body_types`] for the cards and [`save_id_type_error`]
-    /// for the id.
+    /// else — `null` is one of the types it does not store, and only `items` is
+    /// exempted, where it means the empty list. See [`require_body_types`] for the
+    /// cards and [`save_id_type_error`] for the id.
     pub fn from_body(body: &Json) -> Result<Self> {
         // A name sent as anything but text names no list; it is the refusal the
         // seller gets for a missing one, because this route reads no name out of it.
@@ -774,7 +792,7 @@ impl Save {
         }
         let name = sanitize_name(body.get("name"))?;
         let id = match body.get("id") {
-            None | Some(Json::Null) => None,
+            None => None,
             Some(Json::String(text)) => {
                 let text = clean_text(text);
                 if text.is_empty() {
@@ -787,9 +805,12 @@ impl Save {
                     return Err(missing_error());
                 }
             }
-            // Not a string, so not an id: refused rather than read as a create.
+            // Not a string — a `null` included, which is an id that is present and
+            // says nothing — so not an id: refused rather than read as a create.
             Some(_) => return Err(save_id_type_error()),
         };
+        // The one field of a body that may be sent as null: an empty list is what it
+        // says, the same thing its absence says.
         let items = match body.get("items") {
             None | Some(Json::Null) => Vec::new(),
             Some(Json::Array(values)) => sanitize_items(values)?,
@@ -1544,7 +1565,9 @@ mod tests {
 
     #[test]
     fn a_game_is_the_tables_id_on_a_write_and_kept_verbatim_on_a_read() {
-        // Absent, empty and the Pokémon aliases are all Pokémon.
+        // A game that was never sent, an empty one and the Pokémon aliases are all
+        // Pokémon. The first of these is a card without the key at all: a `game` present
+        // as null is a wrong type, not an absent field, and names no game.
         for game in [
             None,
             Some(&json!("")),
@@ -1553,14 +1576,24 @@ mod tests {
             Some(&json!("Pokémon")),
             Some(&json!("pkmn")),
         ] {
+            let mut card = Map::new();
+            card.insert("cardId".into(), json!("42"));
+            if let Some(game) = game {
+                card.insert("game".into(), game.clone());
+            }
             assert_eq!(
-                Item::from_input(&json!({ "cardId": "42", "game": game }), 0)
-                    .unwrap()
-                    .game,
+                Item::from_input(&Json::Object(card), 0).unwrap().game,
                 POKEMON,
                 "{game:?} is Pokémon"
             );
         }
+        let null_game =
+            Item::from_input(&json!({ "cardId": "42", "game": Json::Null }), 0).unwrap_err();
+        assert_eq!(
+            null_game.code(),
+            Some("collection_item_invalid"),
+            "a null game is refused, not read as the default game"
+        );
 
         // An alias of a listed game is the id its database is resolved for.
         for (written, id) in [("One Piece", "one_piece"), ("ygo", "yugioh")] {
@@ -1910,9 +1943,11 @@ mod tests {
     #[test]
     fn a_body_card_field_of_the_wrong_type_is_refused_not_defaulted() {
         // A field present with another type says something else than the default the
-        // route would read out of it: `{"graded": "true"}` is not `graded: false`, and
-        // `{"game": ["riftbound"]}` is not "the client said nothing, so Pokémon".
+        // route would read out of it: `{"graded": "true"}` is not `graded: false`,
+        // `{"game": ["riftbound"]}` is not "the client said nothing, so Pokémon", and a
+        // `null` is not the absence either — only a field never sent is.
         let not_text = [
+            json!(null),
             json!(7),
             json!(true),
             json!(["riftbound"]),
@@ -1951,6 +1986,7 @@ mod tests {
             }
         }
         let not_flag = [
+            json!(null),
             json!("true"),
             json!(1),
             json!(["true"]),
@@ -1975,6 +2011,7 @@ mod tests {
             }
         }
         let not_id = [
+            json!(null),
             json!(true),
             json!(["11"]),
             json!({ "v": 11 }),
@@ -2011,21 +2048,9 @@ mod tests {
             both.message()
         );
 
-        // Absent and JSON null stay the documented defaults, not refusals.
-        let defaults = Item::from_input(
-            &json!({
-                "cardId": "11",
-                "game": Json::Null,
-                "condition": Json::Null,
-                "language": Json::Null,
-                "reverse": Json::Null,
-                "graded": Json::Null,
-                "name": Json::Null,
-                "quantity": Json::Null,
-            }),
-            0,
-        )
-        .unwrap();
+        // A card that sends nothing but its id and its count is the documented default
+        // for every other field: an empty name, no game, one copy, ungraded.
+        let defaults = Item::from_input(&json!({ "cardId": "11", "quantity": 1 }), 0).unwrap();
         assert_eq!(defaults.game, POKEMON);
         assert_eq!(defaults.condition, DEFAULT_CONDITION);
         assert_eq!(defaults.language, DEFAULT_LANGUAGE);
@@ -2040,14 +2065,26 @@ mod tests {
             "11",
             "a whole number id is the digits it spells"
         );
+        // The count is not one of the three field groups above, and is refused the same
+        // way: a quantity that is there and null is not the absence that means one.
+        let null_quantity =
+            Item::from_input(&json!({ "cardId": "11", "quantity": Json::Null }), 0).unwrap_err();
+        assert_eq!(null_quantity.code(), Some("collection_item_invalid"));
+        assert!(
+            null_quantity.message().contains("quantity"),
+            "{} names no field",
+            null_quantity.message()
+        );
     }
 
     #[test]
     fn a_stored_field_of_another_type_still_draws_and_is_never_pokemon() {
         // A stored document is read leniently, except the one field whose wrong type
         // would price the card somewhere it was never printed: a game that is not text
-        // names no game, so it is held and unpriced rather than Pokémon.
+        // names no game, so it is held and unpriced rather than Pokémon. A `null` is one
+        // of these — it was the exemption, and read as the default game until it was not.
         for value in [
+            json!(null),
             json!(7),
             json!(true),
             json!(["riftbound"]),
@@ -2078,6 +2115,7 @@ mod tests {
     #[test]
     fn a_save_body_of_another_type_is_never_read_as_a_create() {
         for name in [
+            json!(null),
             json!(12),
             json!(true),
             json!(["Vault"]),
@@ -2104,12 +2142,22 @@ mod tests {
                 .as_deref(),
             Some("Ab3_")
         );
+        // A null id is an id that is present and says nothing, not an id that was left
+        // out: it is refused rather than read as a second list.
+        let null_id = Save::from_body(&json!({ "name": "Vault", "items": [], "id": Json::Null }))
+            .unwrap_err();
+        assert_eq!(null_id.code(), Some("collection_item_invalid"));
         assert_eq!(
-            Save::from_body(&json!({ "name": "Vault", "id": Json::Null }))
+            null_id.status(),
+            axum::http::StatusCode::BAD_REQUEST,
+            "a null id must not become a create"
+        );
+        assert_eq!(
+            Save::from_body(&json!({ "name": "Vault", "items": [] }))
                 .unwrap()
                 .id,
             None,
-            "nothing sent is still a create"
+            "the absence of the field is still the create"
         );
         let unshaped = Save::from_body(&json!({ "name": "Vault", "id": "has space" })).unwrap_err();
         assert_eq!(
@@ -2316,16 +2364,17 @@ mod tests {
             assert_eq!(error.status(), axum::http::StatusCode::NOT_FOUND);
         }
 
-        // An absent id, name or list is still a save: a new empty list.
+        // An absent id, name or list is still a save: a new empty list. `items` is the
+        // one field a body may send as null, and a null of it is that same empty list.
         let bare = Save::from_body(&json!({ "name": "Wishlist" })).unwrap();
         assert_eq!(bare.id, None);
         assert!(bare.items.is_empty());
-        for body in [
-            json!({ "name": "A", "id": Json::Null }),
-            json!({ "name": "A", "items": Json::Null }),
-        ] {
-            assert_eq!(Save::from_body(&body).unwrap().items.len(), 0);
-        }
+        let null_items = Save::from_body(&json!({ "name": "A", "items": Json::Null })).unwrap();
+        assert!(null_items.items.is_empty());
+        assert_eq!(
+            null_items.id, None,
+            "an exempt field is exempt for itself, not for the id beside it"
+        );
 
         assert_eq!(
             Save::from_body(&json!({ "items": [] })).unwrap_err().code(),
