@@ -385,7 +385,8 @@ slot, so a valuation that panics or runs out of time gives it back with the rest
 locks its seller out of the next request. The ceiling is a bound on the *work*,
 not on the input a read accepts: a stored document that holds more than 300 cards — one
 written before the write cap, or made by hand — is cut at 300 after the merge, because every
-number here is sized for that.
+number here is sized for that — and what a save then makes of the cards the answer never
+showed is the fourth of the limits below.
 
 What still grows with the data is the sold read itself. It has **no lower date bound**: it
 is the same query the main graph runs (`SOLD_BY_BLUEPRINT_SQL`), every historical sold day
@@ -394,7 +395,7 @@ on the rows read. Trimming it to the window would need a different query from th
 rest of the platform prices from, so it stays; it is the remaining cost of this route that
 rises with the sold history rather than with what a seller holds.
 
-**Three limits stay, knowingly.** The first is in the client these writes inherited: it
+**Five limits stay, knowingly.** The first is in the client these writes inherited: it
 retries a commit the transport lost or that came back retryable, and reruns the whole
 transaction on a conflict, but it never asks whether a write whose acknowledgement went
 missing had landed. A save Firestore stored and could not answer — or answered with a body
@@ -421,3 +422,21 @@ invalid query value escapes the same way. Every answer this route itself gives, 
 and the unsupported-method fallback included, is `private, no-store`; the accounts-router
 tests can only speak for that half, since they mount this router alone and not the
 production stack that wraps it.
+
+The fourth is that cut reaching the write. A document holding more cards than the 300 this
+route can write — one written before the cap, or made by hand — is answered as its first
+300, and the answer says nothing about the rest. A save writes the whole document from what
+the browser sent, so whoever opens such a list, changes one quantity, and saves loses every
+card the answer never showed, permanently: the retry sends the same 300. A save of the
+*complete* list is refused by that same 300, which is why this state is only ever a legacy
+or a hand-made document and never one a client of this route built.
+
+The fifth is a write that landed and an answer that did not. The games are priced before
+the arithmetic this route bounds, and a game read that dies is re-raised in the request task
+the way `origin/main` re-raised it, so `pokoin-rust/crates/api-common/src/panic.rs` answers
+500 `{"error":"Internal server error."}` — although the transaction had already committed
+and the list really is stored. A create retried against it then reads back as
+`collection_name_taken`, and a delete can be stored in the same way before the pricing of
+the lists it left behind fails. This is the price of not swallowing a panic, and it is not
+the first limit over again: there the acknowledgement went missing, here it was received and
+the answer that came after it is what broke.
