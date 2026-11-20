@@ -304,6 +304,11 @@ fn verdict_of_task_death(game: &str, error: tokio::task::JoinError) -> GamePrici
 /// its result: dropping the call's future aborts every read of that call, the one being
 /// awaited included, which is what the history route did for itself while it awaited
 /// each game in place of spawning it.
+///
+/// An abort is a request and not yet the fact: the runtime destroys each child future the
+/// next time it polls it, so for a moment the call has stopped waiting and its readers
+/// still exist. What a caller usually needs to bound is not the task but what the task was
+/// paid for, which is [`KeepAlive`]'s job and not this one.
 #[derive(Default)]
 struct GameReads(Vec<tokio::task::AbortHandle>);
 
@@ -318,6 +323,44 @@ impl Drop for GameReads {
         for task in &self.0 {
             task.abort();
         }
+    }
+}
+
+/// What a caller hands to [`price_other_games_from`] so that its guard outlives the reads
+/// rather than only the call.
+///
+/// Asking for an abort is not the abort having happened: [`GameReads`] marks every child
+/// as cancelled and the runtime destroys each future whenever it next gets the chance, so
+/// a call that was dropped has, for that moment, left its readers alive. A caller whose
+/// reads are paid for by something another request wants — the collections valuation's
+/// process slot and its seller's claim — cannot hand those back at that moment without
+/// letting the next valuation of the same seller read the same card servers beside readers
+/// that were never cancelled yet. So each spawned read owns a clone of this token and
+/// drops it only when its own future is destroyed, and the guard ends when the last clone
+/// does: the owner **and** every read of that call.
+///
+/// The child checks nothing and waits for nothing here. It holds a value, which is the
+/// only way to tie a lifetime to a future the caller does not own.
+#[derive(Clone, Default)]
+pub(crate) struct KeepAlive {
+    /// The guard, if the caller has one. Like every other field that exists to be
+    /// dropped, this is never read.
+    _guard: Option<Arc<dyn Send + Sync>>,
+}
+
+impl KeepAlive {
+    /// A token whose clones are the caller's guard: every read of this call keeps one, so
+    /// the guard is dropped when the owner and every read of the call have been destroyed.
+    pub(crate) fn of<T: Send + Sync + 'static>(guard: &Arc<T>) -> Self {
+        Self {
+            _guard: Some(guard.clone() as Arc<dyn Send + Sync>),
+        }
+    }
+
+    /// A caller with no guard to protect: the history route holds nothing another request
+    /// is waiting for, so its reads are tied to nothing.
+    pub(crate) fn none() -> Self {
+        Self::default()
     }
 }
 
@@ -510,15 +553,17 @@ fn game_has_database(game: &str) -> bool {
 /// request when the read was awaited in place of being spawned (see
 /// [`verdict_of_task_death`]).
 ///
-/// Spawning costs the other half of that, and [`GameReads`] pays for it: **the reads of
-/// one call end with the call**. A request that stops waiting — the collections
-/// valuation's deadline, a browser that gave up, a sibling read that panicked — unwinds
-/// this future where the read it was awaiting was spawned, and a dropped `JoinHandle`
-/// leaves its task running: the abandoned reads would go on asking three, five, thirteen
-/// card servers for up to [`OTHER_GAME_TIMEOUT`] each, having already handed back the
-/// admission that pays for reading a market at all. A history request that awaited each
-/// read inline never had that hole; the collections valuation bounds its reads the same
-/// way now.
+/// Spawning costs the other half of that, and two guards pay for it: **the reads of one
+/// call end with the call**. A request that stops waiting — the collections valuation's
+/// deadline, a browser that gave up, a sibling read that panicked — unwinds this future
+/// after having spawned reads it will never await, and a dropped `JoinHandle` leaves its
+/// task running: abandoned reads would go on asking three, five, thirteen card servers for
+/// up to [`OTHER_GAME_TIMEOUT`] each. [`GameReads`] asks the runtime to stop them, and
+/// [`KeepAlive`] makes the stop *count*: the caller hands its guard down and every read
+/// that was started holds it, so whatever the guard pays for — a valuation's slot and its
+/// seller's claim — is given back only once the owner and every one of those read futures
+/// are gone. A history request that awaited each read inline never had the hole and holds
+/// nothing here.
 ///
 /// What the caller gets back is the same story per game as a verdict, because "held
 /// and unpriced" covers two very different facts: a game this platform never prices,
@@ -530,6 +575,7 @@ pub(crate) async fn price_other_games(
     state: &DomainState,
     rows: &mut [Json],
     sold: &mut Vec<Json>,
+    keep_alive: KeepAlive,
 ) -> GamesReport {
     price_other_games_from(
         &Arc::new(DatabaseGames {
@@ -537,6 +583,7 @@ pub(crate) async fn price_other_games(
         }),
         rows,
         sold,
+        keep_alive,
     )
     .await
 }
@@ -545,6 +592,7 @@ pub(crate) async fn price_other_games_from<S: GamePriceSource>(
     source: &Arc<S>,
     rows: &mut [Json],
     sold: &mut Vec<Json>,
+    keep_alive: KeepAlive,
 ) -> GamesReport {
     let (priced, cleared) = games_to_price(rows);
     let mut report = GamesReport::default();
@@ -566,7 +614,12 @@ pub(crate) async fn price_other_games_from<S: GamePriceSource>(
     for (game, ids) in priced {
         let source = source.clone();
         let name = game.clone();
+        // The caller's guard, owned here as well as by the call: it goes back only when
+        // this future is destroyed, which the runtime does on its own schedule after
+        // [`GameReads`] asked for the abort.
+        let keep_alive = keep_alive.clone();
         let answer = async move {
+            let _keep_alive = keep_alive;
             let outcome =
                 tokio::time::timeout(OTHER_GAME_TIMEOUT, source.read(game.clone(), ids)).await;
             (game, outcome)
@@ -663,7 +716,9 @@ async fn read_card_book(
         // has priced partial books since before this report existed. The collections
         // valuation is the read that refuses to draw over a game that failed
         // (see [`GamesReport`] and `read_collection_book`).
-        let _games = price_other_games(state, &mut held, &mut other_sold).await;
+        // No guard to keep alive: this route holds no valuation slot and no refresh
+        // claim while it reads, so its reads are tied to nothing but this request.
+        let _games = price_other_games(state, &mut held, &mut other_sold, KeepAlive::none()).await;
     } else {
         keep_pokemon_rows(&mut held);
     }
@@ -1936,7 +1991,7 @@ mod tests {
         let mut rows = one_card_across_three_games();
         let mut sold = Vec::new();
         let started = tokio::time::Instant::now();
-        price_other_games_from(&source, &mut rows, &mut sold).await;
+        price_other_games_from(&source, &mut rows, &mut sold, KeepAlive::none()).await;
 
         assert_eq!(
             started.elapsed(),
@@ -1966,7 +2021,7 @@ mod tests {
         let mut rows = one_card_across_three_games();
         let mut sold = Vec::new();
         let started = tokio::time::Instant::now();
-        price_other_games_from(&source, &mut rows, &mut sold).await;
+        price_other_games_from(&source, &mut rows, &mut sold, KeepAlive::none()).await;
 
         assert_eq!(
             started.elapsed(),
@@ -2003,7 +2058,7 @@ mod tests {
         });
         let mut rows = one_card_per_game_across_thirteen();
         let mut sold = Vec::new();
-        let report = price_other_games_from(&source, &mut rows, &mut sold).await;
+        let report = price_other_games_from(&source, &mut rows, &mut sold, KeepAlive::none()).await;
 
         for game in &THIRTEEN_GAMES[..OTHER_GAME_MAX] {
             let expected = if *game == "lorcana" {
@@ -2043,7 +2098,7 @@ mod tests {
         });
         let mut rows = one_card_per_game_across_thirteen();
         let mut sold = Vec::new();
-        let report = price_other_games_from(&source, &mut rows, &mut sold).await;
+        let report = price_other_games_from(&source, &mut rows, &mut sold, KeepAlive::none()).await;
         assert!(report.complete(), "{:?}", report.pricing);
         for game in &THIRTEEN_GAMES[OTHER_GAME_MAX..] {
             assert_eq!(
@@ -2069,7 +2124,7 @@ mod tests {
         let answered = tokio::spawn(async move {
             let mut rows = one_card_across_three_games();
             let mut sold = Vec::new();
-            price_other_games_from(&source, &mut rows, &mut sold).await
+            price_other_games_from(&source, &mut rows, &mut sold, KeepAlive::none()).await
         })
         .await;
         let error = match answered {
@@ -2136,7 +2191,7 @@ mod tests {
         let call = tokio::spawn(async move {
             let mut rows = one_card_across_three_games();
             let mut sold = Vec::new();
-            price_other_games_from(&watching, &mut rows, &mut sold).await
+            price_other_games_from(&watching, &mut rows, &mut sold, KeepAlive::none()).await
         });
         // All three reads are in flight before anything stops waiting for them.
         for _ in 0..3 {
@@ -2190,7 +2245,7 @@ mod tests {
         let call = tokio::spawn(async move {
             let mut rows = one_card_across_three_games();
             let mut sold = Vec::new();
-            price_other_games_from(&watching, &mut rows, &mut sold).await
+            price_other_games_from(&watching, &mut rows, &mut sold, KeepAlive::none()).await
         });
         // All three reads are asked and parked before any clock time passes.
         for _ in 0..3 {
