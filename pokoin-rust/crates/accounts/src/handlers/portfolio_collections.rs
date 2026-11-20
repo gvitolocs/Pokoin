@@ -126,9 +126,15 @@ fn process_bounds() -> Bounds {
 /// on running one at all. Neither is read by anything — they are here to be dropped,
 /// together, when the arithmetic the task was handed ends, and on every other way out of
 /// [`priced`]: the answer, the deadline, and a panic unwinding through either.
+///
+/// The order of the two fields is the order they are given back, and the claim goes
+/// first: fields drop in declaration order, so the seller that is no longer claimed is
+/// decided before the slot a waiting request is watching for becomes free. The other way
+/// round, a request that woke on the returning permit could look up a claim of the
+/// valuation that had just ended and answer prices-unavailable for one poll too many.
 struct Admission<'a> {
-    _permit: tokio::sync::SemaphorePermit<'a>,
     _claim: RefreshClaim<'a>,
+    _permit: tokio::sync::SemaphorePermit<'a>,
 }
 
 /// A `?action=` that is not one of the two writes, or a write attempted with the
@@ -1806,6 +1812,109 @@ mod tests {
         }
     }
 
+    /// The market of a valuation that costs seven virtual seconds of reads and then has
+    /// work left to do that ends when the test says so.
+    ///
+    /// The arithmetic of a real valuation is pure computation over the rows the market
+    /// handed back, which no paused clock can lengthen; the only way to have the second
+    /// half of a valuation *still running* when its twelve seconds are up, without making
+    /// the assertion a matter of machine speed, is the same hop the real arithmetic uses:
+    /// a blocking task that waits on a channel the test holds. What this market answers
+    /// with is nothing until that gate opens, so the valuation is in its post-read work at
+    /// the deadline exactly as it would be with a book large enough to compute for five
+    /// seconds.
+    struct OverrunningMarket {
+        /// What the reads of one call cost before the work after them starts.
+        reads: std::time::Duration,
+        /// The gate that ends that work. One per valuation, so a test that asks twice
+        /// needs two of these markets.
+        gate: Mutex<Option<std::sync::mpsc::Receiver<()>>>,
+        asked: Arc<Mutex<Vec<&'static str>>>,
+    }
+
+    impl OverrunningMarket {
+        fn new(reads: std::time::Duration, gate: std::sync::mpsc::Receiver<()>) -> Self {
+            Self {
+                reads,
+                gate: Mutex::new(Some(gate)),
+                asked: Arc::new(Mutex::new(Vec::new())),
+            }
+        }
+
+        /// Every read this market was asked for, in order.
+        fn names(&self) -> Vec<&'static str> {
+            self.asked.lock().unwrap().iter().copied().collect()
+        }
+    }
+
+    impl Market for OverrunningMarket {
+        fn is_configured(&self) -> bool {
+            true
+        }
+
+        fn pokemon_blueprints(
+            &self,
+            _card_ids: Vec<i64>,
+        ) -> BoxFuture<'_, std::result::Result<HashMap<String, String>, String>> {
+            let asked = self.asked.clone();
+            Box::pin(async move {
+                asked.lock().unwrap().push("blueprints");
+                Ok(HashMap::new())
+            })
+        }
+
+        fn pokemon_sold(
+            &self,
+            _blueprints: Vec<i64>,
+        ) -> BoxFuture<'_, std::result::Result<Vec<Json>, String>> {
+            let asked = self.asked.clone();
+            Box::pin(async move {
+                asked.lock().unwrap().push("sold");
+                Ok(Vec::new())
+            })
+        }
+
+        fn other_games<'a>(
+            &'a self,
+            rows: &'a mut Vec<Json>,
+            sold: &'a mut Vec<Json>,
+        ) -> BoxFuture<'a, GamesReport> {
+            let reads = self.reads;
+            let gate = self
+                .gate
+                .lock()
+                .unwrap()
+                .take()
+                .expect("one gate per valuation of this market");
+            let asked = self.asked.clone();
+            Box::pin(async move {
+                tokio::time::sleep(reads).await;
+                asked.lock().unwrap().push("other_games");
+                let working = tokio::task::spawn_blocking(move || gate.recv().is_ok());
+                let _ = working.await;
+                let mut report = GamesReport::default();
+                for row in rows.iter_mut() {
+                    if game_of(row) != POKEMON {
+                        set_blueprint(row, "1777");
+                        report.record(&game_of(row), GamePricing::Priced);
+                    }
+                }
+                sold.push(json!({
+                    "game": "riftbound",
+                    "blueprint_id": "1777",
+                    "condition": "NM",
+                    "language": "en",
+                    "reverse": false,
+                    "first_edition": false,
+                    "graded": false,
+                    "observed_day": "2026-10-04",
+                    "median_pkn": 40.0,
+                }));
+                report
+            })
+        }
+    }
+
     /// The status and the body of one answer of this route, so that a test can go
     /// through [`priced`] — a whole valuation, in the order it really runs in — rather
     /// than through one of its parts, which is what let a bound be placed around the
@@ -2190,6 +2299,95 @@ mod tests {
         assert!(
             held_claims.lock().unwrap().is_empty(),
             "the seller stayed claimed after the work that held the claim had ended"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn seven_seconds_of_reads_and_the_work_after_them_cost_the_deadline_together() {
+        // The two halves of one valuation inside one budget, which is what the deadline
+        // is: twelve seconds from the admission, over the market reads and the work that
+        // follows them. Reads alone are the test above this one and arithmetic alone the
+        // one beside it; neither of them shows a seven-second read hop leaving five
+        // seconds for what comes after, and a valuation that ran out of those five.
+        //
+        // What is asserted here is the moment of the answer and what it carries. The
+        // reads finish at seven seconds — recorded by the market itself — and the work
+        // that would go on for eleven more ends only when this test opens its gate, so
+        // the only way the answer can arrive at exactly twelve is the deadline cutting
+        // short the half that was still running. A save that had already committed is
+        // the half the seller keeps whatever the prices did.
+        static ONE_SLOT: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
+        let claims = claims_set();
+        let (gate_tx, gate_rx) = std::sync::mpsc::channel::<()>();
+        let market = OverrunningMarket::new(std::time::Duration::from_secs(7), gate_rx);
+        let collections = a_riftbound_only();
+        let budget = bounds(&ONE_SLOT, claims);
+        let started = tokio::time::Instant::now();
+        let (response, ()) = tokio::join!(
+            priced(
+                &market,
+                &budget,
+                "2026-10-05",
+                SELLER,
+                &collections,
+                Some("a1")
+            ),
+            async {
+                // The valuation has to be polled before its read is, and the clock is
+                // moved by hand because the runtime is not idle while the work after the
+                // reads is parked on the gate.
+                for _ in 0..2 {
+                    tokio::task::yield_now().await;
+                }
+                tokio::time::advance(std::time::Duration::from_secs(7)).await;
+                for _ in 0..3 {
+                    tokio::task::yield_now().await;
+                }
+                assert_eq!(
+                    market.names(),
+                    vec!["other_games"],
+                    "the reads had not finished at the seven seconds they cost"
+                );
+                tokio::time::advance(std::time::Duration::from_secs(5)).await;
+                for _ in 0..3 {
+                    tokio::task::yield_now().await;
+                }
+            }
+        );
+        let (status, body) = answered(response).await;
+        // Open the gate before anything can fail: the work past the deadline is parked on
+        // it, and a parked blocking thread outlives a panic here.
+        gate_tx
+            .send(())
+            .expect("the work after the reads is still listening for the gate");
+
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(
+            started.elapsed(),
+            VALUATION_DEADLINE,
+            "the answer came at a different moment than the deadline of reads that took \
+             seven seconds: {body}"
+        );
+        assert_eq!(
+            body["seriesError"],
+            json!(SERIES_ERROR),
+            "a valuation whose reads and work together ran past the deadline answered \
+             with prices: {body}"
+        );
+        assert_eq!(
+            body["days"],
+            json!([]),
+            "the deadline left a series behind: {body}"
+        );
+        assert_eq!(
+            body["saved"],
+            json!("a1"),
+            "a save that committed lost its id when the budget ran out in the work after \
+             the reads: {body}"
+        );
+        assert!(
+            claims.lock().unwrap().is_empty(),
+            "the seller stayed claimed by a valuation this test has answered"
         );
     }
 
