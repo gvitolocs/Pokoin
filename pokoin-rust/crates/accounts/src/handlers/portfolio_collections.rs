@@ -607,9 +607,11 @@ async fn valuation(
     let mut rows = Rows::new(valued);
     // The slot and the seller's claim are held across these reads and handed into the
     // arithmetic with them: they pay for the valuation as a whole. A deadline that fires
-    // in here drops this future and both of them with it, which is the right moment for
-    // them — no arithmetic was started, and the reads that were in flight end on their
-    // own windows.
+    // in here drops this future and both of them with it — and the reads go first,
+    // because what a dropped future leaves of them is [`GameReads`] aborting each game
+    // task it started (`the_deadline_ends_the_game_reads_before_it_gives_the_slot_back`)
+    // rather than a valuation that released its admission while three card servers were
+    // still answering it.
     let read = read_collection_book(market, &mut rows).await;
     let priced = Priced {
         rows: Arc::new(rows),
@@ -813,7 +815,7 @@ mod tests {
     use super::*;
     use crate::domain::portfolio_collections::{collections_json, Collection, Item};
     use crate::domain::portfolio_history::holding_slices;
-    use crate::handlers::portfolio::GamePricing;
+    use crate::handlers::portfolio::{price_other_games_from, GamePricing, WatchedGames};
     use serde_json::json;
 
     fn item(value: Json) -> Item {
@@ -1373,6 +1375,21 @@ mod tests {
         }]
     }
 
+    /// One list with one card of each of three games and no Pokémon card at all, so that
+    /// the whole market read of its valuation is the game hop — the hop that spawns.
+    fn three_games_one_card_each() -> Vec<Collection> {
+        vec![Collection {
+            id: "a1".into(),
+            name: "Vault".into(),
+            items: ["riftbound", "gundam", "lorcana"]
+                .into_iter()
+                .map(|game| item(json!({ "cardId": "11", "game": game })))
+                .collect(),
+            created_at: String::new(),
+            updated_at: String::new(),
+        }]
+    }
+
     #[tokio::test(start_paused = true)]
     async fn a_list_of_another_game_never_asks_the_pokemon_database() {
         // Neither of the two Pokémon queries is made for a list that holds no Pokémon
@@ -1712,6 +1729,83 @@ mod tests {
         }
     }
 
+    /// The answer of one valuation, in the shape of [`answer`] but with a market whose
+    /// other-game reads are started the way production starts them: one task per game,
+    /// through [`price_other_games_from`]. [`BoundedMarket`] sleeps where it is asked,
+    /// which is precisely why it cannot see a read that outlived the call that started it.
+    struct SpawnedMarket {
+        /// How long this market takes to *start* reading the games. Ten virtual seconds
+        /// puts a spawned game read in flight when the twelve-second deadline arrives,
+        /// which is the moment this has to be right about: the arithmetic never started,
+        /// so nothing else is holding anything.
+        slow_start: std::time::Duration,
+        /// The reads this market starts.
+        games: Arc<WatchedGames>,
+        /// The reads of an earlier valuation, counted at the moment this market begins to
+        /// read: what a valuation that was admitted next actually sees.
+        before: Option<Arc<WatchedGames>>,
+        seen: Arc<Mutex<Vec<usize>>>,
+    }
+
+    impl SpawnedMarket {
+        fn new(
+            slow_start: std::time::Duration,
+            games: Arc<WatchedGames>,
+            before: Option<Arc<WatchedGames>>,
+        ) -> Self {
+            Self {
+                slow_start,
+                games,
+                before,
+                seen: Arc::new(Mutex::new(Vec::new())),
+            }
+        }
+
+        /// How many reads of the earlier valuation were alive each time this market
+        /// started reading.
+        fn seen(&self) -> Vec<usize> {
+            self.seen.lock().unwrap().clone()
+        }
+    }
+
+    impl Market for SpawnedMarket {
+        fn is_configured(&self) -> bool {
+            true
+        }
+
+        fn pokemon_blueprints(
+            &self,
+            _card_ids: Vec<i64>,
+        ) -> BoxFuture<'_, std::result::Result<HashMap<String, String>, String>> {
+            Box::pin(async { Ok(HashMap::new()) })
+        }
+
+        fn pokemon_sold(
+            &self,
+            _blueprints: Vec<i64>,
+        ) -> BoxFuture<'_, std::result::Result<Vec<Json>, String>> {
+            Box::pin(async { Ok(Vec::new()) })
+        }
+
+        fn other_games<'a>(
+            &'a self,
+            rows: &'a mut Vec<Json>,
+            sold: &'a mut Vec<Json>,
+        ) -> BoxFuture<'a, GamesReport> {
+            let slow_start = self.slow_start;
+            let games = self.games.clone();
+            let before = self.before.clone();
+            let seen = self.seen.clone();
+            Box::pin(async move {
+                tokio::time::sleep(slow_start).await;
+                if let Some(before) = &before {
+                    seen.lock().unwrap().push(before.alive());
+                }
+                price_other_games_from(&games, rows, sold).await
+            })
+        }
+    }
+
     /// The status and the body of one answer of this route, so that a test can go
     /// through [`priced`] — a whole valuation, in the order it really runs in — rather
     /// than through one of its parts, which is what let a bound be placed around the
@@ -1915,6 +2009,102 @@ mod tests {
             ONE_SLOT.available_permits(),
             1,
             "a deadline that fired during the reads kept the slot of a valuation that started no arithmetic"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_deadline_ends_the_game_reads_before_it_gives_the_slot_back() {
+        // The reads of a valuation are spawned, one task per game, and a spawned task that
+        // nobody waits for does not stop by itself: dropping its handle only detaches it.
+        // This market is the real shape, asked ten seconds in, so the twelve-second
+        // deadline lands while three card servers are still being read and no arithmetic
+        // has started — the moment at which giving the slot and this seller's claim back
+        // would otherwise hand the market's time to a valuation that already gave up.
+        static FOUR_SLOTS: tokio::sync::Semaphore =
+            tokio::sync::Semaphore::const_new(MAX_CONCURRENT_VALUATIONS);
+        let claims = claims_set();
+        let budget = bounds(&FOUR_SLOTS, claims);
+        let collections = three_games_one_card_each();
+        let first = SpawnedMarket::new(
+            std::time::Duration::from_secs(10),
+            WatchedGames::new(WatchedGames::NEVER, &[]),
+            None,
+        );
+        let watching = first.games.clone();
+        let valuation = priced(&first, &budget, "2026-10-05", SELLER, &collections, None);
+        tokio::pin!(valuation);
+        let (response, ()) = tokio::join!(valuation, async {
+            // The ten seconds of market, then the three game tasks themselves, then
+            // the last two seconds to the deadline: in that order, so what ends here
+            // is proven to have been in flight.
+            tokio::time::advance(std::time::Duration::from_secs(10)).await;
+            for _ in 0..3 {
+                tokio::task::yield_now().await;
+            }
+            assert_eq!(
+                watching.alive(),
+                3,
+                "the valuation never got as far as reading three games: {:?}",
+                watching.events()
+            );
+            tokio::time::advance(std::time::Duration::from_secs(2)).await;
+            for _ in 0..3 {
+                tokio::task::yield_now().await;
+            }
+        });
+        let (status, body) = answered(response).await;
+
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(
+            body["seriesError"],
+            json!(SERIES_ERROR),
+            "a valuation whose reads ran past its deadline answered something else: {body}"
+        );
+        for game in ["gundam", "lorcana", "riftbound"] {
+            assert_eq!(
+                watching.of(game),
+                vec![format!("{game} polled"), format!("{game} dropped")],
+                "{game} was still being read by a task of a valuation that had been cut off"
+            );
+        }
+        assert_eq!(
+            watching.alive(),
+            0,
+            "a deadline left game reads running: {:?}",
+            watching.events()
+        );
+        assert_eq!(
+            FOUR_SLOTS.available_permits(),
+            MAX_CONCURRENT_VALUATIONS,
+            "a deadline that ended its reads kept a slot"
+        );
+        assert!(
+            claims.lock().unwrap().is_empty(),
+            "a deadline that ended its reads kept this seller's claim"
+        );
+
+        // The same seller asks again, in the same virtual second, and is admitted: what it
+        // counts when it starts reading is the reads of the valuation that was cut off, and
+        // it must find none of them.
+        let second = SpawnedMarket::new(
+            std::time::Duration::ZERO,
+            WatchedGames::new(std::time::Duration::ZERO, &[]),
+            Some(watching.clone()),
+        );
+        let (status, body) =
+            answered(priced(&second, &budget, "2026-10-05", SELLER, &collections, None).await)
+                .await;
+
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(
+            body["seriesError"],
+            Json::Null,
+            "a seller was refused prices by a valuation that had already been cut off: {body}"
+        );
+        assert_eq!(
+            second.seen(),
+            vec![0],
+            "the second valuation started reading while a read of the first was still alive"
         );
     }
 
