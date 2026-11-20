@@ -274,6 +274,10 @@ fn pricing_of(lookup: GameLookup) -> GamePricing {
 /// records, and it is logged once with the name this side kept, because there is no
 /// second pass over the games that never answered and a death must not also be reported
 /// as a timeout.
+///
+/// Only a task that died while its owner was still waiting is ever seen here: an owner
+/// that went away takes its [`GameReads`] — and with it every read of that call — with
+/// it, and there is nobody left to report a failure to.
 fn verdict_of_task_death(game: &str, error: tokio::task::JoinError) -> GamePricing {
     match error.try_into_panic() {
         Ok(payload) => std::panic::resume_unwind(payload),
@@ -284,6 +288,35 @@ fn verdict_of_task_death(game: &str, error: tokio::task::JoinError) -> GamePrici
                 "a portfolio game pricing task did not answer; its cards stay unpriced"
             );
             GamePricing::Failed
+        }
+    }
+}
+
+/// The game reads of one [`price_other_games_from`] call, so that they end with it.
+///
+/// Dropping a `JoinHandle` does not stop the task: it detaches it, and the read goes on
+/// asking that game's database for the whole of its own [`OTHER_GAME_TIMEOUT`] while
+/// nobody waits for the answer. That is not a small thing to leave behind — a valuation
+/// pays for its reads with the process's slot and its seller's claim, and a request that
+/// stopped waiting (the twelve-second deadline, a browser that gave up, a panic in a
+/// sibling read) would otherwise hand both back and let the abandoned reads keep running
+/// beside whoever was admitted next. So this holds each task's abort handle rather than
+/// its result: dropping the call's future aborts every read of that call, the one being
+/// awaited included, which is what the history route did for itself while it awaited
+/// each game in place of spawning it.
+#[derive(Default)]
+struct GameReads(Vec<tokio::task::AbortHandle>);
+
+impl GameReads {
+    fn keep(&mut self, task: &tokio::task::JoinHandle<GameAnswer>) {
+        self.0.push(task.abort_handle());
+    }
+}
+
+impl Drop for GameReads {
+    fn drop(&mut self) {
+        for task in &self.0 {
+            task.abort();
         }
     }
 }
@@ -477,6 +510,16 @@ fn game_has_database(game: &str) -> bool {
 /// request when the read was awaited in place of being spawned (see
 /// [`verdict_of_task_death`]).
 ///
+/// Spawning costs the other half of that, and [`GameReads`] pays for it: **the reads of
+/// one call end with the call**. A request that stops waiting — the collections
+/// valuation's deadline, a browser that gave up, a sibling read that panicked — unwinds
+/// this future where the read it was awaiting was spawned, and a dropped `JoinHandle`
+/// leaves its task running: the abandoned reads would go on asking three, five, thirteen
+/// card servers for up to [`OTHER_GAME_TIMEOUT`] each, having already handed back the
+/// admission that pays for reading a market at all. A history request that awaited each
+/// read inline never had that hole; the collections valuation bounds its reads the same
+/// way now.
+///
 /// What the caller gets back is the same story per game as a verdict, because "held
 /// and unpriced" covers two very different facts: a game this platform never prices,
 /// and a read that failed *this time*. Only the second leaves the answer incomplete
@@ -516,6 +559,10 @@ pub(crate) async fn price_other_games_from<S: GamePriceSource>(
     // What one spawned game read, kept beside the game's own name: a task that dies
     // cannot hand its name back, and the name is what its rows are cleared by.
     let mut joins: Vec<(String, tokio::task::JoinHandle<GameAnswer>)> = Vec::new();
+    // Every task started below is registered here as it is started, so that this
+    // future ending — by an answer, a deadline, an abandoned request or a panic in one
+    // of these tasks — ends the reads with it rather than leaving them detached.
+    let mut in_flight = GameReads::default();
     for (game, ids) in priced {
         let source = source.clone();
         let name = game.clone();
@@ -527,7 +574,9 @@ pub(crate) async fn price_other_games_from<S: GamePriceSource>(
         // The request's own span, not a detached one: the line a game's read writes
         // belongs to the trace the edge prints for the request that asked for it.
         .instrument(tracing::Span::current());
-        joins.push((name, tokio::spawn(answer)));
+        let task = tokio::spawn(answer);
+        in_flight.keep(&task);
+        joins.push((name, task));
     }
     for (game, answer) in joins {
         // The task names its own game too; the name kept here is the one that is
@@ -1545,6 +1594,153 @@ pub async fn portfolio_other() -> Response {
     response
 }
 
+/// A game source that reports what became of each of its reads: polled, answered, or
+/// dropped without answering.
+///
+/// A read that outlived the call it was started by is invisible in every return value
+/// of [`price_other_games_from`] — it answers nobody, so it leaves nothing in a report,
+/// a body or a row. The only way to test that a call takes its reads with it is to watch
+/// the reads, which is what this does: each one marks itself down as polled, as answered
+/// if it got that far, and as dropped when its future goes away for any other reason, and
+/// counts how many of them are alive at any moment. A paused clock makes the *when* of
+/// those events exact rather than a matter of machine speed.
+#[cfg(test)]
+pub(crate) struct WatchedGames {
+    /// How long each read spends before it answers. A test parks its reads on a value no
+    /// paused clock is advanced past, so that only a cancellation ever ends one.
+    spent: std::time::Duration,
+    /// How long a read of a game in [`WatchedGames::panicking`] spends before it dies,
+    /// which is how a test puts a panic behind the reads it wants still in flight.
+    panic_after: std::time::Duration,
+    /// The games whose read panics rather than answers, so that a sibling's death is a
+    /// thing a test can arrange at a moment of its choosing.
+    panicking: BTreeSet<String>,
+    /// Every event of every read of this source, in the order they happened.
+    events: Arc<Mutex<Vec<String>>>,
+    /// How many reads of this source are alive: polled, and not yet answered, failed or
+    /// dropped. Another valuation asks this before it starts reading, which is how a test
+    /// sees whether the reads of an earlier call had ended by then.
+    live: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+#[cfg(test)]
+impl WatchedGames {
+    /// Three card servers that never answer: no paused clock is advanced past a year.
+    pub(crate) const NEVER: std::time::Duration =
+        std::time::Duration::from_secs(365 * 24 * 60 * 60);
+
+    /// A source whose every read spends `spent` answering one blueprint, and in which no
+    /// game dies.
+    pub(crate) fn new(spent: std::time::Duration, panicking: &[&str]) -> Arc<Self> {
+        Self::dying_after(spent, std::time::Duration::ZERO, panicking)
+    }
+
+    /// The same, with the reads of `panicking` dying after `panic_after` rather than
+    /// immediately — which is how a test puts a panic behind reads it wants still in
+    /// flight, instead of in front of them.
+    pub(crate) fn dying_after(
+        spent: std::time::Duration,
+        panic_after: std::time::Duration,
+        panicking: &[&str],
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            spent,
+            panic_after,
+            panicking: panicking.iter().map(|game| (*game).to_string()).collect(),
+            events: Arc::new(Mutex::new(Vec::new())),
+            live: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+        })
+    }
+
+    /// Every event of every read so far, in order.
+    pub(crate) fn events(&self) -> Vec<String> {
+        self.events.lock().unwrap().clone()
+    }
+
+    /// The events of one game's read, in order: `["riftbound polled"]` is a read that
+    /// started and is still running, and one that ends in `dropped` without ever
+    /// `answering` is a read that its call took with it.
+    pub(crate) fn of(&self, game: &str) -> Vec<String> {
+        let prefix = format!("{game} ");
+        self.events()
+            .into_iter()
+            .filter(|event| event.starts_with(&prefix))
+            .collect()
+    }
+
+    /// How many reads of this source are alive at the moment of the call.
+    pub(crate) fn alive(&self) -> usize {
+        self.live.load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
+/// One read of a [`WatchedGames`], counted alive from its first poll until it goes away.
+#[cfg(test)]
+struct ReadWatch {
+    events: Arc<Mutex<Vec<String>>>,
+    live: Arc<std::sync::atomic::AtomicUsize>,
+    game: String,
+}
+
+#[cfg(test)]
+impl Drop for ReadWatch {
+    fn drop(&mut self) {
+        self.live.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+        self.events
+            .lock()
+            .unwrap()
+            .push(format!("{} dropped", self.game));
+    }
+}
+
+#[cfg(test)]
+impl GamePriceSource for WatchedGames {
+    fn read<'a>(&'a self, game: String, card_ids: Vec<i64>) -> BoxFuture<'a, GameOutcome> {
+        let events = self.events.clone();
+        let live = self.live.clone();
+        let spent = self.spent;
+        let dies = self.panicking.contains(&game);
+        let dies_after = self.panic_after;
+        Box::pin(async move {
+            live.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let _watch = ReadWatch {
+                events: events.clone(),
+                live,
+                game: game.clone(),
+            };
+            events.lock().unwrap().push(format!("{game} polled"));
+            tokio::time::sleep(if dies { dies_after } else { spent }).await;
+            if dies {
+                panic!("the {game} read died on the way out");
+            }
+            events.lock().unwrap().push(format!("{game} answered"));
+            let catalog: Vec<Json> = card_ids
+                .iter()
+                .map(|id| {
+                    json!({
+                        "card_id": id.to_string(),
+                        "blueprint_id": "1777",
+                        "set_name": format!("{game} — first set"),
+                        "product_type": "card",
+                    })
+                })
+                .collect();
+            let sold = catalog
+                .iter()
+                .map(|row| {
+                    json!({
+                        "game": game.clone(),
+                        "blueprint_id": row_text(row, "blueprint_id"),
+                        "day": "2026-10-07",
+                        "median_cents": 900,
+                    })
+                })
+                .collect();
+            Ok(GamePrices { catalog, sold })
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1925,6 +2121,109 @@ mod tests {
             verdict_of_task_death("riftbound", error),
             GamePricing::Failed,
             "a task that was cancelled answered something it never answered"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_call_that_stopped_waiting_takes_every_game_read_with_it() {
+        // Three card servers that never answer, and a request that gives up on them. The
+        // reads were each started with `tokio::spawn`, and dropping a `JoinHandle` on its
+        // own only detaches the task: the abandoned reads would go on asking three
+        // databases for the rest of their own windows beside whoever was admitted next,
+        // which is what the twelve-second bound of a collections valuation is for.
+        let source = WatchedGames::new(WatchedGames::NEVER, &[]);
+        let watching = source.clone();
+        let call = tokio::spawn(async move {
+            let mut rows = one_card_across_three_games();
+            let mut sold = Vec::new();
+            price_other_games_from(&watching, &mut rows, &mut sold).await
+        });
+        // All three reads are in flight before anything stops waiting for them.
+        for _ in 0..3 {
+            tokio::task::yield_now().await;
+        }
+        for game in ["riftbound", "gundam", "lorcana"] {
+            assert_eq!(
+                source.of(game),
+                vec![format!("{game} polled")],
+                "the call never got as far as asking {game}: {:?}",
+                source.events()
+            );
+        }
+
+        call.abort();
+        // The runtime closes a task it was told to cancel on the turn after the one that
+        // told it, so the drop of each read is seen one yield later.
+        tokio::task::yield_now().await;
+
+        for game in ["riftbound", "gundam", "lorcana"] {
+            assert_eq!(
+                source.of(game),
+                vec![format!("{game} polled"), format!("{game} dropped")],
+                "{game} was still being read by a task of a call that had stopped waiting"
+            );
+        }
+        assert_eq!(
+            source.alive(),
+            0,
+            "reads outlived the call that started them: {:?}",
+            source.events()
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_game_read_that_panics_aborts_the_reads_beside_it() {
+        // The half of the panic rule that the dying read cannot keep for itself: its
+        // panic is raised again in the caller, and the unwind that carries it out of here
+        // ends the reads that were asked beside it rather than leaving them to answer
+        // nobody. [`other_game_cards`] asks the games of these rows in the order gundam,
+        // lorcana, riftbound, so gundam is the first read the loop waits on; it is given
+        // one second of work before it dies, and the other two a year of work no advanced
+        // clock reaches. A read that was left behind would still be parked here; a read
+        // that ended would say so, and none of them answered.
+        let source = WatchedGames::dying_after(
+            WatchedGames::NEVER,
+            std::time::Duration::from_secs(1),
+            &["gundam"],
+        );
+        let watching = source.clone();
+        let call = tokio::spawn(async move {
+            let mut rows = one_card_across_three_games();
+            let mut sold = Vec::new();
+            price_other_games_from(&watching, &mut rows, &mut sold).await
+        });
+        // All three reads are asked and parked before any clock time passes.
+        for _ in 0..3 {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(
+            source.alive(),
+            3,
+            "not every read of the call was in flight: {:?}",
+            source.events()
+        );
+
+        // Past the second gundam's read needs to die, and short of the four that bound a
+        // read of its own: only the panic can be what ended the other two here.
+        tokio::time::advance(std::time::Duration::from_secs(2)).await;
+        let error = call
+            .await
+            .expect_err("a game read that panicked unwinds the call rather than answering");
+        assert!(error.is_panic(), "the call ended with {error}");
+        tokio::task::yield_now().await;
+
+        for game in ["lorcana", "riftbound"] {
+            assert_eq!(
+                source.of(game),
+                vec![format!("{game} polled"), format!("{game} dropped")],
+                "{game} went on reading that game's database after the read beside it died"
+            );
+        }
+        assert_eq!(
+            source.alive(),
+            0,
+            "a panic left game reads running: {:?}",
+            source.events()
         );
     }
 
