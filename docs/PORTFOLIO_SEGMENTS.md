@@ -380,9 +380,16 @@ a line is what a client stopped waiting for anyway. The slot is held until the a
 itself ends, so a valuation that runs past its twelve seconds gives up on the request without
 handing its slot to the next one, which would turn a slow computation into as many concurrent
 copies of itself as there are reloads; a deadline that fires during the reads returns the slot
-with them, because no arithmetic was started to pay for. The seller's claim travels with the
-slot, so a valuation that panics or runs out of time gives it back with the rest and never
-locks its seller out of the next request. The ceiling is a bound on the *work*,
+with them, because no arithmetic was started to pay for — and ends the game reads it had
+started with them, because a dropped task handle detaches a task instead of stopping it, and a
+valuation that gave its admission back while three card servers were still answering it is a
+way of running more valuations than the process allows. The seller's claim travels with the
+slot, so a valuation refused a slot, refused by its own in-flight one, or cut off while it was
+reading the market gives that seller back with the rest and does not lock them out of the next
+request. Cut off while it was computing is the other half of that sentence, and the sixth
+limit below names it: the claim goes back only when the computation really ends, so that
+seller's next request — and, while four such computations hold the four slots, up to three
+other sellers' — answer prices-unavailable until it does. The ceiling is a bound on the *work*,
 not on the input a read accepts: a stored document that holds more than 300 cards — one
 written before the write cap, or made by hand — is cut at 300 after the merge, because every
 number here is sized for that — and what a save then makes of the cards the answer never
@@ -395,7 +402,7 @@ on the rows read. Trimming it to the window would need a different query from th
 rest of the platform prices from, so it stays; it is the remaining cost of this route that
 rises with the sold history rather than with what a seller holds.
 
-**Five limits stay, knowingly.** The first is in the client these writes inherited: it
+**Six limits stay, knowingly.** The first is in the client these writes inherited: it
 retries a commit the transport lost or that came back retryable, and reruns the whole
 transaction on a conflict, but it never asks whether a write whose acknowledgement went
 missing had landed. A save Firestore stored and could not answer — or answered with a body
@@ -440,3 +447,12 @@ and the list really is stored. A create retried against it then reads back as
 the lists it left behind fails. This is the price of not swallowing a panic, and it is not
 the first limit over again: there the acknowledgement went missing, here it was received and
 the answer that came after it is what broke.
+
+The sixth is a valuation whose arithmetic outlives its deadline. The twelve seconds end the
+request, not the computation: the slot and this seller's claim travel into the blocking task
+and come back with it, so a seller who reloads while a computation of their own that nobody
+is waiting for is still running is answered prices-unavailable, and while four such
+computations overlap so is everyone else who asks. Nothing configures a maximum for that
+time, and nothing leaks in it — every one of those computations ends — but how long one takes
+is set by the size of the sold book it was handed, which is the paragraph above this list
+about the read having no lower date bound, not by a bound of its own.
