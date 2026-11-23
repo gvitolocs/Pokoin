@@ -1158,6 +1158,9 @@ main { flex: 1; padding: 1.25rem; }
    html:has(.page.home) is the pan lock; do not clip html/body on artist desks. */
 .page.home {
   overflow: clip;
+  /* The clip stops the pan, not the hovered tile: its art grows ~18px past the
+     column, so let that much paint out before slicing. */
+  overflow-clip-margin: 24px;
 }
 html:has(.page.home) {
   overflow-x: clip;
@@ -1766,6 +1769,10 @@ html:has(.mobile-panel.on) .cookie-banner { display: none; }
   align-items: baseline;
   margin-bottom: 0.75rem;
   gap: 1rem;
+  /* The rail's hover bleed reaches up into the head row, and that transparent
+     scroll box must not swallow its See-more click. */
+  position: relative;
+  z-index: 1;
 }
 .carousel-title { min-width: 0; }
 .carousel-title h2 { margin: 0; }
@@ -1778,7 +1785,10 @@ html:has(.mobile-panel.on) .cookie-banner { display: none; }
 .see-all { color: var(--muted); font-weight: 800; font-size: 0.85rem; }
 .rail-wrap {
   --rail-art-pad: 1.9rem;
-  --rail-hover-bleed: 1.25rem;
+  /* The hovered art grows 12% of its height upward, out of the tile box, and
+     the rail's scroll container clips at its own padding edge: this is the
+     room it needs above the tiles so nothing of the enlargement is sliced. */
+  --rail-hover-bleed: calc(var(--rail-tile) * 88 / 63 * 0.12 + 0.5rem);
   --rail-gutter: 52px;
   --rail-gutter-gap: 0.4rem;
   --rail-tile: 13.5rem;
@@ -1993,12 +2003,42 @@ html.is-card-banding * {
   padding: 0;
   overflow: hidden;
   border-radius: 16px 16px 0 0;
+  transform-origin: 50% 100%;
+  transition: transform 0.12s ease-out, filter 0.12s ease-out;
 }
 
-/* The hover preview still pops out of the frame, so the rail gutters reserved for it keep their purpose. */
+/* Touch keeps the scan popping out of the frame; the pointer zoom grows the
+   frame itself, so the tile's edge crop travels with the enlargement. */
 .tile:not(.tile-album):hover > .tile-art,
 .tile:not(.tile-album):focus-visible > .tile-art {
   overflow: visible;
+}
+
+@media (hover: hover) {
+  .tile:not(.tile-album):not(.tile-row):hover > .tile-art,
+  .tile:not(.tile-album):not(.tile-row):focus-visible > .tile-art {
+    transform: scale(1.12);
+    filter: drop-shadow(0 14px 22px rgb(0 0 0 / 0.5));
+  }
+
+  /* The scan leaves the frame with the tile's own rounding, and the cover crop
+     keeps showing the same region at the bigger size. */
+  .tile:not(.tile-album):not(.tile-row):hover > .tile-art > img,
+  .tile:not(.tile-album):not(.tile-row):focus-visible > .tile-art > img {
+    border-radius: inherit;
+  }
+
+  /* A tile at the start or end of a rail or grid has nothing beside it, so it
+     grows inward instead of toward the container edge. */
+  .carousel-track > .tile:first-child:not(.tile-album):not(.tile-row) > .tile-art,
+  .grid > .tile:first-child:not(.tile-album):not(.tile-row) > .tile-art {
+    transform-origin: 0 100%;
+  }
+
+  .carousel-track > .tile:last-child:not(.tile-album):not(.tile-row) > .tile-art,
+  .grid > .tile:last-child:not(.tile-album):not(.tile-row) > .tile-art {
+    transform-origin: 100% 100%;
+  }
 }
 
 .prod-art.hero-art {
@@ -2335,9 +2375,13 @@ html.is-card-banding * {
   top: 0;
 }
 
-.tile:hover img {
-  transform: scale(1.12);
-  filter: drop-shadow(0 14px 22px rgb(0 0 0 / 0.5));
+/* Touch devices keep today's behaviour exactly: no hover frame to grow, so the
+   bare scan enlargement is what their tiles have always done. */
+@media (hover: none) {
+  .tile:not(.tile-album):not(.tile-row):hover img {
+    transform: scale(1.12);
+    filter: drop-shadow(0 14px 22px rgb(0 0 0 / 0.5));
+  }
 }
 
 .tile.tile-album,
@@ -2637,7 +2681,18 @@ html.is-card-banding * {
     transition: none;
   }
 
-  .tile:hover img {
+  .tile-art {
+    transition: none;
+  }
+
+  .tile:not(.tile-album):not(.tile-row):hover > .tile-art,
+  .tile:not(.tile-album):not(.tile-row):focus-visible > .tile-art {
+    transform: none;
+    filter: none;
+  }
+
+  .tile:not(.tile-album):not(.tile-row):hover img,
+  .tile:not(.tile-album):not(.tile-row):focus-visible img {
     transform: none;
     filter: none;
   }
@@ -12078,6 +12133,13 @@ html:has(.wallet-page) .brand span {
 .set-desk .grid > .tile {
   content-visibility: auto;
   contain-intrinsic-size: auto 360px;
+}
+
+/* content-visibility carries paint containment, which would slice the hovered
+   enlargement off at the tile box. */
+.set-desk .grid > .tile:hover,
+.set-desk .grid > .tile:focus-visible {
+  content-visibility: visible;
 }
 
 /* Card scan in the picked card language (market/src/lang-scans.js). TCGdex
