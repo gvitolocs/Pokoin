@@ -1,12 +1,12 @@
 //! `refresh_cardtrader_sold_daily`: observations → one row per blueprint, day
 //! and slice (condition × language × reverse/foil × 1st edition × graded).
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use crate::fx::{FxMap, FxSet};
 
-use crate::engine::{Day, Engine, Reason, Status, MIN_AGE_DAYS};
-use crate::listing::{sold_condition, Strings, EMPTY};
+use crate::engine::{Day, Engine, Episode, Reason, Status, MIN_AGE_DAYS};
+use crate::listing::{sold_condition, Listing, Strings, EMPTY};
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct SoldKey {
@@ -32,9 +32,181 @@ pub struct SoldRow {
     pub graded_comments: Vec<String>,
 }
 
+/// A removed-listing "sale" priced more than this many times its facet's
+/// reference is an overpriced ask a seller pulled, not a copy that changed hands.
+/// The row stays in `cardtrader_market_listing_removed_history` untouched; only
+/// its contribution to the sold series is skipped.
+pub const OUTLIER_FACTOR: f64 = 10.0;
+/// `pro_floor_all_sql` reads an offer no dump saw for this many days as gone.
+const OUTLIER_ASK_DAYS: Day = 3;
+/// Without a live ask the reference is the facet's counted sales over this many
+/// trailing days.
+const OUTLIER_MEDIAN_DAYS: Day = 30;
+/// One sale is a price, not a median.
+const OUTLIER_MEDIAN_SAMPLES: usize = 2;
+
+/// The group a live ask is measured over: `pro_floor_all_sql`'s `group by`, plus
+/// the `graded` column this roll already splits rows on, so a slab is never
+/// priced against a raw ask.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+struct FacetKey {
+    blueprint: i64,
+    condition: u32,
+    language: u32,
+    foil: u32,
+    first_edition: bool,
+    graded: bool,
+}
+
+impl FacetKey {
+    fn of(listing: &Listing) -> Self {
+        Self {
+            blueprint: listing.blueprint,
+            condition: listing.condition_key,
+            language: listing.language_key,
+            foil: listing.foil,
+            first_edition: listing.first_edition,
+            graded: listing.graded,
+        }
+    }
+}
+
+/// Whether one provisional sale price enters its day's median. `live_ask` is the
+/// facet's lowest current ask; `median` stands in for it only when the facet has
+/// no ask. A facet with neither reference counts as it did before the guard, and
+/// exactly `OUTLIER_FACTOR` times still counts.
+pub fn counts_as_sale(price: f64, live_ask: Option<f64>, median: Option<f64>) -> bool {
+    match live_ask.or(median).filter(|reference| *reference > 0.0) {
+        Some(reference) => price <= reference * OUTLIER_FACTOR,
+        None => true,
+    }
+}
+
+/// Each facet's lowest current live ask, read the way `pro_floor_all_sql` reads
+/// the book: copies left, seen by a recent dump, priced above zero, and not a
+/// seller on vacation. The in-memory listing carries no seller type and no
+/// signed or altered flag, so those three SQL filters are not applied here.
+fn live_asks(engine: &Engine, as_of: Day) -> FxMap<FacetKey, f64> {
+    let mut asks: FxMap<FacetKey, f64> = FxMap::default();
+    for book in engine.books.values() {
+        for snap in book.values() {
+            let listing = &snap.listing;
+            if listing.quantity <= 0
+                || listing.on_vacation
+                || engine.seller_on_vacation(listing.seller)
+                || snap.last_seen < as_of - OUTLIER_ASK_DAYS
+            {
+                continue;
+            }
+            let Some(price) = listing.price_pkn.filter(|price| *price > 0.0) else {
+                continue;
+            };
+            let entry = asks.entry(FacetKey::of(listing)).or_insert(price);
+            if price < *entry {
+                *entry = price;
+            }
+        }
+    }
+    asks
+}
+
+/// One sale the roll may count, with everything the row needs.
+struct Sale {
+    facet: FacetKey,
+    key: SoldKey,
+    price: f64,
+    quantity: i64,
+    comment: Option<Box<str>>,
+}
+
+/// The episode as the roll sees it: `None` for anything that never counted, both
+/// before the guard decided and after it skipped.
+fn sale_of(
+    strings: &Strings,
+    episode: &Episode,
+    sale_days: &FxMap<u64, BTreeSet<Day>>,
+    live: &FxSet<u64>,
+) -> Option<Sale> {
+    if !episode.observed
+        || episode.status != Status::Provisional
+        || !episode.reason.is_sale()
+        || episode.first_seen > episode.removed_day - MIN_AGE_DAYS
+    {
+        return None;
+    }
+    let price = episode.listing.price_pkn.filter(|price| *price > 0.0)?;
+    if episode.reason == Reason::InferredSale {
+        let once = sale_days
+            .get(&episode.listing.id)
+            .is_some_and(|days| days.len() == 1);
+        if !once || live.contains(&episode.listing.id) {
+            return None;
+        }
+    }
+    let key = sold_key(strings, &episode.listing, episode.removed_day)?;
+    Some(Sale {
+        facet: FacetKey::of(&episode.listing),
+        key,
+        price,
+        quantity: i64::from(episode.listing.quantity),
+        comment: episode.listing.comment.clone(),
+    })
+}
+
+/// The row's sold facet: the collapsed condition and the sold language, exactly
+/// as the graph's slices read them.
+fn sold_key(strings: &Strings, listing: &Listing, day: Day) -> Option<SoldKey> {
+    let condition = strings.get(listing.condition);
+    let condition = if condition.is_empty() {
+        "NM"
+    } else {
+        condition
+    };
+    let condition = sold_condition(condition)?;
+    let language = strings.get(listing.sold_language).to_string();
+    if language.is_empty() {
+        return None;
+    }
+    Some(SoldKey {
+        blueprint: listing.blueprint,
+        day,
+        condition,
+        language,
+        reverse: listing.foil != EMPTY,
+        first_edition: listing.first_edition,
+        graded: listing.graded,
+    })
+}
+
+/// The facet's median of the sales that counted before `day`, when that series
+/// has the samples a median needs.
+fn median_before(counted: &VecDeque<(Day, f64)>, day: Day) -> Option<f64> {
+    let mut prices: Vec<f64> = counted
+        .iter()
+        .filter(|(seen, _)| *seen < day)
+        .map(|(_, price)| *price)
+        .collect();
+    if prices.len() < OUTLIER_MEDIAN_SAMPLES {
+        return None;
+    }
+    prices.sort_by(f64::total_cmp);
+    Some(percentile_cont(&prices, 0.5))
+}
+
 /// Rows for removed days in `[from, to]`, from the engine's final state (the
 /// last night's full rebuild).
 pub fn sold_rows(engine: &Engine, strings: &Strings, from: Day, to: Day) -> Vec<SoldRow> {
+    sold_rows_guarded(engine, strings, from, to).0
+}
+
+/// The same roll, reporting per removed day how many sale rows the outlier guard
+/// skipped.
+pub fn sold_rows_guarded(
+    engine: &Engine,
+    strings: &Strings,
+    from: Day,
+    to: Day,
+) -> (Vec<SoldRow>, BTreeMap<Day, usize>) {
     // once_sold: a vanished listing counts on exactly one day.
     let mut sale_days: FxMap<u64, BTreeSet<Day>> = FxMap::default();
     for episode in engine
@@ -47,62 +219,61 @@ pub fn sold_rows(engine: &Engine, strings: &Strings, from: Day, to: Day) -> Vec<
             .or_default()
             .insert(episode.removed_day);
     }
-    let live: FxSet<u64> = engine.live_listing_ids();
+    let live = engine.live_listing_ids();
+    let asks = live_asks(engine, to);
+    // Every sale of the replay, by facet and then by day, so each day is measured
+    // against the sales the nights before it already counted.
+    let mut sales: Vec<Sale> = engine
+        .episodes
+        .iter()
+        .filter_map(|episode| sale_of(strings, episode, &sale_days, &live))
+        .collect();
+    sales.sort_unstable_by_key(|sale| (sale.facet, sale.key.day));
 
     let mut groups: BTreeMap<SoldKey, (Vec<f64>, i64, BTreeSet<String>)> = BTreeMap::new();
-    for episode in &engine.episodes {
-        if !episode.observed
-            || episode.status != Status::Provisional
-            || !episode.reason.is_sale()
-            || episode.removed_day < from
-            || episode.removed_day > to
-            || episode.first_seen > episode.removed_day - MIN_AGE_DAYS
+    let mut skipped: BTreeMap<Day, usize> = BTreeMap::new();
+    let mut counted: VecDeque<(Day, f64)> = VecDeque::new();
+    let mut facet: Option<FacetKey> = None;
+    for sale in sales.iter() {
+        // The replay reaches further back than the roll writes: an older day only
+        // feeds the median the written days are measured against.
+        let in_window = sale.key.day >= from && sale.key.day <= to;
+        if facet != Some(sale.facet) {
+            facet = Some(sale.facet);
+            counted.clear();
+        }
+        while counted
+            .front()
+            .is_some_and(|(seen, _)| *seen < sale.key.day - OUTLIER_MEDIAN_DAYS)
         {
-            continue;
+            counted.pop_front();
         }
-        let Some(price) = episode.listing.price_pkn.filter(|price| *price > 0.0) else {
-            continue;
-        };
-        if episode.reason == Reason::InferredSale {
-            let once = sale_days
-                .get(&episode.listing.id)
-                .is_some_and(|days| days.len() == 1);
-            if !once || live.contains(&episode.listing.id) {
-                continue;
-            }
-        }
-        let condition = strings.get(episode.listing.condition);
-        let condition = if condition.is_empty() {
-            "NM"
+        let ask = asks.get(&sale.facet).copied();
+        let median = if ask.is_none() {
+            median_before(&counted, sale.key.day)
         } else {
-            condition
+            None
         };
-        let Some(condition) = sold_condition(condition) else {
-            continue;
-        };
-        let language = strings.get(episode.listing.sold_language).to_string();
-        if language.is_empty() {
+        if !counts_as_sale(sale.price, ask, median) {
+            if in_window {
+                *skipped.entry(sale.key.day).or_default() += 1;
+            }
             continue;
         }
-        let key = SoldKey {
-            blueprint: episode.listing.blueprint,
-            day: episode.removed_day,
-            condition,
-            language,
-            reverse: episode.listing.foil != EMPTY,
-            first_edition: episode.listing.first_edition,
-            graded: episode.listing.graded,
-        };
-        let entry = groups.entry(key).or_default();
-        entry.0.push(price);
-        entry.1 += i64::from(episode.listing.quantity);
-        if episode.listing.graded {
-            if let Some(comment) = &episode.listing.comment {
+        counted.push_back((sale.key.day, sale.price));
+        if !in_window {
+            continue;
+        }
+        let entry = groups.entry(sale.key.clone()).or_default();
+        entry.0.push(sale.price);
+        entry.1 += sale.quantity;
+        if sale.key.graded {
+            if let Some(comment) = &sale.comment {
                 entry.2.insert(comment.to_string());
             }
         }
     }
-    groups
+    let rows = groups
         .into_iter()
         .map(|(key, (mut prices, quantity, comments))| {
             prices.sort_by(f64::total_cmp);
@@ -122,7 +293,8 @@ pub fn sold_rows(engine: &Engine, strings: &Strings, from: Day, to: Day) -> Vec<
                 sample_count: count,
             }
         })
-        .collect()
+        .collect();
+    (rows, skipped)
 }
 
 /// Postgres `percentile_cont` over sorted values.
@@ -145,5 +317,19 @@ mod tests {
         assert_eq!(percentile_cont(&[1.0], 0.5), 1.0);
         assert_eq!(percentile_cont(&[1.0, 4.0], 0.5), 2.5);
         assert_eq!(percentile_cont(&[1.0, 2.0, 10.0], 0.5), 2.0);
+    }
+
+    #[test]
+    fn the_outlier_guard_counts_up_to_ten_times_the_reference() {
+        // Exactly ten times the reference counts, the smallest step above it does not.
+        assert!(counts_as_sale(620.0, Some(62.0), Some(20.0)));
+        assert!(!counts_as_sale(620.0001, Some(62.0), Some(20.0)));
+        // The live ask is the reference; the median only stands in without it.
+        assert!(counts_as_sale(400.0, Some(900.0), Some(20.0)));
+        assert!(!counts_as_sale(400.0, None, Some(20.0)));
+        // A facet the guard cannot measure keeps its row, and an unusable
+        // reference is no reference at all.
+        assert!(counts_as_sale(1_800.0, None, None));
+        assert!(counts_as_sale(1_800.0, Some(0.0), None));
     }
 }

@@ -255,3 +255,134 @@ fn foil_stacks_are_separate_and_plot_as_reverse() {
     assert!(rows[0].key.reverse);
     assert_eq!(rows[0].median_pkn, 6000.0);
 }
+
+/// A listing with the reverse facet of blueprint 3, priced in cents.
+fn reverse(id: u64, seller: u64, cents: i64) -> serde_json::Value {
+    let mut p = product(id, 3, seller, 1, cents);
+    p["properties_hash"]["mtg_foil"] = json!(true);
+    p
+}
+
+#[test]
+fn a_removed_listing_far_above_the_facet_live_ask_is_not_a_sale() {
+    // Victini, Temporal Forces 030/162 IT: one seller pulls six listings of one
+    // stack on one night, five priced 0.11-0.24 EUR and one 3.10 EUR while the
+    // printing's lowest live ask is 0.11. The 3.10 EUR removal (620 PKN against a
+    // 22 PKN ask) is not a copy changing hands, so it never enters the median.
+    let mut b = Book::new();
+    let mut six: Vec<serde_json::Value> = [11, 11, 20, 22, 24, 310]
+        .iter()
+        .enumerate()
+        .map(|(row, cents)| product(10 + row as u64, 1, 7, 1, *cents))
+        .collect();
+    // The same seller's reverse copy at the same 3.10 EUR: that facet has no live
+    // ask and no sale before it, so nothing measures it and the row stays.
+    let mut mirror = product(17, 1, 7, 1, 310);
+    mirror["properties_hash"]["mtg_foil"] = json!(true);
+    six.push(mirror);
+    // Another seller's 0.11 EUR ask, live for the whole replay.
+    let ask = product(700, 1, 8, 1, 11);
+    // A 2 EUR removal against a 1 EUR live ask is 2x: a market day like any other.
+    let mid = product(40, 4, 21, 1, 100);
+    let mid_ask = product(41, 4, 22, 1, 50);
+    for day in 0..4 {
+        let mut all = six.clone();
+        all.extend([ask.clone(), mid.clone(), mid_ask.clone(), keeper()]);
+        b.night(day, &all);
+    }
+    for day in 4..7 {
+        b.night(day, &[ask.clone(), mid_ask.clone(), keeper()]);
+    }
+    let rows = sold_rows(&b.engine, &b.shaper.strings, D0, D0 + 7);
+    let facets: Vec<(i64, bool, i64, f64, f64, f64)> = rows
+        .iter()
+        .map(|row| {
+            (
+                row.key.blueprint,
+                row.key.reverse,
+                row.sample_count,
+                row.min_pkn,
+                row.median_pkn,
+                row.max_pkn,
+            )
+        })
+        .collect();
+    assert_eq!(
+        facets,
+        vec![
+            (1, false, 5, 22.0, 40.0, 48.0),
+            (1, true, 1, 620.0, 620.0, 620.0),
+            (4, false, 1, 200.0, 200.0, 200.0),
+        ]
+    );
+    assert_eq!(rows[0].listings, 5);
+    assert_eq!(rows[0].sold_qty, 5);
+}
+
+#[test]
+fn a_facet_with_no_live_ask_falls_back_to_its_own_median() {
+    // Nothing is live in these facets, so the reference is the facet's trailing
+    // median of counted sales — and one sample is not a median.
+    let mut b = Book::new();
+    // A near-mint copy that never leaves keeps blueprints 3 and 6 populated.
+    let plain = product(30, 3, 5, 1, 50);
+    let plain6 = product(60, 6, 51, 1, 50);
+    let mut played = product(61, 6, 52, 1, 10);
+    played["properties_hash"]["condition"] = json!("Played");
+    let mut dear_played = product(62, 6, 53, 1, 600);
+    dear_played["properties_hash"]["condition"] = json!("Played");
+    let cheap = reverse(31, 11, 10);
+    let second = reverse(32, 12, 11);
+    let outlier = reverse(33, 13, 900);
+    for day in 0..4 {
+        b.night(
+            day,
+            &[plain.clone(), cheap.clone(), played.clone(), plain6.clone()],
+        );
+    }
+    for day in 4..8 {
+        b.night(
+            day,
+            &[
+                plain.clone(),
+                second.clone(),
+                dear_played.clone(),
+                plain6.clone(),
+                keeper(),
+            ],
+        );
+    }
+    for day in 8..12 {
+        b.night(
+            day,
+            &[plain.clone(), outlier.clone(), plain6.clone(), keeper()],
+        );
+    }
+    for day in 12..15 {
+        b.night(day, &[plain.clone(), plain6.clone(), keeper()]);
+    }
+    let rows = sold_rows(&b.engine, &b.shaper.strings, D0, D0 + 15);
+    // The reverse facet sells at 20 PKN with no history, then at 22 PKN against
+    // that one sample; the 1800 PKN removal is 85x the 20-22 PKN median and goes.
+    let facets: Vec<(i64, bool, i32, f64)> = rows
+        .iter()
+        .map(|row| {
+            (
+                row.key.blueprint,
+                row.key.reverse,
+                row.key.day - D0,
+                row.median_pkn,
+            )
+        })
+        .collect();
+    assert_eq!(
+        facets,
+        vec![
+            (3, true, 4, 20.0),
+            (3, true, 8, 22.0),
+            (6, false, 4, 20.0),
+            (6, false, 8, 1200.0),
+        ]
+    );
+    assert!(rows.iter().all(|row| row.key.day != D0 + 12));
+}

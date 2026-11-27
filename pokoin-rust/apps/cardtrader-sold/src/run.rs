@@ -18,7 +18,7 @@ use crate::db;
 use crate::engine::{Day, Engine, Night};
 use crate::listing::{Raw, Rules, Shaper};
 use crate::nights::{self, date_of, day_of, parse_date, Game, RunDir};
-use crate::sold::{sold_rows, SoldRow};
+use crate::sold::{sold_rows_guarded, SoldRow};
 
 pub const REPLAY_NIGHTS: Day = 16;
 pub const WARMUP_NIGHTS: Day = 4;
@@ -282,17 +282,28 @@ async fn run_game(
             night_started.elapsed().as_secs_f64()
         );
     }
-    let rows = sold_rows(&engine, &shaper.strings, write_from, to);
+    let (rows, skipped) = sold_rows_guarded(&engine, &shaper.strings, write_from, to);
     let mut per_day: BTreeMap<String, (u64, i64)> = BTreeMap::new();
     for row in &rows {
         let entry = per_day.entry(date_of(row.key.day).to_string()).or_default();
         entry.0 += 1;
         entry.1 += row.sold_qty;
     }
+    // One line per night: a pulled overpriced ask is not a sale, and the days that
+    // lost rows to that guard say so.
+    for (day, skipped_rows) in &skipped {
+        eprintln!(
+            "pokoin-cardtrader-sold: {} {} outlier guard skipped {} sale rows",
+            game.slug,
+            date_of(*day),
+            skipped_rows
+        );
+    }
     report["nights"] = json!(night_reports);
     report["liveListings"] = json!(engine.books.values().map(|book| book.len()).sum::<usize>());
     report["episodes"] = json!(engine.episodes.len());
     report["soldRows"] = json!(rows.len());
+    report["outlierSkipped"] = json!(skipped.values().sum::<usize>());
     report["soldBlueprints"] = json!(rows
         .iter()
         .map(|row| row.key.blueprint)

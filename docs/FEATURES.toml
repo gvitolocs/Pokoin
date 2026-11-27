@@ -384,8 +384,8 @@ status = "partial"
 id = "sold-prices"
 name = "Visitor sees sold medians and price history"
 money = false
-entry = ["solid/src/components/desk/SoldPriceGraph.jsx", "solid/src/pages/Card.jsx", "market/src/price-history.js", "market/src/price-history-cache.js", "market/src/sold-graph.js"]
-proof = ["pokoin-rust/crates/catalog-api/src/sales/core.rs", "pokoin-rust/crates/catalog-api/src/sales/history_sources.rs", "pokoin-rust/crates/catalog-api/tests/price_history_pokoin_flow.rs", "pokoin-rust/crates/catalog-api/tests/price_history_cm_offers_flow.rs", "market/src/price-history.test.js", "market/src/price-history-cache.test.js", "market/src/sold-graph.test.js", "market/src/sold-sales.test.js", "solid/src/pages/Card.test.js", "market/src/card-desk-warm.test.js"]
+entry = ["solid/src/components/desk/SoldPriceGraph.jsx", "solid/src/pages/Card.jsx", "market/src/price-history.js", "market/src/price-history-cache.js", "market/src/sold-graph.js", "pokoin-rust/apps/cardtrader-sold/src/sold.rs"]
+proof = ["pokoin-rust/crates/catalog-api/src/sales/core.rs", "pokoin-rust/crates/catalog-api/src/sales/history_sources.rs", "pokoin-rust/crates/catalog-api/tests/price_history_pokoin_flow.rs", "pokoin-rust/crates/catalog-api/tests/price_history_cm_offers_flow.rs", "pokoin-rust/apps/cardtrader-sold/tests/engine.rs::a_removed_listing_far_above_the_facet_live_ask_is_not_a_sale", "pokoin-rust/apps/cardtrader-sold/tests/engine.rs::a_facet_with_no_live_ask_falls_back_to_its_own_median", "pokoin-rust/apps/cardtrader-sold/src/sold.rs::the_outlier_guard_counts_up_to_ten_times_the_reference", "market/src/price-history.test.js", "market/src/price-history-cache.test.js", "market/src/sold-graph.test.js", "market/src/sold-sales.test.js", "solid/src/pages/Card.test.js", "market/src/card-desk-warm.test.js"]
 status = "partial"
 
 [[flow]]
