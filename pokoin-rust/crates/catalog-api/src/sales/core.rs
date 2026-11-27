@@ -417,34 +417,81 @@ pub async fn read_oracle_sold_daily_rows(pool: &PgPool, card_id: i64, slice: &So
     })
 }
 
+/// `cardtrader-sold`'s `OUTLIER_FACTOR`, mirrored so the fallback series agrees
+/// with the rolled one: a day priced over this many times the facet's own
+/// trailing sales is an overpriced ask a seller pulled, not a copy that changed
+/// hands.
+const SOLD_OUTLIER_FACTOR: f64 = 10.0;
+/// The reference is the facet's sales over this many trailing days, and one sale
+/// is not a median.
+const SOLD_OUTLIER_DAYS: i32 = 30;
+const SOLD_OUTLIER_SAMPLES: i32 = 2;
+
+/// The `marketplace_price_observations` series, guarded like the nightly roll.
+///
+/// The roll measures a facet against its lowest live ask first and only then
+/// against its own sales; this fallback reads observations alone, and joining the
+/// current listing book here costs a `cardtrader_market_listing_snapshots` scan
+/// per slice — the same scan that ran past the Pi replica's statement timeout for
+/// a whole shop (`price_check::PRO_FLOOR_CHUNK`). So the reference is the trailing
+/// median of this slice's own sale prices, which the facet already is: the slice
+/// filters (`condition`, `language`, `reverse`, `first_edition`, `graded`) narrow
+/// these rows to one facet exactly as the roll groups them.
+fn card_sales_series_sql() -> String {
+    format!(
+        "
+      with sales as (
+        select
+          (observed_at at time zone 'utc')::date as day,
+          price_pkn,
+          quantity
+        from public.marketplace_price_observations
+        where blueprint_id in ({SALES_BLUEPRINT_SQL})
+          and price_pkn > 0
+          and source = 'cardtrader_removed_sale'
+          and {SOLD_ONCE_LISTING_SQL}
+          {SLICE}
+      ),
+      days as (
+        select
+          day,
+          percentile_cont(0.5) within group (order by price_pkn) as median_pkn,
+          min(price_pkn) as min_pkn,
+          max(price_pkn) as max_pkn,
+          coalesce(sum(quantity), 0)::integer as sold_qty,
+          count(*)::integer as listings,
+          count(*)::integer as sample_count
+        from sales
+        group by 1
+      ),
+      reference as (
+        select d.day, percentile_cont(0.5) within group (order by s.price_pkn) as ref_pkn
+        from days as d
+        join sales as s on s.day between d.day - {SOLD_OUTLIER_DAYS} and d.day - 1
+        group by 1
+        having count(*) >= {SOLD_OUTLIER_SAMPLES}
+      )
+      select days.day, days.median_pkn, days.min_pkn, days.max_pkn,
+             days.sold_qty, days.listings, days.sample_count
+      from days
+      left join reference using (day)
+      where reference.ref_pkn is null or days.median_pkn <= reference.ref_pkn * {SOLD_OUTLIER_FACTOR}
+      order by 1
+    ",
+        SLICE = sold_slice_sql(2)
+    )
+}
+
 /// `readOracleCardSalesSeries({ cardId, ...slice })`.
 pub async fn read_oracle_card_sales_series(pool: &PgPool, card_id: i64, slice: &SoldSlice) -> Result<Value, sqlx::Error> {
     let (missing, rows) = read_oracle_sold_daily_rows(pool, card_id, slice).await?;
     if !missing {
         return Ok(build_sales_series(&merge_sold_daily_rows(&rows)));
     }
-    let sql = format!(
-        "
-      select
-        (observed_at at time zone 'utc')::date as day,
-        percentile_cont(0.5) within group (order by price_pkn) as median_pkn,
-        min(price_pkn) as min_pkn,
-        max(price_pkn) as max_pkn,
-        coalesce(sum(quantity), 0)::integer as sold_qty,
-        count(*)::integer as listings,
-        count(*)::integer as sample_count
-      from public.marketplace_price_observations
-      where blueprint_id in ({SALES_BLUEPRINT_SQL})
-        and price_pkn > 0
-        and source = 'cardtrader_removed_sale'
-        and {SOLD_ONCE_LISTING_SQL}
-        {}
-      group by 1
-      order by 1
-    ",
-        sold_slice_sql(2)
-    );
-    let rows = rows_or_missing(pool, &sql, &with_card(card_id, slice.binds())).await?.unwrap_or_default();
+    let sql = card_sales_series_sql();
+    let rows = rows_or_missing(pool, &sql, &with_card(card_id, slice.binds()))
+        .await?
+        .unwrap_or_default();
     Ok(build_sales_series(&rows))
 }
 
@@ -691,6 +738,17 @@ mod tests {
         assert_eq!(to_fixed(1.005, 2), 1.0);
         assert_eq!(to_fixed(0.3333333333, 6), 0.333333);
         assert_eq!(to_fixed(-2.5, 0), -3.0);
+    }
+
+    #[test]
+    fn the_api_fallback_skips_an_outlier_against_its_own_trailing_median() {
+        // The fallback cannot join the live-ask book cheaply, so it measures a sale
+        // day against the median of that facet's earlier sales inside the slice.
+        let sql = card_sales_series_sql();
+        assert!(sql.contains("source = 'cardtrader_removed_sale'"));
+        assert!(sql.contains("between d.day - 30 and d.day - 1"));
+        assert!(sql.contains("having count(*) >= 2"));
+        assert!(sql.contains("days.median_pkn <= reference.ref_pkn * 10"));
     }
 
     #[test]
