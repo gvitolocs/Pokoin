@@ -13,6 +13,7 @@ import {
   soldDateLocale,
   soldFilterShowsAll,
   soldFilterValue,
+  soldGraphAxisExtent,
   soldGraphDateWindow,
   soldGraphGapSegments,
   soldGraphHoverRows,
@@ -269,10 +270,22 @@ export default function SoldPriceGraph(props) {
     // A sold day prices in `medianPkn`, a source day in `value`.
     const price = (row) => Number(row.value ?? row.medianPkn) || 0;
     const dayMs = (row) => Date.parse(`${row.day}T00:00:00Z`);
+    // Which series each plotted row belongs to: the axis compares a day only with
+    // the line it is drawn on. Tail-carried and today's point have no line of their
+    // own, so they always hold the scale.
+    const lineOf = new Map();
+    for (const [index, line] of [rows, ...others.map((row) => row.days)].entries()) {
+      for (const row of line) lineOf.set(row, index);
+    }
     const values = every.map((row) => price(row) * factor);
     // Today's Pokoin price is a plotted point like any other, so the scale holds it.
     if (nowOn()) values.push(nowValue() * factor);
-    const scale = soldGraphScale(Math.max(0, ...values), { minStep: factor === 1 ? 10 : 0.01 });
+    const axis = values.map((value, index) => ({
+      value,
+      sampleCount: every[index]?.sampleCount,
+      line: lineOf.get(every[index]),
+    }));
+    const scale = soldGraphScale(soldGraphAxisExtent(axis), { minStep: factor === 1 ? 10 : 0.01 });
     // The selected range, clipped to the first and last day anything has.
     const window = soldGraphDateWindow(every, bounds());
     if (!window) return null;

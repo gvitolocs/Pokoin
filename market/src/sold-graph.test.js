@@ -7,6 +7,7 @@ import {
   formatSoldDayWithYear,
   nearestSoldIndex,
   isSoldGraphClick,
+  soldGraphAxisExtent,
   soldGraphDateWindow,
   soldGraphDayMs,
   soldGraphDayOnOrBefore,
@@ -362,4 +363,35 @@ test('every tooltip row is the visitor currency, a small amount included', () =>
   assert.equal(soldGraphRowPrice(4, { local: '', pkn: '' }, ''), '4 PKN');
   assert.equal(soldGraphRowPrice(1000, { local: '', pkn: '' }, 'GBP'), '1000 PKN');
   assert.equal(soldGraphRowPrice(4, { local: '', pkn: '', pending: true }, ''), '');
+});
+
+test('a day with one sale never sets the sold axis on its own', () => {
+  // Victini 030/162 IT: the facet sells at 22-48 PKN and one pulled 3.10 EUR
+  // listing lands as a 620 PKN single-sample day, 30x the rest of the line.
+  const line = [
+    { value: 22, sampleCount: 3 },
+    { value: 24, sampleCount: 2 },
+    { value: 40, sampleCount: 4 },
+    { value: 48, sampleCount: 2 },
+    { value: 620, sampleCount: 1 },
+  ].map((point) => ({ ...point, line: 'sold' }));
+  assert.equal(soldGraphAxisExtent(line), 48);
+  assert.equal(soldGraphScale(soldGraphAxisExtent(line)).max, 50);
+  // The same day with two sales is a market day like any other.
+  const counted = line.map((point) => (point.sampleCount === 1 ? { ...point, sampleCount: 2 } : point));
+  assert.equal(soldGraphAxisExtent(counted), 620);
+  // A single sample within three times the median of its line holds the axis too.
+  assert.equal(soldGraphAxisExtent([
+    { value: 100, sampleCount: 2, line: 'a' },
+    { value: 200, sampleCount: 1, line: 'a' },
+  ]), 200);
+  // A line with nothing to compare against keeps its point.
+  assert.equal(soldGraphAxisExtent([{ value: 620, sampleCount: 1, line: 'alone' }]), 620);
+  // A live-source day quotes no sample count and always sets the ceiling.
+  assert.equal(soldGraphAxisExtent([
+    { value: 900, line: 'tcgplayer' },
+    { value: 20, sampleCount: 5, line: 'sold' },
+  ]), 900);
+  // Series share one axis: an ignored day of one line cannot stretch it for the other.
+  assert.equal(soldGraphAxisExtent([...line, { value: 300, sampleCount: 6, line: 'cardmarket' }]), 300);
 });

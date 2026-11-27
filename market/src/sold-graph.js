@@ -172,6 +172,66 @@ export function activeSoldIndex(hover, dayCount) {
 }
 
 /**
+ * A sold day of one sale has to be this far over the median of its own line's
+ * other days before the axis stops holding it. One pulled overpriced listing is
+ * a seller leaving, not a market day, and it used to flatten every line that
+ * shares the plot.
+ */
+export const SOLD_GRAPH_OUTLIER_FACTOR = 3;
+
+function soldGraphMedian(values) {
+  if (!values.length) {
+    return 0;
+  }
+  const sorted = [...values].sort((left, right) => left - right);
+  const mid = sorted.length >> 1;
+  return sorted.length % 2 ? sorted[mid] : (sorted[mid - 1] + sorted[mid]) / 2;
+}
+
+/**
+ * The value the sold axis is sized to, over every plotted point of one graph. A
+ * point is a number or `{ value, sampleCount, line }`, where `line` names the
+ * series it is drawn on. A day whose `sampleCount` is 1 and whose price is over
+ * `SOLD_GRAPH_OUTLIER_FACTOR` times the median of the other days of its own line
+ * is ignored for the extent only: `soldGraphY` still draws it, against the axis
+ * top. A point quoting no sample count (a live price source, today's Pokoin
+ * offer) or no line is never ignored, and a line with nothing to compare against
+ * keeps its point.
+ */
+export function soldGraphAxisExtent(points) {
+  const list = Array.isArray(points) ? points : [];
+  const valueOf = (point) => Math.max(0, Number(point?.value ?? point) || 0);
+  const lineOf = (point, index) => {
+    const line = point?.line;
+    return line === undefined || line === null ? `#point ${index}` : String(line);
+  };
+  const peers = new Map();
+  list.forEach((point, index) => {
+    const key = lineOf(point, index);
+    const group = peers.get(key) || [];
+    group.push(index);
+    peers.set(key, group);
+  });
+  let max = 0;
+  list.forEach((point, index) => {
+    const value = valueOf(point);
+    if (Number(point?.sampleCount) === 1) {
+      const rest = (peers.get(lineOf(point, index)) || [])
+        .filter((peer) => peer !== index)
+        .map((peer) => valueOf(list[peer]));
+      const median = soldGraphMedian(rest);
+      if (median > 0 && value > median * SOLD_GRAPH_OUTLIER_FACTOR) {
+        return;
+      }
+    }
+    if (value > max) {
+      max = value;
+    }
+  });
+  return max;
+}
+
+/**
  * Five steps from zero, sized to the data: the smallest 1–2–2.5–5 step (times a
  * power of ten, never under 10) whose fifth tick reaches the highest value. The
  * line always uses at least half the plot's height, so 7,000 PKN reads on a
