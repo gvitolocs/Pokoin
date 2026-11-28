@@ -524,7 +524,11 @@ fn guarded_sales_days(rows: &[Value]) -> Vec<Value> {
 }
 
 /// `readOracleCardSalesSeries({ cardId, ...slice })`.
-pub async fn read_oracle_card_sales_series(pool: &PgPool, card_id: i64, slice: &SoldSlice) -> Result<Value, sqlx::Error> {
+pub async fn read_oracle_card_sales_series(
+    pool: &PgPool,
+    card_id: i64,
+    slice: &SoldSlice,
+) -> Result<Value, sqlx::Error> {
     let (missing, rows) = read_oracle_sold_daily_rows(pool, card_id, slice).await?;
     if !missing {
         return Ok(build_sales_series(&merge_sold_daily_rows(&rows)));
@@ -789,9 +793,7 @@ mod tests {
         let kept = |days: &[(&str, f64)]| -> Vec<String> {
             let rows: Vec<Value> = days
                 .iter()
-                .map(|(day, median)| {
-                    json!({"day": day, "median_pkn": median, "sample_count": 1})
-                })
+                .map(|(day, median)| json!({"day": day, "median_pkn": median, "sample_count": 1}))
                 .collect();
             guarded_sales_days(&rows)
                 .iter()
