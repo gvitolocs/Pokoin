@@ -266,9 +266,10 @@ fn reverse(id: u64, seller: u64, cents: i64) -> serde_json::Value {
 #[test]
 fn a_removed_listing_far_above_the_facet_live_ask_is_not_a_sale() {
     // Victini, Temporal Forces 030/162 IT: one seller pulls six listings of one
-    // stack on one night, five priced 0.11-0.24 EUR and one 3.10 EUR while the
-    // printing's lowest live ask is 0.11. The 3.10 EUR removal (620 PKN against a
-    // 22 PKN ask) is not a copy changing hands, so it never enters the median.
+    // stack on one night, five priced 0.11-0.24 EUR and one 3.10 EUR, while the
+    // printing's live asks are 0.11, 0.19, 0.20, 0.20 and 0.24 EUR. Their median is
+    // 0.20 EUR (40 PKN) and the 3.10 EUR removal is 620 PKN, so 15.5x the ask: not
+    // a copy changing hands, and it never enters the median.
     let mut b = Book::new();
     let mut six: Vec<serde_json::Value> = [11, 11, 20, 22, 24, 310]
         .iter()
@@ -280,18 +281,33 @@ fn a_removed_listing_far_above_the_facet_live_ask_is_not_a_sale() {
     let mut mirror = product(17, 1, 7, 1, 310);
     mirror["properties_hash"]["mtg_foil"] = json!(true);
     six.push(mirror);
-    // Another seller's 0.11 EUR ask, live for the whole replay.
-    let ask = product(700, 1, 8, 1, 11);
+    // Five sellers asking on the printing, live for the whole replay.
+    let asks: Vec<serde_json::Value> = [11, 19, 20, 20, 24]
+        .iter()
+        .enumerate()
+        .map(|(row, cents)| product(700 + row as u64, 1, 8 + row as u64, 1, *cents))
+        .collect();
+    // Two Played copies that never leave: another facet of the same printing, so
+    // the book is not read as a halved dump when the six vanish.
+    let mut played = product(80, 1, 24, 1, 50);
+    played["properties_hash"]["condition"] = json!("Played");
+    let mut played2 = product(81, 1, 25, 1, 60);
+    played2["properties_hash"]["condition"] = json!("Played");
     // A 2 EUR removal against a 1 EUR live ask is 2x: a market day like any other.
     let mid = product(40, 4, 21, 1, 100);
     let mid_ask = product(41, 4, 22, 1, 50);
     for day in 0..4 {
         let mut all = six.clone();
-        all.extend([ask.clone(), mid.clone(), mid_ask.clone(), keeper()]);
+        all.extend(asks.clone());
+        all.extend([played.clone(), played2.clone()]);
+        all.extend([mid.clone(), mid_ask.clone(), keeper()]);
         b.night(day, &all);
     }
     for day in 4..7 {
-        b.night(day, &[ask.clone(), mid_ask.clone(), keeper()]);
+        let mut all = asks.clone();
+        all.extend([played.clone(), played2.clone()]);
+        all.extend([mid_ask.clone(), keeper()]);
+        b.night(day, &all);
     }
     let rows = sold_rows(&b.engine, &b.shaper.strings, D0, D0 + 7);
     let facets: Vec<(i64, bool, i64, f64, f64, f64)> = rows
@@ -317,6 +333,68 @@ fn a_removed_listing_far_above_the_facet_live_ask_is_not_a_sale() {
     );
     assert_eq!(rows[0].listings, 5);
     assert_eq!(rows[0].sold_qty, 5);
+}
+
+#[test]
+fn a_facets_single_live_ask_is_no_reference_at_all() {
+    // One seller asking 0.01 EUR (2 PKN) on a printing that genuinely sells at
+    // 0.25 EUR (50 PKN). Measuring the facet against that lone ask calls every real
+    // sale 25x the market; one ask is a price, not a median, so nothing measures
+    // this facet and the sale counts.
+    let mut b = Book::new();
+    let sold = product(10, 1, 7, 1, 25);
+    let ask = product(700, 1, 8, 1, 1);
+    for day in 0..4 {
+        b.night(day, &[sold.clone(), ask.clone(), keeper()]);
+    }
+    for day in 4..7 {
+        b.night(day, &[ask.clone(), keeper()]);
+    }
+    let rows = sold_rows(&b.engine, &b.shaper.strings, D0, D0 + 7);
+    assert_eq!(rows.len(), 1);
+    assert_eq!(
+        (rows[0].sample_count, rows[0].min_pkn, rows[0].median_pkn),
+        (1, 50.0, 50.0)
+    );
+}
+
+#[test]
+fn a_cheap_ask_among_real_asks_does_not_suppress_the_facet() {
+    // The printing is asked at 0.01, 1.50, 1.60 and 1.70 EUR: the median is 310 PKN
+    // and a 0.01 EUR copy is no evidence about what 1.50 EUR copies sell for. The
+    // troll ask stays in the book; the three removals enter the day.
+    let mut b = Book::new();
+    let sold: Vec<serde_json::Value> = [10, 11, 12]
+        .iter()
+        .map(|id| product(*id, 1, 7, 1, 150))
+        .collect();
+    let asks: Vec<serde_json::Value> = [1, 150, 160, 170]
+        .iter()
+        .enumerate()
+        .map(|(row, cents)| product(700 + row as u64, 1, 8 + row as u64, 1, *cents))
+        .collect();
+    for day in 0..4 {
+        let mut all = sold.clone();
+        all.extend(asks.clone());
+        all.push(keeper());
+        b.night(day, &all);
+    }
+    for day in 4..7 {
+        let mut all = asks.clone();
+        all.push(keeper());
+        b.night(day, &all);
+    }
+    let rows = sold_rows(&b.engine, &b.shaper.strings, D0, D0 + 7);
+    assert_eq!(rows.len(), 1);
+    assert_eq!(
+        (
+            rows[0].sample_count,
+            rows[0].min_pkn,
+            rows[0].median_pkn,
+            rows[0].max_pkn
+        ),
+        (3, 300.0, 300.0, 300.0)
+    );
 }
 
 #[test]

@@ -39,10 +39,10 @@ pub struct SoldRow {
 pub const OUTLIER_FACTOR: f64 = 10.0;
 /// `pro_floor_all_sql` reads an offer no dump saw for this many days as gone.
 const OUTLIER_ASK_DAYS: Day = 3;
-/// Without a live ask the reference is the facet's counted sales over this many
-/// trailing days.
+/// The trailing days of counted sales a facet's own series is measured over.
 const OUTLIER_MEDIAN_DAYS: Day = 30;
-/// One sale is a price, not a median.
+/// One value is a price, not a median: neither a lone ask nor a lone counted sale
+/// is a reference.
 const OUTLIER_MEDIAN_SAMPLES: usize = 2;
 
 /// The group a live ask is measured over: `pro_floor_all_sql`'s `group by`, plus
@@ -71,23 +71,41 @@ impl FacetKey {
     }
 }
 
-/// Whether one provisional sale price enters its day's median. `live_ask` is the
-/// facet's lowest current ask; `median` stands in for it only when the facet has
-/// no ask. A facet with neither reference counts as it did before the guard, and
-/// exactly `OUTLIER_FACTOR` times still counts.
-pub fn counts_as_sale(price: f64, live_ask: Option<f64>, median: Option<f64>) -> bool {
-    match live_ask.or(median).filter(|reference| *reference > 0.0) {
-        Some(reference) => price <= reference * OUTLIER_FACTOR,
-        None => true,
-    }
+/// Whether one provisional sale price enters its day's median. The reference is the
+/// larger of `ask_median` — the median of the facet's live asks — and `sold_median`,
+/// the median of the sales this facet counted over the trailing month. Taking the
+/// larger is what stops one cheap listing from pulling a whole facet's series out:
+/// a sale is skipped only when it is over `OUTLIER_FACTOR` times both of them. A
+/// facet with neither reference counts as it did before the guard, and exactly
+/// `OUTLIER_FACTOR` times still counts.
+pub fn counts_as_sale(price: f64, ask_median: Option<f64>, sold_median: Option<f64>) -> bool {
+    let reference = [ask_median, sold_median]
+        .into_iter()
+        .flatten()
+        .filter(|value| *value > 0.0)
+        .fold(0.0, f64::max);
+    reference == 0.0 || price <= reference * OUTLIER_FACTOR
 }
 
-/// Each facet's lowest current live ask, read the way `pro_floor_all_sql` reads
-/// the book: copies left, seen by a recent dump, priced above zero, and not a
-/// seller on vacation. The in-memory listing carries no seller type and no
-/// signed or altered flag, so those three SQL filters are not applied here.
-fn live_asks(engine: &Engine, as_of: Day) -> FxMap<FacetKey, f64> {
-    let mut asks: FxMap<FacetKey, f64> = FxMap::default();
+/// The middle of a count, or the mean of the two middles — `percentile_cont(0.5)`.
+fn median(mut values: Vec<f64>) -> f64 {
+    values.sort_by(f64::total_cmp);
+    percentile_cont(&values, 0.5)
+}
+
+/// A facet's median current live ask: a lone ask is a price, not a reference, so a
+/// facet with one ask has none at all and no single cheap seller can pull a whole
+/// facet's series down.
+pub fn ask_median(asks: &[f64]) -> Option<f64> {
+    (asks.len() >= OUTLIER_MEDIAN_SAMPLES).then(|| median(asks.to_vec()))
+}
+
+/// Each facet's live asks, read the way `pro_floor_all_sql` reads the book: copies
+/// left, seen by a recent dump, priced above zero, and not a seller on vacation.
+/// The in-memory listing carries no seller type and no signed or altered flag, so
+/// those three SQL filters are not applied here.
+fn ask_medians(engine: &Engine, as_of: Day) -> FxMap<FacetKey, f64> {
+    let mut asks: FxMap<FacetKey, Vec<f64>> = FxMap::default();
     for book in engine.books.values() {
         for snap in book.values() {
             let listing = &snap.listing;
@@ -101,13 +119,12 @@ fn live_asks(engine: &Engine, as_of: Day) -> FxMap<FacetKey, f64> {
             let Some(price) = listing.price_pkn.filter(|price| *price > 0.0) else {
                 continue;
             };
-            let entry = asks.entry(FacetKey::of(listing)).or_insert(price);
-            if price < *entry {
-                *entry = price;
-            }
+            asks.entry(FacetKey::of(listing)).or_default().push(price);
         }
     }
-    asks
+    asks.into_iter()
+        .filter_map(|(facet, prices)| ask_median(&prices).map(|ask| (facet, ask)))
+        .collect()
 }
 
 /// One sale the roll may count, with everything the row needs.
@@ -178,10 +195,11 @@ fn sold_key(strings: &Strings, listing: &Listing, day: Day) -> Option<SoldKey> {
     })
 }
 
-/// The facet's median of the sales that counted before `day`, when that series
-/// has the samples a median needs.
+/// The facet's median of the sales the guard kept before `day` — never the day
+/// under judgment, so an outlier cannot vouch for itself — when that series has
+/// the samples a median needs.
 fn median_before(counted: &VecDeque<(Day, f64)>, day: Day) -> Option<f64> {
-    let mut prices: Vec<f64> = counted
+    let prices: Vec<f64> = counted
         .iter()
         .filter(|(seen, _)| *seen < day)
         .map(|(_, price)| *price)
@@ -189,8 +207,7 @@ fn median_before(counted: &VecDeque<(Day, f64)>, day: Day) -> Option<f64> {
     if prices.len() < OUTLIER_MEDIAN_SAMPLES {
         return None;
     }
-    prices.sort_by(f64::total_cmp);
-    Some(percentile_cont(&prices, 0.5))
+    Some(median(prices))
 }
 
 /// Rows for removed days in `[from, to]`, from the engine's final state (the
@@ -220,7 +237,7 @@ pub fn sold_rows_guarded(
             .insert(episode.removed_day);
     }
     let live = engine.live_listing_ids();
-    let asks = live_asks(engine, to);
+    let asks = ask_medians(engine, to);
     // Every sale of the replay, by facet and then by day, so each day is measured
     // against the sales the nights before it already counted.
     let mut sales: Vec<Sale> = engine
@@ -249,12 +266,7 @@ pub fn sold_rows_guarded(
             counted.pop_front();
         }
         let ask = asks.get(&sale.facet).copied();
-        let median = if ask.is_none() {
-            median_before(&counted, sale.key.day)
-        } else {
-            None
-        };
-        if !counts_as_sale(sale.price, ask, median) {
+        if !counts_as_sale(sale.price, ask, median_before(&counted, sale.key.day)) {
             if in_window {
                 *skipped.entry(sale.key.day).or_default() += 1;
             }
@@ -331,5 +343,23 @@ mod tests {
         // reference is no reference at all.
         assert!(counts_as_sale(1_800.0, None, None));
         assert!(counts_as_sale(1_800.0, Some(0.0), None));
+    }
+
+    #[test]
+    fn the_guard_takes_the_larger_median_as_the_reference() {
+        // The larger median measures the sale, so a 2 PKN ask cannot pull down a
+        // facet whose counted sales clear 155 PKN — nor the other way around.
+        assert!(counts_as_sale(300.0, Some(2.0), Some(155.0)));
+        assert!(counts_as_sale(300.0, Some(155.0), Some(2.0)));
+        assert!(!counts_as_sale(1_900.0, Some(150.0), Some(160.0)));
+    }
+
+    #[test]
+    fn a_facets_lone_live_ask_has_no_median_to_measure_by() {
+        // A facet's ask reference is its median, and it needs two asks to exist.
+        assert_eq!(ask_median(&[]), None);
+        assert_eq!(ask_median(&[2.0]), None);
+        assert_eq!(ask_median(&[22.0, 38.0, 40.0, 40.0, 48.0]), Some(40.0));
+        assert_eq!(ask_median(&[22.0, 38.0, 40.0, 44.0]), Some(39.0));
     }
 }

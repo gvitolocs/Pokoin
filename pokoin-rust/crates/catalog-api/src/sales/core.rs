@@ -422,21 +422,25 @@ pub async fn read_oracle_sold_daily_rows(pool: &PgPool, card_id: i64, slice: &So
 /// trailing sales is an overpriced ask a seller pulled, not a copy that changed
 /// hands.
 const SOLD_OUTLIER_FACTOR: f64 = 10.0;
-/// The reference is the facet's sales over this many trailing days, and one sale
-/// is not a median.
+/// The reference is the median of this facet's counted sale days over this many
+/// trailing days, and one day is not a median.
 const SOLD_OUTLIER_DAYS: i32 = 30;
 const SOLD_OUTLIER_SAMPLES: i32 = 2;
 
-/// The `marketplace_price_observations` series, guarded like the nightly roll.
+/// The `marketplace_price_observations` series, one row per sale day.
 ///
-/// The roll measures a facet against its lowest live ask first and only then
-/// against its own sales; this fallback reads observations alone, and joining the
-/// current listing book here costs a `cardtrader_market_listing_snapshots` scan
+/// The roll measures a facet against its median live ask and against its own
+/// counted sales; this fallback reads observations alone, and joining the current
+/// listing book here costs a `cardtrader_market_listing_snapshots` scan
 /// per slice — the same scan that ran past the Pi replica's statement timeout for
 /// a whole shop (`price_check::PRO_FLOOR_CHUNK`). So the reference is the trailing
-/// median of this slice's own sale prices, which the facet already is: the slice
+/// median of this slice's own sale days, which the facet already is: the slice
 /// filters (`condition`, `language`, `reverse`, `first_edition`, `graded`) narrow
 /// these rows to one facet exactly as the roll groups them.
+///
+/// The guard itself is `guarded_sales_days`, not SQL: a day's reference may only be
+/// built from the days the guard kept, and a query cannot test its own output before
+/// it writes it.
 fn card_sales_series_sql() -> String {
     format!(
         "
@@ -451,35 +455,72 @@ fn card_sales_series_sql() -> String {
           and source = 'cardtrader_removed_sale'
           and {SOLD_ONCE_LISTING_SQL}
           {SLICE}
-      ),
-      days as (
-        select
-          day,
-          percentile_cont(0.5) within group (order by price_pkn) as median_pkn,
-          min(price_pkn) as min_pkn,
-          max(price_pkn) as max_pkn,
-          coalesce(sum(quantity), 0)::integer as sold_qty,
-          count(*)::integer as listings,
-          count(*)::integer as sample_count
-        from sales
-        group by 1
-      ),
-      reference as (
-        select d.day, percentile_cont(0.5) within group (order by s.price_pkn) as ref_pkn
-        from days as d
-        join sales as s on s.day between d.day - {SOLD_OUTLIER_DAYS} and d.day - 1
-        group by 1
-        having count(*) >= {SOLD_OUTLIER_SAMPLES}
       )
-      select days.day, days.median_pkn, days.min_pkn, days.max_pkn,
-             days.sold_qty, days.listings, days.sample_count
-      from days
-      left join reference using (day)
-      where reference.ref_pkn is null or days.median_pkn <= reference.ref_pkn * {SOLD_OUTLIER_FACTOR}
+      select
+        day,
+        percentile_cont(0.5) within group (order by price_pkn) as median_pkn,
+        min(price_pkn) as min_pkn,
+        max(price_pkn) as max_pkn,
+        coalesce(sum(quantity), 0)::integer as sold_qty,
+        count(*)::integer as listings,
+        count(*)::integer as sample_count
+      from sales
+      group by 1
       order by 1
     ",
         SLICE = sold_slice_sql(2)
     )
+}
+
+/// Days from one another, so a trailing window needs no clock.
+fn day_ordinal(day: &str) -> Option<i64> {
+    let date = chrono::NaiveDate::parse_from_str(day, "%Y-%m-%d").ok()?;
+    let epoch = chrono::NaiveDate::from_ymd_opt(2000, 1, 1)?;
+    Some(date.signed_duration_since(epoch).num_days())
+}
+
+/// The sale days this slice keeps, oldest first, guarded the way the nightly roll
+/// guards a facet: a day priced over `SOLD_OUTLIER_FACTOR` times the median of the
+/// `SOLD_OUTLIER_DAYS` days before it is an overpriced ask a seller pulled. The
+/// reference is built from kept days only and never includes the day under
+/// judgment, so a pulled ask cannot vouch for itself nor lift the days after it, and
+/// a day with too few earlier days to measure against counts as it did before.
+fn guarded_sales_days(rows: &[Value]) -> Vec<Value> {
+    let mut days: Vec<(i64, f64, &Value)> = rows
+        .iter()
+        .filter_map(|row| {
+            let day = day_key(
+                [
+                    row.get("day"),
+                    row.get("observed_day"),
+                    row.get("observed_at"),
+                ]
+                .into_iter()
+                .flatten()
+                .find(|value| js::truthy(Some(value))),
+            );
+            Some((
+                day_ordinal(&day)?,
+                round_pkn(coalesce(row, &["median_pkn", "medianPkn"])),
+                row,
+            ))
+        })
+        .filter(|(_, median, _)| *median > 0.0)
+        .collect();
+    days.sort_by_key(|(ordinal, _, _)| *ordinal);
+    let mut history: Vec<(i64, f64)> = Vec::with_capacity(days.len());
+    let mut kept: Vec<Value> = Vec::with_capacity(days.len());
+    for (ordinal, median, row) in days {
+        history.retain(|(seen, _)| *seen >= ordinal - i64::from(SOLD_OUTLIER_DAYS));
+        let reference = (history.len() >= SOLD_OUTLIER_SAMPLES as usize)
+            .then(|| median_of(&history.iter().map(|(_, value)| *value).collect::<Vec<_>>()));
+        if reference.is_some_and(|reference| median > reference * SOLD_OUTLIER_FACTOR) {
+            continue;
+        }
+        history.push((ordinal, median));
+        kept.push(row.clone());
+    }
+    kept
 }
 
 /// `readOracleCardSalesSeries({ cardId, ...slice })`.
@@ -492,7 +533,7 @@ pub async fn read_oracle_card_sales_series(pool: &PgPool, card_id: i64, slice: &
     let rows = rows_or_missing(pool, &sql, &with_card(card_id, slice.binds()))
         .await?
         .unwrap_or_default();
-    Ok(build_sales_series(&rows))
+    Ok(build_sales_series(&guarded_sales_days(&rows)))
 }
 
 fn row_matches_sold_slice(row: &Value, slice: &SoldSlice, omit: &str) -> bool {
@@ -741,14 +782,70 @@ mod tests {
     }
 
     #[test]
-    fn the_api_fallback_skips_an_outlier_against_its_own_trailing_median() {
-        // The fallback cannot join the live-ask book cheaply, so it measures a sale
-        // day against the median of that facet's earlier sales inside the slice.
+    fn the_api_fallback_guard_drops_a_day_without_letting_it_vouch_for_the_next() {
+        // Each kept day stands for its own sales: the reference is the median of the
+        // earlier kept days, so a pulled ask neither judges itself nor lifts the day
+        // that follows it.
+        let kept = |days: &[(&str, f64)]| -> Vec<String> {
+            let rows: Vec<Value> = days
+                .iter()
+                .map(|(day, median)| {
+                    json!({"day": day, "median_pkn": median, "sample_count": 1})
+                })
+                .collect();
+            guarded_sales_days(&rows)
+                .iter()
+                .map(|row| js::string_or_empty(row.get("day")))
+                .collect()
+        };
+        // A 100 and a 200 PKN day give a 150 PKN median, so the cap is 1500 PKN. Both
+        // big days go, and the second is not rescued by the first.
+        assert_eq!(
+            kept(&[
+                ("2026-10-01", 100.0),
+                ("2026-10-02", 200.0),
+                ("2026-10-03", 1_900.0),
+                ("2026-10-04", 1_800.0),
+                ("2026-10-05", 210.0),
+            ]),
+            ["2026-10-01", "2026-10-02", "2026-10-05"]
+        );
+        // One earlier day is not a median, so nothing is measured against it.
+        assert_eq!(
+            kept(&[("2026-10-01", 100.0), ("2026-10-02", 9_000.0)]).len(),
+            2
+        );
+        // Exactly ten times still sells.
+        assert_eq!(
+            kept(&[
+                ("2026-10-01", 100.0),
+                ("2026-10-02", 200.0),
+                ("2026-10-03", 1_500.0)
+            ])
+            .len(),
+            3
+        );
+        // The window is thirty trailing days: with no kept day inside it a sale day
+        // counts as it did before the guard.
+        assert_eq!(
+            kept(&[
+                ("2026-01-01", 100.0),
+                ("2026-01-02", 200.0),
+                ("2026-06-01", 1_900.0)
+            ])
+            .len(),
+            3
+        );
+    }
+
+    #[test]
+    fn the_api_fallback_builds_no_reference_in_sql() {
+        // The day rows come from SQL and the guard runs over them here, because a
+        // query cannot leave the days it rejects out of their own reference.
         let sql = card_sales_series_sql();
         assert!(sql.contains("source = 'cardtrader_removed_sale'"));
-        assert!(sql.contains("between d.day - 30 and d.day - 1"));
-        assert!(sql.contains("having count(*) >= 2"));
-        assert!(sql.contains("days.median_pkn <= reference.ref_pkn * 10"));
+        assert!(sql.contains("group by 1"));
+        assert!(!sql.contains("reference"));
     }
 
     #[test]
