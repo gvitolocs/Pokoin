@@ -105,15 +105,25 @@ export function promoLogoSrc(banner, { pokemon = false } = {}) {
   return '';
 }
 
+/**
+ * The featured-set slide. A missing lede never falls back to the CTA text:
+ * the hero would print the button sentence twice.
+ */
+export function featuredPromoBanner(config) {
+  const title = String(config?.newCardsSet || '').trim();
+  return {
+    slug: title.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, ''),
+    series: 'Pokémon',
+    title,
+    lede: String(config?.lede || '').trim() || 'The newest set is on the floor.',
+    cta: 'Explore cards from this expansion',
+    western: config?.western === true,
+  };
+}
+
 /** Current expansions on the home promo carousel (five slides). */
 export const PROMO_BANNERS = [
-  {
-    slug: featuredSet.newCardsSet.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, ''),
-    series: 'Pokémon',
-    title: featuredSet.newCardsSet,
-    lede: 'Explore cards from this expansion.',
-    cta: 'Explore cards from this expansion',
-  },
+  featuredPromoBanner(featuredSet),
   {
     slug: 'mega-evolution',
     series: 'Mega Evolution',

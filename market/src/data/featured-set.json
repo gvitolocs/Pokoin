@@ -1,1 +1,7 @@
-{ "newCardsSet": "Delta Reign", "aliases": ["delta reign"], "updated": "2026-11-13" }
+{
+  "newCardsSet": "Delta Reign",
+  "aliases": ["delta reign"],
+  "updated": "2026-11-13",
+  "lede": "The newest Mega Evolution set is on the floor.",
+  "western": true
+}
