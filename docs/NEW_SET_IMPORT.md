@@ -258,8 +258,12 @@ CardVault sources are under `~/Projects/Startup/Pokoin/cardvault/pokemon_card_va
    does not test prices.
 10. **Featured selection** — Pokémon only.
     - Override file `market/src/data/featured-set.json`
-      (`{"newCardsSet": "Delta Reign", "aliases": [...], "updated": "…"}`),
+      (`{"newCardsSet": "Delta Reign", "aliases": [...], "updated": "…",
+      "lede": "The newest Mega Evolution set is on the floor.", "western": true}`),
       read by `scripts/sync-marketplace-rails.py` (`NEW_CARDS_SET`) and by the SPA.
+      When the featured set changes, also change `lede` (the one sentence under the
+      wordmark on the /marketplace hero) and set `western` to true only when the
+      set's wordmark spells the set name (western sets).
     - The rail itself is *persisted* by `sync-marketplace-rails.py` (nezopt
       timer, every 5 min after boot, `scripts/marketplace-rails-sync.timer`).
       The timer runs a **copy** of the script and of `featured-set.json`

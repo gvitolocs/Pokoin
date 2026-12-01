@@ -3,6 +3,7 @@ import test from 'node:test';
 import { GAMES } from './game.js';
 import {
   PROMO_BANNERS,
+  featuredPromoBanner,
   promoLogoIsName,
   promoLogoSrc,
   readStoredPromoBanners,
@@ -100,4 +101,23 @@ test('pokemon promo logos use the set wordmark path', () => {
 test('featured banner follows the configured set', () => {
   assert.equal(PROMO_BANNERS[0].title, 'Delta Reign');
   assert.equal(PROMO_BANNERS[0].slug, 'delta-reign');
+  assert.equal(PROMO_BANNERS[0].lede, 'The newest Mega Evolution set is on the floor.');
+});
+
+test('featured slide shows its wordmark and one sentence, not the set name twice', () => {
+  const featured = PROMO_BANNERS[0];
+  assert.equal(promoLogoIsName(featured), true, 'the wordmark already writes the set name');
+  const lede = featured.lede.toLowerCase();
+  assert.notEqual(lede, featured.cta.toLowerCase());
+  assert.notEqual(lede, `${featured.cta.toLowerCase()}.`);
+  assert.ok(!lede.includes(featured.title.toLowerCase()), `${featured.lede} repeats ${featured.title}`);
+});
+
+test('featured lede falls back instead of reusing the button text', () => {
+  assert.equal(featuredPromoBanner({ newCardsSet: 'Delta Reign' }).lede, 'The newest set is on the floor.');
+  assert.equal(featuredPromoBanner({ newCardsSet: 'Delta Reign', lede: '   ' }).lede, 'The newest set is on the floor.');
+  assert.equal(featuredPromoBanner({ newCardsSet: 'Storm Emeralda', lede: ' Curated. ' }).lede, 'Curated.');
+  assert.equal(featuredPromoBanner({ newCardsSet: 'Storm Emeralda', lede: 'Curated.' }).western, false);
+  assert.equal(featuredPromoBanner({ newCardsSet: 'Storm Emeralda', lede: 'Curated.', western: true }).western, true);
+  assert.equal(featuredPromoBanner({ newCardsSet: 'Delta Reign', lede: 'Curated.' }).cta, 'Explore cards from this expansion');
 });
