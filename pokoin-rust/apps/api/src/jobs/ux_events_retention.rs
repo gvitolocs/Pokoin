@@ -11,7 +11,9 @@
 //! not of a flag the code could forget to check. `--apply` deletes in batches of
 //! 10,000 rows, so the first run against a table nobody ever pruned is many short
 //! transactions rather than one lock that outlives the timer — and a run the unit's
-//! stop deadline cuts is finished by the next one.
+//! stop deadline cuts is finished by the next one. The counts that size those
+//! batches are read on the writer too: a replica that lags still counts the rows the
+//! age pass just removed, which would make the cap pass cut young rows for nothing.
 //!
 //! Both passes print counts and nothing else: no session id, no path, no step. The
 //! cap pass logs at error level as well, because a table that has to be truncated
@@ -199,6 +201,26 @@ fn report(
     })
 }
 
+/// Which pool the counts that decide a delete are read on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum CountSource {
+    /// `--apply`: the pool the deletes run on
+    Writer,
+    /// a dry run: whichever pool the unit was given
+    Replica,
+}
+
+/// A run that deletes counts rows on the connection it deletes from. On a lagging
+/// replica `total_count` still holds the rows the age pass has just removed, so
+/// `over` reads too large and the cap pass cuts young rows that no longer needed
+/// cutting; a dry run deletes nothing and may read wherever it likes.
+pub(super) fn count_source(apply: bool) -> CountSource {
+    match apply {
+        true => CountSource::Writer,
+        false => CountSource::Replica,
+    }
+}
+
 async fn aged_count(db: &PgPool, days: i64) -> Result<u64> {
     let rows: i64 = sqlx::query_scalar(AGED_COUNT_SQL)
         .bind(days)
@@ -249,8 +271,14 @@ pub(super) async fn run(options: &Options) -> Result<()> {
         true => Some(super::writer_pool(&read).await?),
         false => None,
     };
-    let counts = read.clone();
-    let totals = read.clone();
+    // With `--apply` the counts that decide a delete are read on the pool the
+    // deletes run on, and a dry run keeps the replica it was given.
+    let deciding = match count_source(options.apply) {
+        CountSource::Writer => writer.clone().expect("an apply run opened its writer"),
+        CountSource::Replica => read.clone(),
+    };
+    let counts = deciding.clone();
+    let totals = deciding.clone();
     let summary = prune(
         rules,
         options.apply,
@@ -460,6 +488,41 @@ mod tests {
         );
         assert_eq!(summary["aged"], json!(0));
         assert_eq!(summary["overCap"], json!(0));
+    }
+
+    /// The pool a run counts on is the pool it deletes on. The choice is asserted
+    /// twice: as the rule, and as the wiring of the two closures in `run`, because
+    /// a lagging replica's `count(*)` is exactly what would send the cap pass under
+    /// the cap for rows that are already gone.
+    #[test]
+    fn an_apply_run_counts_where_it_deletes() {
+        assert_eq!(count_source(true), CountSource::Writer);
+        assert_eq!(
+            count_source(false),
+            CountSource::Replica,
+            "a dry run has no delete to agree with"
+        );
+
+        let source = include_str!("ux_events_retention.rs");
+        let (_, after) = source
+            .split_once("pub(super) async fn run(options: &Options)")
+            .expect("the job's run is in this file");
+        let run = after
+            .split_once("#[cfg(test)]")
+            .map_or(after, |(head, _)| head);
+        assert!(
+            run.contains("match count_source(options.apply)"),
+            "one choice, made from the mode the run was given"
+        );
+        assert!(
+            run.contains("let counts = deciding.clone();")
+                && run.contains("let totals = deciding.clone();"),
+            "both counts that size a delete read the chosen pool"
+        );
+        assert!(
+            !run.contains("= read.clone()"),
+            "neither count stays on the replica under --apply"
+        );
     }
 
     #[test]
