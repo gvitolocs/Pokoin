@@ -1,9 +1,5 @@
 #!/usr/bin/env python3
-"""Western leftover OCR chrome crop matches art-cut.js illustration window.
-
-Footer-only strips (Illus. line on JP/CN/KR prints) and the gpu runner's
---csv/--out argument checks are covered here too; both need no OCR engine.
-"""
+"""Western leftover OCR chrome crop matches art-cut.js illustration window."""
 from __future__ import annotations
 
 import contextlib
@@ -164,6 +160,43 @@ class GpuOcrArguments(unittest.TestCase):
             self.assertIn(name, text)
             self.assertIn(meaning, text)
         self.assertEqual(GPU.PARITY_CHOICES, ("all", "even", "odd"))
+
+    def test_footer_only_help_says_a_rerun_appends(self):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            with self.assertRaises(SystemExit):
+                GPU.parse_args(["--help"])
+        text = " ".join(out.getvalue().split())
+        self.assertIn("A rerun reads every row again and appends", text)
+        self.assertIn("LAST record per ct_id", text)
+
+
+class GpuOcrCardList(unittest.TestCase):
+    def row(self, ct_id: str, card_id: str = "") -> dict:
+        return {"ct_id": ct_id, "card_id": card_id}
+
+    def test_clean_rows_need_no_report(self):
+        self.assertIsNone(GPU.first_bad_id_row([self.row("12", "24")]))
+        self.assertIsNone(GPU.first_bad_id_row([self.row(" 12 ", "24 ")]))
+
+    def test_bad_ct_id_names_the_line_and_the_value(self):
+        rows = [self.row("10", "20"), self.row("x7", "21"), self.row("12", "22")]
+        self.assertEqual(GPU.first_bad_id_row(rows), (2, "ct_id", "x7"))
+
+    def test_bad_card_id_is_caught_too(self):
+        self.assertEqual(GPU.first_bad_id_row([self.row("10"), self.row("12", "24")]),
+                         (1, "card_id", ""))
+
+    def test_footer_only_keeps_the_first_row_per_ct_id(self):
+        rows = [self.row("5", "10"), self.row("7", "14"), self.row("5", "11")]
+        kept, dropped = GPU.dedupe_rows_by_ct_id(rows)
+        self.assertEqual([row["card_id"] for row in kept], ["10", "14"])
+        self.assertEqual(dropped, 1)
+
+    def test_no_duplicate_rows_drops_nothing(self):
+        kept, dropped = GPU.dedupe_rows_by_ct_id([self.row("5", "10")])
+        self.assertEqual([row["ct_id"] for row in kept], ["5"])
+        self.assertEqual(dropped, 0)
 
 
 if __name__ == "__main__":
