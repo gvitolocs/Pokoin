@@ -412,6 +412,19 @@ async fn run_game(
         .iter()
         .map(|day| date_of(*day).to_string())
         .collect::<Vec<_>>());
+    // What the per-night reference of the cap costs the process: one (night, facet, price)
+    // record per facet per night it lost a sale, kept for the whole replay.
+    let floor_count = engine.floors().len();
+    let floor_bytes = floor_count * std::mem::size_of::<crate::sold::NightFloor>();
+    eprintln!(
+        "pokoin-cardtrader-sold: {} keeps {} night floors ({} bytes each, about {:.1} MiB)",
+        game.slug,
+        floor_count,
+        std::mem::size_of::<crate::sold::NightFloor>(),
+        floor_bytes as f64 / 1_048_576.0,
+    );
+    report["nightFloors"] = json!(floor_count);
+    report["nightFloorBytes"] = json!(floor_bytes);
     let (rows, skipped) = sold_rows_guarded(&engine, &shaper.strings, write_from, to);
     let mut per_day: BTreeMap<String, (u64, i64)> = BTreeMap::new();
     for row in &rows {

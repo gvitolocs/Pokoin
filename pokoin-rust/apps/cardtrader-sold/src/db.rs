@@ -119,16 +119,37 @@ fn row_json(row: &SoldRow) -> Value {
     })
 }
 
+/// The advisory-lock class of one sold day. Migration 150's guard takes the same class and the
+/// same day key (`scripts/sql/150_cardtrader_sold_engine_ownership.sql`) before it reads the
+/// ledger: without it, an Oracle re-derive of a day and this write can both see the day
+/// unclaimed, and the engine's insert then raises a unique violation inside the Oracle
+/// transaction — which is what a claimed day is supposed to prevent.
+pub const SOLD_DAY_LOCK_CLASS: i32 = 20_260_150;
+
+/// One day's lock, counted from the same date literal the guard counts from, so the engine and
+/// the SQL name the same lock and not two keys that only look alike.
+const LOCK_DAY: &str = "select pg_advisory_xact_lock($1::int, ($2::date - date '2000-01-01')::int)";
+
 /// Replaces the rows of exactly the days it is given, in one transaction, and claims them
 /// for this engine in `cardtrader_sold_daily_owner` when that table is there (migration
 /// 150), so the Oracle SQL rebuild leaves the days this job prices alone. A day the replay
-/// has no book for is not passed here, so it keeps what an earlier run wrote.
+/// has no book for is not passed here, so it keeps what an earlier run wrote. Each day is
+/// locked for the transaction first, in date order, so a concurrent Oracle finalize of the
+/// same day waits rather than interleaving.
 pub async fn write_rows(pool: &PgPool, days: &[i32], rows: &[SoldRow]) -> Result<u64, sqlx::Error> {
-    let nights: Vec<String> = days.iter().map(|day| date_of(*day).to_string()).collect();
+    let mut nights: Vec<String> = days.iter().map(|day| date_of(*day).to_string()).collect();
+    nights.sort();
     let mut tx = pool.begin().await?;
     sqlx::query("set local statement_timeout = 0")
         .execute(&mut *tx)
         .await?;
+    for night in &nights {
+        sqlx::query(LOCK_DAY)
+            .bind(SOLD_DAY_LOCK_CLASS)
+            .bind(night)
+            .fetch_optional(&mut *tx)
+            .await?;
+    }
     // Only when missing: pokoin_jobs has no DDL rights (migration 124), and
     // `create ... if not exists` still needs them.
     let exists: bool =
@@ -259,4 +280,33 @@ pub async fn has_owner_ledger(pool: &PgPool) -> Result<bool, sqlx::Error> {
     sqlx::query_scalar("select to_regclass('public.cardtrader_sold_daily_owner') is not null")
         .fetch_one(pool)
         .await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{LOCK_DAY, SOLD_DAY_LOCK_CLASS};
+
+    /// The engine's lock and migration 150's guard have to name the same advisory lock, or a
+    /// claimed day still races the Oracle rebuild. No test in this crate opens a database, so
+    /// the agreement is read out of the two texts: same class, same day expression, and the
+    /// lock taken before the guard looks at the ledger.
+    #[test]
+    fn the_day_lock_is_the_one_the_migration_guard_takes() {
+        let guard =
+            include_str!("../../../../scripts/sql/150_cardtrader_sold_engine_ownership.sql");
+        let class = format!("pg_advisory_xact_lock({SOLD_DAY_LOCK_CLASS}, ");
+        let lock_at = guard
+            .find(&class)
+            .unwrap_or_else(|| panic!("the guard never locks class {SOLD_DAY_LOCK_CLASS}"));
+        let ledger_at = guard
+            .find("from public.cardtrader_sold_daily_owner")
+            .expect("the guard does not read the ledger");
+        assert!(
+            lock_at < ledger_at,
+            "the guard reads the ledger before it locks"
+        );
+        assert!(guard.contains("(target_day - date '2000-01-01')::int"));
+        assert!(LOCK_DAY.contains("($2::date - date '2000-01-01')::int"));
+        assert!(LOCK_DAY.contains(&format!("pg_advisory_xact_lock($1::int")));
+    }
 }
