@@ -29,6 +29,18 @@ TORCH_LIB = "/home/nez/Projects/AI/ai-toolkit/venv/lib/python3.12/site-packages/
 DET_ONNX = "/home/nez/.cache/ppocrv5-onnx/det/inference.onnx"
 REC_ONNX = "/home/nez/.cache/ppocrv5-onnx/en-rec/inference.onnx"
 REC_KEYS = "/home/nez/.cache/ppocrv5-onnx/en-rec/keys.txt"
+DEFAULT_OUT = (
+    "/home/nez/Projects/Startup/Pokoin/pokoin-web/scripts/out/western-full-ocr-gpu.jsonl"
+)
+CSV_COLUMNS = (
+    "expansion_id, expansion, code, nationality, card_id, ct_id, name, num, image"
+)
+PARITY_HELP = {
+    "all": "every card in the CSV",
+    "even": "only even ct_id",
+    "odd": "only odd ct_id",
+}
+PARITY_CHOICES = tuple(PARITY_HELP)
 
 os.environ.setdefault("ROCM_PATH", ROCM_HOME)
 os.environ.setdefault("HIP_PATH", ROCM_HOME)
@@ -111,22 +123,75 @@ def patch_rapidocr_rocm() -> None:
     ie.OrtInferSession._get_ep_list = _get_ep_list
 
 
-def main() -> None:
-    parser = argparse.ArgumentParser()
-    parser.add_argument("--csv", default="/tmp/western-leftovers.csv")
+def usage_error(message: str) -> None:
+    """One line on stderr, status 2 (parser.error would also dump the usage)."""
+    print(message, file=sys.stderr, flush=True)
+    raise SystemExit(2)
+
+
+def parse_args(argv: list[str]) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(
+        description=(
+            "OCR the leftover scans listed in --csv and append one jsonl record per card."
+        )
+    )
+    parser.add_argument(
+        "--csv",
+        default=None,
+        help=f"Card list, no header, nine columns: {CSV_COLUMNS}. Required.",
+    )
     parser.add_argument(
         "--out",
-        default="/home/nez/Projects/Startup/Pokoin/pokoin-web/scripts/out/western-full-ocr-gpu.jsonl",
+        default=None,
+        help=(
+            f"jsonl to append. Defaults to {DEFAULT_OUT}; required with --footer-only "
+            "so footer records never join the canonical text output."
+        ),
     )
     parser.add_argument("--also-done", action="append", default=None)
-    parser.add_argument("--parity", choices=("all", "even", "odd"), default="even")
+    parser.add_argument(
+        "--parity",
+        choices=PARITY_CHOICES,
+        default="even",
+        help="Which ct_ids to run: "
+        + "; ".join(f"{name} = {what}" for name, what in PARITY_HELP.items())
+        + ".",
+    )
     parser.add_argument("--limit", type=int, default=0)
     parser.add_argument(
         "--retry-junk-footer",
         action="store_true",
         help="Re-OCR the bottom strip of chrome-junk leftovers that have no Illus. token.",
     )
-    args = parser.parse_args()
+    parser.add_argument(
+        "--footer-only",
+        action="store_true",
+        help=(
+            "OCR only the bottom strip of every CSV row and stamp crop=footer, "
+            "ignoring earlier output. For the Latin Illus. line on JP/CN/KR prints."
+        ),
+    )
+    args = parser.parse_args(argv)
+    if args.footer_only and args.retry_junk_footer:
+        parser.error("--footer-only cannot be combined with --retry-junk-footer")
+    if not args.csv:
+        usage_error(f"--csv is required: no header, nine columns in order: {CSV_COLUMNS}")
+    if not Path(args.csv).is_file():
+        usage_error(
+            f"--csv {args.csv} not found: no header, nine columns in order: {CSV_COLUMNS}"
+        )
+    if args.footer_only and not args.out:
+        usage_error(
+            "--footer-only requires --out: footer records must not be appended to the "
+            f"canonical text jsonl ({DEFAULT_OUT})"
+        )
+    if not args.out:
+        args.out = DEFAULT_OUT
+    return args
+
+
+def main() -> None:
+    args = parse_args(sys.argv[1:])
 
     import numpy as np
     import onnxruntime as ort
@@ -169,8 +234,13 @@ def main() -> None:
     also = args.also_done or [
         "/home/nez/Projects/Startup/Pokoin/pokoin-web/scripts/out/western-full-ocr.jsonl"
     ]
-    prior = latest_ocr_rows(out, *[Path(p) for p in also])
-    if args.retry_junk_footer:
+    prior = {} if args.footer_only else latest_ocr_rows(out, *[Path(p) for p in also])
+    parity = args.parity
+    if args.footer_only:
+        todo = list(rows)
+        done = set()
+        parity = "all"
+    elif args.retry_junk_footer:
         todo = [
             row
             for row in rows
@@ -180,14 +250,14 @@ def main() -> None:
     else:
         done = set(prior)
         todo = [row for row in rows if int(row["ct_id"]) not in done]
-        if args.parity != "all":
-            want_even = args.parity == "even"
+        if parity != "all":
+            want_even = parity == "even"
             todo = [row for row in todo if (int(row["ct_id"]) % 2 == 0) == want_even]
     if args.limit:
         todo = todo[: args.limit]
     print(
         f"gpu ppocrv5-onnx-rocm todo {len(todo)} resume {len(done)} "
-        f"parity={args.parity} footer={args.retry_junk_footer}",
+        f"parity={parity} footer={args.retry_junk_footer} footer_only={args.footer_only}",
         flush=True,
     )
     if not todo:
@@ -202,29 +272,40 @@ def main() -> None:
                 "expansion_id": int(row["expansion_id"]),
                 "expansion": row["expansion"],
                 "code": row["code"],
+                "nationality": str(row.get("nationality") or ""),
                 "card_id": int(row["card_id"]),
                 "ct_id": int(row["ct_id"]),
                 "name": row["name"],
                 "num": row["num"],
                 "engine": "ppocrv5-onnx-rocm",
             }
+            record["crop"] = (
+                "footer"
+                if args.footer_only or args.retry_junk_footer
+                else "full" if mod.uses_full_card(row.get("num", "")) else "chrome"
+            )
             t0 = time.perf_counter()
             try:
                 if path is None:
                     raise FileNotFoundError("missing")
                 with Image.open(path) as im:
                     rgb = im.convert("RGB")
-                if args.retry_junk_footer:
+                if args.footer_only or args.retry_junk_footer:
                     canvas = footer_canvas(rgb)
                     crop = "footer"
-                    prev = str((prior.get(int(row["ct_id"])) or {}).get("text") or "")
+                    prev = (
+                        ""
+                        if args.footer_only
+                        else str((prior.get(int(row["ct_id"])) or {}).get("text") or "")
+                    )
                 else:
                     canvas, crop = mod.western_text_canvas(rgb, row.get("num", ""))
                     prev = ""
                 texts = ocr_lines(ocr, canvas)
                 blob = "\n".join(texts)
                 if (
-                    not args.retry_junk_footer
+                    not args.footer_only
+                    and not args.retry_junk_footer
                     and mod.english_ocr_is_junk(blob)
                     and not ILLUS_RE.search(blob)
                 ):
