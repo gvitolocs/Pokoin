@@ -127,15 +127,15 @@ scope_lines="$(grep -c -- '--unit=pokoin-daily-' "$log" || true)"
 [[ "$scope_lines" == 9 ]] || fail "scoped run: want 9 scoped stages, got $scope_lines"
 cap_re='-p MemoryMax=[0-9]+[MG] -p MemorySwapMax=0 --'
 for pair in \
-  "preflight|-- bash scripts/cardtrader-daily-preflight.sh" \
-  "catalog|-- node scripts/refresh-all-cardtrader-catalogues.cjs --apply" \
-  "dump|-- $tmp/bin/ok" \
-  "pictures|-- $tmp/bin/gpu-lease run --mb 4000 --wait 14400 --name catalog-pictures -- $tmp/bin/ai-python scripts/refresh-all-cardtrader-pictures.py" \
-  "picture-sync|-- python3 scripts/sync-catalog-pictures.py" \
-  "artwork|-- $tmp/bin/ai-python scripts/match-refreshed-pokemon-artwork.py" \
-  "cards|-- env DAILY=$tmp/run $tmp/bin/say-cards" \
-  "prices|-- $tmp/bin/say-prices" \
-  "sold|-- $tmp/bin/say-sold"; do
+  "preflight|bash scripts/cardtrader-daily-preflight.sh" \
+  "catalog|node scripts/refresh-all-cardtrader-catalogues.cjs --apply" \
+  "dump|$tmp/bin/ok" \
+  "pictures|$tmp/bin/gpu-lease run --mb 4000 --wait 14400 --name catalog-pictures -- $tmp/bin/ai-python scripts/refresh-all-cardtrader-pictures.py" \
+  "picture-sync|python3 scripts/sync-catalog-pictures.py" \
+  "artwork|$tmp/bin/ai-python scripts/match-refreshed-pokemon-artwork.py" \
+  "cards|env DAILY=$tmp/run $tmp/bin/say-cards" \
+  "prices|$tmp/bin/say-prices" \
+  "sold|$tmp/bin/say-sold"; do
   stage="${pair%%|*}" want="${pair#*|}"
   line="$(grep -- "--unit=pokoin-daily-$stage-[0-9]\{8\}T[0-9]\{6\}Z " "$log" || true)"
   [[ "$(printf '%s\n' "$line" | grep -c .)" == 1 ]] || fail "scoped run: $stage started $line, want one scope"
@@ -143,11 +143,23 @@ for pair in \
     || fail "scoped run: $stage flags, slice or unit: $line"
   [[ "$line" =~ $cap_re ]] \
     || fail "scoped run: $stage has no MemoryMax cap before its command: $line"
-  [[ "$line" == *"$want" ]] || fail "scoped run: $stage command line changed: $line"
+  # The scope starts the marker wrapper, which execs into the stage: same binaries, same
+  # arguments, same environment. The wrapper writes its own pid, so the runner can tell a
+  # stage that began from a systemd-run that never started one.
+  [[ "$line" == *'-- bash -c printf %s "$$" >"$1" 2>/dev/null; shift; exec "$@" _ '* ]] \
+    || fail "scoped run: $stage not started through the marker wrapper: $line"
+  payload="${line#* -- bash -c }" payload="${payload#* _ }" payload="${payload#* }"
+  [[ "$payload" == "$want" ]] || fail "scoped run: $stage command line changed: $line"
 done
 grep -q 'cardtrader-daily-notify.py' "$log" || fail "scoped run: no summary"
 grep -q -- '--exit-code' "$log" || fail "scoped run: summary without an exit code"
 grep -q 'without their own scope' "$tmp/err" && fail "scoped run: fallback line printed with scopes in use"
+# The probe is started the way a stage is, and the marker directory does not outlive the run.
+probe_line="$(grep -- '--unit=pokoin-scope-probe-' "$log" || true)"
+[[ "$probe_line" == *"--slice=pokoin-daily.slice"* && "$probe_line" == *"-p MemoryMax="* \
+  && "$probe_line" == *"-p MemorySwapMax=0 -- true"* ]] || fail "probe: $probe_line"
+[[ -z "$(find "$tmp/run" -maxdepth 1 -name '.scopes-*' 2>/dev/null)" ]] \
+  || fail "scoped run: the marker directory survived the run"
 
 # 4. Caps and slice come from the environment, and the gpu branch leases the same command.
 : >"$log"
@@ -242,7 +254,124 @@ notify_line="$(grep 'cardtrader-daily-notify.py' "$log" || true)"
 [[ -n "$notify_line" && "$notify_line" == *"--exit-code 143"* && "$notify_line" == *"interrupted=143"* ]] \
   || fail "scoped SIGTERM summary: $notify_line"
 [[ "$notify_line" != *"catalog="* ]] || fail "scoped SIGTERM: unfinished stage reported: $notify_line"
-grep -q '^systemctl --user stop pokoin-daily-catalog-[0-9]\{8\}T[0-9]\{6\}Z$' "$log" \
-  || fail "scoped SIGTERM: the running scope was not asked to stop: $(grep '^systemctl' "$log")"
+grep -q '^systemctl --user stop --no-block pokoin-daily-catalog-[0-9]\{8\}T[0-9]\{6\}Z$' "$log" \
+  || fail "scoped SIGTERM: the running scope was not asked to stop without blocking: $(grep '^systemctl' "$log")"
+
+# 11. systemd-run starts the probe but refuses a stage without running it: the stage runs
+#     directly once, its own status is reported, the reason is named once, and every later
+#     stage goes directly too.
+printf '#!/usr/bin/env bash\necho "preflight ran" >>"%s"\nexit 0\n' "$log" >"$tmp/repo/scripts/cardtrader-daily-preflight.sh"
+mkdir -p "$tmp/bin-sr-fail"
+cat >"$tmp/bin-sr-fail/systemd-run" <<STUB
+#!/usr/bin/env bash
+if [[ "\$*" == *--unit=pokoin-scope-probe-* ]]; then
+  while [[ "\$#" -gt 1 && "\$1" != -- ]]; do shift; done
+  shift
+  exec "\$@"
+fi
+echo "systemd-run refused \$*" >>"$log"
+exit 9
+STUB
+cp -a "$tmp/bin/systemctl" "$tmp/bin-sr-fail/systemctl"
+chmod +x "$tmp/bin-sr-fail/systemd-run"
+: >"$log"
+code=0
+PATH="$tmp/bin-sr-fail:$PATH" env "${scoped[@]}" bash "$runner" >"$tmp/out" 2>"$tmp/err" || code=$?
+notify_line="$(grep 'cardtrader-daily-notify.py' "$log")"
+[[ "$notify_line" == *"preflight=0"* ]] || fail "scope start failure: the direct status is not the stage result: $notify_line"
+[[ "$code" == 0 ]] || fail "scope start failure: runner exited $code with every stage passing directly"
+grep -q '^run-all-cardtrader-daily: preflight: scope start failed (systemd-run status 9); running without its own scope$' "$tmp/err" \
+  || fail "scope start failure: the stage and the systemd-run status are not named: $(cat "$tmp/err")"
+[[ "$(grep -c 'scope start failed' "$tmp/err")" == 1 ]] \
+  || fail "scope start failure: want one stage line, got $(grep -c 'scope start failed' "$tmp/err")"
+[[ "$(grep -c 'stages run without their own scope' "$tmp/err")" == 1 ]] \
+  || fail "scope start failure: want one run-wide line, got $(grep -c 'stages run without their own scope' "$tmp/err")"
+[[ "$(grep -c '^preflight ran$' "$log")" == 1 ]] || fail "scope start failure: the stage did not run exactly once directly"
+grep -q '^node scripts/refresh-all-cardtrader-catalogues.cjs --apply$' "$log" \
+  || fail "scope start failure: a later stage never ran"
+grep -q '^sold stage$' "$log" || fail "scope start failure: the last stage never ran"
+[[ "$notify_line" == *"sold=0"* ]] || fail "scope start failure: later stages not reported: $notify_line"
+grep -q '^systemd-run --user' "$log" && fail "scope start failure: a stage was scoped after the refusal"
+
+# 12. systemctl refuses the stop: the stage is killed by the pid it recorded in its marker,
+#     and the failed stop is not silent. Only the runner is signalled, so the kill fallback is
+#     the one thing that can end the stage.
+cat >"$tmp/bin/slow-cards" <<STUB
+#!/usr/bin/env bash
+echo "cards start" >>"$log"
+trap 'echo "cards killed" >>"$log"; kill \$sleep_pid 2>/dev/null; exit 143' TERM
+sleep 30 & sleep_pid=\$!
+wait
+STUB
+mkdir -p "$tmp/bin-stop-fail"
+printf '#!/usr/bin/env bash\necho "systemctl \$*" >>"%s"\nexit 1\n' "$log" >"$tmp/bin-stop-fail/systemctl"
+chmod +x "$tmp/bin/slow-cards" "$tmp/bin-stop-fail/systemctl"
+: >"$log"
+setsid env PATH="$tmp/bin-stop-fail:$PATH" "${scoped[@]}" POKOIN_CARD_REFRESH_BIN="$tmp/bin/slow-cards" \
+  bash "$runner" >/dev/null 2>"$tmp/err" &
+pid=$!
+for _ in $(seq 100); do grep -q '^cards start$' "$log" 2>/dev/null && break; sleep 0.1; done
+kill -TERM "$pid"
+code=0
+wait "$pid" || code=$?
+[[ "$code" == 143 ]] || fail "stop failure: runner exit $code, want 143"
+grep -q '^run-all-cardtrader-daily: cards: stopping scope pokoin-daily-cards-[0-9]\{8\}T[0-9]\{6\}Z failed; killing the stage instead$' "$tmp/err" \
+  || fail "stop failure: the failed systemctl stop is not reported: $(cat "$tmp/err")"
+grep -q '^cards killed$' "$log" || fail "stop failure: the stage was not killed by its recorded pid"
+grep -q 'ignored SIGTERM' "$tmp/err" && fail "stop failure: a stage that died on SIGTERM was reported as stubborn"
+notify_line="$(grep 'cardtrader-daily-notify.py' "$log" || true)"
+[[ -n "$notify_line" && "$notify_line" == *"--exit-code 143"* && "$notify_line" == *"interrupted=143"* ]] \
+  || fail "stop failure: summary $notify_line"
+[[ "$notify_line" != *"cards="* ]] || fail "stop failure: the unfinished stage was reported: $notify_line"
+
+# 12b. A stage that ignores SIGTERM is killed outright: the interrupted run leaves nothing
+#      behind even when the stage will not act on the fallback signal.
+cat >"$tmp/bin/stubborn-cards" <<STUB
+#!/usr/bin/env bash
+echo "stubborn start" >>"$log"
+trap '' TERM
+sleep 5 &
+wait
+STUB
+chmod +x "$tmp/bin/stubborn-cards"
+: >"$log"
+setsid env PATH="$tmp/bin-stop-fail:$PATH" "${scoped[@]}" POKOIN_CARD_REFRESH_BIN="$tmp/bin/stubborn-cards" \
+  bash "$runner" >/dev/null 2>"$tmp/err" &
+pid=$!
+for _ in $(seq 100); do grep -q '^stubborn start$' "$log" 2>/dev/null && break; sleep 0.1; done
+kill -TERM "$pid"
+code=0
+wait "$pid" || code=$?
+[[ "$code" == 143 ]] || fail "stubborn stage: runner exit $code, want 143"
+grep -q '^run-all-cardtrader-daily: cards: the stage ignored SIGTERM; killed it with SIGKILL$' "$tmp/err" \
+  || fail "stubborn stage: no SIGKILL escalation: $(cat "$tmp/err")"
+notify_line="$(grep 'cardtrader-daily-notify.py' "$log" || true)"
+[[ -n "$notify_line" && "$notify_line" == *"interrupted=143"* ]] || fail "stubborn stage: summary $notify_line"
+
+# 13. SIGTERM while the background dump and a foreground stage both run: the handler stops
+#     both scopes without waiting for either, and still sends the interrupted summary.
+cat >"$tmp/bin/slow-ai" <<STUB
+#!/usr/bin/env bash
+echo "ai start \$*" >>"$log"
+sleep 30
+STUB
+chmod +x "$tmp/bin/slow-ai"
+: >"$log"
+setsid env "${scoped[@]}" POKOIN_CT_DUMP_BIN="$tmp/bin/slow-ai" POKOIN_AI_PYTHON="$tmp/bin/slow-ai" \
+  bash "$runner" >/dev/null 2>&1 &
+pid=$!
+for _ in $(seq 100); do grep -q -- '--unit=pokoin-daily-pictures-' "$log" 2>/dev/null && break; sleep 0.1; done
+kill -TERM -- "-$pid"
+code=0
+wait "$pid" || code=$?
+[[ "$code" == 143 ]] || fail "dump interrupted: runner exit $code, want 143"
+notify_line="$(grep 'cardtrader-daily-notify.py' "$log" || true)"
+[[ -n "$notify_line" && "$notify_line" == *"--exit-code 143"* && "$notify_line" == *"interrupted=143"* ]] \
+  || fail "dump interrupted: summary $notify_line"
+[[ "$notify_line" != *"dump="* ]] || fail "dump interrupted: the unfinished dump was reported: $notify_line"
+grep -q '^systemctl --user stop --no-block pokoin-daily-dump-[0-9]\{8\}T[0-9]\{6\}Z$' "$log" \
+  || fail "dump interrupted: the running dump scope was not stopped by its unit name: $(grep '^systemctl' "$log")"
+grep -q '^systemctl --user stop --no-block pokoin-daily-pictures-[0-9]\{8\}T[0-9]\{6\}Z$' "$log" \
+  || fail "dump interrupted: the running stage scope was not stopped: $(grep '^systemctl' "$log")"
 
 echo "run-all-cardtrader-daily: ok"

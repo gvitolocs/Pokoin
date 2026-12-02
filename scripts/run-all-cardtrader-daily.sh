@@ -25,16 +25,31 @@ POKOIN_DAILY_MEM_CARDS="${POKOIN_DAILY_MEM_CARDS-6G}"
 POKOIN_DAILY_MEM_PRICES="${POKOIN_DAILY_MEM_PRICES-4G}"
 POKOIN_DAILY_MEM_SOLD="${POKOIN_DAILY_MEM_SOLD-4G}"
 run_stamp=$(date -u +%Y%m%dT%H%M%SZ)
+# Per-run marker directory: run_stage has the first action inside the scope write a stage's
+# marker there, which is how it knows the scope actually started the command rather than
+# systemd-run failing on its own. Removed at exit. Empty when the run root is unusable, and
+# then the stages run directly.
+scope_dir="$POKOIN_CATALOG_RUN_ROOT/.scopes-$$"
+mkdir -p "$scope_dir" 2>/dev/null || scope_dir=""
 # Stages report only once they have finished, so an interrupted run never shows a
 # stage that did not run as passed.
 stage_args=()
 dump_pid=""
+# Recorded before the dump is started: a signal can arrive in the window between `&` and
+# dump_pid=$!, and by then the unit name and the marker path are already known.
+dump_unit=""
 # The stage that is running right now, so a signal can stop it: a scope is outside the
 # unit, so `systemctl stop` of the unit no longer reaches it.
 running_stage=""
 running_unit=""
 running_pid=""
 daily_scope_mode=""
+cleanup() {
+  local dir="$1"
+  [[ -n "$dir" ]] && (cd / && rm -rf "$dir")
+  return 0
+}
+trap 'cleanup "$scope_dir"' EXIT
 # The unit runs the clean checkout ~/pokoin-deploy/cardtrader-daily, moved to origin/main
 # by scripts/deploy-cardtrader-daily-checkout.sh. The summary names its commit and how
 # many newer commits to the job's own files are waiting there (shared refs, no fetch).
@@ -60,16 +75,24 @@ notify() {
 
 # A scope is outside this unit's cgroup, so it needs its own cap and its own stop path.
 stage_unit() { printf 'pokoin-daily-%s-%s' "$1" "$run_stamp"; }
+scope_marker_path() { [[ -n "$scope_dir" && -n "$1" ]] && printf '%s/%s' "$scope_dir" "$1"; }
+scope_lost() { [[ -n "$scope_dir" && -e "$scope_dir/lost" ]]; }
 
-# Decide once per run whether scopes can be used at all: without systemd-run the stages run
-# directly, bounded only by the unit, and say so once. POKOIN_DAILY_SCOPES=off forces that.
+# Decide once per run whether scopes can be used at all: without systemd-run, or without a
+# marker directory to tell a started stage from a failed scope, the stages run directly,
+# bounded only by the unit, and say so once. POKOIN_DAILY_SCOPES=off forces that.
 probe_scopes() {
   [[ -n "$daily_scope_mode" ]] && return 0
   if [[ "${POKOIN_DAILY_SCOPES:-on}" == off ]]; then
     daily_scope_mode=direct
     echo "run-all-cardtrader-daily: stages run without their own scope (POKOIN_DAILY_SCOPES=off)" >&2
-  elif ! command -v systemd-run >/dev/null 2>&1 ||
-    ! systemd-run --user --scope --quiet --collect -- true >/dev/null 2>&1; then
+  elif [[ -z "$scope_dir" ]] || ! command -v systemd-run >/dev/null 2>&1 ||
+    # The probe is started like a stage, so that its success means a stage scope can start:
+    # the same slice, a transient unit name and the same memory properties. It is not one of
+    # the stages, hence a unit name the stage summary never mentions.
+    ! systemd-run --user --scope --quiet --collect --slice="$POKOIN_DAILY_SLICE" \
+      --unit="pokoin-scope-probe-$run_stamp" -p MemoryMax=64M -p MemorySwapMax=0 -- true \
+      >/dev/null 2>&1; then
     daily_scope_mode=direct
     echo "run-all-cardtrader-daily: stages run without their own scope (systemd-run --user --scope unavailable)" >&2
   else
@@ -78,13 +101,31 @@ probe_scopes() {
   return 0
 }
 
+# Scopes are out for the rest of this run: say once that the stages go directly, and leave a
+# flag in the marker directory so the other stages see it, including from a background call.
+scope_fell_back() {
+  echo "run-all-cardtrader-daily: $1: scope start failed (systemd-run status $2); running without its own scope" >&2
+  daily_scope_mode=direct
+  if [[ -n "$scope_dir" ]] && mkdir "$scope_dir/lost" 2>/dev/null; then
+    echo "run-all-cardtrader-daily: stages run without their own scope (systemd-run --user --scope unavailable)" >&2
+  fi
+}
+
+# Written as the first thing the stage process does, with its own pid (unchanged by the exec
+# that follows), before it becomes the command with its arguments, environment and descriptors
+# exactly as they were. The caller tells "the scope started" from "systemd-run failed" by the
+# marker's existence; an unwritable marker is silently skipped, the command still runs.
+scope_marker_script='printf %s "$$" >"$1" 2>/dev/null; shift; exec "$@"'
+
 # run_stage <stage> <cap> -- <cmd> [args...]: start one stage inside its own memory-capped
 # scope and return the command's status, so a stage the kernel kills cannot reach the stages
 # after it. A scope is not inside the unit's cgroup, so an uncapped stage is a programming
-# error: it is refused with status 2 and named rather than started uncapped.
+# error: it is refused with status 2 and named rather than started uncapped. When the scope
+# itself never started the command, the stage runs once directly instead: a systemd-run
+# failure is not the stage's own exit status and must not be reported as one.
 # shellcheck disable=SC2317 # run_stage is invoked by every stage below.
 run_stage() {
-  local stage="$1" cap="$2" status=0
+  local stage="$1" cap="$2" marker unit status=0 scoped=0 argv=()
   shift 2
   [[ "${1:-}" == "--" ]] && shift
   if [[ -z "$cap" ]]; then
@@ -92,37 +133,100 @@ run_stage() {
     return 2
   fi
   probe_scopes
-  running_unit=""
-  if [[ "$daily_scope_mode" == scope ]]; then
-    running_unit="$(stage_unit "$stage")"
-    set -- systemd-run --user --scope --quiet --collect --slice="$POKOIN_DAILY_SLICE" \
-      --unit="$running_unit" -p MemoryMax="$cap" -p MemorySwapMax=0 -- "$@"
-  fi
-  if [[ "$$" != "$BASHPID" ]]; then
-    # Called with `&` (the background dump): this subshell becomes the command, so the
-    # caller's $! is the pid to wait on and wait reports the command's own status.
-    exec "$@"
+  marker="$(scope_marker_path "$stage")"
+  if [[ "$daily_scope_mode" == scope && -n "$marker" ]] && ! scope_lost; then
+    unit="$(stage_unit "$stage")"
+    scoped=1
+    rm -f "$marker"
+  else
+    unit=""
   fi
   running_stage="$stage"
-  "$@" &
-  running_pid=$!
-  wait "$running_pid"
-  status=$?
+  if [[ "$$" != "$BASHPID" && -z "$marker" ]]; then
+    # Called with `&` (the background dump) and no marker directory to record the pid in:
+    # this subshell becomes the command, so the caller's $! is the pid to wait on and to kill.
+    exec "$@"
+  fi
+  # Foreground stages, and the dump when there is a marker: started as jobs the script waits
+  # on, so a signal can stop them without first waiting for the stage to finish on its own.
+  while :; do
+    if (( scoped )); then
+      argv=(systemd-run --user --scope --quiet --collect --slice="$POKOIN_DAILY_SLICE"
+        --unit="$unit" -p MemoryMax="$cap" -p MemorySwapMax=0 --
+        bash -c "$scope_marker_script" _ "$marker")
+    else
+      argv=(bash -c "$scope_marker_script" _ "$marker")
+    fi
+    argv+=("$@")
+    running_unit="$unit"
+    "${argv[@]}" &
+    running_pid=$!
+    wait "$running_pid"
+    status=$?
+    (( scoped )) || break
+    [[ -e "$marker" ]] && break
+    # systemd-run failed on its own: the command never started, so its status is not the
+    # stage's status. Run the stage directly, once, and keep it that way for this run.
+    scope_fell_back "$stage" "$status"
+    unit=""
+    scoped=0
+  done
   running_stage=""
   running_unit=""
   running_pid=""
+  [[ -n "$marker" ]] && rm -f "$marker"
+  if [[ "$$" != "$BASHPID" ]]; then
+    # Called with `&` (the background dump): this is the subshell bash recorded in $!.
+    exit "$status"
+  fi
   return "$status"
 }
 
-# Stop what is still running after a signal: the scope's transient unit when scopes are in
-# use (the unit's own processes do not contain it), otherwise the pid we started.
-stop_stage() {
-  local stage="$1" pid="$2"
-  if [[ "$daily_scope_mode" == scope ]]; then
-    systemctl --user stop "$(stage_unit "$stage")" 2>/dev/null
-  elif [[ -n "$pid" ]]; then
-    kill "$pid" 2>/dev/null
+# Is that pid still something a signal can end? A stage that died while this handler runs is
+# a zombie until the shell reaps it, and a zombie answers `kill -0` without being alive.
+# Every status here is returned explicitly: an implicit one inside a trap handler that
+# interrupted a `wait` is the wait's own 143, not the test's.
+stage_alive() {
+  local pid="$1" state
+  [[ -n "$pid" ]] || return 1
+  if [[ -r "/proc/$pid/stat" ]]; then
+    state=$(sed -e 's/.*) //' -e 's/ .*//' "/proc/$pid/stat" 2>/dev/null)
+    if [[ -n "$state" ]]; then
+      [[ "$state" == Z ]] && return 1
+      return 0
+    fi
   fi
+  kill -0 "$pid" 2>/dev/null || return 1
+  return 0
+}
+
+# Stop what is still running after a signal. Only systemd can end a scope, and with
+# --no-block: waiting on each stop can eat the unit's own 90 s stop timeout before the
+# interrupted summary goes out. When that request fails (unit not registered yet, user bus
+# gone) the stage is killed by the pid it recorded in its marker, else by the pid we started;
+# a failed stop is never silent. A shell stage keeps a pending SIGTERM until its own child
+# returns, so a stage still alive a second later is killed outright rather than left running
+# after the unit is gone.
+stop_stage() {
+  local stage="$1" unit="$2" pid="$3" marker from_marker spin
+  marker="$(scope_marker_path "$stage")"
+  if [[ -n "$unit" ]]; then
+    if systemctl --user stop --no-block "$unit" 2>/dev/null; then return 0; fi
+    echo "run-all-cardtrader-daily: $stage: stopping scope $unit failed; killing the stage instead" >&2
+  fi
+  if [[ -n "$marker" && -e "$marker" ]]; then
+    from_marker="$(cat "$marker" 2>/dev/null)"
+    [[ -n "$from_marker" ]] && pid="$from_marker"
+  fi
+  [[ -n "$pid" ]] || return 0
+  kill "$pid" 2>/dev/null || return 0
+  for spin in 1 2 3 4 5 6 7 8 9 10; do
+    stage_alive "$pid" || return 0
+    sleep 0.1
+  done
+  stage_alive "$pid" || return 0
+  kill -KILL "$pid" 2>/dev/null \
+    && echo "run-all-cardtrader-daily: $stage: the stage ignored SIGTERM; killed it with SIGKILL" >&2
   return 0
 }
 
@@ -130,14 +234,20 @@ stop_stage() {
 # the summary, marked interrupted: the run killed at 06:44 UTC on 2026-10-15 sent nothing.
 # shellcheck disable=SC2317,SC2329 # invoked by trap
 on_signal() {
-  local sig="$1" code="$2"
+  local sig="$1" code="$2" pid
   trap - TERM INT
-  [[ -n "$running_stage" ]] && stop_stage "$running_stage" "$running_pid"
-  [[ -n "$dump_pid" ]] && stop_stage dump "$dump_pid"
+  stop_stage "$running_stage" "$running_unit" "$running_pid"
+  stop_stage dump "$dump_unit" "$dump_pid"
+  # A stage started in the window before its pid was recorded: in direct mode it is still a
+  # job of this shell. With scopes the unit name above is the one that reaches it.
+  if [[ "$daily_scope_mode" != scope ]]; then
+    for pid in $(jobs -p); do kill "$pid" 2>/dev/null; done
+  fi
   echo "run-all-cardtrader-daily: stopped by SIG$sig" >&2
   notify "$code" --stage-result "interrupted=$code"
   exit "$code"
 }
+
 trap 'on_signal TERM 143' TERM
 trap 'on_signal INT 130' INT
 
@@ -151,7 +261,9 @@ run_stage catalog "$POKOIN_DAILY_MEM_CATALOG" -- node scripts/refresh-all-cardtr
 (( catalog_result == 0 )) || result=1
 stage_args+=(--stage-result "catalog=$catalog_result")
 # Listing books: the Rust dump (docs/CARDTRADER_DAILY_DUMP.md) once installed,
-# else the Python one. Both write listing-dump-status.json for the notifier.
+# else the Python one. Both write listing-dump-status.json for the notifier. Its scope unit
+# is recorded before the start: a signal between `&` and dump_pid=$! still has to stop it.
+if [[ "$daily_scope_mode" == scope ]]; then dump_unit="$(stage_unit dump)"; fi
 if [[ -x "$DUMP_BIN" ]]; then
   run_stage dump "$POKOIN_DAILY_MEM_DUMP" -- "$DUMP_BIN" &
 else
@@ -197,6 +309,7 @@ stage_args+=(--stage-result "cards=$cards_result")
 dump_result=0
 wait "$dump_pid" || dump_result=$?
 dump_pid=""
+dump_unit=""
 (( dump_result == 0 )) || result=1
 stage_args+=(--stage-result "dump=$dump_result")
 # Price the books this run actually stored. A dump that stopped at its deadline
