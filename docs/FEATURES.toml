@@ -150,10 +150,10 @@ status = "proved"
 
 [[flow]]
 id = "sell-into-buy-order"
-name = "Seller sells copies into a buy order or the house offer"
+name = "Seller sells copies into a buy order or the house offer, or lists above it at their own price"
 money = true
-entry = ["solid/src/components/buysell/QuickSellDialog.jsx", "market/src/buy-orders.js"]
-proof = ["pokoin-rust/crates/commerce/tests/buy_orders_flow.rs::two_sells_for_the_last_copy_let_exactly_one_through", "pokoin-rust/crates/commerce/tests/buy_orders_flow.rs::selling_into_the_starting_offer_lists_at_one_pkn"]
+entry = ["solid/src/components/buysell/QuickSellDialog.jsx", "market/src/buy-orders.js", "market/src/listing-row-edit.js"]
+proof = ["pokoin-rust/crates/commerce/tests/buy_orders_flow.rs::two_sells_for_the_last_copy_let_exactly_one_through", "pokoin-rust/crates/commerce/tests/buy_orders_flow.rs::selling_into_the_starting_offer_lists_at_one_pkn", "solid/src/components/buysell/QuickSellDialog.test.js", "market/src/listing-row-edit.test.js"]
 status = "proved"
 
 [[flow]]
@@ -176,8 +176,8 @@ status = "partial"
 id = "listing-create"
 name = "Seller lists copies of a card"
 money = true
-entry = ["solid/src/components/desk/ListingForm.jsx", "solid/src/components/BoxNameAsk.jsx", "market/src/api.js", "market/src/box-name.js", "market/src/listing-languages.js"]
-proof = ["pokoin-rust/crates/commerce/tests/listing_game_flow.rs::a_listing_is_stored_under_the_catalog_that_holds_its_card", "pokoin-rust/crates/commerce/tests/seller_api_flow.rs::a_grant_connects_sets_stock_lists_and_hears_every_event", "market/src/listing-languages.test.js", "market/src/box-name.test.js", "solid/src/components/desk/ListingForm.test.js"]
+entry = ["solid/src/components/desk/ListingForm.jsx", "solid/src/components/BoxNameAsk.jsx", "solid/src/components/buysell/QuickSellDialog.jsx", "market/src/api.js", "market/src/box-name.js", "market/src/listing-languages.js", "market/src/listing-row-edit.js"]
+proof = ["pokoin-rust/crates/commerce/tests/listing_game_flow.rs::a_listing_is_stored_under_the_catalog_that_holds_its_card", "pokoin-rust/crates/commerce/tests/seller_api_flow.rs::a_grant_connects_sets_stock_lists_and_hears_every_event", "market/src/listing-languages.test.js", "market/src/box-name.test.js", "market/src/listing-row-edit.test.js", "solid/src/components/desk/ListingForm.test.js", "solid/src/components/buysell/QuickSellDialog.test.js"]
 status = "proved"
 
 [[flow]]

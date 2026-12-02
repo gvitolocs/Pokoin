@@ -166,6 +166,16 @@ then Best Deal.
    `DefaultFirebaseOptions.web`). Unsigned: button stays off, **Sign in**
    punches `/auth`. Do not send `listingId` in events. Reserve copy stays
    informational until a reserve API exists.
+   **Quick Sell** (`solid/src/components/buysell/QuickSellDialog.jsx`) lists through
+   this same body: its **Your price** row prefills with the offer it sells into, in
+   the unit that dialog shows. At or under that offer the press sells into the offer
+   exactly as before; above it the press is a normal listing at the typed price, the
+   offer stands unfilled and its buyer is told nothing. `listingCreateBody` and
+   `listingAskProblem` in `market/src/listing-row-edit.js` are the one owner of that
+   POST body and of the `Enter a valid price and quantity.` sentence, so the two
+   surfaces share them instead of each keeping a copy; each surface converts its
+   typed amount with the unit helper it already had (`listingPriceToPkn` in the form,
+   `offerPricePkn` in the dialog).
 4. Right: Best Deal (Silver CT/CM/VT, language/condition,
    Add to cart only with a native listing else Unavailable)
    + POKOIN CARD RESERVE copy
