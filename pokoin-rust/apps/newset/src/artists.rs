@@ -209,8 +209,8 @@ impl Known {
 
 /// The accepted rule: `credit` names a known artist when one of its leading token
 /// prefixes — the longest first, at most [`CREDIT_TOKENS`] tokens — folds to a
-/// known key, and a single-token prefix only counts when that one word is known
-/// with [`SOLO_VOTES`] votes of its own.
+/// known key whose total votes reach [`ACCEPT_VOTES`]; a single-token prefix folds
+/// to a word that has to be a name on its own, so it needs [`SOLO_VOTES`].
 ///
 /// The real sample `Kouki Saitou G PARD` is the case the whole-string comparison
 /// lost: `G PARD` is the next line of the scan — the expansion code and the
@@ -227,12 +227,8 @@ pub fn match_credit(credit: &str, known: &Known) -> Option<(String, usize)> {
             continue;
         }
         let need = if count == 1 { SOLO_VOTES } else { ACCEPT_VOTES };
-        if let Some((display, votes)) = known
-            .by_key
-            .get(&key)
-            .filter(|(_, votes)| *votes >= need)
-        {
-            return Some((display.clone(), count));
+        if let Some(name) = known.by_key.get(&key).filter(|name| name.votes >= need) {
+            return Some((name.display.clone(), count));
         }
     }
     None
@@ -341,6 +337,10 @@ impl Plan {
 /// rows this tool did not write count as a vote: `ocr_illus` is this command's own
 /// output and `same_artwork` is CLIP copying a neighbour, so including them would
 /// let one credit confirm itself and reach three votes on its own printings.
+///
+/// No threshold is applied here: the votes of every spelling that folds to the
+/// same key are summed in [`Known`], and three rows split across two spellings is
+/// still a name the book agrees on.
 pub async fn known_names(db: &mut Db) -> Result<Known, String> {
     let sql = format!(
         r#"select coalesce(nullif(a.artist, ''), nullif(a.illustrator, '')) as display,
@@ -348,12 +348,10 @@ pub async fn known_names(db: &mut Db) -> Result<Known, String> {
              from {} a
             where a.source is null or a.source not in ('{SOURCE}', 'same_artwork')
             group by 1
-           having count(*) >= $1
             order by 2 desc, 1"#,
         db.t("marketplace_blueprint_artists")
     );
     let rows = sqlx::query(&sql)
-        .bind(ACCEPT_VOTES)
         .fetch_all(&mut db.conn)
         .await
         .map_err(|error| db.why("the artist name vote failed", error))?;
@@ -751,6 +749,32 @@ mod tests {
                 detail: "Kouki".to_string()
             }
         );
+    }
+
+    #[test]
+    fn two_spellings_of_one_name_are_one_known_name() {
+        // The book's votes are per folded key, not per spelling: `Kouki Saitou`
+        // twice and `Kouki  Saitou` once is one name with three votes, and the
+        // display written is the spelling the book uses most.
+        let mut book = Known::new();
+        book.record("Kouki Saitou", 2);
+        book.record("Kouki  Saitou", 1);
+        assert_eq!(book.len(), 1);
+        assert_eq!(book.votes("Kouki Saitou"), Some(3));
+        let got = decide(
+            Some(&record("Illus. Kouki Saitou G PARD\n")),
+            true,
+            &book,
+        );
+        assert_eq!(got, hit("Kouki Saitou", "Kouki Saitou G PARD", 2));
+        // Two votes is not a name yet, and a bare number never becomes one.
+        let mut weak = Known::new();
+        weak.record("Kouki Saitou", 2);
+        weak.record("028/182", 30);
+        assert_eq!(weak.votes("Kouki  Saitou"), Some(2));
+        assert_eq!(weak.votes("028/182"), None);
+        assert_eq!(weak.len(), 1, "the number folds to nothing and is not stored");
+        assert!(match_credit("Kouki Saitou G PARD", &weak).is_none());
     }
 
     #[test]
