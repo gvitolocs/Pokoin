@@ -305,16 +305,19 @@ pub(crate) fn expand_series_row(row: &Value, from: NaiveDate, to: NaiveDate) -> 
 
 /// The order of the view query: `(observed_on, category_id, product_id,
 /// subtype)`, the day string first, the two ids numerically as the database
-/// compares them.
+/// compares them, the subtype by bytes as the C collation does, and a null
+/// subtype last as `ORDER BY` puts it (a source row can have no subtype).
 pub(crate) fn merge_graph_observations(mut rows: Vec<Value>) -> Vec<Value> {
+    let subtype_key = |row: &Value| match row.get("subtype") {
+        Some(Value::String(text)) => (0u8, text.as_str()),
+        _ => (1, ""),
+    };
     rows.sort_by(|a, b| {
         js::string_or_empty(a.get("observed_on"))
             .cmp(&js::string_or_empty(b.get("observed_on")))
             .then(js::number(a.get("category_id")).total_cmp(&js::number(b.get("category_id"))))
             .then(js::number(a.get("product_id")).total_cmp(&js::number(b.get("product_id"))))
-            .then_with(|| {
-                js::string_or_empty(a.get("subtype")).cmp(&js::string_or_empty(b.get("subtype")))
-            })
+            .then_with(|| subtype_key(a).cmp(&subtype_key(b)))
     });
     rows
 }
