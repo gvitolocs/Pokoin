@@ -313,10 +313,11 @@ dump_unit=""
 (( dump_result == 0 )) || result=1
 stage_args+=(--stage-result "dump=$dump_result")
 # Price the books this run actually stored. A dump that stopped at its deadline
-# still has a price cache: only fetched expansions are in scope. Not installed is a
-# failure of the stage, not a silent pass: the nightly summary must say so.
+# still has a price cache: only fetched expansions are in scope. Not a regular executable
+# file is a failure of the stage, not a silent pass: the nightly summary must say so, and
+# -x alone is true for a directory, so the file type is checked as well.
 prices_result=0
-if [[ -x "$PRICE_BIN" ]]; then
+if [[ -f "$PRICE_BIN" && -x "$PRICE_BIN" ]]; then
   run_stage prices "$POKOIN_DAILY_MEM_PRICES" -- "$PRICE_BIN" || prices_result=$?
 else
   echo "run-all-cardtrader-daily: prices: not executable: $PRICE_BIN" >&2
@@ -328,7 +329,7 @@ stage_args+=(--stage-result "prices=$prices_result")
 # "Sold graph"). Pokémon's comes from the Oracle job. POKOIN_CT_SOLD=off skips it.
 sold_result=0
 if [[ "${POKOIN_CT_SOLD:-on}" != off ]]; then
-  if [[ -x "$SOLD_BIN" ]]; then
+  if [[ -f "$SOLD_BIN" && -x "$SOLD_BIN" ]]; then
     run_stage sold "$POKOIN_DAILY_MEM_SOLD" -- "$SOLD_BIN" || sold_result=$?
   else
     echo "run-all-cardtrader-daily: sold: not executable: $SOLD_BIN" >&2

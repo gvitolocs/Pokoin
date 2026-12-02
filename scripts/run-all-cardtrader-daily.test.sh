@@ -374,4 +374,18 @@ grep -q '^systemctl --user stop --no-block pokoin-daily-dump-[0-9]\{8\}T[0-9]\{6
 grep -q '^systemctl --user stop --no-block pokoin-daily-pictures-[0-9]\{8\}T[0-9]\{6\}Z$' "$log" \
   || fail "dump interrupted: the running stage scope was not stopped: $(grep '^systemctl' "$log")"
 
+# 14. A directory is not an executable stage binary: prices and sold fail with 127 and name
+#     the path (the -x test alone is true for a directory).
+for pair in "prices:POKOIN_CT_PRICE_BIN" "sold:POKOIN_CT_SOLD_BIN"; do
+  stage="${pair%%:*}" var="${pair#*:}"
+  : >"$log"
+  code=0
+  env "${scoped[@]}" "$var=$tmp/bin" bash "$runner" >/dev/null 2>"$tmp/err" || code=$?
+  (( code != 0 )) || fail "$stage directory: runner exited 0"
+  notify_line="$(grep 'cardtrader-daily-notify.py' "$log")"
+  [[ "$notify_line" == *"$stage=127"* ]] || fail "$stage directory: summary $notify_line"
+  grep -q "not executable: $tmp/bin" "$tmp/err" || fail "$stage directory: nothing named the path: $(cat "$tmp/err")"
+  grep -q -- "--unit=pokoin-daily-$stage-" "$log" && fail "$stage directory: a scope was started for it"
+done
+
 echo "run-all-cardtrader-daily: ok"
