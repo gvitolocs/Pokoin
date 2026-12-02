@@ -1,4 +1,4 @@
-import { createEffect, createMemo, createSignal, For, on, onSettled, Show } from 'solid-js';
+import { createEffect, createMemo, createSignal, For, onSettled, Show, untrack } from 'solid-js';
 import { Portal } from '@solidjs/web';
 import { createListing } from '@market/api.js';
 import {
@@ -112,11 +112,15 @@ export default function QuickSellDialog(props) {
     return askPkn() < offerAskPkn() ? `The offer is ${price()}. List at that price or higher.` : '';
   };
   // A facet chip re-resolves the offer. The typed price stays while it still
-  // reaches the new one, else the field goes back to the new offer.
-  createEffect(on(pricePkn, () => {
-    const typed = askPkn();
-    if (typed == null || typed < offerAskPkn()) setAsk(fieldNumber(pricePkn()));
-  }, { defer: true }));
+  // reaches the new one, else the field goes back to the new offer. The offer is
+  // the only dependency: what the field holds is read untracked, so a keystroke
+  // never runs this and a reset never runs it again.
+  createEffect(pricePkn, () => {
+    untrack(() => {
+      const typed = askPkn();
+      if (typed == null || typed < offerAskPkn()) setAsk(fieldNumber(pricePkn()));
+    });
+  }, { defer: true });
   const pknLine = () => (unit() === 'PKN' ? '' : formatPkn(pricePkn()));
   const facets = () => [
     target().condition,

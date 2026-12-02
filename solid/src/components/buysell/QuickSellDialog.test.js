@@ -153,7 +153,9 @@ test('below the offer, or not a price, the press is disabled and the line says w
 test('a facet chip re-resolves the offer and the typed price follows it', () => {
   // A price that still reaches the new offer is the seller's; one under it, or no
   // price at all, falls back to the new offer.
-  assert.match(dialog, /createEffect\(on\(pricePkn, \(\) => \{\n\s*const typed = askPkn\(\);\n\s*if \(typed == null \|\| typed < offerAskPkn\(\)\) setAsk\(fieldNumber\(pricePkn\(\)\)\);\n\s*\}, \{ defer: true \}\)\);/);
+  // The repo effect rule: a compute function and an effect function (see
+  // src/lib/effects-shape.test.js), and the field's own value is read untracked.
+  assert.match(dialog, /createEffect\(pricePkn, \(\) => \{\n\s*untrack\(\(\) => \{\n\s*const typed = askPkn\(\);\n\s*if \(typed == null \|\| typed < offerAskPkn\(\)\) setAsk\(fieldNumber\(pricePkn\(\)\)\);\n\s*\}\);\n\s*\}, \{ defer: true \}\);/);
   assert.match(dialog, /function pick\(key, value\) \{\n\s*if \(busy\(\)\) return;[\s\S]*setPicked\(\{ \.\.\.picked\(\), \[key\]: value \}\);\n\s*setError\(''\);\n\s*\}/);
 });
 
