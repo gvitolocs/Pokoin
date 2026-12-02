@@ -13,6 +13,12 @@
 //! are allowlisted so none of them is free text except a search query, which is
 //! cut to 80 characters, never sent from the users tab and never sent when it
 //! holds an `@`. The client ip and user agent are not read.
+//!
+//! Three bounds sit in front of the table, in this order: `POKOIN_UX_EVENTS`
+//! (default off — the route validates and answers 204 and stores nothing),
+//! `POKOIN_UX_EVENTS_PER_MINUTE` for this process, and the same minute's ceiling
+//! doubled as a condition on the insert itself, which holds however many API
+//! processes are running. `job ux-events-retention` prunes what gets in.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -22,7 +28,7 @@ use axum::body::Bytes;
 use axum::extract::State;
 use axum::response::Response;
 use serde_json::{json, Value};
-use tokio::sync::Semaphore;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 use super::{empty_no_content, parse_json_body};
 use crate::error::ApiError;
@@ -352,24 +358,302 @@ pub fn parse_ux_event(body: &Value, signed_in: bool) -> Result<UxEvent, ApiError
     })
 }
 
-async fn record_ux_event(state: &DomainState, event: &UxEvent) -> Result<(), sqlx::Error> {
-    sqlx::query(
-        r#"
-        insert into public.marketplace_ux_events
-          (event_type, session_id, visitor_id, signed_in, path, card_id, metadata)
-        values ($1, $2, $3, $4, $5, $6, $7::jsonb)
-        "#,
-    )
-    .bind(event.event_type)
-    .bind(&event.session_id)
-    .bind(&event.visitor_id)
-    .bind(event.signed_in)
-    .bind(&event.path)
-    .bind(event.card_id)
-    .bind(&event.metadata)
-    .execute(state.write_db())
-    .await
-    .map(|_| ())
+/// The one statement the route writes with, and the reason the ceiling does not
+/// depend on the process count: the row goes in only while the trailing minute
+/// holds fewer than `$8` of them, and `$8` is the doubled rate the whole cluster
+/// shares. A step the guard refuses is one statement that wrote nothing, so the
+/// ceiling holds even when every API process believes it is the only one running.
+///
+/// The `limit` inside the count is what keeps the guard cheap: the read stops at
+/// `$8` entries of `marketplace_ux_events_occurred_idx` rather than counting the
+/// window, so the refusal of a flood costs an index scan of at most `$8` rows.
+const GUARDED_UX_INSERT_SQL: &str = r#"
+insert into public.marketplace_ux_events
+  (event_type, session_id, visitor_id, signed_in, path, card_id, metadata)
+select $1::text, $2::text, $3::text, $4::boolean, $5::text, $6::bigint, $7::jsonb
+where (
+    select count(*) from (
+        select 1 from public.marketplace_ux_events
+        where occurred_at > now() - interval '1 minute'
+        limit $8::bigint
+    ) held
+) < $8::bigint
+"#;
+
+/// Stores one step, and says whether the database took it: `false` is the ceiling,
+/// not a failure.
+async fn record_ux_event(
+    state: &DomainState,
+    event: &UxEvent,
+    ceiling: u64,
+) -> Result<bool, sqlx::Error> {
+    let stored = sqlx::query(GUARDED_UX_INSERT_SQL)
+        .bind(event.event_type)
+        .bind(&event.session_id)
+        .bind(&event.visitor_id)
+        .bind(event.signed_in)
+        .bind(&event.path)
+        .bind(event.card_id)
+        .bind(&event.metadata)
+        .bind(i64::try_from(ceiling).unwrap_or(i64::MAX))
+        .execute(state.write_db())
+        .await?;
+    Ok(stored.rows_affected() > 0)
+}
+
+/// `POKOIN_UX_EVENTS`, read once when the process starts: `on` stores journey
+/// rows. Unset, empty or anything else stores none — and the route still validates
+/// and answers 204, because whether the table is being filled is never something a
+/// visitor can act on. Default off: the web client that sends these steps is
+/// published against a table nobody has agreed to grow yet.
+const UX_EVENTS_SWITCH_ENV: &str = "POKOIN_UX_EVENTS";
+
+/// `POKOIN_UX_EVENTS_PER_MINUTE`, read once at the same time: the most rows this
+/// process stores in a minute.
+const UX_EVENTS_RATE_ENV: &str = "POKOIN_UX_EVENTS_PER_MINUTE";
+
+pub const UX_EVENTS_PER_MINUTE_DEFAULT: u64 = 600;
+
+/// The rate is a reporting decision and not a tuning dial. Under one, a minute's
+/// worth of steps is not a rate at all; over 6,000 the row count is a disk problem
+/// on the host that already has one. Outside the range is clamped into it, and
+/// something unparsable is the default rather than a surprise.
+pub const UX_EVENTS_PER_MINUTE_MAX: u64 = 6_000;
+const UX_EVENTS_PER_MINUTE_MIN: u64 = 1;
+
+/// The database-side ceiling, in minutes of the process rate. Because it is one
+/// condition on the insert rather than a counter in each process, N processes
+/// store at most this many rows in a trailing minute between them.
+pub const UX_EVENTS_DB_CEILING_MINUTES: u64 = 2;
+
+const MINUTE_MS: u128 = 60_000;
+
+/// The three keys the card-event route borrows from this route. They ride the same
+/// switch: on a card event they exist only so a gesture can be read in journey
+/// order next to the stored steps.
+pub const UX_JOURNEY_FIELDS: &[&str] = &["sessionId", "visitorId", "path"];
+
+fn env_setting(name: &str) -> Option<String> {
+    std::env::var(name)
+        .ok()
+        .map(|value| value.trim().to_ascii_lowercase())
+        .filter(|value| !value.is_empty())
+}
+
+/// `POKOIN_UX_EVENTS=on`, and only that: unset is off, so is `1`, so is a typo.
+fn switch_on(raw: Option<&str>) -> bool {
+    raw == Some("on")
+}
+
+/// `POKOIN_UX_EVENTS_PER_MINUTE` inside `1..=6000`.
+pub fn ux_events_per_minute(raw: Option<&str>) -> u64 {
+    let requested = raw
+        .and_then(|value| value.trim().parse::<u64>().ok())
+        .unwrap_or(UX_EVENTS_PER_MINUTE_DEFAULT);
+    requested.clamp(UX_EVENTS_PER_MINUTE_MIN, UX_EVENTS_PER_MINUTE_MAX)
+}
+
+/// A minute's worth of stored steps, spent one at a time and refilled evenly: 600
+/// a minute is one every 100 ms. It never holds more than a minute, so a quiet
+/// hour cannot be spent as a burst the moment traffic returns.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct UxRateBucket {
+    per_minute: u64,
+    /// What it can hold, which is one minute's worth.
+    ceiling: u64,
+    filled: u64,
+    /// Elapsed time not yet turned into a whole step, so calls that arrive closer
+    /// than 100 ms apart still add up to a minute's worth over a minute.
+    carry: u128,
+    at_ms: i64,
+}
+
+impl UxRateBucket {
+    fn new(per_minute: u64, at_ms: i64) -> Self {
+        Self {
+            per_minute,
+            ceiling: per_minute,
+            filled: per_minute,
+            carry: 0,
+            at_ms,
+        }
+    }
+
+    /// Takes one step's worth, or refuses it when the minute is spent. A clock that
+    /// moves backwards spends what it has and never mints anything.
+    fn take(&mut self, at_ms: i64) -> bool {
+        let elapsed = at_ms.saturating_sub(self.at_ms).max(0) as u64;
+        self.at_ms = self.at_ms.max(at_ms);
+        let accrued = u128::from(elapsed) * u128::from(self.per_minute) + self.carry;
+        let minted = accrued / MINUTE_MS;
+        self.carry = accrued % MINUTE_MS;
+        // Whatever the gap measured, a refill cannot lift the bucket above a
+        // minute's worth.
+        let gained = u64::try_from(minted).unwrap_or(u64::MAX).min(self.ceiling);
+        self.filled = self.filled.saturating_add(gained).min(self.ceiling);
+        if self.filled == 0 {
+            return false;
+        }
+        self.filled -= 1;
+        true
+    }
+}
+
+/// Every bound in front of the insert, decided once at start and shared by the
+/// route and the card-event route.
+pub(crate) struct UxGate {
+    /// `POKOIN_UX_EVENTS=on`
+    enabled: bool,
+    /// `POKOIN_UX_EVENTS_PER_MINUTE`, clamped
+    per_minute: u64,
+    /// What one trailing minute may hold across every process: `per_minute` × 2.
+    db_ceiling: u64,
+    bucket: Mutex<UxRateBucket>,
+    /// The pool insert slots come from. `None` is the process-wide one, which is
+    /// what production runs on; a gate with a pool of its own is a test, so that
+    /// asserting on the bound cannot spend another test's slots.
+    pool: Option<Arc<Semaphore>>,
+}
+
+impl UxGate {
+    fn from_env() -> Self {
+        let per_minute = ux_events_per_minute(env_setting(UX_EVENTS_RATE_ENV).as_deref());
+        Self {
+            enabled: switch_on(env_setting(UX_EVENTS_SWITCH_ENV).as_deref()),
+            per_minute,
+            db_ceiling: per_minute.saturating_mul(UX_EVENTS_DB_CEILING_MINUTES),
+            bucket: Mutex::new(UxRateBucket::new(per_minute, wall_ms())),
+            pool: None,
+        }
+    }
+
+    /// A gate built from arguments rather than the environment: the tests drive
+    /// both halves of the switch and a minute of their own choosing, out of a pool
+    /// of their own.
+    #[cfg(test)]
+    fn new(enabled: bool, per_minute: u64, at_ms: i64) -> Self {
+        Self {
+            enabled,
+            per_minute,
+            db_ceiling: per_minute.saturating_mul(UX_EVENTS_DB_CEILING_MINUTES),
+            bucket: Mutex::new(UxRateBucket::new(per_minute, at_ms)),
+            pool: Some(Arc::new(Semaphore::new(UX_INSERT_PERMITS))),
+        }
+    }
+
+    /// One step's worth of this minute.
+    fn allow(&self, at_ms: i64) -> bool {
+        let mut bucket = self
+            .bucket
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        bucket.take(at_ms)
+    }
+
+    /// One in-flight slot, from the process-wide pool unless this gate has one of
+    /// its own.
+    fn try_insert_permit(&self) -> Option<OwnedSemaphorePermit> {
+        match self.pool.as_ref() {
+            Some(pool) => pool.clone().try_acquire_owned().ok(),
+            None => take_insert_permit(),
+        }
+    }
+}
+
+/// The gate, built once per process from the environment: the boot line and every
+/// request read the same answer, so a running API cannot change its own ceiling.
+fn ux_gate() -> &'static UxGate {
+    static GATE: OnceLock<UxGate> = OnceLock::new();
+    GATE.get_or_init(UxGate::from_env)
+}
+
+/// The switch, as this process read it at start.
+pub fn ux_events_enabled() -> bool {
+    ux_gate().enabled
+}
+
+/// Says at start which way the switch is, once, before the first request — so the
+/// boot log of a process records what it stores and at what rate. Counts only.
+pub fn log_ux_events_switch() {
+    let gate = ux_gate();
+    tracing::info!(
+        stored = gate.enabled,
+        per_minute = gate.per_minute,
+        db_ceiling_per_minute = gate.db_ceiling,
+        in_flight = UX_INSERT_PERMITS as u64,
+        "marketplace-ux-event journey storage"
+    );
+}
+
+/// Where a validated step went. Every answer but `Stored` is still a 204.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum UxAdmission {
+    /// handed to an insert task
+    Stored,
+    /// `POKOIN_UX_EVENTS` is not `on`
+    SwitchedOff,
+    /// this process's minute is spent
+    RateLimited,
+    /// every in-flight insert slot is taken
+    InFlightFull,
+}
+
+/// The bounds in front of the insert, cheapest first: the switch, this process's
+/// minute, the in-flight bound. `at_ms` is the caller's clock, so the rate and its
+/// refill are decided by code and not by the wall.
+///
+/// A step that passes all three can still be refused by the database ceiling; that
+/// refusal is counted where it happens, in the insert task.
+pub(crate) fn admit_ux_event(
+    state: &DomainState,
+    event: &UxEvent,
+    gate: &UxGate,
+    at_ms: i64,
+) -> UxAdmission {
+    if !gate.enabled {
+        ux_event_dropped(UxAdmission::SwitchedOff);
+        return UxAdmission::SwitchedOff;
+    }
+    if !gate.allow(at_ms) {
+        ux_event_dropped(UxAdmission::RateLimited);
+        return UxAdmission::RateLimited;
+    }
+    let Some(permit) = gate.try_insert_permit() else {
+        ux_event_dropped(UxAdmission::InFlightFull);
+        return UxAdmission::InFlightFull;
+    };
+    UX_QUEUED.fetch_add(1, Ordering::Relaxed);
+    let state = state.clone();
+    let ceiling = gate.db_ceiling;
+    let event = event.clone();
+    tokio::spawn(async move {
+        let _permit = permit;
+        match record_ux_event(&state, &event, ceiling).await {
+            Ok(true) => {}
+            // The trailing minute already holds its rows: another process or pod
+            // stored what this one was about to.
+            Ok(false) => ux_event_dropped(UxAdmission::RateLimited),
+            Err(error) => tracing::warn!(%error, "marketplace-ux-event write failed"),
+        }
+        UX_QUEUED.fetch_sub(1, Ordering::Relaxed);
+    });
+    UxAdmission::Stored
+}
+
+/// The card-event route's three journey keys, taken back out while the journey
+/// switch is off. They sit on a card event only so it can be read in journey order
+/// next to a stored step; while no steps are stored they key a row to nothing, and
+/// the event keeps its own keys.
+pub fn drop_journey_keys(metadata: &mut Value, journey_stored: bool) {
+    if journey_stored {
+        return;
+    }
+    let Some(object) = metadata.as_object_mut() else {
+        return;
+    };
+    for field in UX_JOURNEY_FIELDS {
+        object.remove(*field);
+    }
 }
 
 /// Insert tasks allowed in flight: the bound itself, and the two counters that
@@ -377,6 +661,18 @@ async fn record_ux_event(state: &DomainState, event: &UxEvent) -> Result<(), sql
 fn ux_insert_permits() -> &'static Arc<Semaphore> {
     static SEMAPHORE: OnceLock<Arc<Semaphore>> = OnceLock::new();
     SEMAPHORE.get_or_init(|| Arc::new(Semaphore::new(UX_INSERT_PERMITS)))
+}
+
+/// One slot of that pool, or none when all `UX_INSERT_PERMITS` inserts are already
+/// running: each holds a connection from the shared commerce writer pool, and a
+/// step that finds none free is dropped rather than queued. Losing a row from a
+/// reporting table is the lesser failure; starving the writes that move money is
+/// not.
+fn take_insert_permit() -> Option<OwnedSemaphorePermit> {
+    let Ok(permit) = ux_insert_permits().clone().try_acquire_owned() else {
+        return None;
+    };
+    Some(permit)
 }
 
 static UX_QUEUED: AtomicU64 = AtomicU64::new(0);
@@ -404,16 +700,33 @@ fn note_ux_insert_dropped(dropped: u64, queued: u64) {
         Err(poisoned) => poisoned.into_inner(),
     };
     guard.1 += 1;
-    let now = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|value| value.as_millis() as i64)
-        .unwrap_or(0);
+    let now = wall_ms();
     if now - guard.0 < 60_000 {
         return;
     }
     guard.0 = now;
     guard.1 = 0;
     tracing::warn!(dropped, queued, "marketplace-ux-event inserts dropped");
+}
+
+/// Wall clock in milliseconds, the only clock the gate reads. A journey step is
+/// stamped by the database (`occurred_at default now()`), never by this value.
+fn wall_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|value| value.as_millis() as i64)
+        .unwrap_or(0)
+}
+
+/// Counts a step that was validated and not stored, whichever bound refused it.
+/// The once-a-minute line is for the bounds that mean the site is outrunning the
+/// table; a switch that is off by decision stores nothing and says nothing.
+fn ux_event_dropped(reason: UxAdmission) {
+    let dropped = UX_DROPPED.fetch_add(1, Ordering::Relaxed) + 1;
+    if reason == UxAdmission::SwitchedOff {
+        return;
+    }
+    note_ux_insert_dropped(dropped, UX_QUEUED.load(Ordering::Relaxed));
 }
 
 /// `POST /api/marketplace-ux-event`.
@@ -427,10 +740,12 @@ fn note_ux_insert_dropped(dropped: u64, queued: u64) {
 /// write failure it produces until then is a log line and nothing the visitor
 /// feels.
 ///
-/// The write itself is one of `UX_INSERT_PERMITS` tasks at most: each holds a
-/// connection from the shared commerce writer pool, and a step that finds none
-/// free is dropped rather than queued. Losing a row from a reporting table is the
-/// lesser failure; starving the writes that move money is not.
+/// What happens after the 204 is the gate's answer and nothing else: a step is
+/// stored while `POKOIN_UX_EVENTS` is `on`, within this process's minute, within
+/// `UX_INSERT_PERMITS` in-flight inserts, and within the ceiling the insert
+/// statement carries for the whole cluster. Losing a row from a reporting table is
+/// the lesser failure; starving the writes that move money, or filling the disk, is
+/// not. A step any bound refused is counted and answered the same as one it took.
 #[allow(clippy::result_large_err)]
 pub async fn ux_event_post(
     State(state): State<DomainState>,
@@ -440,22 +755,9 @@ pub async fn ux_event_post(
     let parsed = parse_json_body(&body)?;
     // The claims are read for one bit and then dropped.
     let event = parse_ux_event(&parsed, claims.is_some())?;
-
-    let Ok(permit) = ux_insert_permits().clone().try_acquire_owned() else {
-        let dropped = UX_DROPPED.fetch_add(1, Ordering::Relaxed) + 1;
-        note_ux_insert_dropped(dropped, UX_QUEUED.load(Ordering::Relaxed));
-        return Ok(empty_no_content());
-    };
-    UX_QUEUED.fetch_add(1, Ordering::Relaxed);
-    let state = state.clone();
-    tokio::spawn(async move {
-        let _permit = permit;
-        let result = record_ux_event(&state, &event).await;
-        UX_QUEUED.fetch_sub(1, Ordering::Relaxed);
-        if let Err(error) = result {
-            tracing::warn!(%error, "marketplace-ux-event write failed");
-        }
-    });
+    // The gate counts what it refuses, so the route has nothing to tally: every
+    // answer below is the same 204.
+    admit_ux_event(&state, &event, ux_gate(), wall_ms());
     Ok(empty_no_content())
 }
 
@@ -995,5 +1297,242 @@ mod tests {
 
         drop(held);
         assert_eq!(ux_insert_permits().available_permits(), free);
+    }
+
+    /// Unset is off, and only the literal word is on: `1`, `true` and a typo all
+    /// store nothing, which is the whole reason the default can be off.
+    #[test]
+    fn only_on_turns_the_journey_storage_on() {
+        for off in [
+            None,
+            Some(""),
+            Some("1"),
+            Some("true"),
+            Some("off"),
+            Some("nope"),
+        ] {
+            assert!(!switch_on(off), "{off:?}");
+        }
+        assert!(switch_on(Some("on")));
+    }
+
+    /// What the environment carries around the word — spaces, a capital — is
+    /// trimmed and lowered before the rule sees it, and a blank value is no value.
+    #[test]
+    fn the_environment_is_trimmed_before_the_rule_sees_it() {
+        // A probe variable: the real switch belongs to the process, and a test
+        // must not be able to turn it for the others running beside it.
+        std::env::set_var("POKOIN_UX_EVENTS_PROBE", "  On  ");
+        let read = env_setting("POKOIN_UX_EVENTS_PROBE");
+        std::env::remove_var("POKOIN_UX_EVENTS_PROBE");
+        assert_eq!(read.as_deref(), Some("on"));
+        assert!(switch_on(read.as_deref()));
+
+        std::env::set_var("POKOIN_UX_EVENTS_PROBE", "   ");
+        let blank = env_setting("POKOIN_UX_EVENTS_PROBE");
+        std::env::remove_var("POKOIN_UX_EVENTS_PROBE");
+        assert_eq!(blank, None);
+    }
+
+    #[test]
+    fn the_rate_is_clamped_into_the_range_the_disk_survives() {
+        assert_eq!(
+            ux_events_per_minute(None),
+            UX_EVENTS_PER_MINUTE_DEFAULT,
+            "unset is the default"
+        );
+        assert_eq!(ux_events_per_minute(Some("")), UX_EVENTS_PER_MINUTE_DEFAULT);
+        assert_eq!(
+            ux_events_per_minute(Some("six hundred")),
+            UX_EVENTS_PER_MINUTE_DEFAULT
+        );
+        assert_eq!(ux_events_per_minute(Some(" 90 ")), 90);
+        assert_eq!(ux_events_per_minute(Some("0")), UX_EVENTS_PER_MINUTE_MIN);
+        assert_eq!(
+            ux_events_per_minute(Some("70000")),
+            UX_EVENTS_PER_MINUTE_MAX,
+            "the ceiling of the range, not the request"
+        );
+        let gate = UxGate::new(true, ux_events_per_minute(Some("9000")), 0);
+        assert_eq!(
+            gate.db_ceiling,
+            UX_EVENTS_PER_MINUTE_MAX * UX_EVENTS_DB_CEILING_MINUTES,
+            "the database ceiling is two clamped minutes, whatever was asked for"
+        );
+    }
+
+    #[test]
+    fn the_bucket_holds_one_minute_refills_evenly_and_never_bursts() {
+        let mut bucket = UxRateBucket::new(600, 0);
+        let instant: usize = (0..700).filter(|_| bucket.take(0)).count();
+        assert_eq!(instant, 600, "a minute's worth is the whole burst");
+
+        // 600 a minute is one every 100 ms, and the fractions between calls are
+        // carried rather than dropped on the floor.
+        assert!(!bucket.take(99), "less than a slot has passed");
+        assert!(bucket.take(199), "one slot");
+        // A quiet hour cannot bank a minute of traffic: the refill stops at the
+        // ceiling, and the ceiling is one minute.
+        let later: usize = (0..700).filter(|_| bucket.take(3_600_000)).count();
+        assert_eq!(later, 600, "one minute's worth after one hour");
+        // A clock that moves backwards spends what the bucket holds and mints
+        // nothing.
+        assert!(!bucket.take(60_000), "backwards is not a refill");
+    }
+
+    #[test]
+    fn a_slow_refill_adds_up_to_its_rate() {
+        // 10 a minute is a slot every 6 seconds: calls 3 seconds apart mint a slot
+        // every other time, which is what carrying the fraction means.
+        let mut bucket = UxRateBucket::new(10, 0);
+        assert_eq!((0..20).filter(|_| bucket.take(0)).count(), 10);
+        assert!(!bucket.take(3_000));
+        assert!(!bucket.take(5_999));
+        assert!(bucket.take(6_001));
+        assert!(!bucket.take(9_000));
+        assert!(bucket.take(12_002), "and the remainder is still carried");
+    }
+
+    /// The slots a gate has left. Only a test gate has a pool of its own, so this
+    /// reads what the gate handed out without touching the process-wide bound the
+    /// other tests in this binary are spending.
+    fn free_slots(gate: &UxGate) -> usize {
+        gate.pool
+            .as_ref()
+            .expect("a test gate holds its own in-flight pool")
+            .available_permits()
+    }
+
+    /// The switch is the first bound and the cheapest one: off spends no permit and
+    /// queues no insert, on hands the step to an insert task. Both answers are 204.
+    #[tokio::test]
+    async fn the_switch_decides_whether_a_step_is_stored() {
+        let state = state(Accepts);
+        let event = parse_ux_event(&event_body(None), false).unwrap();
+        let before = ux_insert_counts().1;
+
+        let off = UxGate::new(false, UX_EVENTS_PER_MINUTE_DEFAULT, 0);
+        assert_eq!(
+            admit_ux_event(&state, &event, &off, 0),
+            UxAdmission::SwitchedOff
+        );
+        assert_eq!(
+            free_slots(&off),
+            UX_INSERT_PERMITS,
+            "the off switch reaches nothing"
+        );
+
+        let on = UxGate::new(true, UX_EVENTS_PER_MINUTE_DEFAULT, 0);
+        assert_eq!(admit_ux_event(&state, &event, &on, 0), UxAdmission::Stored);
+        assert_eq!(
+            free_slots(&on),
+            UX_INSERT_PERMITS - 1,
+            "the on switch queued the insert"
+        );
+
+        // Off is counted and not logged: a step the switch refused was never going
+        // to be stored, while the once-a-minute line is for the bounds that mean
+        // the site is outrunning the table.
+        assert!(
+            ux_insert_counts().1 > before,
+            "a refusal is counted where it is refused"
+        );
+    }
+
+    /// A minute's worth of steps is all the burst there is; the next one waits for
+    /// the refill, and every refusal is counted where the bound counts them.
+    #[tokio::test]
+    async fn past_the_minute_a_step_is_refused_and_counted() {
+        let state = state(Accepts);
+        let event = parse_ux_event(&event_body(None), false).unwrap();
+        let gate = UxGate::new(true, 2, 1_000);
+        let before = ux_insert_counts().1;
+
+        for at_ms in [1_000, 1_000] {
+            assert_eq!(
+                admit_ux_event(&state, &event, &gate, at_ms),
+                UxAdmission::Stored,
+                "two a minute"
+            );
+        }
+        assert_eq!(
+            free_slots(&gate),
+            UX_INSERT_PERMITS - 2,
+            "a stored step took one slot each"
+        );
+        for at_ms in [1_000, 1_499] {
+            assert_eq!(
+                admit_ux_event(&state, &event, &gate, at_ms),
+                UxAdmission::RateLimited,
+                "the minute is spent at {at_ms}"
+            );
+        }
+        assert_eq!(
+            free_slots(&gate),
+            UX_INSERT_PERMITS - 2,
+            "a refused step queues nothing"
+        );
+        assert_eq!(
+            admit_ux_event(&state, &event, &gate, 31_000),
+            UxAdmission::Stored,
+            "half a minute at 2 a minute is one slot back"
+        );
+        assert!(
+            ux_insert_counts().1 >= before + 2,
+            "a rate refusal lands in the counter the semaphore drops use"
+        );
+    }
+
+    /// The insert itself is the ceiling that does not care how many API processes
+    /// run: it is one statement, its row goes in only under the count, and the
+    /// count stops at the ceiling instead of reading the window.
+    #[test]
+    fn the_insert_states_its_own_ceiling() {
+        let sql = GUARDED_UX_INSERT_SQL;
+        assert_eq!(sql.matches(';').count(), 0, "one statement, one round trip");
+        assert_eq!(sql.matches("insert into").count(), 1);
+        assert_eq!(sql.matches("public.marketplace_ux_events").count(), 2);
+        assert!(sql.contains(
+            "select $1::text, $2::text, $3::text, $4::boolean, $5::text, $6::bigint, $7::jsonb"
+        ));
+        assert!(sql.contains("occurred_at > now() - interval '1 minute'"));
+        assert_eq!(sql.matches("$8::bigint").count(), 2);
+        assert!(sql.contains("limit $8::bigint"));
+        assert!(sql.contains(") < $8::bigint"));
+        assert!(!sql.contains("values ("));
+        assert!(!sql.contains("count(*) from public.marketplace_ux_events"));
+    }
+
+    /// The card event's three journey keys are the journey route's keys: they
+    /// survive while steps are stored and go with the storage when it is off.
+    #[test]
+    fn the_journey_keys_follow_the_journey_switch() {
+        let mut event = json!({
+            "sessionId": SESSION,
+            "visitorId": VISITOR,
+            "path": "/marketplace/:lang/cards/:cardId",
+            "source": "web",
+        });
+        drop_journey_keys(&mut event, true);
+        assert_eq!(event["sessionId"], json!(SESSION), "stored steps pair them");
+        assert_eq!(event["path"], json!("/marketplace/:lang/cards/:cardId"));
+
+        drop_journey_keys(&mut event, false);
+        for field in UX_JOURNEY_FIELDS {
+            assert!(
+                event.get(*field).is_none(),
+                "{field} stayed with the switch off"
+            );
+        }
+        assert_eq!(
+            event["source"],
+            json!("web"),
+            "the event keeps its own keys"
+        );
+        // A metadata value that is not an object has no keys to lose, and no say
+        // in the answer.
+        let mut scalar = json!("query");
+        drop_journey_keys(&mut scalar, false);
+        assert_eq!(scalar, json!("query"));
     }
 }
