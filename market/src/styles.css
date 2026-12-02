@@ -2094,6 +2094,165 @@ html.is-card-banding * {
   border-radius: 16px 16px 0 0;
 }
 
+/* --- PH-C051 stock-quote tile ------------------------------------------- *
+ * A single card in the grid/rail is ONLY its picture, with a smoked-glass Ask
+ * (left) / Bid (right) split bar anchored to the bottom edge of the art and a
+ * trend chip top-right. The link and the two buttons are siblings inside the
+ * art frame, so a button press never bubbles into navigation. Everything sits
+ * inside `.tile-art`, so it scales with the frame on hover (the existing zoom
+ * rules already target `.tile:not(.tile-album) > .tile-art`). */
+.tile-quote > .tile-art {
+  position: relative;
+  border-radius: 16px;
+}
+
+.tile-quote > .tile-art > img,
+.tile-quote > .tile-art > .tile-ph {
+  border-radius: 16px;
+}
+
+/* Transparent link over the whole art: the picture still opens the desk. */
+.tile-quote .tile-link {
+  position: absolute;
+  inset: 0;
+  z-index: 1;
+  display: block;
+}
+
+.tile-quote .quote-bar {
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  z-index: 2;
+  display: flex;
+  align-items: stretch;
+  gap: 1px;
+  /* The strip reads as glass but must not swallow clicks meant for the art,
+     except on its two buttons. */
+  pointer-events: none;
+  border-radius: 0 0 16px 16px;
+  overflow: hidden;
+}
+
+.tile-quote .quote-ask,
+.tile-quote .quote-bid {
+  flex: 1 1 50%;
+  min-width: 0;
+  pointer-events: auto;
+  touch-action: manipulation;
+  border: 0;
+  margin: 0;
+  padding: 0.28rem 0.4rem;
+  font: inherit;
+  color: #fff;
+  background: rgb(0 0 0 / 0.55);
+  cursor: pointer;
+  display: flex;
+  flex-direction: column;
+  line-height: 1.05;
+  gap: 0.05rem;
+}
+
+@supports not ((backdrop-filter: blur(1px)) or (-webkit-backdrop-filter: blur(1px))) {
+  .tile-quote .quote-ask,
+  .tile-quote .quote-bid {
+    background: rgb(0 0 0 / 0.72);
+  }
+}
+
+@media (hover: hover) {
+  .tile-quote .quote-ask,
+  .tile-quote .quote-bid {
+    backdrop-filter: blur(6px);
+    -webkit-backdrop-filter: blur(6px);
+  }
+}
+
+.tile-quote .quote-ask { text-align: left; align-items: flex-start; }
+.tile-quote .quote-bid { text-align: right; align-items: flex-end; }
+.tile-quote .quote-bar.is-full .quote-ask { flex-basis: 100%; }
+
+.tile-quote .quote-ask:hover,
+.tile-quote .quote-ask:focus-visible,
+.tile-quote .quote-bid:hover,
+.tile-quote .quote-bid:focus-visible {
+  background: rgb(0 0 0 / 0.74);
+  color: #fff;
+}
+
+.tile-quote .quote-tag {
+  font-size: 0.6rem;
+  font-weight: 700;
+  letter-spacing: 0.02em;
+  opacity: 0.82;
+  white-space: nowrap;
+}
+
+/* Ask amount is the largest thing on the bar; Bid is one size class smaller. */
+.tile-quote .quote-amt {
+  font-size: 0.95rem;
+  font-weight: 800;
+  white-space: nowrap;
+}
+
+.tile-quote .quote-bid .quote-amt { font-size: 0.8rem; font-weight: 700; }
+
+.tile-quote .quote-cur {
+  font-size: 0.56rem;
+  font-weight: 700;
+  opacity: 0.82;
+}
+
+.tile-quote .quote-trend {
+  position: absolute;
+  top: 0.35rem;
+  right: 0.35rem;
+  z-index: 2;
+  display: inline-flex;
+  align-items: center;
+  gap: 0.15rem;
+  padding: 0.1rem 0.4rem;
+  border-radius: 999px;
+  font-size: 0.62rem;
+  font-weight: 700;
+  color: #fff;
+  background: rgb(0 0 0 / 0.55);
+}
+
+@supports not ((backdrop-filter: blur(1px)) or (-webkit-backdrop-filter: blur(1px))) {
+  .tile-quote .quote-trend { background: rgb(0 0 0 / 0.72); }
+}
+
+.tile-quote .quote-trend.is-up { color: #3dcf74; }
+.tile-quote .quote-trend.is-down { color: #ff7a7a; }
+.tile-quote .quote-trend-arrow { font-size: 0.55rem; }
+
+/* PH-C051 viewer price-unit toggle (Profile › Account). */
+.price-unit-toggle {
+  display: inline-flex;
+  gap: 2px;
+  border: 1px solid var(--g5);
+  border-radius: 999px;
+  overflow: hidden;
+}
+
+.price-unit-toggle button {
+  border: 0;
+  background: transparent;
+  color: var(--text);
+  padding: 0.3rem 0.75rem;
+  font: inherit;
+  font-size: 0.8rem;
+  font-weight: 700;
+  cursor: pointer;
+}
+
+.price-unit-toggle button.is-active {
+  background: var(--yellow);
+  color: #14121a;
+}
+
 .hero-art img {
   border-radius: var(--tcg-corner);
   clip-path: inset(0 round var(--tcg-corner));

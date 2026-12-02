@@ -1153,6 +1153,20 @@ function CardDesk(props) {
     language: shownLang(),
     reverse: dealReverse(),
   });
+  // PH-C051: a quote-tile "Bid" press deep-links here with `?sell=1` to open
+  // Quick Sell against this card's best open buy offer. Wait until the book has
+  // answered (`known`) so the target is a real offer, then fire the sell once.
+  let sellDeepLinkFired = false;
+  createEffect(
+    () => [String(searchParams.sell), buy.known()],
+    ([sell, bookKnown]) => {
+      if (sellDeepLinkFired || sell !== '1' || !bookKnown) return;
+      const target = untrack(sellNowTarget);
+      if (!target) return;
+      sellDeepLinkFired = true;
+      untrack(() => buy.pickSell(target));
+    },
+  );
   /**
    * The facets Quick Sell lets the seller change: the desk's own condition and
    * language chips, and Reverse / 1st Ed. where this printing has them. Each pick

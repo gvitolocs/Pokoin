@@ -1095,6 +1095,126 @@ html:not(.js) .home-rail {
   background: var(--g3) url("/home/missing-card.webp") center / contain no-repeat;
 }
 
+/* --- PH-C051 stock-quote tile (landing rails) ---------------------------- *
+ * Same picture-only treatment as the marketplace CardTile, scoped to the
+ * landing's own rail tokens. The art goes full-bleed (no 0.55rem frame pad) so
+ * the Ask/Bid bar can ride the bottom edge of the picture. */
+.landing-rail .tile-quote > .tile-art {
+  position: relative;
+  padding: 0;
+  border-radius: 18px;
+  overflow: hidden;
+}
+
+.landing-rail .tile-quote > .tile-art > img,
+.landing-rail .tile-quote > .tile-art > .tile-ph {
+  border-radius: 18px;
+}
+
+.landing-rail .tile-quote .tile-link {
+  position: absolute;
+  inset: 0;
+  z-index: 1;
+  display: block;
+}
+
+.landing-rail .tile-quote .quote-bar {
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  z-index: 2;
+  display: flex;
+  align-items: stretch;
+  gap: 1px;
+  pointer-events: none;
+  border-radius: 0 0 18px 18px;
+  overflow: hidden;
+}
+
+.landing-rail .tile-quote .quote-ask,
+.landing-rail .tile-quote .quote-bid {
+  flex: 1 1 50%;
+  min-width: 0;
+  pointer-events: auto;
+  touch-action: manipulation;
+  border: 0;
+  margin: 0;
+  padding: 0.3rem 0.45rem;
+  font: inherit;
+  color: #fff;
+  background: rgb(0 0 0 / 0.55);
+  cursor: pointer;
+  display: flex;
+  flex-direction: column;
+  line-height: 1.05;
+  gap: 0.05rem;
+}
+
+@supports not ((backdrop-filter: blur(1px)) or (-webkit-backdrop-filter: blur(1px))) {
+  .landing-rail .tile-quote .quote-ask,
+  .landing-rail .tile-quote .quote-bid {
+    background: rgb(0 0 0 / 0.72);
+  }
+}
+
+.landing-rail .tile-quote .quote-ask { text-align: left; align-items: flex-start; }
+.landing-rail .tile-quote .quote-bid { text-align: right; align-items: flex-end; }
+.landing-rail .tile-quote .quote-bar.is-full .quote-ask { flex-basis: 100%; }
+
+.landing-rail .tile-quote .quote-ask:hover,
+.landing-rail .tile-quote .quote-ask:focus-visible,
+.landing-rail .tile-quote .quote-bid:hover,
+.landing-rail .tile-quote .quote-bid:focus-visible {
+  background: rgb(0 0 0 / 0.74);
+  color: #fff;
+}
+
+.landing-rail .tile-quote .quote-tag {
+  font-size: 0.62rem;
+  font-weight: 700;
+  opacity: 0.82;
+  white-space: nowrap;
+}
+
+.landing-rail .tile-quote .quote-amt {
+  font-size: 0.98rem;
+  font-weight: 800;
+  white-space: nowrap;
+}
+
+.landing-rail .tile-quote .quote-bid .quote-amt { font-size: 0.82rem; font-weight: 700; }
+
+.landing-rail .tile-quote .quote-cur {
+  font-size: 0.58rem;
+  font-weight: 700;
+  opacity: 0.82;
+}
+
+.landing-rail .tile-quote .quote-trend {
+  position: absolute;
+  top: 0.4rem;
+  right: 0.4rem;
+  z-index: 2;
+  display: inline-flex;
+  align-items: center;
+  gap: 0.15rem;
+  padding: 0.12rem 0.42rem;
+  border-radius: 999px;
+  font-size: 0.64rem;
+  font-weight: 700;
+  color: #fff;
+  background: rgb(0 0 0 / 0.55);
+}
+
+@supports not ((backdrop-filter: blur(1px)) or (-webkit-backdrop-filter: blur(1px))) {
+  .landing-rail .tile-quote .quote-trend { background: rgb(0 0 0 / 0.72); }
+}
+
+.landing-rail .tile-quote .quote-trend.is-up { color: #3dcf74; }
+.landing-rail .tile-quote .quote-trend.is-down { color: #ff7a7a; }
+.landing-rail .tile-quote .quote-trend-arrow { font-size: 0.55rem; }
+
 .landing-rail .tile-meta {
   position: relative;
   z-index: 1;

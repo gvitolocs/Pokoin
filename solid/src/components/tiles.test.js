@@ -118,3 +118,62 @@ test('the opened pile prices a card the way the tiles behind it do', () => {
   assert.match(pile, /import \{ buyerFormat \} from '\.\.\/stores\/buyer\.js';/);
   assert.doesNotMatch(pile, /formatPkn\(/);
 });
+
+test('PH-C051: a single-card grid tile becomes a stock quote (ask / bid / trend)', () => {
+  const css = read('../../../market/src/styles.css');
+  const landing = read('../../../home/home.css');
+
+  // ONE decision gates the text-free quote: a single card in the grid/rail.
+  assert.match(tile, /const quote = \(\) => !list\(\) && !cut\(\) && isSingleKind\(card\(\)\)/);
+  assert.match(tile, /import \{ displayName, isSingleKind, printingIdentity \} from '@market\/identity\.js'/);
+  assert.match(tile, /import \{ quoteLabel, tileOfferPricePkn, tilePricePkn \} from '@market\/pkn\.js'/);
+  // PKN is opt-in only; the tile reads the viewer store and prefers local by default.
+  assert.match(tile, /const preferPkn = \(\) => priceUnit\(\) === 'pkn'/);
+  assert.match(tile, /import \{ priceUnit \} from '\.\.\/stores\/price-unit\.js'/);
+
+  // Two REAL buttons, keyboard reachable, never nested inside the tile link.
+  assert.match(tile, /<button[\s\S]*?class="quote-ask"[\s\S]*?onClick=\{onAsk\}[\s\S]*?aria-label=\{askName\(\)\}/);
+  assert.match(tile, /<button[\s\S]*?class="quote-bid"[\s\S]*?onClick=\{onBid\}[\s\S]*?aria-label=\{bidName\(\)\}/);
+  const linkOpen = tile.indexOf('class="tile-link"');
+  const linkClose = tile.indexOf('</a>', linkOpen);
+  const askBtn = tile.indexOf('class="quote-ask"');
+  assert.ok(linkOpen > 0 && linkClose > linkOpen && askBtn > linkClose,
+    'the ask button must be a sibling after the link, not inside it');
+  // A press never bubbles into navigation.
+  assert.match(tile, /function onAsk\(event\) \{[\s\S]*?event\.stopPropagation\(\)/);
+  assert.match(tile, /function onBid\(event\) \{[\s\S]*?event\.stopPropagation\(\)/);
+
+  // Ask buys without opening the desk; Bid deep-links the desk sell flow.
+  assert.match(tile, /import \{ addTileToCart \} from '@market\/cart-add\.js'/);
+  assert.match(tile, /addTileToCart\(card\(\), addCartItem\)/);
+  assert.match(tile, /track\(Action\.buyIntent, card\(\)/);
+  assert.match(tile, /track\(Action\.sell, card\(\)/);
+  assert.match(tile, /const sellHref = \(\) => `\$\{deskUrl\(\)\}\?sell=1`/);
+
+  // Accessible names carry amount, unit and offer count in the viewer's unit.
+  assert.match(tile, /Buy from \$\{label\.amount\} \$\{label\.code\}, \$\{offers\(\)\} offers/);
+  assert.match(tile, /Sell to best offer \$\{label\.amount\} \$\{label\.code\}, \$\{bids\(\)\} offers/);
+  // The dropped name/rarity/number/set stay reachable via the link + sr-only text.
+  assert.match(tile, /aria-label=\{hiddenIdentity\(\)\}[\s\S]*?title=\{hiddenIdentity\(\)\}/);
+  assert.match(tile, /<span class="sr-only">\{hiddenIdentity\(\)\}<\/span>/);
+
+  // Trend chip is drawn only for a non-zero move, coloured up / down.
+  assert.match(tile, /Number\.isFinite\(trendPct\(\)\) && trendPct\(\) !== 0/);
+  assert.match(tile, /class=\{\['quote-trend', trendPct\(\) > 0 \? 'is-up' : 'is-down'\]\}/);
+
+  // The bar is glass, anchored to the bottom of the art, light text on both themes.
+  assert.match(css, /\.tile-quote \.quote-bar \{[^}]*position: absolute;[^}]*bottom: 0/);
+  assert.match(css, /\.tile-quote \.quote-ask,[\s\S]*?background: rgb\(0 0 0 \/ 0\.55\)/);
+  assert.match(css, /\.tile-quote \.quote-bar \{[^}]*pointer-events: none/);
+  assert.match(css, /\.tile-quote \.quote-ask,[\s\S]*?pointer-events: auto/);
+  // Bid price sits one size class below the ask amount.
+  assert.match(css, /\.tile-quote \.quote-amt \{[^}]*font-size: 0\.95rem/);
+  assert.match(css, /\.tile-quote \.quote-bid \.quote-amt \{[^}]*font-size: 0\.8rem/);
+  assert.match(css, /\.tile-quote \.quote-trend\.is-up \{ color: #3dcf74; \}/);
+  assert.match(css, /\.tile-quote \.quote-trend\.is-down \{ color: #ff7a7a; \}/);
+  // The landing rails use the same quote DOM, so home.css carries the mirror.
+  assert.match(landing, /\.landing-rail \.tile-quote > \.tile-art \{/);
+  assert.match(landing, /\.landing-rail \.tile-quote \.quote-bar \{/);
+  assert.match(landing, /\.landing-rail \.tile-quote \.quote-trend\.is-up \{ color: #3dcf74; \}/);
+});
+
