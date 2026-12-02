@@ -223,6 +223,36 @@ pub fn normalized_artist_key(name: &str) -> String {
     spaced.trim().to_string()
 }
 
+/// `foldArtistKey` at `market/src/ocr-artists.js:232-239`, rule for rule and in
+/// that order:
+///
+/// 1. diacritics folded away (NFD, combining marks dropped — the same fold as
+///    [`normalized_artist_key`], `ocr-artists.js:10-12`);
+/// 2. `toLowerCase()`;
+/// 3. `sben | sbon | sban` → `5ban` (:235);
+/// 4. `grophics | grephics` → `graphics` (:236);
+/// 5. every character outside `[a-z0-9]` dropped (:237);
+/// 6. every remaining digit dropped (:238).
+///
+/// 5 and 6 together leave letters only, which is why `5ban Graphics`, `sbon
+/// grophics` and `SBan Graphics` all fold to `bangraphics` even though
+/// [`normalized_artist_key`] keeps them apart. A credit that folds to nothing (a
+/// bare collector number) has no key and must never match.
+pub fn fold_artist_key(name: &str) -> String {
+    let folded: String = name
+        .nfd()
+        .filter(|c| !unicode_normalization::char::is_combining_mark(*c))
+        .collect();
+    let repaired = folded
+        .to_lowercase()
+        .replace("sben", "5ban")
+        .replace("sbon", "5ban")
+        .replace("sban", "5ban")
+        .replace("grophics", "graphics")
+        .replace("grephics", "graphics");
+    repaired.chars().filter(char::is_ascii_alphabetic).collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -411,5 +441,31 @@ mod tests {
     fn normalisation_is_idempotent() {
         let once = normalized_artist_key("Éléonore Guillaume");
         assert_eq!(once, normalized_artist_key(&once));
+    }
+
+    #[test]
+    fn the_fold_drops_the_set_code_and_the_digits() {
+        // `foldArtistKey` (`market/src/ocr-artists.js:232-239`) is what lets a
+        // prefix of the credit match: the code, the slash and the digits are gone.
+        assert_eq!(fold_artist_key("Kouki Saitou"), "koukisaitou");
+        assert_eq!(fold_artist_key("Yukiko Baba"), "yukikobaba");
+        assert_eq!(fold_artist_key("Mitsuhiro Arita"), "mitsuhiroarita");
+        assert_eq!(fold_artist_key("Anesaki Dynamic"), "anesakidynamic");
+        assert_eq!(fold_artist_key("PLANETA"), "planeta");
+        // 5 → nothing, and both misspellings are repaired before that happens.
+        assert_eq!(fold_artist_key("5ban Graphics"), "bangraphics");
+        assert_eq!(fold_artist_key("sbon grophics"), "bangraphics");
+        assert_eq!(fold_artist_key("Sben Graphics"), "bangraphics");
+        assert_eq!(fold_artist_key("5ban graphics"), fold_artist_key("SBon  Graphics"));
+        assert_eq!(fold_artist_key("Éléonore Guillaume"), "eleonoreguillaume");
+        // A bare collector number folds to nothing: it can never match a name.
+        assert_eq!(fold_artist_key("028/182"), "");
+        assert_eq!(fold_artist_key("  "), "");
+        // The junk still changes the key, which is why the match is a prefix.
+        assert_ne!(
+            fold_artist_key("Kouki Saitou G PARD"),
+            fold_artist_key("Kouki Saitou")
+        );
+        assert_eq!(fold_artist_key("Kouki Saitou G PARD"), "koukisaitoupard");
     }
 }
