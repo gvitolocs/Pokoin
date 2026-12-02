@@ -2204,6 +2204,61 @@ html.is-card-banding * {
   opacity: 0.82;
 }
 
+/* The concrete listing's condition + language under the Ask/Bid price (D1/D9). */
+.tile-quote .quote-facet {
+  font-size: 0.52rem;
+  font-weight: 700;
+  letter-spacing: 0.02em;
+  opacity: 0.7;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  max-width: 100%;
+}
+
+/* No ask listing: the half is a plain label, not a button ("Last sold"/"No offers"). */
+.tile-quote .quote-ask.is-static {
+  cursor: default;
+  background: rgb(0 0 0 / 0.4);
+}
+
+.tile-quote .quote-ask.is-busy { opacity: 0.6; cursor: progress; }
+
+/* Transient D1/D2 outcome caption over the bar ("Price changed…", "No offers"). */
+.tile-quote .quote-note {
+  position: absolute;
+  left: 0.4rem;
+  right: 0.4rem;
+  bottom: calc(100% + 0.25rem);
+  z-index: 3;
+  padding: 0.15rem 0.45rem;
+  border-radius: 8px;
+  font-size: 0.6rem;
+  font-weight: 700;
+  text-align: center;
+  color: #fff;
+  background: #161d29;
+}
+
+/* D8: the quote tile is a div, so `:focus-visible` on it never fires — driving the
+   zoom off `:focus-within` makes keyboard focus on the link or either control
+   enlarge the art exactly like hover. The hover rules above are untouched. */
+.tile-quote:focus-within { z-index: 4; }
+.tile-quote:focus-within > .tile-art { overflow: visible; }
+.tile-quote:focus-within > .tile-art:has(> img) {
+  transform: scale(1.12);
+  filter: drop-shadow(0 14px 22px rgb(0 0 0 / 0.5));
+}
+.tile-quote:focus-within > .tile-art > img { border-radius: inherit; }
+
+.tile-quote .tile-link:focus-visible,
+.tile-quote .quote-ask:focus-visible,
+.tile-quote .quote-bid:focus-visible {
+  outline: 2px solid var(--yellow);
+  outline-offset: 2px;
+  border-radius: 10px;
+}
+
 .tile-quote .quote-trend {
   position: absolute;
   top: 0.35rem;
@@ -2217,11 +2272,9 @@ html.is-card-banding * {
   font-size: 0.62rem;
   font-weight: 700;
   color: #fff;
-  background: rgb(0 0 0 / 0.55);
-}
-
-@supports not ((backdrop-filter: blur(1px)) or (-webkit-backdrop-filter: blur(1px))) {
-  .tile-quote .quote-trend { background: rgb(0 0 0 / 0.72); }
+  /* OPAQUE pill: the up/down greens then sit at ≥4.5:1 against the chip's own
+     background whether the card behind it is white or dark (PH-C051 D7). */
+  background: #161d29;
 }
 
 .tile-quote .quote-trend.is-up { color: #3dcf74; }

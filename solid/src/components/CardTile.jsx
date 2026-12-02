@@ -1,16 +1,17 @@
-import { Show } from 'solid-js';
+import { Show, createEffect, createSignal, onCleanup } from 'solid-js';
 import { isFeatureAlbumArt, isLandscapePrintName, resolveArtLayout } from '@market/art-cut.js';
 import { albumShadeStyle } from '@market/art-shade.js';
-import { addTileToCart } from '@market/cart-add.js';
+import { createAskFlow } from '@market/cart-add.js';
 import { cardHref, deskArtUrl, formatPkn, imageSrc, rememberCardId } from '@market/api.js';
 import { cardReference, writeListingDrag } from '@market/chat-listing.js';
 import { displayName, isSingleKind, printingIdentity } from '@market/identity.js';
-import { quoteLabel, tileOfferPricePkn, tilePricePkn } from '@market/pkn.js';
+import { askHalf, bidFromCard, quoteAmount, sellQuery, trendFromCard } from '@market/tile-quote.js';
+import { tileOfferPricePkn, tilePricePkn } from '@market/pkn.js';
 import { cardImageAlt } from '@market/seo.js';
 import { Action, track } from '@market/track.js';
 import { handOffCard } from '../lib/card-handoff.js';
-import { useGameNavigate } from '../lib/game-navigate.js';
 import { buyerCurrency, buyerParts, visitorParts } from '../stores/buyer.js';
+import { buyerPending } from '../stores/buyer.js';
 import { priceUnit } from '../stores/price-unit.js';
 import { addCartItem } from '../stores/cart.js';
 import ArtworkZoom from './ArtworkZoom.jsx';
@@ -28,9 +29,14 @@ import { gameHref } from '@market/game.js';
  *
  * PH-C051 — a SINGLE card in the grid/rail layout becomes a stock quote: the
  * picture only, with an Ask (left) and Bid (right) split bar over the bottom of
- * the art and a trend chip top-right. Ask buys the cheapest listing without
- * opening the desk; Bid deep-links to the desk's sell flow. Sealed products,
- * album (cut) tiles, list rows and bundles keep their text footer.
+ * the art and a trend chip top-right. Ask is ONE concrete listing — the cheapest
+ * available over all conditions/languages, with its condition + language shown —
+ * and adds that exact listing (by id, only if its price is unchanged); a
+ * repriced or vanished listing refreshes the bar and says so instead of adding.
+ * With no listing the half is not a button and reads "Last sold" / "No offers".
+ * Bid is a real link to the desk's sell flow carrying the best buy offer's facet.
+ * Sealed products, album (cut) tiles, list rows and bundles keep their text
+ * footer. The tile uses no router hook, so it renders on the landing island too.
  */
 export default function CardTile(props) {
   const card = () => props.card;
@@ -52,22 +58,40 @@ export default function CardTile(props) {
 
   // PH-C051 quote rendering applies to plain grid/rail tiles of single cards.
   const quote = () => !list() && !cut() && isSingleKind(card());
-  const navigate = useGameNavigate();
   const preferPkn = () => priceUnit() === 'pkn';
+  // The viewer's fiat is unknown until the signed-in buyer's country lands; PKN
+  // and an explicit `currency` prop are always ready. Hide the local amount
+  // until then so the bar never flashes EUR before the real currency.
+  const currencyReady = () => Boolean(props.currency) || !buyerPending();
   const viewerCurrency = () => props.currency || buyerCurrency() || 'EUR';
-  const offers = () => Number(card().cardtraderEligibleListingCount) || 0;
-  const bids = () => Number(card().bids) || 0;
-  const bidPkn = () => Number(card().bidPkn) || 0;
-  const trendPct = () => Number(card().trendPct);
-  const askLabel = () => quoteLabel(pricePkn(), { preferPkn: preferPkn(), currency: viewerCurrency() });
-  const bidLabel = () => quoteLabel(bidPkn(), { preferPkn: preferPkn(), currency: viewerCurrency() });
+  const opts = () => ({ preferPkn: preferPkn(), currency: viewerCurrency(), currencyReady: currencyReady() });
+
+  // The ask listing shown / added is overridable after a click (D1/D2): a
+  // repriced or vanished listing refreshes the half in place.
+  const [askOverride, setAskOverride] = createSignal(null);
+  const [busy, setBusy] = createSignal(false);
+  const [note, setNote] = createSignal('');
+  let noteTimer = 0;
+  onCleanup(() => clearTimeout(noteTimer));
+  function flash(message, ms = 1600) {
+    setNote(message);
+    clearTimeout(noteTimer);
+    noteTimer = setTimeout(() => setNote(''), ms);
+  }
+  const quoteCard = () => (askOverride() ? { ...card(), ...askOverride() } : card());
+  const askView = () => askHalf(quoteCard(), opts());
+  const bidView = () => bidFromCard(card());
+  const bidAmount = () => (bidView() ? quoteAmount(bidView().pricePkn, opts()) : null);
+  const trend = () => trendFromCard(card());
   // A trend chip is drawn only for a real non-zero move (unknown or 0 → none).
-  const showTrend = () => Number.isFinite(trendPct()) && trendPct() !== 0;
-  const showAsk = () => askLabel() != null;
-  const showBid = () => bids() > 0 && bidLabel() != null;
-  const showBar = () => showAsk() || showBid();
+  const showTrend = () => trend() != null;
+  const showBid = () => bidView() != null && bidAmount() != null;
   const deskUrl = () => gameHref(cardHref(card()));
-  const sellHref = () => `${deskUrl()}?sell=1`;
+  const sellHref = () => `${deskUrl()}${sellQuery(bidView() || {})}`;
+
+  createEffect(() => card(), () => { setAskOverride(null); setNote(''); });
+
+  const askFlow = createAskFlow({ onAdd: addCartItem });
 
   let warmed = false;
   function prepare() {
@@ -101,35 +125,59 @@ export default function CardTile(props) {
     track(props.action || Action.clickTile, card(), { resultRank: props.rank });
   }
 
-  // Ask: add the cheapest eligible listing to the cart, exactly like the desk's
-  // primary buy, without leaving the grid. The click never reaches the link.
-  function onAsk(event) {
+  // Ask: add the exact listing the tile showed, without leaving the grid (D1).
+  // A second click during the request is ignored (D3); the outcome flashes on
+  // the button — "Added" on success, or the D1 message when it changed/vanished.
+  async function onAsk(event) {
     event.preventDefault();
     event.stopPropagation();
+    if (busy()) return;
     track(Action.buyIntent, card(), { resultRank: props.rank });
-    addTileToCart(card(), addCartItem);
+    setBusy(true);
+    const res = await askFlow.run(quoteCard());
+    setBusy(false);
+    if (res.status === 'add') {
+      flash('Added', 1400);
+    } else if (res.status === 'changed' && res.listing) {
+      setAskOverride({
+        askListingId: String(res.listing.id),
+        askPricePkn: Number(res.listing.pricePkn),
+        askCondition: res.listing.condition,
+        askLanguage: res.listing.language,
+        offers: askView().offers || 1,
+      });
+      const shown = quoteAmount(res.pkn, opts());
+      flash(shown ? `Price changed: ${shown.amount} ${shown.code}` : 'Price changed', 1800);
+    } else {
+      setAskOverride({ askListingId: '', askPricePkn: 0 });
+      flash('No offers', 1600);
+    }
   }
 
-  // Bid: open the desk's sell flow against the best open buy offer (?sell=1).
-  // useGameNavigate re-prefixes a leading-slash path, so hand it the router path;
-  // the fallback (no router, or a different game) needs the fully-prefixed URL.
-  function onBid(event) {
-    event.preventDefault();
-    event.stopPropagation();
+  // Bid: a real link to the desk's sell flow, carrying the best buy offer's own
+  // facet so Quick Sell opens against THAT offer (D9). No router hook is needed
+  // — an <a> works inside the app and on the router-less landing island (D4).
+  function onBidSideEffects() {
     track(Action.sell, card(), { resultRank: props.rank });
     handOffCard(card());
     rememberCardId(card());
-    if (typeof navigate === 'function') navigate(`${cardHref(card())}?sell=1`);
-    else if (typeof window !== 'undefined') window.location.assign(sellHref());
   }
 
   const askName = () => {
-    const label = askLabel();
-    return label ? `Buy from ${label.amount} ${label.code}, ${offers()} offers` : 'Buy this card';
+    const view = askView();
+    if (view.kind === 'ask' && view.hasAmount) {
+      return `Buy from ${view.amount} ${view.code}, ${view.offers} offers, ${view.facet || 'any condition'}`;
+    }
+    if (view.kind === 'sold') return 'No listing; shows the median sold price';
+    return 'No offers on this card';
   };
   const bidName = () => {
-    const label = bidLabel();
-    return label ? `Sell to best offer ${label.amount} ${label.code}, ${bids()} offers` : 'Sell this card';
+    const amount = bidAmount();
+    const bid = bidView();
+    if (amount && bid) {
+      return `Sell to best offer ${amount.amount} ${amount.code}, ${bid.bids} offers, ${bid.facet || 'any condition'}`;
+    }
+    return 'Sell this card';
   };
 
   // Visually-hidden identity so screen readers, the DOM and hover title keep the
@@ -173,42 +221,63 @@ export default function CardTile(props) {
             </a>
             <Show when={showTrend()}>
               <span
-                class={['quote-trend', trendPct() > 0 ? 'is-up' : 'is-down']}
-                title={`${trendPct() > 0 ? 'Up' : 'Down'} ${Math.abs(trendPct())}% over the last week`}
+                class={['quote-trend', trend().dir === 'up' ? 'is-up' : 'is-down']}
+                title={`${trend().dir === 'up' ? 'Up' : 'Down'} ${Math.abs(trend().pct)}% over the last week (${trend().facet === 'facet' ? 'this condition' : 'all conditions'})`}
               >
-                <span class="quote-trend-arrow" aria-hidden="true">{trendPct() > 0 ? '▲' : '▼'}</span>
-                {`${Math.abs(trendPct())}%`}
+                <span class="quote-trend-arrow" aria-hidden="true">{trend().dir === 'up' ? '▲' : '▼'}</span>
+                {`${Math.abs(trend().pct)}%`}
               </span>
             </Show>
-            <Show when={showBar()}>
-              <div class={['quote-bar', showBid() ? '' : 'is-full']}>
-                <Show when={showAsk()}>
-                  <button
-                    type="button"
-                    class="quote-ask"
-                    onClick={onAsk}
-                    aria-label={askName()}
-                    title={priceTitle()}
-                  >
-                    <span class="quote-tag">Ask{offers() > 0 ? ` × ${offers()}` : ''}</span>
-                    <span class="quote-amt">{askLabel()?.amount}</span>
-                    <span class="quote-cur">{askLabel()?.code}</span>
-                  </button>
-                </Show>
-                <Show when={showBid()}>
-                  <button
-                    type="button"
-                    class="quote-bid"
-                    onClick={onBid}
-                    aria-label={bidName()}
-                    title="Best open buy offer"
-                  >
-                    <span class="quote-tag">Bid × {bids()}</span>
-                    <span class="quote-amt">{bidLabel()?.amount}</span>
-                    <span class="quote-cur">{bidLabel()?.code}</span>
-                  </button>
-                </Show>
-              </div>
+            <div class={['quote-bar', showBid() ? '' : 'is-full']}>
+              <Show when={askView().isButton} fallback={
+                <span class="quote-ask is-static" title={askName()}>
+                  <Show when={askView().kind === 'sold'}>
+                    <span class="quote-tag">Last sold</span>
+                    <span class="quote-amt">{askView().amount}</span>
+                    <span class="quote-cur">{askView().code}</span>
+                  </Show>
+                  <Show when={askView().kind === 'none'}>
+                    <span class="quote-tag">No offers</span>
+                  </Show>
+                </span>
+              }>
+                <button
+                  type="button"
+                  class={['quote-ask', { 'is-busy': busy() }]}
+                  disabled={busy()}
+                  onClick={onAsk}
+                  aria-label={askName()}
+                  title={priceTitle()}
+                >
+                  <Show when={note() === 'Added'} fallback={(
+                    <>
+                      <span class="quote-tag">Ask × {askView().offers}</span>
+                      <Show when={askView().facet}><span class="quote-facet">{askView().facet}</span></Show>
+                      <span class="quote-amt">{askView().amount}</span>
+                      <span class="quote-cur">{askView().code}</span>
+                    </>
+                  )}>
+                    <span class="quote-tag">Added</span>
+                  </Show>
+                </button>
+              </Show>
+              <Show when={showBid()}>
+                <a
+                  class="quote-bid"
+                  href={sellHref()}
+                  onClick={onBidSideEffects}
+                  aria-label={bidName()}
+                  title="Best open buy offer"
+                >
+                  <span class="quote-tag">Bid × {bidView().bids}</span>
+                  <Show when={bidView().facet}><span class="quote-facet">{bidView().facet}</span></Show>
+                  <span class="quote-amt">{bidAmount()?.amount}</span>
+                  <span class="quote-cur">{bidAmount()?.code}</span>
+                </a>
+              </Show>
+            </div>
+            <Show when={note() && note() !== 'Added'}>
+              <span class="quote-note" role="status">{note()}</span>
             </Show>
           </span>
         </div>

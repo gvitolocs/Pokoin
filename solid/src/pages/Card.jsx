@@ -1153,15 +1153,31 @@ function CardDesk(props) {
     language: shownLang(),
     reverse: dealReverse(),
   });
-  // PH-C051: a quote-tile "Bid" press deep-links here with `?sell=1` to open
-  // Quick Sell against this card's best open buy offer. Wait until the book has
-  // answered (`known`) so the target is a real offer, then fire the sell once.
+  // PH-C051 D9: a quote-tile "Bid" press deep-links here with `?sell=1` plus the
+  // best buy offer's OWN facet (`&condition=`/`&language=`) so Quick Sell opens
+  // against THAT offer, not whatever facet the desk happens to show. Wait until
+  // the book has answered (`known`), then fire once. With no buyer offer for the
+  // carried facet it still opens against Pokoin's starting offer, so the sell
+  // prompt always shows (including signed out).
   let sellDeepLinkFired = false;
   createEffect(
     () => [String(searchParams.sell), buy.known()],
     ([sell, bookKnown]) => {
       if (sellDeepLinkFired || sell !== '1' || !bookKnown) return;
-      const target = untrack(sellNowTarget);
+      const cond = String(searchParams.condition || '').toUpperCase();
+      const lang = String(searchParams.language || '').toUpperCase();
+      const target = untrack(() => {
+        if (cond || lang) {
+          const facets = {
+            condition: cond || shownCond(),
+            language: lang || shownLang(),
+            reverse: dealReverse(),
+          };
+          return sellTarget(sellableBid(buy.book(), buy.mine(), facets) || { house: true }, facets)
+            || untrack(sellNowTarget);
+        }
+        return untrack(sellNowTarget);
+      });
       if (!target) return;
       sellDeepLinkFired = true;
       untrack(() => buy.pickSell(target));
