@@ -117,6 +117,8 @@ pub const POKOIN_HOSTS: [&str; 5] = [
 pub enum Shape {
     /// `^[0-9]{1,12}$`: `cardId`, `limit`, `offset`, `slices`.
     Num,
+    /// `^[0-9]{1,13}$`: `_`, the cache-buster a browser writes as milliseconds since 1970.
+    Stamp,
     /// A small number, or one of the words a switch is written with (`true`, `off`):
     /// `nativeOnly`, `fresh`, `progressive`.
     Flag,
@@ -149,7 +151,7 @@ pub const QUERY_KEEP: &[(&str, Shape)] = &[
     ("page", Shape::Num),
     ("slices", Shape::Num),
     ("stacksize", Shape::Num),
-    ("_", Shape::Num),
+    ("_", Shape::Stamp),
     ("nativeonly", Shape::Flag),
     ("fresh", Shape::Flag),
     ("progressive", Shape::Flag),
@@ -807,6 +809,7 @@ fn is_numeric_id_list(text: &str) -> bool {
 fn shape_allows(shape: Shape, decoded: &str) -> bool {
     match shape {
         Shape::Num => is_int(decoded),
+        Shape::Stamp => shaped(decoded, 13, |byte| byte.is_ascii_digit()),
         Shape::Flag => is_int(decoded) || is_bool_word(decoded),
         Shape::NumList => is_numeric_id_list(decoded),
         Shape::Word => is_word(decoded),
@@ -2369,5 +2372,324 @@ mod tests {
         for policy in [Policy::Keep, Policy::Replace, Policy::Path] {
             assert_eq!(cell(&salt(), policy, None), None, "{policy:?}");
         }
+    }
+
+    // ---- round 5: what a visitor did stays readable --------------------------------------
+
+    /// One value of each class of the query table, as the day carried it.
+    const CLASS_SAMPLES: [(&str, &str); 11] = [
+        ("cardId", "806390"),
+        ("nativeOnly", "1"),
+        ("ids", "1234567,2345678"),
+        ("lang", "en"),
+        ("dict", "d30efab9dda40a4b"),
+        ("currency", "EUR"),
+        ("slug", "obsidian-flames"),
+        ("id", "set%3Aobsidian-flames"),
+        ("q", "pikachu"),
+        ("limit", "20"),
+        ("kind", "set"),
+    ];
+
+    #[test]
+    fn every_class_is_kept_in_the_first_position_and_in_a_later_one() {
+        for (name, value) in CLASS_SAMPLES {
+            let pair = format!("{name}={value}");
+            for raw in [
+                pair.clone(),
+                format!("?{pair}"),
+                format!("?{pair}&limit=20"),
+                format!("?limit=20&{pair}"),
+                format!("?{pair};limit=20"),
+            ] {
+                let out = query(&salt(), &raw);
+                let want = raw.replace(';', "&");
+                assert_eq!(out, want, "{raw}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_leading_question_mark_does_not_become_part_of_the_first_name() {
+        // The cause of the first-parameter bug: `?kind` is not `kind`, so the first parameter
+        // of a query written with its mark was redacted and could not decide the list key.
+        assert_eq!(query(&salt(), "?kind=set"), "?kind=set");
+        assert_eq!(query(&salt(), "?cardId=806390"), "?cardId=806390");
+        assert_eq!(
+            query_at(&salt(), LIST_KEY_PATH, "?kind=set&key=base-set"),
+            "?kind=set&key=base-set"
+        );
+        assert_eq!(
+            query_at(&salt(), LIST_KEY_PATH, "?key=base-set&kind=set"),
+            "?key=base-set&kind=set"
+        );
+        assert_eq!(
+            query_at(&salt(), LIST_KEY_PATH, "?kind=seller&key=redshakkio"),
+            format!("?kind=seller&key={}", key("redshakkio"))
+        );
+        assert_eq!(
+            query(&salt(), &format!("?sellerUid={FAKE_UID}")),
+            format!("?sellerUid={}", key(FAKE_UID))
+        );
+        assert_eq!(query(&salt(), "?token=abc"), format!("?token={REDACTED}"));
+        assert_eq!(query(&salt(), "?"), "?");
+        assert_eq!(query(&salt(), ""), "");
+    }
+
+    #[test]
+    fn a_listed_name_with_a_value_of_another_class_is_redacted() {
+        for raw in [
+            "cardId=abc",
+            "cardId=1234567890123",
+            "limit=-1",
+            "ids=1,x",
+            "lang=EN",
+            "lang=en%20us",
+            "dict=D30EFAB9",
+            "currency=eur",
+            "currency=EURO",
+            "slug=Obsidian-Flames",
+            "slug=obsidian_flames",
+            "id=set:Obsidian",
+            "id=x:y",
+            "id=obsidianflames",
+        ] {
+            let (name, _) = raw.split_once('=').expect("pair");
+            assert_eq!(query(&salt(), raw), format!("{name}={REDACTED}"), "{raw}");
+        }
+        assert_eq!(
+            query(&salt(), &format!("slug={}", "a".repeat(201))),
+            format!("slug={REDACTED}")
+        );
+        assert_eq!(
+            query(&salt(), &format!("slug={}", "a-".repeat(100))),
+            format!("slug={}", "a-".repeat(100))
+        );
+    }
+
+    #[test]
+    fn a_list_key_outside_its_class_is_redacted_and_a_catalogue_kind_keeps_it() {
+        let at = |search: &str| query_at(&salt(), LIST_KEY_PATH, search);
+        assert_eq!(
+            at("kind=name&key=a%20b"),
+            format!("kind=name&key={REDACTED}")
+        );
+        assert_eq!(
+            at(&format!("kind=name&key={}", "a".repeat(121))),
+            format!("kind=name&key={REDACTED}")
+        );
+        assert_eq!(at("kind=set&key=a:b.c_d-E"), "kind=set&key=a:b.c_d-E");
+    }
+
+    #[test]
+    fn a_search_that_carries_a_query_separator_stays_one_value() {
+        assert_eq!(query(&salt(), "q=a%26sellerUid%3Dx"), "q=a%26sellerUid%3Dx");
+        assert_eq!(query(&salt(), "q=a%0Ab"), "q=a b");
+        assert_eq!(
+            query(&salt(), &format!("q={}", "%C3%A9".repeat(90))),
+            format!("q={}", "é".repeat(SEARCH_MAX))
+        );
+    }
+
+    fn host_path(host: &str, route: &str) -> String {
+        let mut fields = json!({ PATH_FIELD: route, HOST_FIELD: host })
+            .as_object()
+            .expect("object")
+            .clone();
+        self::row(&salt(), &mut fields);
+        written(&fields, PATH_FIELD)
+    }
+
+    #[test]
+    fn an_api_path_is_kept_by_its_shape_and_a_person_segment_is_keyed() {
+        for raw in [
+            "/api/marketplace-card-page",
+            "/api/marketplace-home/best-sellers",
+            "/api/a/b/c",
+            "/api/some-new-route",
+            "/",
+            "/healthz",
+            "/robots.txt",
+        ] {
+            assert_eq!(host_path("api.pokoin.com", raw), raw, "{raw}");
+        }
+        for raw in [
+            "/api/a/b/c/d",
+            "/api/Upper",
+            "/wp-config.php",
+            "/1/.env",
+            "/api",
+            "/api/",
+            "/marketplace/en/cards/1",
+        ] {
+            assert_eq!(host_path("api.pokoin.com", raw), OTHER, "{raw}");
+        }
+        assert_eq!(
+            host_path(
+                "api.pokoin.com",
+                &format!("/api/cardtrader-webhook/{FAKE_UID}")
+            ),
+            format!("/api/cardtrader-webhook/{}", key(FAKE_UID))
+        );
+        assert_eq!(
+            host_path(
+                "api.pokoin.com",
+                &format!("/api/user-photos/avatar/{FAKE_UID}/card-back.webp")
+            ),
+            format!("/api/user-photos/avatar/{}/card-back.webp", key(FAKE_UID))
+        );
+        assert_eq!(
+            host_path("api.pokoin.com", &format!("/api/some-route/{FAKE_UID}")),
+            OTHER,
+            "an unknown route with a uid in it is scanner noise, not a path"
+        );
+        assert_eq!(
+            host_path("api.pokoin.com", "/api/some-route/seller%40pokoin.com"),
+            OTHER
+        );
+    }
+
+    #[test]
+    fn a_site_path_is_kept_by_its_route_and_a_static_file_by_its_directory() {
+        for raw in [
+            "/marketplace/en/cards/172400/common-interplanetarypurplythorny-dragon-027-165",
+            "/marketplace/en/cards/172400/pikachu/versions",
+            "/marketplace/en/cards/172400",
+            "/marketplace/en/artists/ken-sugimori",
+            "/api/marketplace-live",
+            "/",
+        ] {
+            assert_eq!(host_path("pokoin.com", raw), raw, "{raw}");
+        }
+        for (raw, want) in [
+            ("/home/a-1b2c.css", "/home/:file.css"),
+            ("/a1b2c.js", "/:file.js"),
+            ("/madeupshop/a.png", "/:x/:file.png"),
+            ("/home/a.php", OTHER),
+            ("/api/a/b/c/d", OTHER),
+            ("/totally/unknown", OTHER),
+            (
+                "/marketplace/en/cards/172400/not%20a%20slug",
+                "/marketplace/en/cards/172400/:x",
+            ),
+        ] {
+            assert_eq!(host_path("pokoin.com", raw), want, "{raw}");
+        }
+        assert_eq!(
+            host_path(
+                "pokoin.com",
+                &format!("/marketplace/en/users/{FAKE_HANDLE}")
+            ),
+            format!("/marketplace/en/users/{}", key(FAKE_HANDLE))
+        );
+        assert_eq!(
+            host_path("pokoin.com", "/marketplace/en/cards/%zz"),
+            REDACTED
+        );
+        assert_eq!(host_path("other.example", "/shop/x/y"), "/shop");
+    }
+
+    #[test]
+    fn card_event_text_keeps_its_capitals_spaces_and_punctuation() {
+        let kept: serde_json::Value = serde_json::from_str(
+            &metadata(r#"{"name":"Charizard ex (Special Illustration Rare)","number":"199/165","rarity":"Illustration Rare","query":"charizard ex"}"#)
+                .expect("kept"),
+        )
+        .expect("json");
+        assert_eq!(kept["name"], "Charizard ex (Special Illustration Rare)");
+        assert_eq!(kept["number"], "199/165");
+        assert_eq!(kept["rarity"], "Illustration Rare");
+        assert_eq!(kept["query"], "charizard ex");
+        assert_eq!(
+            metadata(&format!(r#"{{"name":"{}"}}"#, "a".repeat(161))),
+            None
+        );
+        assert_eq!(
+            metadata(r#"{"name":"Mario Rossi mario@example.com"}"#),
+            Some(format!(r#"{{"name":"{REDACTED}"}}"#))
+        );
+        assert_eq!(
+            metadata(&format!(r#"{{"name":"Pikachu {FAKE_UID}"}}"#)),
+            Some(format!(r#"{{"name":"Pikachu {}"}}"#, key(FAKE_UID)))
+        );
+        assert_eq!(
+            metadata(r#"{"number":102}"#),
+            Some(r#"{"number":102}"#.to_string())
+        );
+    }
+
+    #[test]
+    fn a_run_of_lowercase_words_joined_by_hyphens_is_not_a_token() {
+        let slug = "common-interplanetarypurplythorny-dragon-027-165";
+        assert_eq!(
+            query(&salt(), &format!("slug={slug}")),
+            format!("slug={slug}")
+        );
+        assert_eq!(
+            self::path(&salt(), &format!("/marketplace/en/cards/172400/{slug}")),
+            format!("/marketplace/en/cards/172400/{slug}")
+        );
+    }
+
+    /// `URL-SHAPES.md`, as synthetic rows: `K` lines must come out byte for byte, `E` lines as
+    /// written in the file.
+    const FIXTURE: &str = include_str!("../tests/fixtures/usefulness.psv");
+
+    #[test]
+    fn the_day_of_shapes_keeps_what_is_not_about_a_person() {
+        let (mut kept, mut total, mut lost, mut wrong) = (0usize, 0usize, Vec::new(), Vec::new());
+        for line in FIXTURE
+            .lines()
+            .filter(|line| !line.starts_with('#') && !line.is_empty())
+        {
+            let fields: Vec<&str> = line.split('|').collect();
+            let (kind, host, route, search) = (fields[0], fields[1], fields[2], fields[3]);
+            let mut row = json!({ PATH_FIELD: route, HOST_FIELD: host })
+                .as_object()
+                .expect("object")
+                .clone();
+            if !search.is_empty() {
+                row.insert(QUERY_FIELD.into(), json!(search));
+            }
+            self::row(&salt(), &mut row);
+            let got_path = written(&row, PATH_FIELD);
+            let got_query = row
+                .get(QUERY_FIELD)
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            match kind {
+                "K" => {
+                    total += 1;
+                    if got_path == route && got_query == search {
+                        kept += 1;
+                    } else {
+                        lost.push(format!("{host} {route}{search} -> {got_path} {got_query}"));
+                    }
+                }
+                "E" => {
+                    let (want_path, want_query) = (fields[4], fields[5]);
+                    if got_path != want_path || got_query != want_query {
+                        wrong.push(format!(
+                            "{host} {route}{search} -> {got_path} {got_query} (wanted {want_path} {want_query})"
+                        ));
+                    }
+                }
+                other => panic!("fixture line of kind {other}: {line}"),
+            }
+        }
+        println!("{kept} of {total} catalogue rows kept");
+        assert!(total >= 130, "the fixture shrank to {total} rows");
+        assert!(
+            wrong.is_empty(),
+            "rows that came out differently:\n{}",
+            wrong.join("\n")
+        );
+        assert!(
+            lost.is_empty(),
+            "rows that lost a catalogue value:\n{}",
+            lost.join("\n")
+        );
+        assert!(kept * 100 >= total * 99, "{kept} of {total} survived");
     }
 }
