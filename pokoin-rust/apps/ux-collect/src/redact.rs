@@ -452,10 +452,7 @@ mod tests {
     fn a_uid_in_another_path_segment_is_keyed_too() {
         let out = self::path(&salt(), &format!("/mypokoin/import/{FAKE_UID}/edit"));
         assert_eq!(out, format!("/mypokoin/import/{}/edit", key(FAKE_UID)));
-        let encoded = self::path(
-            &salt(),
-            &format!("/marketplace/en/users/Simone%20Di%20Blasi"),
-        );
+        let encoded = self::path(&salt(), "/marketplace/en/users/Simone%20Di%20Blasi");
         assert_eq!(
             encoded,
             format!("/marketplace/en/users/{}", key("Simone Di Blasi"))
