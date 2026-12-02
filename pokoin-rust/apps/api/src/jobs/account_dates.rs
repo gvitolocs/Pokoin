@@ -370,7 +370,11 @@ mod tests {
             true,
             NOW,
             move || async move { Ok(listing(rows)) },
-            |_bound| Box::pin(async { anyhow::bail!("the database refused the insert") }),
+            |_bound| {
+                Box::pin(
+                    async { Err::<u64, _>(anyhow::anyhow!("the database refused the insert")) },
+                )
+            },
         )
         .await
         .expect_err("the job does not swallow a failed replace");
