@@ -38,6 +38,17 @@
 -- argument now have to call `refresh_cardtrader_sold_daily_oracle(null)` and accept that the
 -- engine will price its own days again the next night.
 --
+-- Seven released sanitizers re-create the guarded name and truncate the table, so running one
+-- of them after this file silently replaces the guard and wipes the days the engine priced:
+-- sanitize-cheap25-inferred-sales.sql:33, sanitize-lazy-en-and-sep11-cutover.sql:140,
+-- sanitize-listed-median-sales.sql:20, sanitize-listing-id-rotated-sales.sql:61,
+-- sanitize-same-stack-still-listed-inferred-sales.sql:99,
+-- sanitize-sep12-complete-book-cutover.sql:31, sanitize-still-listed-inferred-sales.sql:34
+-- (all under scripts/sql/). Each must now `create or replace function
+-- public.refresh_cardtrader_sold_daily_oracle` instead. They cannot say so in their own
+-- headers: scripts/check-migrations.sh rule (a) forbids editing any file that was already in
+-- scripts/sql at its baseline c22f9f67, which is why the list is here.
+--
 -- Apply on the nezopt writer to `pokoin_marketplace` only — no other game database runs this
 -- SQL as a job — as the database's owning role (this writer has `pokoin_marketplace`,
 -- `pokoin_replicator` and `pokoin_scan_language`; there is no `pokoin_migrator` here):
