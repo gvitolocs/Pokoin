@@ -29,6 +29,9 @@ pub struct Strings {
 /// The id of `""` in every [`Strings`].
 pub const EMPTY: u32 = 0;
 
+/// CardTrader's seller flags for a Zero (hub) offer, on the `user` object or the product.
+pub const ZERO_FLAGS: [&str; 2] = ["can_sell_via_hub", "can_sell_sealed_with_ct_zero"];
+
 impl Default for Strings {
     fn default() -> Self {
         let mut strings = Self {
@@ -77,6 +80,9 @@ pub struct Listing {
     pub first_edition: bool,
     pub graded: bool,
     pub on_vacation: bool,
+    /// The seller is Zero (hub-eligible) for this listing:
+    /// `can_sell_via_hub` or `can_sell_sealed_with_ct_zero`, as the price cache reads them.
+    pub zero: bool,
     /// `marketplace_price_pkn_from_cardtrader(price, price_cents, currency)`.
     pub price_pkn: Option<f64>,
     /// `cardtrader_graded_seller_comment`, graded listings only.
@@ -101,6 +107,8 @@ pub struct Raw {
     pub first_edition: bool,
     pub graded: bool,
     pub on_vacation: bool,
+    /// The seller is Zero (hub-eligible): see [`Listing::zero`].
+    pub zero: bool,
     pub price_pkn: Option<f64>,
     pub comment: Option<Box<str>>,
 }
@@ -167,6 +175,7 @@ impl Strings {
             first_edition: raw.first_edition,
             graded: raw.graded,
             on_vacation: raw.on_vacation,
+            zero: raw.zero,
             price_pkn: raw.price_pkn,
             comment: raw.comment,
         }
@@ -278,6 +287,10 @@ impl Rules {
 
         let on_vacation = truthy(product.get("on_vacation").unwrap_or(&Value::Null))
             || truthy(user.get("on_vacation").unwrap_or(&Value::Null));
+        let zero = ZERO_FLAGS.iter().any(|key| {
+            truthy(user.get(*key).unwrap_or(&Value::Null))
+                || truthy(product.get(*key).unwrap_or(&Value::Null))
+        });
 
         let price_object = product.get("price").filter(|value| value.is_object());
         let cents = int(pick(product, &["price_cents", "priceCents"])).or_else(|| {
@@ -329,6 +342,7 @@ impl Rules {
                 .any(|key| truthy(props.get(*key).unwrap_or(&Value::Null))),
             graded,
             on_vacation,
+            zero,
             price_pkn,
             comment,
         })
@@ -620,6 +634,34 @@ mod tests {
         let l = s.listing(&lorcana, None).unwrap();
         assert_eq!(s.strings.get(l.foil), "foil");
         assert_eq!(s.strings.get(l.sold_language), "ZH");
+    }
+
+    #[test]
+    fn the_hub_flags_mark_a_zero_listing() {
+        let mut s = shaper();
+        let base = json!({"id": 1, "blueprint_id": 7, "price_cents": 250, "quantity": 1,
+            "properties_hash": {"condition": "Near Mint", "mtg_language": "en"}, "user": {"id": 4}});
+        assert!(!s.listing(&base, None).unwrap().zero);
+        // CardTrader puts the hub flags on the seller object; the dumps have also
+        // carried them on the product, and either one makes the listing Zero.
+        for key in ZERO_FLAGS {
+            let mut on_user = base.clone();
+            on_user["user"][key] = json!(true);
+            assert!(s.listing(&on_user, None).unwrap().zero, "{key} on the user");
+            let mut on_product = base.clone();
+            on_product[key] = json!(true);
+            assert!(
+                s.listing(&on_product, None).unwrap().zero,
+                "{key} on the product"
+            );
+        }
+        // The flag arrives as a string as well as a bool, and "false" is not Zero.
+        let mut text = base.clone();
+        text["user"]["can_sell_via_hub"] = json!("true");
+        assert!(s.listing(&text, None).unwrap().zero);
+        let mut off = base.clone();
+        off["user"]["can_sell_via_hub"] = json!("false");
+        assert!(!s.listing(&off, None).unwrap().zero);
     }
 
     #[test]
