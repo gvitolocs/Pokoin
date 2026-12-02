@@ -172,10 +172,11 @@ export function activeSoldIndex(hover, dayCount) {
 }
 
 /**
- * A sold day of one sale has to be this far over the median of its own line's
- * other days before the axis stops holding it. One pulled overpriced listing is
- * a seller leaving, not a market day, and it used to flatten every line that
- * shares the plot.
+ * A day has to be this far over the median it is measured against before the axis
+ * stops holding it: the other days of its own line, or — when its line is too
+ * short to have a median — the points of every other line on the plot. One pulled
+ * overpriced listing is a seller leaving, not a market day, and it used to flatten
+ * every line that shares the plot.
  */
 export const SOLD_GRAPH_OUTLIER_FACTOR = 3;
 
@@ -189,14 +190,33 @@ function soldGraphMedian(values) {
 }
 
 /**
+ * A line of one or two plotted days has no median of its own to be measured
+ * against: the rest of its line is a single value or nothing at all, so a lone
+ * listing reads as that line's own market.
+ */
+const SOLD_GRAPH_SHORT_LINE_DAYS = 2;
+
+/**
  * The value the sold axis is sized to, over every plotted point of one graph. A
  * point is a number or `{ value, sampleCount, line }`, where `line` names the
- * series it is drawn on. A day whose `sampleCount` is 1 and whose price is over
- * `SOLD_GRAPH_OUTLIER_FACTOR` times the median of the other days of its own line
- * is ignored for the extent only: `soldGraphY` still draws it, against the axis
- * top. A point quoting no sample count (a live price source, today's Pokoin
- * offer) or no line is never ignored, and a line with nothing to compare against
- * keeps its point.
+ * series it is drawn on; a point quoting no line (today's Pokoin offer) is a
+ * series of one. A point sizes the axis unless it stands alone at its price:
+ *
+ * - Of a line with three or more points, a day whose `sampleCount` is 1 and whose
+ *   price is over `SOLD_GRAPH_OUTLIER_FACTOR` times the median of the other days
+ *   of its own line is ignored for the extent.
+ * - A line with one or two plotted days is measured against the median of all the
+ *   other visible lines' points instead: any of its points over
+ *   `SOLD_GRAPH_OUTLIER_FACTOR` times that median is ignored for the extent, and
+ *   one within it is not. Its sample count plays no part in that — a source that
+ *   answered on a single day is the one listing that is not a market, whether it
+ *   counts the sale or quotes a live price. A short line the plot has nothing else
+ *   to compare with keeps its points.
+ *
+ * An ignored point sizes no axis and is still drawn: `soldGraphY` pins it to the
+ * axis top and `soldGraphOffScale` says which points those are, so the marker and
+ * the tooltip carry the price they really are. Only the axis top is decided here —
+ * a low point is never ignored, since the axis starts at zero.
  */
 export function soldGraphAxisExtent(points) {
   const list = Array.isArray(points) ? points : [];
@@ -205,27 +225,48 @@ export function soldGraphAxisExtent(points) {
     const line = point?.line;
     return line === undefined || line === null ? `#point ${index}` : String(line);
   };
-  const peers = new Map();
-  list.forEach((point, index) => {
-    const key = lineOf(point, index);
-    const group = peers.get(key) || [];
+  const keys = list.map(lineOf);
+  const values = list.map(valueOf);
+  const lines = new Map();
+  keys.forEach((key, index) => {
+    const group = lines.get(key) || [];
     group.push(index);
-    peers.set(key, group);
+    lines.set(key, group);
   });
+  // What the rest of the plot says a line's price is like: null when nothing else
+  // is drawn, which is the case that keeps the line's own points.
+  const restMedian = new Map();
+  lines.forEach((group, key) => {
+    const rest = [];
+    keys.forEach((other, index) => {
+      if (other !== key) rest.push(values[index]);
+    });
+    restMedian.set(key, rest.length ? soldGraphMedian(rest) : null);
+  });
+  const overFactor = (value, median) => median > 0 && value > median * SOLD_GRAPH_OUTLIER_FACTOR;
+  const ignored = (index) => {
+    const key = keys[index];
+    const group = lines.get(key) || [];
+    const rest = restMedian.get(key);
+    if (group.length <= SOLD_GRAPH_SHORT_LINE_DAYS && rest !== null) {
+      // The plot is the only judge a line this short has; with no other line to
+      // judge it by it keeps the comparison it always had.
+      return overFactor(values[index], rest);
+    }
+    if (Number(list[index]?.sampleCount) !== 1) {
+      return false;
+    }
+    return overFactor(values[index], soldGraphMedian(
+      group.filter((peer) => peer !== index).map((peer) => values[peer]),
+    ));
+  };
   let max = 0;
   list.forEach((point, index) => {
-    const value = valueOf(point);
-    if (Number(point?.sampleCount) === 1) {
-      const rest = (peers.get(lineOf(point, index)) || [])
-        .filter((peer) => peer !== index)
-        .map((peer) => valueOf(list[peer]));
-      const median = soldGraphMedian(rest);
-      if (median > 0 && value > median * SOLD_GRAPH_OUTLIER_FACTOR) {
-        return;
-      }
+    if (ignored(index)) {
+      return;
     }
-    if (value > max) {
-      max = value;
+    if (values[index] > max) {
+      max = values[index];
     }
   });
   return max;

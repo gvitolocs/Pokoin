@@ -388,13 +388,112 @@ test('a day with one sale never sets the sold axis on its own', () => {
   ]), 200);
   // A line with nothing to compare against keeps its point.
   assert.equal(soldGraphAxisExtent([{ value: 620, sampleCount: 1, line: 'alone' }]), 620);
-  // A live-source day quotes no sample count and always sets the ceiling.
+  // A live-source day quotes no sample count, so it is no longer the axis for free:
+  // one day of a source at 900, with the rest of the plot at 20, does not size it.
   assert.equal(soldGraphAxisExtent([
     { value: 900, line: 'tcgplayer' },
     { value: 20, sampleCount: 5, line: 'sold' },
-  ]), 900);
-  // Series share one axis: an ignored day of one line cannot stretch it for the other.
-  assert.equal(soldGraphAxisExtent([...line, { value: 300, sampleCount: 6, line: 'cardmarket' }]), 300);
+  ]), 20);
+  // Series share one axis: an ignored day of one line cannot stretch it for the
+  // other, and neither can the one cardmarket day this range has of it.
+  assert.equal(soldGraphAxisExtent([...line, { value: 300, sampleCount: 6, line: 'cardmarket' }]), 48);
+});
+
+test('a line the range plots once is measured against the rest of the plot', () => {
+  // What the live API said on 2026-12-02 for one card's 3-month window: Pokoin had
+  // a single listing on a single day (2026-09-05) at 489,235 PKN while the sources
+  // priced all the time sat between 30,238 and 81,172. The axis ran to 100,000 and
+  // every real line lay flat along its bottom.
+  const tcgplayer = [30_238, 32_500, 38_100, 45_851].map((value) => ({ value, line: 'tcgplayer' }));
+  const cardtrader = [33_980, 41_200, 50_128].map((value) => ({ value, line: 'cardtrader' }));
+  const cardmarket = [42_476, 63_900, 81_172].map((value) => ({ value, line: 'cardmarket' }));
+  const pokoin = [{ value: 489_235, line: 'pokoin' }];
+  const list = [...tcgplayer, ...cardtrader, ...cardmarket, ...pokoin];
+  // One day is too short for the line to judge itself with, so the plot judges it.
+  assert.equal(soldGraphAxisExtent(list), 81_172);
+  const scale = soldGraphScale(soldGraphAxisExtent(list), { minStep: 10 });
+  assert.equal(scale.max, 100_000);
+  // It is drawn against that axis and says so, and the tooltip quotes its own price.
+  const flags = soldGraphOffScale(list.map((point) => point.value), scale.max);
+  assert.deepEqual(flags.filter((flag) => flag.offScale), [{ value: 489_235, offScale: true }]);
+});
+
+test('two plotted days are still not a market of their own', () => {
+  // The same Pokoin listings answering on two days: 44,000 PKN, which the sold
+  // series agrees with, and the 489,235 one. Two days carry no median, so the plot
+  // measures both and only the day it cannot back leaves the extent.
+  const sold = [31_000, 39_000, 47_000].map((value) => ({ value, sampleCount: 3, line: 'sold' }));
+  const pokoin = [
+    { value: 489_235, line: 'pokoin' },
+    { value: 44_000, line: 'pokoin' },
+  ];
+  const list = [...sold, ...pokoin];
+  assert.equal(soldGraphAxisExtent(list), 47_000);
+  const scale = soldGraphScale(soldGraphAxisExtent(list), { minStep: 10 });
+  assert.equal(scale.max, 50_000);
+  assert.deepEqual(soldGraphOffScale(list.map((point) => point.value), scale.max)
+    .filter((flag) => flag.offScale), [{ value: 489_235, offScale: true }]);
+});
+
+test('a short day the rest of the plot agrees with still sizes the axis', () => {
+  // Pokoin priced this card on two days, at 1,000 and 4,000 PKN, over a sold series
+  // at 2,800-3,400. Against its own single other day 4,000 read as a listing 4x
+  // over the line and came off the axis, while every other line backs it: 3x the
+  // plot's median is 9,600, so the short line keeps the point and the height.
+  const sold = [2_800, 3_200, 3_400].map((value) => ({ value, sampleCount: 4, line: 'sold' }));
+  const pokoin = [
+    { value: 1_000, sampleCount: 1, line: 'pokoin' },
+    { value: 4_000, sampleCount: 1, line: 'pokoin' },
+  ];
+  assert.equal(soldGraphAxisExtent([...pokoin, ...sold]), 4_000);
+  // The other direction is not this rule's business: a short day *under* the plot
+  // is no outlier, and the axis still starts at zero with that line along it.
+  const low = [
+    { value: 100, sampleCount: 1, line: 'pokoin' },
+    ...[30_000, 40_000, 50_000].map((value) => ({ value, line: 'cardtrader' })),
+  ];
+  assert.equal(soldGraphAxisExtent(low), 50_000);
+});
+
+test('a short line with nothing else on the plot keeps its points', () => {
+  // One day in the range and no other source answered at all: that day is the whole
+  // picture, so it sizes the axis instead of being ignored for having no witness.
+  assert.equal(soldGraphAxisExtent([{ value: 489_235, line: 'pokoin' }]), 489_235);
+  // Two days of it and the comparison is the one this line always had: a lone
+  // single-sample day over three times its own other day stays out of the extent.
+  assert.equal(soldGraphAxisExtent([
+    { value: 489_235, sampleCount: 1, line: 'pokoin' },
+    { value: 30_000, sampleCount: 2, line: 'pokoin' },
+  ]), 30_000);
+});
+
+test('a line with three points keeps the comparison it has', () => {
+  // Once a line has a median of its own the other lines do not enter it: this sold
+  // series sells at 100-140 with one 12,000 single-sample day, and the source
+  // sitting at 8,900-9,600 would back that day if the line were shorter.
+  const sold = [
+    { value: 100, sampleCount: 3, line: 'sold' },
+    { value: 120, sampleCount: 2, line: 'sold' },
+    { value: 140, sampleCount: 2, line: 'sold' },
+    { value: 12_000, sampleCount: 1, line: 'sold' },
+  ];
+  const tcgplayer = [8_900, 9_200, 9_600].map((value) => ({ value, line: 'tcgplayer' }));
+  const list = [...sold, ...tcgplayer];
+  assert.equal(soldGraphAxisExtent(list), 9_600);
+  assert.equal(soldGraphScale(soldGraphAxisExtent(list), { minStep: 10 }).max, 10_000);
+});
+
+test('a line the visitor turned off takes no part in that median', () => {
+  // The graph builds the axis from the lines it draws — a key turned off in the
+  // legend is not in them — so a hidden line neither sizes the axis nor stands
+  // behind one. Here it would have: counted, its 300,000s lift the plot's median
+  // until the lone 489,235 Pokoin day is inside three times it and owns the axis.
+  const cardtrader = [38_000, 41_000, 44_000].map((value) => ({ value, line: 'cardtrader' }));
+  const pokoin = [{ value: 489_235, line: 'pokoin' }];
+  const visible = [...cardtrader, ...pokoin];
+  assert.equal(soldGraphAxisExtent(visible), 44_000);
+  const hidden = [290_000, 300_000, 310_000].map((value) => ({ value, line: 'cardmarket' }));
+  assert.equal(soldGraphAxisExtent([...visible, ...hidden]), 489_235);
 });
 
 test('a point over the sold axis is reported off scale, not pinned to its top', () => {
