@@ -8,22 +8,28 @@ export POKOIN_CATALOG_RUN_ROOT="${POKOIN_CATALOG_RUN_ROOT:-/home/nez/data/pokoin
 mkdir -p "$POKOIN_CATALOG_RUN_ROOT"
 run_started_at=$(date -u +%FT%TZ)
 result=0
-# Per-stage memory caps. Every stage runs in its own systemd scope below, which is outside
-# this unit's cgroup, so the only thing bounding that stage is its own cap: on 2026-11-28 the
-# listing dump grew to 3.9 GB of the unit's 4 GB, the kernel killed the artwork stage and then
-# the dump, and every stage after them with them. Each value here is the MemoryMax of that
-# stage's scope and can be overridden from the environment; an override set to empty stays
-# empty, and run_stage refuses that stage instead of starting it uncapped.
+# Per-stage MemoryMax, measured peak + 25% on 2026-12-02; preflight and cards not yet measured.
+# Every stage runs in its own systemd scope below, which is outside this unit's cgroup, so the
+# only thing bounding that stage is its own cap: on 2026-11-28 the listing dump grew to 3.9 GB of
+# the unit's 4 GB, the kernel killed the artwork stage and then the dump, and every stage after
+# them with them. Each value here is the MemoryMax of that stage's scope and can be overridden
+# from the environment; an override set to empty stays empty, and run_stage refuses that stage
+# instead of starting it uncapped.
 POKOIN_DAILY_SLICE="${POKOIN_DAILY_SLICE:-pokoin-daily.slice}"
 POKOIN_DAILY_MEM_PREFLIGHT="${POKOIN_DAILY_MEM_PREFLIGHT-512M}"
-POKOIN_DAILY_MEM_CATALOG="${POKOIN_DAILY_MEM_CATALOG-2G}"
-POKOIN_DAILY_MEM_DUMP="${POKOIN_DAILY_MEM_DUMP-6G}"
-POKOIN_DAILY_MEM_PICTURES="${POKOIN_DAILY_MEM_PICTURES-4G}"
-POKOIN_DAILY_MEM_PICTURE_SYNC="${POKOIN_DAILY_MEM_PICTURE_SYNC-1G}"
-POKOIN_DAILY_MEM_ARTWORK="${POKOIN_DAILY_MEM_ARTWORK-4G}"
+POKOIN_DAILY_MEM_CATALOG="${POKOIN_DAILY_MEM_CATALOG-1G}"
+POKOIN_DAILY_MEM_DUMP="${POKOIN_DAILY_MEM_DUMP-5G}"
+POKOIN_DAILY_MEM_PICTURES="${POKOIN_DAILY_MEM_PICTURES-512M}"
+POKOIN_DAILY_MEM_PICTURE_SYNC="${POKOIN_DAILY_MEM_PICTURE_SYNC-256M}"
+POKOIN_DAILY_MEM_ARTWORK="${POKOIN_DAILY_MEM_ARTWORK-4800M}"
 POKOIN_DAILY_MEM_CARDS="${POKOIN_DAILY_MEM_CARDS-6G}"
-POKOIN_DAILY_MEM_PRICES="${POKOIN_DAILY_MEM_PRICES-4G}"
-POKOIN_DAILY_MEM_SOLD="${POKOIN_DAILY_MEM_SOLD-4G}"
+POKOIN_DAILY_MEM_PRICES="${POKOIN_DAILY_MEM_PRICES-1800M}"
+POKOIN_DAILY_MEM_SOLD="${POKOIN_DAILY_MEM_SOLD-8G}"
+POKOIN_DAILY_MEM_SOLD_MAGIC="${POKOIN_DAILY_MEM_SOLD_MAGIC-12G}"
+# The games the sold graph replays in its own scope; magic is not in this list because it runs
+# alone in the stage after it. An override set to empty keeps the list: skipping the sold replay
+# is POKOIN_CT_SOLD=off, which skips both stages.
+POKOIN_CT_SOLD_GAMES_FIRST="${POKOIN_CT_SOLD_GAMES_FIRST:-palworld,union_arena,cyberpunk,sorcery,vanguard,gundam,star_wars,digimon,dragon_ball_super,flesh_and_blood,lorcana,riftbound,one_piece,yugioh}"
 run_stamp=$(date -u +%Y%m%dT%H%M%SZ)
 # Per-run marker directory: the first action inside a scoped stage writes that stage's marker
 # here, which is how the runner knows the scope actually started the command rather than
@@ -207,6 +213,16 @@ run_stage() {
   status=$?
   # The marker decides one thing only, and only for the stages that come after this one.
   if [[ -n "$unit" && ! -e "$marker" ]]; then no_start_marker "$stage" "$status"; fi
+  # A kernel kill is what a cap looks like from here: name the stage and the MemoryMax it died
+  # against, in scope mode. The status is recorded as any other stage's, and the scope itself
+  # still ends failed.
+  if (( status == 137 )); then
+    if [[ -n "$unit" ]]; then
+      echo "run-all-cardtrader-daily: $stage: killed (status 137; MemoryMax $cap)" >&2
+    else
+      echo "run-all-cardtrader-daily: $stage: killed (status 137)" >&2
+    fi
+  fi
   running_stage=""
   running_unit=""
   running_pid=""
@@ -382,18 +398,28 @@ fi
 (( prices_result == 0 )) || result=1
 stage_args+=(--stage-result "prices=$prices_result")
 # Sold graph of the other games, replayed from the stored books (docs/CARDTRADER_DAILY_DUMP.md
-# "Sold graph"). Pokémon's comes from the Oracle job. POKOIN_CT_SOLD=off skips it.
+# "Sold graph"). Pokémon's comes from the Oracle job. POKOIN_CT_SOLD=off skips both stages.
+# Magic runs alone and last: its replay needs the most memory (12.7M listings a night) and must
+# not stop the other games.
 sold_result=0
+sold_magic_result=0
 if [[ "${POKOIN_CT_SOLD:-on}" != off ]]; then
   if [[ -f "$SOLD_BIN" && -x "$SOLD_BIN" ]]; then
-    run_stage sold "$POKOIN_DAILY_MEM_SOLD" -- "$SOLD_BIN" || sold_result=$?
+    # Two stages, two scopes, two results: whatever the games replay ends with, the magic replay
+    # is still started, and nothing runs after it but the notifier.
+    run_stage sold "$POKOIN_DAILY_MEM_SOLD" -- "$SOLD_BIN" --game "$POKOIN_CT_SOLD_GAMES_FIRST" || sold_result=$?
+    run_stage sold-magic "$POKOIN_DAILY_MEM_SOLD_MAGIC" -- "$SOLD_BIN" --game magic || sold_magic_result=$?
   else
     echo "run-all-cardtrader-daily: sold: not executable: $SOLD_BIN" >&2
+    echo "run-all-cardtrader-daily: sold-magic: not executable: $SOLD_BIN" >&2
     sold_result=127
+    sold_magic_result=127
   fi
 fi
 (( sold_result == 0 )) || result=1
+(( sold_magic_result == 0 )) || result=1
 stage_args+=(--stage-result "sold=$sold_result")
+stage_args+=(--stage-result "sold-magic=$sold_magic_result")
 # Normal end: every stage and the dump has been waited for, so no marker is of any use now and
 # the per-run directory goes. This is the only place they are removed: a run ended by a signal
 # leaves them, so a stage that was still running when the unit went down can be read afterwards.
