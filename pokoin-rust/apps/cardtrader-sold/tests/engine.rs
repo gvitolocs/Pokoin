@@ -4,7 +4,7 @@ use std::collections::HashMap;
 
 use cardtrader_sold::engine::{Engine, Night, Reason, Status};
 use cardtrader_sold::listing::{Listing, Shaper};
-use cardtrader_sold::sold::{sold_rows, sold_rows_capped};
+use cardtrader_sold::sold::sold_rows;
 use serde_json::json;
 
 const D0: i32 = 740_000;
@@ -755,8 +755,6 @@ fn a_pull_at_fifteen_times_the_cheapest_live_copy_sells_at_that_copy() {
         ),
         (2, 4, 1, 100.0, 100.0, 100.0, 3, 1)
     );
-    // The replay's own book priced this night, not a stored ask.
-    assert_eq!(row.ask_fallback, None);
 }
 
 #[test]
@@ -881,72 +879,141 @@ fn the_zero_switch_picks_which_copies_measure_the_facet() {
 }
 
 #[test]
-fn a_night_without_a_book_is_capped_by_the_stored_ask_of_its_facet() {
-    // A deep replay reaches nights whose listing books are gone, so no live copy of the
-    // facet stands in the engine: `--lowest-ask` hands it the ask the price cache stored
-    // for that facet and day instead. Nothing stored leaves the merged guard exactly as
-    // it was, and a sold-out facet (ask 0) is no ask at all.
-    use cardtrader_sold::sold::{LowestAskRow, LowestAsks};
-    let replay = |asks: Option<&LowestAsks>| {
-        let mut b = Book::new();
-        let pull = product(1, 2, 7, 1, 750);
-        let mut other_condition = product(2, 2, 20, 1, 50);
-        other_condition["properties_hash"]["condition"] = json!("Played");
-        for day in 0..4 {
-            b.night(day, &[pull.clone(), other_condition.clone()]);
+fn a_copy_that_leaves_later_still_prices_the_night_it_was_on() {
+    // A 1 000 PKN stack vanishes while a 100 PKN copy of the same facet is on sale, and
+    // that copy leaves the book before the replay ends. The day is stored at 100 PKN:
+    // what the night's own book said, not what survived to the end of the replay.
+    let mut b = Book::new();
+    let stack = product(1, 2, 7, 1, 500);
+    let cheap = product(2, 2, 20, 1, 50);
+    let dear = product(3, 2, 21, 1, 1_000);
+    for day in 0..4 {
+        b.night(day, &[stack.clone(), cheap.clone(), dear.clone(), keeper()]);
+    }
+    for day in 4..6 {
+        b.night(day, &[cheap.clone(), dear.clone(), keeper()]);
+    }
+    for day in 6..9 {
+        b.night(day, &[dear.clone(), keeper()]);
+    }
+    let rows = sold_rows(&b.engine, &b.shaper.strings, D0, D0 + 9);
+    let days: Vec<(i32, f64)> = rows
+        .iter()
+        .map(|row| (row.key.day - D0, row.median_pkn))
+        .collect();
+    assert_eq!(days, vec![(4, 100.0), (6, 100.0)]);
+}
+
+#[test]
+fn a_copy_that_arrives_later_prices_no_night_before_it() {
+    // The same 1 000 PKN stack vanishes on night 4, and a 100 PKN copy first appears on
+    // night 6: it was not on that night's book, so it prices nothing and the stack keeps
+    // its own ask. The other copy that arrived before the vanish caps it.
+    let mut b = Book::new();
+    let stack = product(1, 2, 7, 1, 500);
+    let later = product(2, 2, 20, 1, 50);
+    let mut played = product(3, 2, 21, 1, 100);
+    played["properties_hash"]["condition"] = json!("Played");
+    for day in 0..4 {
+        b.night(day, &[stack.clone(), played.clone(), keeper()]);
+    }
+    // 2's book stays non-empty through a different condition: an emptied printing is
+    // frozen rather than sold.
+    for day in 4..6 {
+        b.night(day, &[played.clone(), keeper()]);
+    }
+    for day in 6..9 {
+        b.night(day, &[played.clone(), later.clone(), keeper()]);
+    }
+    let rows = sold_rows(&b.engine, &b.shaper.strings, D0, D0 + 9);
+    let days: Vec<(i32, f64)> = rows
+        .iter()
+        .map(|row| (row.key.day - D0, row.median_pkn))
+        .collect();
+    assert_eq!(days, vec![(4, 1_000.0)]);
+}
+
+#[test]
+fn the_no_reference_sale_is_judged_by_asking_prices_not_capped_ones() {
+    // A 2 PKN copy caps three 300 PKN sales; after it is gone a 50 PKN sale has no copy
+    // of its own night. Fed the capped prices, the guard sees a 25x jump over a 2 PKN
+    // series and drops that day; fed the prices the sellers actually held, 50 PKN sits
+    // under the series and counts. The cap may not starve the guard it feeds.
+    use cardtrader_sold::sold::sold_rows_guarded;
+    let mut b = Book::new();
+    let floor = product(500, 2, 60, 1, 1);
+    let mut played = product(501, 2, 61, 1, 100);
+    played["properties_hash"]["condition"] = json!("Played");
+    let sales: Vec<serde_json::Value> = [150i64, 150, 150]
+        .iter()
+        .enumerate()
+        .map(|(row, cents)| product(10 + row as u64, 2, 7 + row as u64, 1, *cents))
+        .collect();
+    let late = product(20, 2, 30, 1, 25);
+    for day in 0..12i32 {
+        let mut all: Vec<serde_json::Value> = sales
+            .iter()
+            .enumerate()
+            .filter(|(row, _)| day < (*row as i32) + 4)
+            .map(|(_, listing)| listing.clone())
+            .collect();
+        if day < 7 {
+            all.push(floor.clone());
         }
-        for day in 4..7 {
-            b.night(day, &[other_condition.clone()]);
+        if day < 9 {
+            all.push(late.clone());
         }
-        let rows = sold_rows_capped(&b.engine, &b.shaper.strings, D0, D0 + 7, asks).0;
-        (
-            rows[0].median_pkn,
-            rows[0].sample_count,
-            rows[0].ask_fallback,
-        )
-    };
-    // Nothing measured: the 1 500 PKN removal stands as it did before the rule.
-    assert_eq!(replay(None), (1_500.0, 1, None));
-    let asks = LowestAsks::new([LowestAskRow {
-        blueprint: 2,
-        day: D0 + 4,
-        condition: "NM".to_string(),
-        language: "EN".to_string(),
-        reverse: false,
-        first_edition: false,
-        pkn: 100.0,
-    }]);
-    assert_eq!(replay(Some(&asks)), (100.0, 1, Some(100.0)));
-    // The ask belongs to one facet and one day: another condition, another blueprint
-    // and a sold-out facet all leave the removal alone.
-    let elsewhere = LowestAsks::new([
-        LowestAskRow {
-            blueprint: 2,
-            day: D0 + 5,
-            condition: "NM".to_string(),
-            language: "EN".to_string(),
-            reverse: false,
-            first_edition: false,
-            pkn: 20.0,
-        },
-        LowestAskRow {
-            blueprint: 3,
-            day: D0 + 4,
-            condition: "NM".to_string(),
-            language: "EN".to_string(),
-            reverse: false,
-            first_edition: false,
-            pkn: 20.0,
-        },
-        LowestAskRow {
-            blueprint: 2,
-            day: D0 + 4,
-            condition: "MP".to_string(),
-            language: "EN".to_string(),
-            reverse: false,
-            first_edition: false,
-            pkn: 0.0,
-        },
-    ]);
-    assert_eq!(replay(Some(&elsewhere)), (1_500.0, 1, None));
+        all.push(played.clone());
+        b.night(day, &all);
+    }
+    let (rows, skipped) = sold_rows_guarded(&b.engine, &b.shaper.strings, D0, D0 + 11);
+    let days: Vec<(i32, f64)> = rows
+        .iter()
+        .map(|row| (row.key.day - D0, row.median_pkn))
+        .collect();
+    assert_eq!(
+        days,
+        vec![(4, 2.0), (5, 2.0), (6, 2.0), (7, 2.0), (9, 50.0)],
+        "the capped series is what the row stores"
+    );
+    let skips: Vec<(i32, usize)> = skipped
+        .iter()
+        .map(|(day, count)| (*day - D0, *count))
+        .collect();
+    assert_eq!(skips, Vec::new(), "the 50 PKN ask is not an outlier");
+}
+
+#[test]
+fn a_signed_copy_prices_only_signed_sales() {
+    // A 10 PKN signed copy outlives a 1 000 PKN unsigned stack and a 10 PKN unsigned copy
+    // outlives a 1 500 PKN signed one. Neither sale is capped by the other flag: a signed
+    // copy is not the same thing on the market as an unsigned one.
+    let mut b = Book::new();
+    let unsigned = product(1, 2, 7, 1, 500);
+    let mut signed_ask = product(2, 2, 20, 1, 5);
+    signed_ask["properties_hash"]["signed"] = json!(true);
+    let mut signed_stack = product(3, 3, 8, 1, 750);
+    signed_stack["properties_hash"]["signed"] = json!(true);
+    let unsigned_ask = product(4, 3, 22, 1, 5);
+    for day in 0..4 {
+        b.night(
+            day,
+            &[
+                unsigned.clone(),
+                signed_ask.clone(),
+                signed_stack.clone(),
+                unsigned_ask.clone(),
+                keeper(),
+            ],
+        );
+    }
+    for day in 4..7 {
+        b.night(day, &[signed_ask.clone(), unsigned_ask.clone(), keeper()]);
+    }
+    let rows = sold_rows(&b.engine, &b.shaper.strings, D0, D0 + 7);
+    let facets: Vec<(i64, f64)> = rows
+        .iter()
+        .map(|row| (row.key.blueprint, row.median_pkn))
+        .collect();
+    assert_eq!(facets, vec![(2, 1_000.0), (3, 1_500.0)]);
 }

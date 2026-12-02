@@ -22,6 +22,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use crate::fx::{set_with, FxMap, FxSet};
 
 use crate::listing::{Listing, EMPTY};
+use crate::sold::{is_reference, FacetKey, NightFloor, REFERENCE_ZERO_ONLY};
 
 /// Days since 0001-01-01 (chrono's `num_days_from_ce`).
 pub type Day = i32;
@@ -194,11 +195,26 @@ pub struct Engine {
     pub vacation: FxMap<u32, bool>,
     /// blueprint → (imported day, listing count, listed quantity).
     population: FxMap<i64, (Day, i64, i64)>,
+    /// The facets an inferred sale vanished from, while that night's book is still whole.
+    sale_facets: FxSet<FacetKey>,
+    /// (night, facet, price): the cheapest *other* reference copy of a facet that lost a
+    /// copy on that night, taken from that night's incoming book. The sold roll reads
+    /// this instead of the live book, because by the time it runs the replay has already
+    /// dropped every copy that left. One entry per facet per night it sold on with
+    /// another copy on sale, so it stays small whatever the replay depth.
+    night_floors: Vec<NightFloor>,
     pub counts: Counts,
     seq: u64,
 }
 
 impl Engine {
+    /// What each night's book said about the facets that sold on it: `(night, facet,
+    /// cheapest other ask)`. A night with no entry gives its sale no reference, which is
+    /// the merged guard's turn.
+    pub(crate) fn floors(&self) -> &[NightFloor] {
+        &self.night_floors
+    }
+
     pub(crate) fn seller_on_vacation(&self, seller: u32) -> bool {
         seller != EMPTY && self.vacation.get(&seller).copied().unwrap_or(false)
     }
@@ -481,6 +497,7 @@ impl Engine {
                 Reason::ListingIdRotated
             };
             let mut listing = snap.listing.clone();
+            let facet = FacetKey::of(&listing);
             if !is_suspicious {
                 listing.quantity = attributed as i32;
             }
@@ -502,12 +519,53 @@ impl Engine {
             if inserted {
                 self.counts.vanished += 1;
                 match reason {
-                    Reason::InferredSale => self.counts.inferred += 1,
+                    Reason::InferredSale => {
+                        self.counts.inferred += 1;
+                        // Only a sale attributed to this very night can be measured by
+                        // this night's book; an older removed day keeps the merged guard.
+                        if removed_day == night.removed {
+                            self.sale_facets.insert(facet);
+                        }
+                    }
                     Reason::ListingIdRotated => self.counts.rotated += 1,
                     Reason::CompleteBookCutover => self.counts.cutover += 1,
                     _ => self.counts.young += 1,
                 }
             }
+        }
+        // The owner's rule prices a sale against the facet's book as it was the night it
+        // vanished, so that book is read here, where it is still whole: `incoming` is
+        // exactly the copies on sale that night — the ones that leave only later are
+        // still in it, and the ones that arrive later are not. `pro_floor_all_sql`'s own
+        // filters pick which of them are asks. A copy that vanished this night is not in
+        // it, so pulls never cap each other and the cheapest pull keeps its own price.
+        if !self.sale_facets.is_empty() {
+            let sale_facets = std::mem::take(&mut self.sale_facets);
+            let mut floors: FxMap<FacetKey, f64> = FxMap::default();
+            for row in incoming
+                .iter()
+                .filter(|row| sale_facets.contains(&FacetKey::of(row)))
+            {
+                if row.quantity <= 0
+                    || row.on_vacation
+                    || self.seller_on_vacation(row.seller)
+                    || !is_reference(row, REFERENCE_ZERO_ONLY)
+                {
+                    continue;
+                }
+                let Some(price) = row.price_pkn.filter(|price| *price > 0.0) else {
+                    continue;
+                };
+                let floor = floors.entry(FacetKey::of(row)).or_insert(price);
+                if price < *floor {
+                    *floor = price;
+                }
+            }
+            self.night_floors.extend(
+                floors
+                    .into_iter()
+                    .map(|(facet, price)| (night.removed, facet, price)),
+            );
         }
 
         // Ghost cleanup: valid disappearances leave the live book.
@@ -809,5 +867,154 @@ impl Engine {
             .values()
             .flat_map(|book| book.keys().copied())
             .collect()
+    }
+}
+
+#[cfg(test)]
+mod floor_tests {
+    use super::{Engine, FacetKey, Night};
+    use crate::listing::{Listing, Shaper};
+    use std::collections::HashMap;
+
+    const FIRST: crate::engine::Day = 740_000;
+
+    fn book(shaper: &mut Shaper, rows: &[(u64, i64, u64, i64, bool)]) -> Vec<Listing> {
+        rows.iter()
+            .filter_map(|(id, blueprint, seller, cents, signed)| {
+                shaper.listing(
+                    &serde_json::json!({"id": id, "blueprint_id": blueprint, "quantity": 1,
+                        "price_cents": cents,
+                        "properties_hash": {"condition": "Near Mint", "mtg_language": "en",
+                            "signed": signed},
+                        "user": {"id": seller, "username": format!("seller{seller}")}}),
+                    None,
+                )
+            })
+            .collect()
+    }
+
+    /// One night of one expansion: `(id, blueprint, seller, cents, signed)` rows. A copy
+    /// at `cents` asks `2 × cents` PKN.
+    fn night(
+        engine: &mut Engine,
+        shaper: &mut Shaper,
+        day: i32,
+        rows: &[(u64, i64, u64, i64, bool)],
+    ) {
+        let rows = book(shaper, rows);
+        let night = Night::new(FIRST + day);
+        engine.expansion(night, 10, rows);
+        engine.finalize(night);
+    }
+
+    /// A 2 000 PKN stack vanishes on night 5 of a book that also holds a 100 PKN copy
+    /// and a 3 000 PKN copy. The cheap copy leaves on night 8, so by the time the roll
+    /// runs the engine has dropped it: night 5's floor is still its 100 PKN.
+    #[test]
+    fn a_floor_comes_from_the_book_of_the_night_the_copy_vanished() {
+        let mut shaper = Shaper::new(0.005, HashMap::new());
+        let mut engine = Engine::default();
+        let stack = (1, 7, 20, 1_000, false);
+        let cheap = (2, 7, 21, 50, false);
+        let dear = (3, 7, 22, 1_500, false);
+        for day in 0..5 {
+            night(&mut engine, &mut shaper, day, &[stack, cheap, dear]);
+        }
+        for day in 5..8 {
+            night(&mut engine, &mut shaper, day, &[cheap, dear]);
+        }
+        for day in 8..10 {
+            night(&mut engine, &mut shaper, day, &[dear]);
+        }
+        let facet = FacetKey::of(&book(&mut shaper, &[stack])[0]);
+        let mut floors = engine.floors().to_vec();
+        floors.sort_by_key(|(day, _, _)| *day);
+        assert_eq!(
+            floors,
+            vec![(FIRST + 5, facet, 100.0), (FIRST + 8, facet, 3_000.0)],
+            "each night is measured by its own book: the 100 PKN copy that left later \
+             still caps night 5, and the survivor's 3 000 PKN caps night 8's sale of it"
+        );
+    }
+
+    /// The copy that survives measures the sale at the price it had on the sale night,
+    /// not at the price it moved to afterwards.
+    #[test]
+    fn a_surviving_copy_measures_the_night_not_its_last_price() {
+        let mut shaper = Shaper::new(0.005, HashMap::new());
+        let mut engine = Engine::default();
+        let stack = (1, 7, 20, 1_000, false);
+        let mover = (2, 7, 21, 50, false);
+        for day in 0..5 {
+            night(&mut engine, &mut shaper, day, &[stack, mover]);
+        }
+        // The stack is gone on night 5, when the copy still asks 100 PKN; the seller
+        // moves it to 4 000 PKN the night after.
+        night(&mut engine, &mut shaper, 5, &[mover]);
+        for day in 6..10 {
+            night(&mut engine, &mut shaper, day, &[(2, 7, 21, 2_000, false)]);
+        }
+        assert_eq!(
+            engine.floors(),
+            &[(
+                FIRST + 5,
+                FacetKey::of(&book(&mut shaper, &[stack])[0]),
+                100.0
+            )],
+            "night 5's book held the 100 PKN ask, whatever the copy moved to later"
+        );
+    }
+
+    /// A signed copy is its own facet: it measures nothing on the unsigned one, and
+    /// nothing measures it from there.
+    #[test]
+    fn a_signed_copy_measures_only_signed_sales() {
+        let mut shaper = Shaper::new(0.005, HashMap::new());
+        let mut engine = Engine::default();
+        let stack = (1, 7, 20, 1_000, false);
+        let signed = (2, 7, 21, 5, true);
+        let dear = (3, 7, 22, 2_000, false);
+        for day in 0..5 {
+            night(&mut engine, &mut shaper, day, &[stack, signed, dear]);
+        }
+        for day in 5..10 {
+            night(&mut engine, &mut shaper, day, &[signed, dear]);
+        }
+        let plain = FacetKey::of(&book(&mut shaper, &[stack])[0]);
+        let marked = FacetKey::of(&book(&mut shaper, &[signed])[0]);
+        assert_ne!(plain, marked, "signed is part of the facet");
+        // The night's other unsigned copy is the 4 000 PKN one: the 10 PKN signed ask is
+        // not a reference, so the 2 000 PKN sale is not capped by it.
+        assert_eq!(engine.floors(), &[(FIRST + 5, plain, 4_000.0)]);
+    }
+
+    /// The roll reads the floors through [`crate::sold::reference_sets`], one entry per
+    /// facet: a night the facet's book did not measure gives no cap.
+    #[test]
+    fn the_floors_reach_the_facet_they_came_from() {
+        let mut shaper = Shaper::new(0.005, HashMap::new());
+        let mut engine = Engine::default();
+        let stack = (1, 7, 20, 1_000, false);
+        let cheap = (2, 7, 21, 50, false);
+        let signed = (3, 7, 22, 5, true);
+        for day in 0..5 {
+            night(&mut engine, &mut shaper, day, &[stack, cheap, signed]);
+        }
+        for day in 5..10 {
+            night(&mut engine, &mut shaper, day, &[cheap, signed]);
+        }
+        let plain = FacetKey::of(&book(&mut shaper, &[stack])[0]);
+        let marked = FacetKey::of(&book(&mut shaper, &[signed])[0]);
+        let sets = crate::sold::reference_sets(&engine);
+        // The two facets that end the replay with a copy each; the vanished stack shares
+        // the unsigned one, so its floor is that facet's night-5 book.
+        assert_eq!(sets.len(), 2);
+        assert_eq!(sets[&plain].cheapest_on(FIRST + 5), Some(100.0));
+        assert_eq!(sets[&plain].cheapest_on(FIRST + 4), None);
+        // Nothing ever left the signed facet, so no night of it was measured.
+        assert_eq!(sets[&marked].cheapest_on(FIRST + 5), None);
+        // The unsigned facet's only survivor is one ask, which is a price and not a
+        // median: the merged guard stays out of this sale's way.
+        assert_eq!(sets[&plain].ask_median(FIRST + 9), None);
     }
 }

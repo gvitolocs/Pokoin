@@ -18,7 +18,7 @@ use crate::db;
 use crate::engine::{Day, Engine, Night};
 use crate::listing::{Raw, Rules, Shaper};
 use crate::nights::{self, date_of, day_of, parse_date, Game, RunDir};
-use crate::sold::{sold_rows_capped, LowestAsks, SoldRow};
+use crate::sold::{sold_rows_guarded, SoldRow};
 
 pub const REPLAY_NIGHTS: Day = 16;
 pub const WARMUP_NIGHTS: Day = 4;
@@ -26,7 +26,7 @@ const DEFAULT_ROOT: &str = "/home/nez/data/pokoin-catalog-refresh/daily";
 
 const USAGE: &str =
     "usage: pokoin-cardtrader-sold [--root DIR] [--game SLUG,...] [--from YYYY-MM-DD] \
-[--to YYYY-MM-DD] [--write-from YYYY-MM-DD] [--lowest-ask] [--dry-run] [--compare] [--sample BLUEPRINT_ID]";
+[--to YYYY-MM-DD] [--write-from YYYY-MM-DD] [--dry-run] [--compare] [--sample BLUEPRINT_ID]";
 
 #[derive(Default)]
 struct Args {
@@ -35,10 +35,6 @@ struct Args {
     from: Option<Day>,
     to: Option<Day>,
     write_from: Option<Day>,
-    /// Cap the nights the replay has no book for by the facet ask the price cache
-    /// stored (`cardtrader_facet_prices` in `pokoin_marketplace`), so a deep `--from`
-    /// still prices a sale.
-    lowest_ask: bool,
     dry_run: bool,
     compare: bool,
     sample: Option<i64>,
@@ -63,7 +59,6 @@ impl Args {
             match name.as_str() {
                 "--dry-run" => args.dry_run = true,
                 "--compare" => args.compare = true,
-                "--lowest-ask" => args.lowest_ask = true,
                 "--root" => args.root = Some(PathBuf::from(value("--root")?)),
                 "--game" => args.games.extend(
                     value("--game")?
@@ -122,10 +117,7 @@ pub async fn run() -> Result<i32, String> {
     let replayed = runs[0].day;
     let write_from = write_window(replayed, to, args.write_from);
     let mut games = nights::load_targets(&latest.path)?;
-    if args.games.is_empty() {
-        // Pokémon keeps the Oracle SQL pipeline (pokoin-cardtrader-daily-market-refresh).
-        games.retain(|game| game.game_id != 5);
-    } else {
+    if !args.games.is_empty() {
         games.retain(|game| {
             args.games
                 .iter()
@@ -135,33 +127,27 @@ pub async fn run() -> Result<i32, String> {
             return Err(format!("no target for {}", args.games.join(",")));
         }
     }
-    if !args.dry_run && games.iter().any(|game| game.game_id == 5) {
-        return Err(
-            "Pokémon's sold graph is written by the Oracle job; use --dry-run --compare".into(),
-        );
-    }
     let rate = std::env::var("PKN_CHECKOUT_USDT_PRICE")
         .ok()
         .and_then(|v| v.parse::<f64>().ok())
         .unwrap_or(0.005);
-    let needs_db = !args.dry_run
-        || args.compare
-        || args.lowest_ask
-        || games.iter().any(|game| game.game_id == 5);
-    let login = if needs_db {
-        Some((credentials()?, pg_port()?))
-    } else {
-        None
+    // A write needs the database; a dry run reads it for the before/after report when the
+    // credentials are there and measures offline when they are not.
+    let login = match (credentials(), pg_port()) {
+        (Ok(creds), Ok(port)) => Some((creds, port)),
+        _ if args.dry_run => None,
+        (Err(error), _) | (_, Err(error)) => return Err(error),
     };
 
     eprintln!(
-        "pokoin-cardtrader-sold: {} nights {}..{}, writing {}..{}{}",
+        "pokoin-cardtrader-sold: {} nights on disk {}..{}, requested --from {}, writing from {}{} (per database: {}",
         runs.len(),
+        date_of(runs[0].day),
+        date_of(runs[runs.len() - 1].day),
         date_of(from),
-        date_of(to),
         date_of(write_from),
-        date_of(to),
-        if args.dry_run { " (dry run)" } else { "" }
+        if args.dry_run { " (dry run)" } else { "" },
+        if args.dry_run { "nothing written" } else { "days below it stay as an earlier run left them" }
     );
     let started = now_iso();
     let mut reports = Vec::new();
@@ -210,24 +196,61 @@ async fn run_game(
     let started = Instant::now();
     let mut report = json!({"game": game.slug, "gameId": game.game_id, "database": game.database, "error": null});
     let mut nationality = HashMap::new();
+    // Pokémon's sold graph used to belong to the Oracle SQL rebuild. This engine may write
+    // it only where migration 150's ownership ledger exists, because that ledger is what
+    // stops `refresh_cardtrader_sold_daily` from rebuilding a day this job priced: without
+    // it two writers would overwrite each other every night. The refusal is per database,
+    // so the other games and a measuring --dry-run are unaffected.
+    let mut claims_days = false;
     if game.game_id == 5 {
         let Some(((user, password), port)) = login else {
-            unreachable!("pokemon needs the database")
+            report["error"] =
+                json!("Pokémon needs the database login: its nationality and its ownership ledger are both there");
+            return report;
         };
         match db::connect(&game.database, user, password, *port, true).await {
-            Ok(pool) => match db::pokemon_nationality(&pool).await {
-                Ok(map) => nationality = map,
-                Err(error) => report["error"] = json!(format!("nationality: {error}")),
-            },
+            Ok(pool) => {
+                match db::pokemon_nationality(&pool).await {
+                    Ok(map) => nationality = map,
+                    Err(error) => report["error"] = json!(format!("nationality: {error}")),
+                }
+                match db::has_owner_ledger(&pool).await {
+                    Ok(ledger) => claims_days = ledger,
+                    Err(error) => report["error"] = json!(format!("ownership ledger: {error}")),
+                }
+            }
             Err(error) => report["error"] = json!(error),
         }
         if !report["error"].is_null() {
             return report;
         }
+        if claims_days && !args.dry_run {
+            eprintln!(
+                "pokoin-cardtrader-sold: {}: the Oracle rebuild defers to the days this job claims in cardtrader_sold_daily_owner",
+                game.slug
+            );
+        }
+        if !claims_days {
+            report["pokemonOwnerLedger"] = json!(false);
+            if !args.dry_run {
+                report["error"] = json!(
+                    "scripts/sql/150_cardtrader_sold_engine_ownership.sql is not applied in {}: the Oracle job still writes this graph, and two writers would fight over the same days"
+                        .to_string()
+                );
+                return report;
+            }
+            eprintln!(
+                "pokoin-cardtrader-sold: {}: dry run only, migration 150 is not applied so the Oracle job keeps the graph",
+                game.slug
+            );
+        }
     }
     let mut shaper = Shaper::new(rate, nationality);
     let mut engine = Engine::default();
     let mut night_reports = Vec::new();
+    // The nights this game actually has a book on: a night without one is not rewritten,
+    // because the replay cannot say what left the facet that night.
+    let mut booked: Vec<Day> = Vec::new();
     for run in runs {
         let night_started = Instant::now();
         let night = Night::new(run.day);
@@ -240,6 +263,9 @@ async fn run_game(
                 return report;
             }
         };
+        if !books.is_empty() {
+            booked.push(run.day);
+        }
         let (mut read, mut failed) = (0u64, 0u64);
         let (mut decode_seconds, mut engine_seconds) = (0f64, 0f64);
         // Books decode and shape in parallel (brotli + JSON is most of the time);
@@ -304,26 +330,25 @@ async fn run_game(
             night_started.elapsed().as_secs_f64()
         );
     }
-    // --lowest-ask: the stored facet ask caps the nights this replay has no book for.
-    // A failed read stops the game rather than writing an uncapped pass.
-    let asks = match (args.lowest_ask, login) {
-        (false, _) => None,
-        (true, None) => {
-            report["error"] = json!("--lowest-ask needs the database login");
-            return report;
-        }
-        (true, Some(((user, password), port))) => {
-            // The facet store is one table for all games in pokoin_marketplace, not a
-            // table in each game database.
-            match db::connect(db::FACET_STORE_DATABASE, user, password, *port, true).await {
-                Ok(pool) => match db::lowest_asks(&pool, &game.slug, write_from, to).await {
-                    Ok(rows) => {
-                        let count = rows.len();
-                        report["lowestAskRows"] = json!(count);
-                        Some(LowestAsks::new(rows))
-                    }
+    // What this pass can say about each night: the ones it has a book for, from the first
+    // night it can judge. `write_window` starts the roll WARMUP_NIGHTS after the replay,
+    // because the nights before it only build the book: a listing first seen on the
+    // opening night looks brand new, 101 keeps a listing under three days old out of
+    // sales, and 093 needs three complete absences before a vanished stack counts. A
+    // night with no book is not rewritten at all: nothing shows what left the facet, and
+    // deleting a day the replay cannot see would leave it empty.
+    let mut judge_from = write_from;
+    let (rewrite, gaps) = rewrite_days(&booked, write_from, to);
+    if let Some(first) = rewrite.first() {
+        judge_from = *first;
+    }
+    let untouched = match login {
+        Some(((user, password), port)) => {
+            match db::connect(&game.database, user, password, *port, true).await {
+                Ok(pool) => match db::stored_span(&pool, write_from, to).await {
+                    Ok(value) => Some(value),
                     Err(error) => {
-                        report["error"] = json!(db::redact(&error, password));
+                        report["error"] = json!(db::redact(&error.to_string(), password));
                         return report;
                     }
                 },
@@ -333,8 +358,61 @@ async fn run_game(
                 }
             }
         }
+        None => None,
     };
-    let (rows, skipped) = sold_rows_capped(&engine, &shaper.strings, write_from, to, asks.as_ref());
+    eprintln!(
+        "pokoin-cardtrader-sold: {}: books {}..{} on {} nights, first night it can judge is {} (the {} before it build the book), rewriting {} nights {}",
+        game.slug,
+        booked.first().map_or_else(|| "-".to_string(), |day| date_of(*day).to_string()),
+        booked.last().map_or_else(|| "-".to_string(), |day| date_of(*day).to_string()),
+        booked.len(),
+        date_of(judge_from),
+        judge_from - booked.first().copied().unwrap_or(judge_from),
+        rewrite.len(),
+        if rewrite.is_empty() {
+            "nothing".to_string()
+        } else {
+            format!(
+                "{}..{}",
+                date_of(rewrite[0]),
+                date_of(rewrite[rewrite.len() - 1])
+            )
+        }
+    );
+    if !gaps.is_empty() {
+        eprintln!(
+            "pokoin-cardtrader-sold: {} leaves {} nights in the window untouched, no book: {}",
+            game.slug,
+            gaps.len(),
+            gaps.iter()
+                .map(|day| date_of(*day).to_string())
+                .collect::<Vec<_>>()
+                .join(",")
+        );
+    }
+    if let Some(span) = &untouched {
+        eprintln!(
+            "pokoin-cardtrader-sold: {} stored days older than {} stay as an earlier run left them: {} rows over {} days {}..{} ({} rows inside the window are replaced)",
+            game.slug,
+            date_of(write_from),
+            span["olderRows"].as_i64().unwrap_or(0),
+            span["olderDays"].as_i64().unwrap_or(0),
+            span["olderFirst"].as_str().unwrap_or("-"),
+            span["olderLast"].as_str().unwrap_or("-"),
+            span["windowRows"].as_i64().unwrap_or(0),
+        );
+        report["storedSpan"] = span.clone();
+    }
+    report["bookFirst"] = json!(booked.first().map(|day| date_of(*day).to_string()));
+    report["bookLast"] = json!(booked.last().map(|day| date_of(*day).to_string()));
+    report["bookNights"] = json!(booked.len());
+    report["judgeFrom"] = json!(date_of(judge_from).to_string());
+    report["rewriteNights"] = json!(rewrite.len());
+    report["rewriteGaps"] = json!(gaps
+        .iter()
+        .map(|day| date_of(*day).to_string())
+        .collect::<Vec<_>>());
+    let (rows, skipped) = sold_rows_guarded(&engine, &shaper.strings, write_from, to);
     let mut per_day: BTreeMap<String, (u64, i64)> = BTreeMap::new();
     for row in &rows {
         let entry = per_day.entry(date_of(row.key.day).to_string()).or_default();
@@ -355,8 +433,12 @@ async fn run_game(
     report["liveListings"] = json!(engine.books.values().map(|book| book.len()).sum::<usize>());
     report["episodes"] = json!(engine.episodes.len());
     report["soldRows"] = json!(rows.len());
-    // How many capped days rested on the stored ask rather than that night's book.
-    report["askCapped"] = json!(rows.iter().filter(|row| row.ask_fallback.is_some()).count());
+    // How much of the capped series came from a book of its own night rather than the
+    // guard: the nights the replay could measure, versus the nights it could not.
+    report["pricedFromBook"] = json!(rows
+        .iter()
+        .filter(|row| booked.contains(&row.key.day))
+        .count());
     report["outlierSkipped"] = json!(skipped.values().sum::<usize>());
     report["soldBlueprints"] = json!(rows
         .iter()
@@ -372,15 +454,46 @@ async fn run_game(
     }
 
     if let Some(((user, password), port)) = login {
-        if args.compare {
+        // A dry run reports what a rewrite would change, which is the same measure the
+        // parity check prints: a measuring pass that says nothing is a measuring pass
+        // nobody can review.
+        if args.compare || args.dry_run {
             match compare(game, &rows, write_from, to, user, password, *port).await {
-                Ok(value) => report["compare"] = value,
+                Ok(value) => {
+                    report["compare"] = value.clone();
+                    eprintln!(
+                        "pokoin-cardtrader-sold: {} rows {} -> {}, {} sale rows change price, sum of the change {} PKN",
+                        game.slug,
+                        value["rowsBefore"].as_i64().unwrap_or(0),
+                        value["rowsAfter"].as_i64().unwrap_or(0),
+                        value["changedRows"].as_i64().unwrap_or(0),
+                        value["medianSumChange"].as_f64().unwrap_or(0.0),
+                    );
+                    for change in value["largestChanges"].as_array().into_iter().flatten() {
+                        eprintln!(
+                            "pokoin-cardtrader-sold:   {} blueprint {} {}: {} -> {} PKN",
+                            change["day"].as_str().unwrap_or("-"),
+                            change["blueprint"].as_i64().unwrap_or(0),
+                            change["facet"].as_str().unwrap_or("-"),
+                            change["from"].as_f64().unwrap_or(0.0),
+                            change["to"].as_f64().unwrap_or(0.0),
+                        );
+                    }
+                }
                 Err(error) => report["error"] = json!(error),
             }
         }
         if !args.dry_run {
+            // Only the nights this pass measured: the delete and the insert cover exactly
+            // them, and so does the ownership claim.
+            let mine: Vec<SoldRow> = rows
+                .iter()
+                .filter(|row| rewrite.contains(&row.key.day))
+                .cloned()
+                .collect();
+            report["unbookedRows"] = json!(rows.len() - mine.len());
             let written = match db::connect(&game.database, user, password, *port, false).await {
-                Ok(pool) => db::write_rows(&pool, write_from, to, &rows)
+                Ok(pool) => db::write_rows(&pool, &rewrite, &mine)
                     .await
                     .map_err(|error| db::redact(&error.to_string(), password)),
                 Err(error) => Err(error),
@@ -424,11 +537,60 @@ fn sample(engine: &Engine, shaper: &Shaper, rows: &[SoldRow], blueprint: i64) ->
         .filter(|row| row.key.blueprint == blueprint)
         .map(|row| {
             json!({"day": date_of(row.key.day).to_string(), "condition": row.key.condition, "language": row.key.language,
-                "reverse": row.key.reverse, "medianPkn": row.median_pkn, "soldQty": row.sold_qty, "listings": row.listings,
-                "askFallback": row.ask_fallback})
+                "reverse": row.key.reverse, "medianPkn": row.median_pkn, "soldQty": row.sold_qty, "listings": row.listings})
         })
         .collect();
     json!({"blueprint": blueprint, "liveListings": live, "episodes": episodes, "soldRows": sold})
+}
+
+/// The window days that have a book, and the ones that do not. A night the replay never
+/// measured — or one measured by a dump that failed — has no book, and rewriting it from
+/// the nights around it would replace stored prices with none. Those days stay exactly as
+/// an earlier run left them, which is what makes a gap in the archive safe.
+fn rewrite_days(booked: &[Day], from: Day, to: Day) -> (Vec<Day>, Vec<Day>) {
+    let have: std::collections::BTreeSet<Day> = booked.iter().copied().collect();
+    (
+        (from..=to).filter(|day| have.contains(day)).collect(),
+        (from..=to).filter(|day| !have.contains(day)).collect(),
+    )
+}
+
+/// What a rewrite would do to the stored rows: how many are there before and after, how
+/// many sale rows change price, the sum of the change and the largest ones.
+fn compare_diff(before: &[SoldRow], after: &[SoldRow], top: usize) -> Value {
+    let changes: Vec<(&SoldRow, &SoldRow)> = before
+        .iter()
+        .filter_map(|old| {
+            let new = after.iter().find(|row| row.key == old.key)?;
+            (new.median_pkn - old.median_pkn).abs() > 0.0001.then_some((old, new))
+        })
+        .collect();
+    let sum: f64 = changes
+        .iter()
+        .map(|(old, new)| new.median_pkn - old.median_pkn)
+        .sum();
+    let mut largest: Vec<&(&SoldRow, &SoldRow)> = changes.iter().collect();
+    largest.sort_by(|a, b| {
+        (b.1.median_pkn - b.0.median_pkn)
+            .abs()
+            .partial_cmp(&(a.1.median_pkn - a.0.median_pkn).abs())
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+    largest.truncate(top);
+    json!({
+        "rowsBefore": before.len(),
+        "rowsAfter": after.len(),
+        "changedRows": changes.len(),
+        "medianSumChange": (sum * 100.0).round() / 100.0,
+        "largestChanges": largest.iter().map(|(old, new)| json!({
+            "blueprint": old.key.blueprint,
+            "facet": format!("{}/{}/r{}/f{}/g{}", old.key.condition, old.key.language,
+                old.key.reverse, old.key.first_edition, old.key.graded),
+            "day": date_of(old.key.day).to_string(),
+            "from": old.median_pkn,
+            "to": new.median_pkn,
+        })).collect::<Vec<_>>(),
+    })
 }
 
 /// Our rows against the stored ones (the Pokémon parity check).
@@ -505,12 +667,22 @@ async fn compare(
             }
         }
     }
+    let diff = compare_diff(
+        &stored.iter().map(SoldRow::from_json).collect::<Vec<_>>(),
+        rows,
+        20,
+    );
     Ok(json!({
         "ours": rows.len(),
         "stored": stored.len(),
         "bothKeys": both,
         "sameMedian": same_median,
         "medianWithin10pct": near_median,
+        "rowsBefore": diff["rowsBefore"],
+        "rowsAfter": diff["rowsAfter"],
+        "changedRows": diff["changedRows"],
+        "medianSumChange": diff["medianSumChange"],
+        "largestChanges": diff["largestChanges"],
         "byDay": by_day.iter().map(|(day, v)| json!({"day": day, "oursRows": v[0], "storedRows": v[1],
             "oursQty": v[2], "storedQty": v[3], "bothKeys": v[4], "sameMedian": v[5]})).collect::<Vec<_>>(),
     }))
@@ -678,7 +850,7 @@ fn round(seconds: f64) -> f64 {
 
 #[cfg(test)]
 mod tests {
-    use super::{write_window, WARMUP_NIGHTS};
+    use super::{date_of, write_window, WARMUP_NIGHTS};
 
     const FIRST: i32 = 740_000;
     const LAST: i32 = FIRST + 15;
@@ -702,5 +874,76 @@ mod tests {
         // last night.
         assert_eq!(write_window(FIRST, LAST, Some(FIRST + 9)), FIRST + 9);
         assert_eq!(write_window(FIRST, FIRST + 1, None), FIRST + 1);
+    }
+
+    #[test]
+    fn a_day_without_a_book_is_left_out_of_the_rewrite() {
+        use super::rewrite_days;
+        // Nights 0,1,2,3 and 6 are measured; 4 and 5 are a hole in the archive. The
+        // rewrite covers the measured days only, so the hole keeps what an earlier run
+        // stored rather than being deleted and left empty.
+        let booked: Vec<i32> = vec![FIRST, FIRST + 1, FIRST + 2, FIRST + 3, FIRST + 6];
+        let (rewrite, gaps) = rewrite_days(&booked, FIRST + 2, FIRST + 6);
+        assert_eq!(rewrite, vec![FIRST + 2, FIRST + 3, FIRST + 6]);
+        assert_eq!(gaps, vec![FIRST + 4, FIRST + 5]);
+        // The warm-up nights below the window are not gaps: they were never candidates.
+        let (all, none) = rewrite_days(&[], FIRST + 2, FIRST + 3);
+        assert!(all.is_empty() && none == vec![FIRST + 2, FIRST + 3]);
+    }
+
+    fn row(blueprint: i64, day: i32, median: f64) -> crate::sold::SoldRow {
+        crate::sold::SoldRow {
+            key: crate::sold::SoldKey {
+                blueprint,
+                day,
+                condition: "NM".into(),
+                language: "EN".into(),
+                reverse: false,
+                first_edition: false,
+                graded: false,
+            },
+            median_pkn: median,
+            min_pkn: median,
+            max_pkn: median,
+            sold_qty: 1,
+            listings: 1,
+            sample_count: 1,
+            graded_comments: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn the_dry_run_names_the_rows_a_rewrite_would_change() {
+        use super::compare_diff;
+        // Three stored rows; two of them price differently after the cap. The sum is the
+        // signed change (a cap lowers), and the list is ordered by size.
+        let before = vec![
+            row(1, FIRST, 1_000.0),
+            row(2, FIRST, 300.0),
+            row(3, FIRST, 50.0),
+        ];
+        let after = vec![
+            row(1, FIRST, 100.0),
+            row(2, FIRST, 250.0),
+            row(3, FIRST, 50.0),
+        ];
+        let diff = compare_diff(&before, &after, 20);
+        assert_eq!(diff["rowsBefore"], 3);
+        assert_eq!(diff["rowsAfter"], 3);
+        assert_eq!(diff["changedRows"], 2);
+        assert_eq!(diff["medianSumChange"], -900.0);
+        let largest = diff["largestChanges"].as_array().unwrap();
+        assert_eq!(largest.len(), 2);
+        assert_eq!(largest[0]["blueprint"], 1);
+        assert_eq!(largest[0]["from"], 1_000.0);
+        assert_eq!(largest[0]["to"], 100.0);
+        assert_eq!(largest[0]["day"], date_of(FIRST).to_string());
+        assert_eq!(largest[0]["facet"], "NM/EN/rfalse/ffalse/gfalse");
+        assert_eq!(largest[1]["blueprint"], 2);
+        // A row the roll drops or adds is counted in the totals, not in the changes:
+        // only a price the same facet row moves is a change to review.
+        let diff = compare_diff(&before, &after[..2], 20);
+        assert_eq!(diff["changedRows"], 2);
+        assert_eq!(diff["rowsAfter"], 2);
     }
 }

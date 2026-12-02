@@ -79,6 +79,10 @@ pub struct Listing {
     pub foil: u32,
     pub first_edition: bool,
     pub graded: bool,
+    /// `properties->>'signed'`: a signed copy, its own facet (`price_check::pro_floor_all_sql`).
+    pub signed: bool,
+    /// `properties->>'altered'`: an altered copy, its own facet.
+    pub altered: bool,
     pub on_vacation: bool,
     /// The seller is Zero (hub-eligible) for this listing:
     /// `can_sell_via_hub` or `can_sell_sealed_with_ct_zero`, as the price cache reads them.
@@ -106,6 +110,10 @@ pub struct Raw {
     pub foil: &'static str,
     pub first_edition: bool,
     pub graded: bool,
+    /// `properties`' `signed` flag: a signed copy is its own facet.
+    pub signed: bool,
+    /// `properties`' `altered` flag: an altered copy is its own facet.
+    pub altered: bool,
     pub on_vacation: bool,
     /// The seller is Zero (hub-eligible): see [`Listing::zero`].
     pub zero: bool,
@@ -174,6 +182,8 @@ impl Strings {
             foil: strings.id(raw.foil),
             first_edition: raw.first_edition,
             graded: raw.graded,
+            signed: raw.signed,
+            altered: raw.altered,
             on_vacation: raw.on_vacation,
             zero: raw.zero,
             price_pkn: raw.price_pkn,
@@ -341,6 +351,8 @@ impl Rules {
                 .iter()
                 .any(|key| truthy(props.get(*key).unwrap_or(&Value::Null))),
             graded,
+            signed: truthy(props.get("signed").unwrap_or(&Value::Null)),
+            altered: truthy(props.get("altered").unwrap_or(&Value::Null)),
             on_vacation,
             zero,
             price_pkn,
@@ -634,6 +646,27 @@ mod tests {
         let l = s.listing(&lorcana, None).unwrap();
         assert_eq!(s.strings.get(l.foil), "foil");
         assert_eq!(s.strings.get(l.sold_language), "ZH");
+    }
+
+    #[test]
+    fn the_signed_and_altered_flags_come_from_the_properties() {
+        // `price_check::pro_floor_all_sql` reads exactly these two keys and leaves their
+        // copies out of the floor, so a signed card is not priced off an unsigned one.
+        let mut s = shaper();
+        let plain = json!({"id": 1, "blueprint_id": 9, "price_cents": 250, "quantity": 1,
+            "properties_hash": {"condition": "Near Mint", "mtg_language": "en"}, "user": {"id": 4}});
+        let listing = s.listing(&plain, None).unwrap();
+        assert!(!listing.signed && !listing.altered);
+        let signed = json!({"id": 2, "blueprint_id": 9, "price_cents": 250, "quantity": 1,
+            "properties_hash": {"condition": "Near Mint", "mtg_language": "en", "signed": true},
+            "user": {"id": 4}});
+        let listing = s.listing(&signed, None).unwrap();
+        assert!(listing.signed && !listing.altered);
+        let altered = json!({"id": 3, "blueprint_id": 9, "price_cents": 250, "quantity": 1,
+            "properties_hash": {"condition": "Near Mint", "mtg_language": "en", "altered": "true"},
+            "user": {"id": 4}});
+        let listing = s.listing(&altered, None).unwrap();
+        assert!(listing.altered && !listing.signed);
     }
 
     #[test]

@@ -1,7 +1,9 @@
 //! Game database reads and the `cardtrader_sold_daily` write. The table is the
 //! Pokémon one (migration `scripts/sql/131_cardtrader_sold_daily_all_games.sql`);
 //! the job creates it when a game database does not have it yet, as the price
-//! cache does for its tables.
+//! cache does for its tables. Pokémon also carries
+//! `cardtrader_sold_daily_owner` (migration 150), which this job fills for every day
+//! it writes so the Oracle SQL rebuild keeps its hands off them.
 
 use std::collections::HashMap;
 
@@ -9,15 +11,10 @@ use serde_json::{json, Value};
 use sqlx::postgres::{PgConnectOptions, PgPoolOptions, PgSslMode};
 use sqlx::{PgPool, Row};
 
-use crate::nights::{date_of, day_of, parse_date};
-use crate::sold::{LowestAskRow, SoldRow};
+use crate::nights::date_of;
+use crate::sold::SoldRow;
 
 pub const BATCH: usize = 5_000;
-
-/// The database holding `cardtrader_facet_prices`: one table for every game,
-/// discriminated by its `game` column (migration `132_cardtrader_facet_prices.sql`
-/// is applied to `pokoin_marketplace` only).
-pub const FACET_STORE_DATABASE: &str = "pokoin_marketplace";
 
 pub const CREATE_TABLE: &str = "
 create table if not exists public.cardtrader_sold_daily (
@@ -122,13 +119,12 @@ fn row_json(row: &SoldRow) -> Value {
     })
 }
 
-/// Replaces the rows of removed days `[from, to]` in one transaction.
-pub async fn write_rows(
-    pool: &PgPool,
-    from: i32,
-    to: i32,
-    rows: &[SoldRow],
-) -> Result<u64, sqlx::Error> {
+/// Replaces the rows of exactly the days it is given, in one transaction, and claims them
+/// for this engine in `cardtrader_sold_daily_owner` when that table is there (migration
+/// 150), so the Oracle SQL rebuild leaves the days this job prices alone. A day the replay
+/// has no book for is not passed here, so it keeps what an earlier run wrote.
+pub async fn write_rows(pool: &PgPool, days: &[i32], rows: &[SoldRow]) -> Result<u64, sqlx::Error> {
+    let nights: Vec<String> = days.iter().map(|day| date_of(*day).to_string()).collect();
     let mut tx = pool.begin().await?;
     sqlx::query("set local statement_timeout = 0")
         .execute(&mut *tx)
@@ -143,13 +139,10 @@ pub async fn write_rows(
         sqlx::query(CREATE_TABLE).execute(&mut *tx).await?;
         sqlx::query(CREATE_INDEX).execute(&mut *tx).await?;
     }
-    sqlx::query(
-        "delete from public.cardtrader_sold_daily where observed_day between $1::date and $2::date",
-    )
-    .bind(date_of(from).to_string())
-    .bind(date_of(to).to_string())
-    .execute(&mut *tx)
-    .await?;
+    sqlx::query("delete from public.cardtrader_sold_daily where observed_day = any($1::date[])")
+        .bind(&nights)
+        .execute(&mut *tx)
+        .await?;
     let mut written = 0;
     for chunk in rows.chunks(BATCH) {
         let body = Value::Array(chunk.iter().map(row_json).collect());
@@ -170,8 +163,64 @@ pub async fn write_rows(
         .await?;
         written += result.rows_affected();
     }
+    // Migration 150's ledger: the nights this engine priced, claimed in the same
+    // transaction as the rows, so the Oracle SQL rebuild keeps its hands off them. A
+    // game database without the table (every game but Pokémon, where no SQL rebuild
+    // runs) claims nothing.
+    let ledger: bool =
+        sqlx::query_scalar("select to_regclass('public.cardtrader_sold_daily_owner') is not null")
+            .fetch_one(&mut *tx)
+            .await?;
+    if ledger {
+        sqlx::query(
+            "insert into public.cardtrader_sold_daily_owner as ledger
+                 (observed_day, writer, owned_at)
+             select day, 'pokoin-cardtrader-sold', now()
+               from unnest($1::date[]) as day
+             on conflict (observed_day) do update
+               set writer = excluded.writer, owned_at = excluded.owned_at",
+        )
+        .bind(&nights)
+        .execute(&mut *tx)
+        .await?;
+    }
     tx.commit().await?;
     Ok(written)
+}
+
+/// What the table already holds around `[from, to]`: the rows inside the window this pass
+/// replaces, and the days below it it leaves untouched. `Null` when the game database has
+/// no sold table yet.
+pub async fn stored_span(pool: &PgPool, from: i32, to: i32) -> Result<Value, sqlx::Error> {
+    let exists: bool =
+        sqlx::query_scalar("select to_regclass('public.cardtrader_sold_daily') is not null")
+            .fetch_one(pool)
+            .await?;
+    if !exists {
+        return Ok(Value::Null);
+    }
+    let row = sqlx::query(
+        "select count(*) filter (where observed_day between $1::date and $2::date) as window_rows,
+                count(distinct observed_day) filter (where observed_day between $1::date and $2::date) as window_days,
+                count(*) filter (where observed_day < $1::date) as older_rows,
+                count(distinct observed_day) filter (where observed_day < $1::date) as older_days,
+                min(observed_day) filter (where observed_day < $1::date)::text as older_first,
+                max(observed_day) filter (where observed_day < $1::date)::text as older_last
+         from public.cardtrader_sold_daily",
+    )
+    .bind(date_of(from).to_string())
+    .bind(date_of(to).to_string())
+    .fetch_one(pool)
+    .await?;
+    let text = |name: &'static str| row.try_get::<Option<String>, _>(name).unwrap_or(None);
+    Ok(json!({
+        "windowRows": row.try_get::<i64, _>("window_rows")?,
+        "windowDays": row.try_get::<i64, _>("window_days")?,
+        "olderRows": row.try_get::<i64, _>("older_rows")?,
+        "olderDays": row.try_get::<i64, _>("older_days")?,
+        "olderFirst": text("older_first"),
+        "olderLast": text("older_last"),
+    }))
 }
 
 /// Stored rows of `[from, to]`, keyed like [`crate::sold::SoldKey`] (compare mode).
@@ -204,50 +253,10 @@ pub async fn read_rows(pool: &PgPool, from: i32, to: i32) -> Result<Vec<Value>, 
     Ok(out)
 }
 
-/// `--lowest-ask`: the cap of a night whose listing book is gone, the lowest ask of each
-/// facet the price cache measured within `[from, to]`. The table keeps one row per facet
-/// stamped `refreshed_at`, so the days it returns are the ones it measured; its `card_id`
-/// is the public Pokoin id (blueprint × 2) and its `condition` and `language` are the
-/// same codes the sold graph writes (`sold_condition`, `sold_language`, `condition_key`).
-/// For every game but Pokémon the store holds the cheapest CardTrader Zero ask (`basis`
-/// 'zero'), so this fallback is Zero-scoped by itself.
-pub async fn lowest_asks(
-    pool: &PgPool,
-    game: &str,
-    from: i32,
-    to: i32,
-) -> Result<Vec<LowestAskRow>, String> {
-    let rows = sqlx::query(
-        "select card_id / 2 as blueprint_id, min_pkn::float8 as pkn, condition, language,
-                foil as reverse, first_edition,
-                ((refreshed_at at time zone 'UTC')::date)::text as observed_day
-         from public.cardtrader_facet_prices
-         where game = $1 and min_pkn > 0
-           and (refreshed_at at time zone 'UTC')::date between $2::date and $3::date",
-    )
-    .bind(game)
-    .bind(date_of(from).to_string())
-    .bind(date_of(to).to_string())
-    .fetch_all(pool)
-    .await
-    .map_err(|error| error.to_string())?;
-    let mut out = Vec::with_capacity(rows.len());
-    for row in rows {
-        let text = |name: &'static str| row.try_get::<String, _>(name).map_err(|e| e.to_string());
-        let flag = |name: &'static str| row.try_get::<bool, _>(name).map_err(|e| e.to_string());
-        let number = |name: &'static str| row.try_get::<f64, _>(name).map_err(|e| e.to_string());
-        let day = text("observed_day")?;
-        out.push(LowestAskRow {
-            blueprint: row
-                .try_get::<i64, _>("blueprint_id")
-                .map_err(|e| e.to_string())?,
-            day: day_of(parse_date(&day)?),
-            condition: text("condition")?,
-            language: text("language")?,
-            reverse: flag("reverse")?,
-            first_edition: flag("first_edition")?,
-            pkn: number("pkn")?,
-        });
-    }
-    Ok(out)
+/// Whether migration 150's ownership ledger is in this database: where it is, the Oracle
+/// SQL rebuild defers to this job for the days it claims, so Pokémon may be written here.
+pub async fn has_owner_ledger(pool: &PgPool) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar("select to_regclass('public.cardtrader_sold_daily_owner') is not null")
+        .fetch_one(pool)
+        .await
 }
