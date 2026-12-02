@@ -130,7 +130,7 @@ pub fn taken(kind: ClaimKind, stock: i64, claims: BoxClaims, quantity: i64) -> b
 /// `make_line`), so one line reaches the server under either form and at
 /// different times: a pick stored under the bare item id and a reload whose
 /// line is tied to a copy are the same sale, and so are their picks. Two
-/// different `{itemId}@{...}` keys stay two lines — an item the webhook spread
+/// different `{itemId}@{...}` keys stay two lines: an item the webhook spread
 /// over several copies has one line per copy, and each of them picks a box.
 /// A key of another item is never this line, bare or tied: item ids carry no
 /// `@` (the pick request's `invalid_item` / `invalid_line` validation).
@@ -150,7 +150,7 @@ pub fn same_line(a: &str, b: &str, item_id: &str) -> bool {
 /// so its first live pick settles it: a pick of the same line from another
 /// copy would move two boxes for one sale. `rows` are the item's live picks on
 /// every copy (`(line_key, listing_id, quantity)`); the same copy is not
-/// counted — it is the idempotent replay. Lines are compared with
+/// counted: it is the idempotent replay. Lines are compared with
 /// [`same_line`], so a row stored under either key form of the line counts.
 pub fn line_picked_elsewhere(
     rows: &[(String, String, i64)],

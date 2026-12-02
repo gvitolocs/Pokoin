@@ -370,7 +370,7 @@ pub const ISOLATION_SQL: &str = "set transaction isolation level read committed"
 /// name different copies (a reload ties the line to another box), so they lock
 /// different rows and both pass the "one line, one box" and "one copy, one
 /// line" reads before either writes. The key is the line group
-/// [`claims::same_line`] compares — the seller, the order and the item — so a
+/// [`claims::same_line`] compares (the seller, the order and the item) so a
 /// `{itemId}@{listingId}` request and a bare `{itemId}` one of the same line
 /// hash to it together, and two lines of one item (`{itemId}@{copy}` each, an
 /// allocation spread over boxes) are two groups. `jsonb_build_array` quotes
@@ -378,7 +378,7 @@ pub const ISOLATION_SQL: &str = "set transaction isolation level read committed"
 /// same text. Pad 0, as the other keys of this repository
 /// (`cardtrader::sync::import_lock_key`); no other path takes it, and it is
 /// taken before any row lock of the transaction, so nothing inverts against
-/// the listing locks it then takes (docs/CARDTRADER_ZERO.md "Pick → inventory").
+/// the listing locks it then takes (the pick section of docs/CARDTRADER_ZERO.md).
 pub const LINE_LOCK_SQL: &str =
     "select pg_advisory_xact_lock(hashtextextended(jsonb_build_array('zero-pick', $1::text, $2::text, $3::text)::text, 0))";
 
