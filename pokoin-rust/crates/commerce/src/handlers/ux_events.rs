@@ -445,12 +445,47 @@ fn switch_on(raw: Option<&str>) -> bool {
     raw == Some("on")
 }
 
+/// Where the minute's rate came from, which the boot log says so that a site
+/// reading 600 knows whether anyone asked for 600.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UxRateSource {
+    /// the value in the environment, used as asked
+    Env,
+    /// the environment held a number outside `1..=6000`, and the range cut it
+    Clamped,
+    /// unset, empty, or not a number: the default is what this process runs on
+    Default,
+}
+
+impl UxRateSource {
+    fn as_str(self) -> &'static str {
+        match self {
+            UxRateSource::Env => "env",
+            UxRateSource::Clamped => "clamped",
+            UxRateSource::Default => "default",
+        }
+    }
+}
+
+/// `POKOIN_UX_EVENTS_PER_MINUTE` and how much of it this process could honour: a
+/// value that does not parse — negative, overflowing, text — is no rate at all, so
+/// the default stands rather than a number the file might not have meant.
+pub fn ux_events_rate(raw: Option<&str>) -> (u64, UxRateSource) {
+    let Some(requested) = raw.and_then(|value| value.trim().parse::<u64>().ok()) else {
+        return (UX_EVENTS_PER_MINUTE_DEFAULT, UxRateSource::Default);
+    };
+    let used = requested.clamp(UX_EVENTS_PER_MINUTE_MIN, UX_EVENTS_PER_MINUTE_MAX);
+    let source = if used == requested {
+        UxRateSource::Env
+    } else {
+        UxRateSource::Clamped
+    };
+    (used, source)
+}
+
 /// `POKOIN_UX_EVENTS_PER_MINUTE` inside `1..=6000`.
 pub fn ux_events_per_minute(raw: Option<&str>) -> u64 {
-    let requested = raw
-        .and_then(|value| value.trim().parse::<u64>().ok())
-        .unwrap_or(UX_EVENTS_PER_MINUTE_DEFAULT);
-    requested.clamp(UX_EVENTS_PER_MINUTE_MIN, UX_EVENTS_PER_MINUTE_MAX)
+    ux_events_rate(raw).0
 }
 
 /// A minute's worth of stored steps, spent one at a time and refilled evenly: 600
@@ -506,6 +541,8 @@ pub(crate) struct UxGate {
     enabled: bool,
     /// `POKOIN_UX_EVENTS_PER_MINUTE`, clamped
     per_minute: u64,
+    /// Whether that number was the one the environment asked for
+    rate_source: UxRateSource,
     /// What one trailing minute may hold across every process: `per_minute` × 2.
     db_ceiling: u64,
     bucket: Mutex<UxRateBucket>,
@@ -517,10 +554,11 @@ pub(crate) struct UxGate {
 
 impl UxGate {
     fn from_env() -> Self {
-        let per_minute = ux_events_per_minute(env_setting(UX_EVENTS_RATE_ENV).as_deref());
+        let (per_minute, rate_source) = ux_events_rate(env_setting(UX_EVENTS_RATE_ENV).as_deref());
         Self {
             enabled: switch_on(env_setting(UX_EVENTS_SWITCH_ENV).as_deref()),
             per_minute,
+            rate_source,
             db_ceiling: per_minute.saturating_mul(UX_EVENTS_DB_CEILING_MINUTES),
             bucket: Mutex::new(UxRateBucket::new(per_minute, wall_ms())),
             pool: None,
@@ -529,12 +567,14 @@ impl UxGate {
 
     /// A gate built from arguments rather than the environment: the tests drive
     /// both halves of the switch and a minute of their own choosing, out of a pool
-    /// of their own.
+    /// of their own. The number is the one the caller asked for, which is all a
+    /// test gate's `rate_source` can mean.
     #[cfg(test)]
     fn new(enabled: bool, per_minute: u64, at_ms: i64) -> Self {
         Self {
             enabled,
             per_minute,
+            rate_source: UxRateSource::Env,
             db_ceiling: per_minute.saturating_mul(UX_EVENTS_DB_CEILING_MINUTES),
             bucket: Mutex::new(UxRateBucket::new(per_minute, at_ms)),
             pool: Some(Arc::new(Semaphore::new(UX_INSERT_PERMITS))),
@@ -573,12 +613,14 @@ pub fn ux_events_enabled() -> bool {
 }
 
 /// Says at start which way the switch is, once, before the first request — so the
-/// boot log of a process records what it stores and at what rate. Counts only.
+/// boot log of a process records what it stores and at what rate. Counts only, and
+/// the rate it is about to use rather than whatever the environment held.
 pub fn log_ux_events_switch() {
     let gate = ux_gate();
     tracing::info!(
         stored = gate.enabled,
         per_minute = gate.per_minute,
+        rate_source = gate.rate_source.as_str(),
         db_ceiling_per_minute = gate.db_ceiling,
         in_flight = UX_INSERT_PERMITS as u64,
         "marketplace-ux-event journey storage"
@@ -1358,6 +1400,57 @@ mod tests {
             gate.db_ceiling,
             UX_EVENTS_PER_MINUTE_MAX * UX_EVENTS_DB_CEILING_MINUTES,
             "the database ceiling is two clamped minutes, whatever was asked for"
+        );
+    }
+
+    /// A rate that does not parse is not a rate: the default runs, and the start
+    /// line says the number in use came from there without repeating what was
+    /// asked for. A number the range had to cut is a different story.
+    #[test]
+    fn the_boot_line_says_where_the_rate_came_from() {
+        for unparsable in ["", "six hundred", "-5", "600.5", "99999999999999999999999"] {
+            let (used, source) = ux_events_rate(Some(unparsable));
+            assert_eq!(
+                used, UX_EVENTS_PER_MINUTE_DEFAULT,
+                "{unparsable} is no rate to run on"
+            );
+            assert_eq!(source, UxRateSource::Default);
+        }
+        assert_eq!(
+            ux_events_rate(None),
+            (UX_EVENTS_PER_MINUTE_DEFAULT, UxRateSource::Default),
+            "unset is the ordinary way to get here"
+        );
+        assert_eq!(ux_events_rate(Some(" 90 ")), (90, UxRateSource::Env));
+        assert_eq!(
+            ux_events_rate(Some("0")),
+            (UX_EVENTS_PER_MINUTE_MIN, UxRateSource::Clamped)
+        );
+        assert_eq!(
+            ux_events_rate(Some("70000")),
+            (UX_EVENTS_PER_MINUTE_MAX, UxRateSource::Clamped),
+            "a number the range cut is not a number the default supplied"
+        );
+
+        let source = include_str!("ux_events.rs");
+        let log = source
+            .split_once("pub fn log_ux_events_switch()")
+            .expect("the start line is in this file")
+            .1
+            .split_once("tracing::info!(")
+            .expect("the start line is one macro call")
+            .1
+            .split_once(");")
+            .expect("that call closes")
+            .0;
+        assert!(
+            log.contains("rate_source = gate.rate_source.as_str(),"),
+            "the line names where the rate came from"
+        );
+        assert_eq!(
+            log.matches('=').count(),
+            5,
+            "the five numbers this process runs on, and no value from the environment"
         );
     }
 
