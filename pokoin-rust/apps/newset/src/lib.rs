@@ -124,13 +124,20 @@ async fn run_worklist_ocr(
     } else {
         0
     };
+    // A `no_picture` note is only true while the blueprint has no scan.
+    let obsolete = if apply {
+        worklist::clear_obsolete_notes(&mut db).await?
+    } else {
+        0
+    };
     println!(
-        "newset worklist-ocr: mode={} singles={} written_file={} no_picture={} notes={} out={} apply={}",
+        "newset worklist-ocr: mode={} singles={} written_file={} no_picture={} notes={} picture_notes_cleared={} out={} apply={}",
         mode.name(),
         list.rows.len(),
         lines.len(),
         pending.len(),
         written,
+        obsolete,
         out.display(),
         apply
     );
@@ -156,12 +163,14 @@ async fn run_artists(
         db.require_notes_table()?;
     }
     let plan = artists::plan(&mut db, &mut texts, sets, limit, from_table).await?;
+    let mut refreshed = 0u8;
     if apply {
-        artists::apply(&mut db, &plan).await?;
+        let inserted = artists::apply(&mut db, &plan).await?;
+        refreshed = artists::refresh_counts(&mut db, inserted).await?;
     } else {
         plan.print_would_write();
     }
-    println!("newset artists: {}", plan.summary(apply));
+    println!("newset artists: {} refresh={refreshed}", plan.summary(apply));
     Ok(0)
 }
 
