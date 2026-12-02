@@ -16,12 +16,16 @@ pub const USAGE: &str = concat!(
     "       pokoin-newset report [--set NAME]... [--since YYYY-MM-DD] [--json]\n",
     "\n",
     "worklist ocr  writes the nine-column CSV scripts/western-gpu-ocr.py --csv\n",
-    "              reads. --mode full is western/american singles never OCR'd,\n",
-    "              --mode footer is every other nationality with no artist.\n",
+    "              reads. --mode full is western/american/french singles never\n",
+    "              OCR'd, --mode footer is every other nationality with no artist.\n",
     "              --apply also notes a blueprint with no stored picture.\n",
+    "              A missing-text note re-lists its card after thirty days; an\n",
+    "              unknown name waits for a human and a missing picture for a scan.\n",
     "worklist layout  one ct_id per line: a version with no stored art layout.\n",
-    "artists     assigns artists from OCR credit lines and notes every card it\n",
-    "              leaves. --ocr-jsonl may be repeated; --from-table also reads\n",
+    "artists     assigns artists from OCR credit lines: the longest run of leading\n",
+    "              credit tokens the artist book already agrees on is written, in\n",
+    "              the book's spelling, and every card left over is noted.\n",
+    "              --ocr-jsonl may be repeated; --from-table also reads\n",
     "              marketplace_card_ocr. Writes nothing without --apply.\n",
     "report      per-set readiness counts; exit 1 when a single has neither an\n",
     "              artist nor an artist note.\n",
@@ -33,9 +37,10 @@ pub const USAGE: &str = concat!(
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Mode {
-    /// Western and American singles with no OCR row and no `ocr` note.
+    /// Western, American and French singles with no OCR row, or one whose note has
+    /// aged past the thirty-day expiry.
     Full,
-    /// Every other nationality with no artist row and no `artist` note.
+    /// Every other nationality with no artist row and no live `artist` note.
     Footer,
 }
 
