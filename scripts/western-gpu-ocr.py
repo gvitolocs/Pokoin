@@ -46,6 +46,7 @@ ENGINES = {"gpu": "ppocrv5-onnx-rocm", "cpu": "ppocrv5-onnx-cpu"}
 DEFAULT_THREADS = 4
 THREADS_MIN = 1
 THREADS_MAX = 64
+CPU_COUNT = os.cpu_count()
 
 
 def thread_count(value: str) -> int:
@@ -68,16 +69,42 @@ def resolve_threads(value: int | None) -> tuple[int, bool]:
     return value, True
 
 
-def apply_threads(env: dict, threads: int, given: bool) -> None:
-    """OMP_NUM_THREADS before the heavy imports; an unset flag must not clobber
-    a value the caller already exported."""
+def effective_threads(threads: int, given: bool, env: dict) -> int:
+    """The one thread count both OMP_NUM_THREADS and the session hint must use:
+    --threads when given, else an exported OMP_NUM_THREADS that parses, else 4."""
+    if given:
+        return threads
+    try:
+        return int(str(env.get("OMP_NUM_THREADS", "")).strip())
+    except ValueError:
+        return threads
+
+
+def clamp_threads(threads: int, cpus: int | None) -> tuple[int, bool]:
+    """rapidocr_onnxruntime drops an intra_op_num_threads above the CPU count."""
+    if cpus and threads > cpus:
+        return cpus, True
+    return threads, False
+
+
+def use_rocm_patch(device: str) -> bool:
+    """Only gpu asks rapidocr for ROCMExecutionProvider; cpu takes the default."""
+    return device == "gpu"
+
+
+def apply_threads(env: dict, threads: int, given: bool) -> int:
+    """Export OMP_NUM_THREADS before the heavy imports and return the effective
+    count; an unset --threads must not clobber a value the caller exported."""
+    effective = effective_threads(threads, given, env)
     if given or "OMP_NUM_THREADS" not in env:
-        env["OMP_NUM_THREADS"] = str(threads)
+        env["OMP_NUM_THREADS"] = str(effective)
+    return effective
 
 
 def prepare_runtime(args: argparse.Namespace, env: dict, path_entries: list) -> None:
-    """Threads on both devices; the ROCm environment only for --device gpu."""
-    apply_threads(env, args.threads, args.threads_given)
+    """Threads on both devices, args.threads becoming the effective count; the
+    ROCm environment only for --device gpu."""
+    args.threads = apply_threads(env, args.threads, args.threads_given)
     if args.device == "gpu":
         prepare_gpu_env(env, path_entries)
 
@@ -260,7 +287,10 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
         metavar="N",
         help=(
             f"CPU threads the OCR uses, {THREADS_MIN}..{THREADS_MAX} "
-            f"(default {DEFAULT_THREADS}). Sets OMP_NUM_THREADS."
+            f"(default {DEFAULT_THREADS}); without it an exported OMP_NUM_THREADS "
+            "wins over the default. Sets OMP_NUM_THREADS and the OCR session "
+            f"threads, which rapidocr_onnxruntime ignores above the CPU count "
+            f"({CPU_COUNT} here), so a larger value is clamped to it and printed."
         ),
     )
     parser.add_argument(
@@ -326,7 +356,7 @@ def main() -> None:
         ort.get_available_providers(),
         flush=True,
     )
-    if args.device == "gpu":
+    if use_rocm_patch(args.device):
         if "ROCMExecutionProvider" not in ort.get_available_providers():
             raise SystemExit("ROCMExecutionProvider missing")
         patch_rapidocr_rocm()
@@ -346,9 +376,13 @@ def main() -> None:
         det_unclip_ratio=1.5,
     )
     if args.device == "cpu":
-        # rapidocr_onnxruntime folds keywords into its session config; OMP_NUM_THREADS
-        # is the guarantee, this is the per-session hint.
-        ocr_kwargs["intra_op_num_threads"] = args.threads
+        # The explicit session value outranks OMP_NUM_THREADS, so it has to carry
+        # the effective count prepare_runtime settled on; rapidocr caps it at
+        # os.cpu_count(), silently, so clamp and say so.
+        hinted, clamped = clamp_threads(args.threads, CPU_COUNT)
+        if clamped:
+            print(f"threads: {args.threads} clamped to {hinted} CPUs", flush=True)
+        ocr_kwargs["intra_op_num_threads"] = hinted
     ocr = RapidOCR(**ocr_kwargs)
     print(
         "ppocrv5-onnx ready",
