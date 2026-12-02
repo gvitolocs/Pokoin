@@ -2,7 +2,7 @@
 //!
 //! One row per step of a visitor's journey — a page seen, an account created, a
 //! first listing published, a phone paired, a checkout finished — in
-//! `public.marketplace_ux_events` (scripts/sql/146_marketplace_ux_events.sql).
+//! `public.marketplace_ux_events` (scripts/sql/148_marketplace_ux_events.sql).
 //! The card-event route cannot hold these: it needs a card id and its table is
 //! keyed on one, while most of these steps have no card at all.
 //!
@@ -423,7 +423,7 @@ fn note_ux_insert_dropped(dropped: u64, queued: u64) {
 ///
 /// Answers 204 before writing, as the card-event route does: a journey step is
 /// never worth waiting on, and the table only exists once
-/// `scripts/sql/146_marketplace_ux_events.sql` has been applied by hand, so the
+/// `scripts/sql/148_marketplace_ux_events.sql` has been applied by hand, so the
 /// write failure it produces until then is a log line and nothing the visitor
 /// feels.
 ///

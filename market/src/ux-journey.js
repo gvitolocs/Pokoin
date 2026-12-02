@@ -1,7 +1,7 @@
 /**
  * Site journey events: one row per step of a visit, sent to
  * `POST /api/marketplace-ux-event` (server: pokoin-rust
- * `handlers/ux_events.rs`, table: scripts/sql/146_marketplace_ux_events.sql).
+ * `handlers/ux_events.rs`, table: scripts/sql/148_marketplace_ux_events.sql).
  *
  * Nothing here names an account. The browser carries two random ids it minted
  * for itself; the token is attached to a request only so the API can answer

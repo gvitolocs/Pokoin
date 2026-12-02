@@ -1,4 +1,4 @@
--- scripts/sql/146_marketplace_ux_events.sql
+-- scripts/sql/148_marketplace_ux_events.sql
 -- db: writer
 -- phase: expand
 --
@@ -40,7 +40,7 @@
 -- that fills it. The Pi replica follows by physical replication.
 --
 --   docker exec -i pokoin-marketplace-postgres-15t psql -U pokoin_marketplace \
---     -d pokoin_marketplace -v ON_ERROR_STOP=1 < scripts/sql/146_marketplace_ux_events.sql
+--     -d pokoin_marketplace -v ON_ERROR_STOP=1 < scripts/sql/148_marketplace_ux_events.sql
 
 create table if not exists public.marketplace_ux_events (
     -- Insert order doubles as the tie-breaker for two rows stamped in the same
