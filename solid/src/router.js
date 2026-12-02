@@ -4,6 +4,7 @@ import { fetchCard, preloadDeskArt, warmupCard } from '@market/api.js';
 import { realPublicCardId } from '@market/card-stub.js';
 import { stripGamePrefix } from '@market/game.js';
 import { afterHero } from '@market/hero-gate.js';
+import { setJourneyRoutes } from '@market/ux-journey.js';
 import { peekHandoffCard } from './lib/card-handoff.js';
 import { localPreload, prefetchAfterDesk } from './lib/local-preload.js';
 import Home from './pages/Home.jsx';
@@ -53,25 +54,31 @@ function preloadCard({ params, intent }) {
   }).catch(() => {});
 }
 
+const ROUTES = [
+  { path: '/', component: RedirectTo, info: { to: '/marketplace' } },
+  { path: '/marketplace', component: Home },
+  { path: '/marketplace/search', component: Search, preload: preloadSearch },
+  { path: '/marketplace/:lang/cards/:cardId/:slug/versions', component: Versions },
+  { path: '/marketplace/:lang/cards/:cardId/versions', component: Versions },
+  { path: '/marketplace/:lang/cards/:cardId/:slug?', component: Card, preload: preloadCard },
+  ...accountRoutes,
+  ...commerceRoutes,
+  ...browseRoutes,
+  ...toolsRoutes,
+  { path: '*404', component: UnknownPath },
+];
+
+// Journey steps report the route pattern the app matched, never a pathname
+// (market/src/ux-journey.js): this table is the only source of those patterns.
+setJourneyRoutes(ROUTES);
+
 export const Router = createRouter({
   // No frozen base: a game slug stays in the real URL (and in location.pathname)
   // but matching and route preloads see it stripped, so /marketplace and
   // /one-piece/marketplace are the same route and the page shell stays mounted.
   transformUrl: stripGamePrefix,
   preloadLinks: localPreload(),
-  routes: [
-    { path: '/', component: RedirectTo, info: { to: '/marketplace' } },
-    { path: '/marketplace', component: Home },
-    { path: '/marketplace/search', component: Search, preload: preloadSearch },
-    { path: '/marketplace/:lang/cards/:cardId/:slug/versions', component: Versions },
-    { path: '/marketplace/:lang/cards/:cardId/versions', component: Versions },
-    { path: '/marketplace/:lang/cards/:cardId/:slug?', component: Card, preload: preloadCard },
-    ...accountRoutes,
-    ...commerceRoutes,
-    ...browseRoutes,
-    ...toolsRoutes,
-    { path: '*404', component: UnknownPath },
-  ],
+  routes: ROUTES,
 });
 
 export const { paths } = Router;

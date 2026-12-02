@@ -13,6 +13,7 @@ pub mod seller;
 pub mod seller_api;
 pub mod seller_book;
 pub mod stripe;
+pub mod ux_events;
 pub mod wallet;
 pub mod zero_picks;
 pub mod earn_pkn;

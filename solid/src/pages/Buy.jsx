@@ -5,6 +5,7 @@ import { createPknCheckout } from '@market/api.js';
 import { formatPknNumber } from '@market/pkn.js';
 import { PKN_PACKAGE_RATE, PKN_PACKAGES, buyReturnPath, pknPackageAmount } from '@market/pkn-packages.js';
 import { authFrom } from '@market/punchouts.js';
+import { trackJourney } from '@market/ux-journey.js';
 import { Alert, DeskPanel, Metric, MetricGrid, PageHead } from '../components/Desk.jsx';
 import { availablePkn } from '../stores/account.js';
 import { getBearer, signedIn } from '../stores/auth.js';
@@ -36,11 +37,21 @@ export default function Buy() {
         .then((token) => createPknCheckout({ checkoutSessionId: id }, token))
         .then((data) => {
           if (cancelled) return;
+          // The site balance moved: this is the top-up order being paid. The
+          // session id stays in the URL, so the once-per-tab key is what keeps a
+          // reload of /buy?session_id=… from paying it again in the reports.
+          trackJourney('checkout_completed', { type: 'topup' }, { reportKey: `topup:${id}` });
           setMessage(`Payment confirmed. ${data.amountPkn || 'PKN'} added to site balance.`);
           setError('');
         })
         .catch((err) => {
-          if (!cancelled) setError(err.message || 'Payment confirmation failed.');
+          if (!cancelled) {
+            trackJourney('error_shown', {
+              type: 'checkout_topup',
+              code: String(err?.code || err?.body?.code || 'payment_confirmation_failed'),
+            });
+            setError(err.message || 'Payment confirmation failed.');
+          }
         });
       return () => {
         cancelled = true;
@@ -55,6 +66,7 @@ export default function Buy() {
     }
     setBusy(true);
     setError('');
+    trackJourney('checkout_started', { type: 'topup' });
     try {
       const token = await getBearer();
       const data = await createPknCheckout({
@@ -67,6 +79,10 @@ export default function Buy() {
       }
       window.location.href = data.url;
     } catch (err) {
+      trackJourney('error_shown', {
+        type: 'checkout_topup',
+        code: String(err?.code || err?.body?.code || 'checkout_failed'),
+      });
       setError(err.message || 'Checkout failed.');
       setBusy(false);
     }

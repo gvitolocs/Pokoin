@@ -1,5 +1,6 @@
 import { postEvent } from './api.js';
 import { withPrintingIdentity } from './identity.js';
+import { journeyContext, trackJourney } from './ux-journey.js';
 
 /**
  * Marketplace action pipeline.
@@ -66,7 +67,16 @@ export function track(action, card = {}, extra = {}) {
   }
   const printing = withPrintingIdentity(card);
   const id = Number(printing.id || printing.card_id || extra.cardId);
+  // The journey keys ride in metadata: this route's table has no columns for
+  // them, and a card event is worth keeping exactly where it goes today. The
+  // handler keeps these three by name (`handlers/cart.rs::clean_metadata`),
+  // cleaned by the journey route's own id and path rules, so a card gesture can
+  // be joined to the steps around it.
+  const context = journeyContext();
   if (!Number.isSafeInteger(id) || id <= 0) {
+    if (action.eventType === 'cart_add') {
+      trackJourney('cart_add', { type: extra.type || action.type });
+    }
     return;
   }
   queueEvent({
@@ -85,6 +95,10 @@ export function track(action, card = {}, extra = {}) {
       query: extra.query,
       resultRank: extra.resultRank,
       resultCount: extra.resultCount,
+      ...context,
     },
   });
+  if (action.eventType === 'cart_add') {
+    trackJourney('cart_add', { type: extra.type || action.type }, { cardId: id });
+  }
 }
