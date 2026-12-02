@@ -155,6 +155,123 @@ struct LookupResponse {
     users: Vec<UserRecord>,
 }
 
+/// One Firebase Auth account reduced to what the daily sign-up count needs.
+///
+/// There is no uid, email, display name or photo here by construction: the
+/// `accounts:batchGet` payload is read key by key in
+/// [`AccountDates::from_json`], and every other key of it — including the
+/// identifier the Admin SDK calls `localId` — is dropped at that boundary.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AccountDates {
+    /// `createdAt`, unix milliseconds. The one field an account must have to be
+    /// counted on a day.
+    pub created_at_ms: i64,
+    /// `lastLoginAt`, unix milliseconds; `None` when the account never signed in.
+    pub last_sign_in_ms: Option<i64>,
+    /// `providerUserInfo[].providerId`: `password`, `google.com`, …
+    pub provider_ids: Vec<String>,
+    pub email_verified: bool,
+    pub disabled: bool,
+}
+
+/// What one full listing produced: the accounts whose day is known, and a count
+/// of the ones whose `createdAt` was missing or unparsable.
+#[derive(Debug, Clone, Default)]
+pub struct AccountListing {
+    pub accounts: Vec<AccountDates>,
+    pub skipped: usize,
+}
+
+/// One `accounts:batchGet` page.
+struct AccountsPage {
+    accounts: Vec<AccountDates>,
+    skipped: usize,
+    next_page_token: Option<String>,
+}
+
+impl AccountDates {
+    /// The projection of one account onto `createdAt` / `lastLoginAt` /
+    /// `providerId` / `emailVerified` / `disabled`, and nothing else.
+    pub fn from_json(raw: &Json) -> Option<Self> {
+        let created_at_ms = epoch_millis(raw.get("createdAt"))?;
+        Some(Self {
+            created_at_ms,
+            last_sign_in_ms: epoch_millis(raw.get("lastLoginAt")),
+            provider_ids: provider_ids(raw.get("providerUserInfo")),
+            email_verified: flag(raw.get("emailVerified")),
+            disabled: flag(raw.get("disabled")),
+        })
+    }
+}
+
+/// Identity Toolkit sends epoch milliseconds as a decimal string; a bare number
+/// is accepted too. Absent, empty, unparsable or non-positive is `None`.
+fn epoch_millis(value: Option<&Json>) -> Option<i64> {
+    let raw = match value? {
+        Json::String(text) => text.trim().to_string(),
+        Json::Number(number) => number.to_string(),
+        _ => return None,
+    };
+    raw.parse::<i64>().ok().filter(|ms| *ms > 0)
+}
+
+/// The `providerId` of each entry. The sibling keys of those objects
+/// (`federatedId`, `rawId`, `email`, `displayName`, `photoUrl`) are identities
+/// and are never read. A value is kept when it looks like a provider name
+/// (`password`, `google.com`, `apple.com`), so no stray identity can ride in.
+fn provider_ids(value: Option<&Json>) -> Vec<String> {
+    let mut ids: Vec<String> = Vec::new();
+    for entry in value.and_then(Json::as_array) {
+        let Some(id) = entry.get("providerId").and_then(Json::as_str) else {
+            continue;
+        };
+        let id = id.trim();
+        if id.is_empty()
+            || id.len() > 64
+            || !id.bytes().all(|byte| {
+                byte.is_ascii_lowercase()
+                    || byte.is_ascii_digit()
+                    || matches!(byte, b'.' | b'_' | b'-')
+            })
+        {
+            continue;
+        }
+        if !ids.iter().any(|kept| kept == id) {
+            ids.push(id.to_string());
+        }
+    }
+    ids
+}
+
+fn flag(value: Option<&Json>) -> bool {
+    value.and_then(Json::as_bool).unwrap_or(false)
+}
+
+/// A query value with its reserved characters percent-encoded (RFC 3986
+/// unreserved set), so a paging token is passed through untouched by shape.
+fn query_escape(value: &str) -> String {
+    let mut escaped = String::with_capacity(value.len());
+    for byte in value.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
+            escaped.push(byte as char);
+        } else {
+            escaped.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    escaped
+}
+
+fn internal(message: impl Into<String>) -> IdentityError {
+    IdentityError {
+        code: INVALID_ARGUMENT.into(),
+        status: 500,
+        message: message.into(),
+    }
+}
+
+/// `maxResults` of each `accounts:batchGet` page.
+const ACCOUNTS_PAGE_SIZE: u32 = 1000;
+
 #[derive(Debug, Deserialize)]
 struct ApiErrorBody {
     #[serde(default)]
@@ -255,6 +372,79 @@ impl FirebaseAuth {
                 message: error.to_string(),
             })?;
         parsed.users.into_iter().next().ok_or_else(IdentityError::user_not_found)
+    }
+
+    /// `downloadAccounts()`: every account of the project, one
+    /// `accounts:batchGet` page at a time, reduced to [`AccountDates`] as it
+    /// arrives. A page that fails ends the listing with that error — a partial
+    /// listing is never handed back as if it were the whole book.
+    pub async fn list_account_dates(&self) -> Result<AccountListing, IdentityError> {
+        let mut listing = AccountListing::default();
+        let mut token: Option<String> = None;
+        loop {
+            let page = match self.account_dates_page(token.as_deref()).await {
+                Ok(page) => Ok(page),
+                // `send` already dropped the cached token on a 401, so one retry
+                // runs with a fresh one.
+                Err(error) if error.status == 401 => {
+                    self.account_dates_page(token.as_deref()).await
+                }
+                Err(error) => Err(error),
+            }?;
+            listing.accounts.extend(page.accounts);
+            listing.skipped += page.skipped;
+            let Some(next) = page.next_page_token else {
+                return Ok(listing);
+            };
+            if Some(next.as_str()) == token.as_deref() {
+                return Err(internal(
+                    "Firebase accounts:batchGet repeated its nextPageToken",
+                ));
+            }
+            token = Some(next);
+        }
+    }
+
+    /// One `accounts:batchGet` page: its accounts, and the token of the next one
+    /// when the service says there is more.
+    async fn account_dates_page(&self, token: Option<&str>) -> Result<AccountsPage, IdentityError> {
+        let request = HttpRequest::new("GET", self.accounts_page_url(token));
+        let body = self.send(request).await?;
+        let mut accounts = Vec::new();
+        let mut skipped = 0usize;
+        for raw in body
+            .get("users")
+            .and_then(Json::as_array)
+            .into_iter()
+            .flatten()
+        {
+            match AccountDates::from_json(raw) {
+                Some(dates) => accounts.push(dates),
+                None => skipped += 1,
+            }
+        }
+        let next_page_token = body
+            .get("nextPageToken")
+            .and_then(Json::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_string);
+        Ok(AccountsPage {
+            accounts,
+            skipped,
+            next_page_token,
+        })
+    }
+
+    fn accounts_page_url(&self, token: Option<&str>) -> String {
+        let mut url = self.url(&format!(
+            "accounts:batchGet?maxResults={ACCOUNTS_PAGE_SIZE}"
+        ));
+        if let Some(token) = token {
+            url.push_str("&nextPageToken=");
+            url.push_str(&query_escape(token));
+        }
+        url
     }
 
     /// `getUserByEmail(email)`. Throws `auth/user-not-found` when absent, like
@@ -476,5 +666,151 @@ mod tests {
         let error = IdentityError::user_not_found();
         assert!(error.not_found());
         assert!(error.is(USER_NOT_FOUND));
+    }
+
+    /// One account exactly as Identity Toolkit `accounts:batchGet` sends it, with
+    /// every identity field a project can carry filled in.
+    fn canned_account() -> Json {
+        json!({
+            "localId": "uid-9f2c41",
+            "email": "giuseppe.test@pokoin-mail.test",
+            "emailVerified": true,
+            "displayName": "Giuseppe Test",
+            "photoUrl": "https://cdn.pokoin.test/photos/giuseppe-test.jpg",
+            "phoneNumber": "+15550100",
+            "createdAt": "1764581400123",
+            "lastLoginAt": "1764600000000",
+            "disabled": false,
+            "customAttributes": "{\"tier\":\"gold\"}",
+            "providerUserInfo": [
+                {
+                    "providerId": "password",
+                    "federatedId": "giuseppe.test@pokoin-mail.test",
+                    "rawId": "giuseppe.test@pokoin-mail.test",
+                    "email": "giuseppe.test@pokoin-mail.test",
+                    "displayName": "Giuseppe Test",
+                    "photoUrl": "https://cdn.pokoin.test/photos/giuseppe-test.jpg"
+                },
+                { "providerId": "google.com", "rawId": "10995513321", "email": "giuseppe.test@pokoin-mail.test" }
+            ]
+        })
+    }
+
+    #[test]
+    fn account_dates_keeps_the_shape_and_drops_the_identity() {
+        let dates = AccountDates::from_json(&canned_account()).expect("createdAt is present");
+        assert_eq!(dates.created_at_ms, 1_764_581_400_123);
+        assert_eq!(dates.last_sign_in_ms, Some(1_764_600_000_000));
+        assert_eq!(
+            dates.provider_ids,
+            ["password".to_string(), "google.com".to_string()]
+        );
+        assert!(dates.email_verified);
+        assert!(!dates.disabled);
+    }
+
+    #[test]
+    fn no_identity_of_a_canned_account_survives_the_parse() {
+        let dates = AccountDates::from_json(&canned_account()).expect("parsed");
+        let debug = format!("{dates:?}");
+        for identity in [
+            "uid-9f2c41",
+            "giuseppe",
+            "pokoin-mail.test",
+            "Giuseppe Test",
+            "giuseppe-test.jpg",
+            "10995513321",
+            "+15550100",
+            "@pokoin",
+            "gold",
+        ] {
+            assert!(
+                !debug
+                    .to_ascii_lowercase()
+                    .contains(&identity.to_ascii_lowercase()),
+                "the parsed value carries {identity:?}: {debug}"
+            );
+        }
+    }
+
+    #[test]
+    fn epoch_millis_accepts_strings_and_numbers_and_rejects_the_rest() {
+        assert_eq!(
+            epoch_millis(Some(&json!("1764581400123"))),
+            Some(1_764_581_400_123)
+        );
+        assert_eq!(
+            epoch_millis(Some(&json!(" 1764581400123 "))),
+            Some(1_764_581_400_123)
+        );
+        assert_eq!(
+            epoch_millis(Some(&json!(1764581400123_i64))),
+            Some(1_764_581_400_123)
+        );
+        for absent in [
+            None,
+            Some(&json!("")),
+            Some(&json!(null)),
+            Some(&json!("abc")),
+            Some(&json!(0)),
+            Some(&json!(-5)),
+            Some(&json!(true)),
+        ] {
+            assert_eq!(epoch_millis(absent), None, "{absent:?} is not a timestamp");
+        }
+    }
+
+    #[test]
+    fn an_account_without_a_usable_created_at_is_not_counted() {
+        for raw in [
+            json!({ "localId": "uid-1", "lastLoginAt": "1764600000000" }),
+            json!({ "createdAt": "" }),
+            json!({ "createdAt": "2026-12-01T10:00:00Z" }),
+        ] {
+            assert_eq!(
+                AccountDates::from_json(&raw),
+                None,
+                "{raw} has no epoch createdAt"
+            );
+        }
+    }
+
+    #[test]
+    fn missing_login_and_provider_fields_are_empty_not_unknown() {
+        let dates =
+            AccountDates::from_json(&json!({ "createdAt": "1764581400123" })).expect("parsed");
+        assert_eq!(dates.last_sign_in_ms, None);
+        assert_eq!(dates.provider_ids, Vec::new());
+        assert!(!dates.email_verified);
+        assert!(!dates.disabled);
+    }
+
+    #[test]
+    fn provider_ids_keep_provider_names_only() {
+        let raw = json!({
+            "createdAt": "1",
+            "providerUserInfo": [
+                { "providerId": "password", "email": "someone@pokoin-mail.test" },
+                { "providerId": "google.com" },
+                { "providerId": "GOOGLE.COM" },
+                { "providerId": "someone@pokoin-mail.test" },
+                { "providerId": "" },
+                { "providerId": "password" },
+                { "email": "no-provider-id@pokoin-mail.test" },
+                { "providerId": "a".repeat(70) }
+            ]
+        });
+        let dates = AccountDates::from_json(&raw).expect("parsed");
+        assert_eq!(
+            dates.provider_ids,
+            ["password".to_string(), "google.com".to_string()]
+        );
+    }
+
+    #[test]
+    fn a_paging_token_is_encoded_as_one_query_value() {
+        assert_eq!(query_escape("sTfhe6-_v8~1"), "sTfhe6-_v8~1");
+        assert_eq!(query_escape("a+b/c=d e&f"), "a%2Bb%2Fc%3Dd%20e%26f");
+        assert_eq!(query_escape("café"), "caf%C3%A9");
     }
 }
