@@ -1,24 +1,83 @@
-//! The account references that hide inside a url.
+//! What a url may say at all.
 //!
-//! A path and a query are one free-form string from a browser, so a column policy
-//! cannot reach them: a seller's uid rides in `?sellerUid=`, a firebase uid sits in
-//! a path segment, a token arrives as `?key=`. This module is the other half of
-//! `columns.rs` — one table of rules, applied to every event row before it is
-//! written and to every earlier export by `scrub`.
+//! A path and a query are one free-form string from a browser, so a column policy cannot
+//! reach them: a seller's uid rides in `?sellerUid=`, a firebase uid sits in a path
+//! segment, an invite code in `/join/…`. This module is the other half of `columns.rs` —
+//! one set of tables, applied to every event row before it is written and to every
+//! earlier export by `scrub`.
 //!
-//! Two values are public and the study asks for them by name: the `key` of
-//! `/api/marketplace-list`, which says which list or set page was opened, and a value
-//! that is only a list of numeric ids, which are cards rather than people. Every other
-//! rule still holds on both.
+//! Everything here is default-deny. A query parameter survives only if its name is in
+//! [`QUERY_KEEP`] and its value matches the shape listed for it. A path segment survives
+//! only if it is a literal of the route tables or a non-person parameter of a route that
+//! matched. A json key survives only if `columns.rs` lists it with a shape. Whatever
+//! survives then passes the value rules of [`value`], which is where an account hidden
+//! inside a kept value is keyed or destroyed. The name of a redacted parameter is always
+//! kept: which filters visitors ask for is the study.
 
+use std::sync::OnceLock;
+
+use serde_json::json;
+
+use crate::columns::{JsonField, JsonShape, Policy};
 use crate::keys;
 use crate::salt::Salt;
 
 /// What a value becomes when this module keeps none of it.
 pub const REDACTED: &str = "redacted";
 
-/// A parameter named one of these holds an account: its value is keyed, so the
-/// person is the same `u_…` here as in the tables.
+/// What a path segment becomes when this module cannot say what it is. `:x` keeps the
+/// shape of the route — one segment where the card desk expects an id — while writing
+/// nothing of the value.
+pub const HIDDEN: &str = ":x";
+
+/// A firebase uid is this many url-safe characters, bounded by anything else.
+pub const UID_LEN: usize = 28;
+
+/// An alphanumeric run of this many characters that mixes upper case, lower case and
+/// digits is a uid or a token, whether or not it is exactly one. A base64 blob with a uid
+/// inside it, or a uid with a letter glued to the front, is caught here.
+pub const TOKEN_LEN: usize = 20;
+
+/// Percent-decoding is repeated at most this many times before the value is refused.
+pub const DECODE_ROUNDS: usize = 5;
+
+/// Free search text is kept, clipped to this many characters.
+pub const SEARCH_MAX: usize = 80;
+
+/// The event field holding the request path.
+pub const PATH_FIELD: &str = "clientRequestPath";
+
+/// The event field holding the query, whose exemptions are read from that path.
+pub const QUERY_FIELD: &str = "clientRequestQuery";
+
+/// The event field naming the edge host the request arrived at, which decides whether the
+/// url is ours to describe at all.
+pub const HOST_FIELD: &str = "clientRequestHTTPHost";
+
+/// The one path whose `key` is not a secret: the public list or set page it opens.
+pub const LIST_KEY_PATH: &str = "/api/marketplace-list";
+
+/// The parameter name of that pair.
+pub const LIST_KEY_NAME: &str = "key";
+
+/// The parameter that says what kind of list it is, which is what decides the key.
+pub const LIST_KIND_NAME: &str = "kind";
+
+/// `apps/api/src/lists.rs` `KINDS`: which of those kinds name a page of the catalogue.
+pub const LIST_CATALOGUE_KINDS: [&str; 5] = ["set", "expansion", "game", "species", "name"];
+
+/// The kinds whose `key` is a person or a shop: an account reference, keyed like every
+/// other one, so the same seller is the same `u_…` here as in the tables.
+pub const LIST_PERSON_KINDS: [&str; 5] = ["seller", "artist", "user", "shop", "player"];
+
+/// A parameter whose name says a person: the value is keyed, so the account is the same
+/// `u_…` here as in the tables. `seller_id`, `user[id]`, `shop`, `memberId`.
+pub const ACCOUNT_NEEDLES: [&str; 8] = [
+    "seller", "buyer", "user", "owner", "shop", "holder", "account", "member",
+];
+
+/// The exact names that were already account references before the needle list, kept so a
+/// bare `handle` or `holder_key` is still one.
 pub const ACCOUNT_NAMES: [&str; 12] = [
     "user",
     "userid",
@@ -34,59 +93,513 @@ pub const ACCOUNT_NAMES: [&str; 12] = [
     "holder_key",
 ];
 
-/// A parameter whose name contains one of these holds something the archive has no
-/// reason to keep at all: the value goes, and nothing of it is hashed.
-pub const SECRET_NEEDLES: [&str; 13] = [
-    "key", "token", "auth", "secret", "sig", "pass", "code", "session", "email", "mail", "phone",
-    "address", "name",
+/// A path segment after one of which the url names somebody. The route tables decide the
+/// shape of every url, and these markers say who, so nothing below one of them is written
+/// as a route word: the first segment is the account and the rest is its data.
+pub const PERSON_MARKERS: [&str; 9] = [
+    "users", "u", "messages", "join", "location", "seller", "sellers", "shop", "profile",
 ];
 
-/// A route table's person-bearing segment: the marker segments, then how many
-/// segments after them the account is. `/marketplace/en/users/redshakkio`,
-/// `/messages/redshakkio`, `/marketplace/competitive/players/redshakkio`,
-/// `/api/cardtrader-webhook/<uid>`, `/api/user-photos/<kind>/<uid>/<file>`.
-pub const PERSON_SEGMENT: [(&[&str], usize); 5] = [
-    (&["messages"], 0),
-    (&["users"], 0),
-    (&["players"], 0),
-    (&["api", "cardtrader-webhook"], 0),
-    (&["api", "user-photos"], 1),
+/// The hosts whose urls this archive describes in full. A request that came at another
+/// name — a scanner probing an arbitrary `Host:` header, a mirror, a lookalike domain — is
+/// not a page of ours, so its path is cut to one segment and its query is destroyed.
+pub const POKOIN_HOSTS: [&str; 5] = [
+    "pokoin.com",
+    "www.pokoin.com",
+    "api.pokoin.com",
+    "cdn.pokoin.com",
+    "dashboard.pokoin.com",
 ];
 
-/// A firebase uid is this many url-safe characters, bounded by anything else.
-pub const UID_LEN: usize = 28;
-
-/// A value of this many characters is a token, a signature or a blob, never a word
-/// a report asks for.
-pub const OPAQUE_LEN: usize = 64;
-
-/// The one path whose `key` is not a secret: a list or set page's public key, which the
-/// study asks for. Anywhere else, the same name is a token.
-pub const LIST_KEY_PATH: &str = "/api/marketplace-list";
-
-/// The parameter name of that pair.
-pub const LIST_KEY_NAME: &str = "key";
-
-/// The event field holding the request path.
-pub const PATH_FIELD: &str = "clientRequestPath";
-
-/// The event field holding the query, whose exemptions are read from that path.
-pub const QUERY_FIELD: &str = "clientRequestQuery";
-
-/// `solid/src/routes/browse.js`, `account.js` and the API's `user-photos` route name
-/// a person in the path, so this is the one place that says which segments.
-pub fn is_account_name(name: &str) -> bool {
-    let lower = name.to_lowercase();
-    lower.ends_with("uid") || ACCOUNT_NAMES.contains(&lower.as_str())
+/// The shape a kept query parameter must have. This module lists which names are kept;
+/// this decides what a listed name is allowed to hold.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Shape {
+    /// A small integer: `limit`, `offset`, `v`.
+    Int,
+    /// `true`/`false`/`0`/`1`/`on`/`off`/`yes`/`no`: `nativeOnly`, `fresh`.
+    Bool,
+    /// `^[0-9]+(,[0-9]+)*$` after decoding: `ids`, `cart`, `recent`, `card_id`.
+    NumList,
+    /// One lowercase word, optionally hyphen- or underscore-joined: `game`, `kind`,
+    /// `sort`, `lang`, `format`, `condition`, `action`.
+    Word,
+    /// Card or set path characters: `slug`.
+    Slug,
+    /// Free text a visitor typed, clipped: `q`, `query`, `search`.
+    Search,
+    /// The list page of `LIST_KEY_PATH`, whose fate the same query's `kind` decides.
+    Key,
 }
 
-fn is_secret_name(name: &str) -> bool {
-    let lower = name.to_lowercase();
-    SECRET_NEEDLES.iter().any(|needle| lower.contains(*needle))
+/// Every query parameter the archive keeps, with the shape it must match. A name that is
+/// not here is written `name=redacted`: the name is the study's, the value is not.
+///
+/// Built from the parameter names the Rust API reads (the query structs of `pokoin-rust`
+/// and `market/src/api.js`), and it covers every name the measured day carried — cardId,
+/// lang, format, limit, slug, game, key, kind, dict, slices, nativeOnly, card_id, v,
+/// search_language, ids, cart, recent, offset, action, stackSize, fresh — plus the search,
+/// sort and filter names the marketplace pages send.
+pub const QUERY_KEEP: &[(&str, Shape)] = &[
+    ("limit", Shape::Int),
+    ("offset", Shape::Int),
+    ("page", Shape::Int),
+    ("start", Shape::Int),
+    ("count", Shape::Int),
+    ("v", Shape::Int),
+    ("days", Shape::Int),
+    ("slices", Shape::Int),
+    ("stacksize", Shape::Int),
+    ("stack_size", Shape::Int),
+    ("top_k", Shape::Int),
+    ("width", Shape::Int),
+    ("tiles", Shape::Int),
+    ("dict", Shape::Int),
+    ("nativeonly", Shape::Bool),
+    ("fresh", Shape::Bool),
+    ("multi", Shape::Bool),
+    ("verified", Shape::Bool),
+    ("live", Shape::Bool),
+    ("warmup", Shape::Bool),
+    ("includeoffers", Shape::Bool),
+    ("pokoin_embed", Shape::Bool),
+    ("mypokoinpreview", Shape::Bool),
+    ("dashpreview", Shape::Bool),
+    ("ui", Shape::Bool),
+    ("ids", Shape::NumList),
+    ("cardids", Shape::NumList),
+    ("card_ids", Shape::NumList),
+    ("cardid", Shape::NumList),
+    ("card_id", Shape::NumList),
+    ("deckids", Shape::NumList),
+    ("recent", Shape::NumList),
+    ("cart", Shape::NumList),
+    ("game", Shape::Word),
+    ("lang", Shape::Word),
+    ("language", Shape::Word),
+    ("search_language", Shape::Word),
+    ("locale", Shape::Word),
+    ("format", Shape::Word),
+    ("kind", Shape::Word),
+    ("sort", Shape::Word),
+    ("tab", Shape::Word),
+    ("condition", Shape::Word),
+    ("rarity", Shape::Word),
+    ("state", Shape::Word),
+    ("status", Shape::Word),
+    ("mode", Shape::Word),
+    ("view", Shape::Word),
+    ("action", Shape::Word),
+    ("catalog", Shape::Word),
+    ("category", Shape::Word),
+    ("type", Shape::Word),
+    ("slug", Shape::Slug),
+    ("q", Shape::Search),
+    ("query", Shape::Search),
+    ("search", Shape::Search),
+    ("key", Shape::Key),
+];
+
+/// `market/src/game.js` `GAMES`: the basename a game site is served under. A url may begin
+/// with one of these in front of any route below.
+pub const GAME_SLUGS: [&str; 24] = [
+    "one-piece",
+    "riftbound",
+    "magic",
+    "yugioh",
+    "lorcana",
+    "flesh-and-blood",
+    "digimon",
+    "dragon-ball-super",
+    "vanguard",
+    "star-wars",
+    "star-wars-destiny",
+    "union-arena",
+    "gundam",
+    "sorcery",
+    "palworld",
+    "cyberpunk",
+    "final-fantasy",
+    "force-of-will",
+    "my-little-pony",
+    "the-spoils",
+    "weiss-schwarz",
+    "world-of-warcraft",
+    "dragon-born",
+    "battle-spirits-saga",
+];
+
+/// The routes, as the two tables write them: `solid/src/routes/*.js` for the pages,
+/// `pokoin-rust/apps/api/src/main.rs` and the crate routers for the api, and
+/// `market/src/punchouts.js` for the news articles. A `:name` is a parameter; its class
+/// comes from [`PARAM_CLASSES`], and a parameter nobody classified is written `:x`.
+///
+/// A trailing `?` means the parameter is optional, exactly as the SPA router writes it.
+pub const ROUTE_PATTERNS: &[&str] = &[
+    // ---- the site ------------------------------------------------------------
+    "/about",
+    "/admin",
+    "/ambassador",
+    "/ambassadorprogram",
+    "/artwork",
+    "/associate",
+    "/auth",
+    "/bought",
+    "/buy",
+    "/buysell",
+    "/cardgts",
+    "/cardscan",
+    "/careers",
+    "/cart",
+    "/checkout",
+    "/collection",
+    "/connect/cardrails",
+    "/contact",
+    "/dashboard",
+    "/dashboard/scan",
+    "/dash-preview",
+    "/docs",
+    "/earn",
+    "/email-preferences",
+    "/espurr",
+    "/exchange",
+    "/extension",
+    "/extension.zip",
+    "/extension/auth-bridge",
+    "/extension/privacy",
+    "/favorites",
+    "/flex",
+    "/forum",
+    "/health",
+    "/healthz",
+    "/invite",
+    "/inventory",
+    "/inventory/scan",
+    "/inventory/sync-review",
+    "/jumbos",
+    "/livez",
+    "/login",
+    "/marketplace",
+    "/marketplace/admin",
+    "/marketplace/admin/edit",
+    "/marketplace/competitive",
+    "/marketplace/explore",
+    "/marketplace/sets",
+    "/marketplace/signal",
+    "/marketplace/watchlist",
+    "/messages",
+    "/metrics",
+    "/mypokoin",
+    "/mypokoin/1dr",
+    "/mypokoin/collection",
+    "/mypokoin/import",
+    "/mypokoin/picked",
+    "/mypokoin/pricer",
+    "/mypokoin/settings",
+    "/mypokoin/spreadsheet",
+    "/mypokoin/zero",
+    "/nft",
+    "/news",
+    "/ocr",
+    "/ocr/artists",
+    "/oauth2callback",
+    "/orders",
+    "/poko",
+    "/poko/archive",
+    "/privacy",
+    "/product",
+    "/profile",
+    "/protection",
+    "/readyz",
+    "/sales",
+    "/sanitize",
+    "/scan",
+    "/scancard",
+    "/search",
+    "/shipping",
+    "/sitemap",
+    "/stock",
+    "/swap",
+    "/tests",
+    "/wallet",
+    "/whitepaper",
+    "/forum/category/:categoryId",
+    "/forum/topic/:topicId",
+    "/join/:code",
+    "/messages/:username",
+    "/mypokoin/location/:location",
+    "/news/:slug",
+    "/news/:year/:slug",
+    "/product/:kind",
+    "/marketplace/eras/:eraId?",
+    "/marketplace/sets/:slug",
+    "/marketplace/portfolio/:listingId?",
+    "/marketplace/:lang/artists/:artistSlug?",
+    "/marketplace/:lang/cards/:cardId",
+    "/marketplace/:lang/cards/:cardId/:slug",
+    "/marketplace/:lang/guides/:slug?",
+    "/marketplace/:lang/languages/:slug?",
+    "/marketplace/:lang/pokemon/:slug?",
+    "/marketplace/:lang/rarities/:slug?",
+    "/marketplace/:lang/users/:username",
+    "/marketplace/competitive/cards/:cardId?",
+    "/marketplace/competitive/decklists/:decklistId",
+    "/marketplace/competitive/decks/:deckId?",
+    "/marketplace/competitive/players/:playerId?",
+    "/marketplace/competitive/tournaments/:id?",
+    // ---- the api -------------------------------------------------------------
+    "/api/account-addresses",
+    "/api/cache-google-profile-picture",
+    "/api/c1-dictionary",
+    "/api/cardmarket-matches",
+    "/api/cardmarket-redirect",
+    "/api/cardrails/connector",
+    "/api/cardtrader-assets",
+    "/api/cardtrader-blueprint-listings",
+    "/api/cardtrader-clean-listings",
+    "/api/cardtrader-connect",
+    "/api/cardtrader-daily-listings-refresh",
+    "/api/cardtrader-deal-scan",
+    "/api/cardtrader-disconnect",
+    "/api/cardtrader-game-ingest",
+    "/api/cardtrader-import-dry-run",
+    "/api/cardtrader-live-listings",
+    "/api/cardtrader-redirect",
+    "/api/cardtrader-status",
+    "/api/cardtrader-sync",
+    "/api/cardtrader-webhook/:uid",
+    "/api/cardtrader-zero",
+    "/api/cardtrader-zero-pick",
+    "/api/cardtrader-zero-picked",
+    "/api/cardtrader-zero-pt-sort",
+    "/api/cardtrader-zero-sort",
+    "/api/cardrails-membership",
+    "/api/client-country",
+    "/api/client-error",
+    "/api/create-order-checkout-session",
+    "/api/create-pkn-checkout-session",
+    "/api/crypto-pkn-purchase/:action",
+    "/api/crypto-pkn-sale/:action",
+    "/api/deck-card-version-lookup",
+    "/api/dictionary",
+    "/api/earn-pkn",
+    "/api/extension-card-search",
+    "/api/extension-download",
+    "/api/flutter-debug-logs",
+    "/api/limitless-expansion-blueprints",
+    "/api/marketplace-artist-cards",
+    "/api/marketplace-artist-suggestions",
+    "/api/marketplace-blueprint-price",
+    "/api/marketplace-card-cheapest-price",
+    "/api/marketplace-card-last-median",
+    "/api/marketplace-card-page",
+    "/api/marketplace-card-price-history",
+    "/api/marketplace-card-sales",
+    "/api/marketplace-card-seo",
+    "/api/marketplace-card-shortlink",
+    "/api/marketplace-card-tiles",
+    "/api/marketplace-card-url",
+    "/api/marketplace-card-versions",
+    "/api/marketplace-cards",
+    "/api/marketplace-cart",
+    "/api/marketplace-cart-sync",
+    "/api/marketplace-checkout-quote",
+    "/api/marketplace-competitive",
+    "/api/marketplace-daily-medians",
+    "/api/marketplace-debug-artists",
+    "/api/marketplace-debug-events",
+    "/api/marketplace-event",
+    "/api/marketplace-expansions",
+    "/api/marketplace-home",
+    "/api/marketplace-home/best-sellers",
+    "/api/marketplace-home/new-cards",
+    "/api/marketplace-home/spotlight",
+    "/api/marketplace-hot-blueprints",
+    "/api/marketplace-image-log",
+    "/api/marketplace-list",
+    "/api/marketplace-listings",
+    "/api/marketplace-listings-csv",
+    "/api/marketplace-live",
+    "/api/marketplace-native-sales",
+    "/api/marketplace-orders",
+    "/api/marketplace-price-check",
+    "/api/marketplace-pricing-groups",
+    "/api/marketplace-pricing-groups/apply",
+    "/api/marketplace-pricing-strategies",
+    "/api/marketplace-recents",
+    "/api/marketplace-recommendations",
+    "/api/marketplace-related",
+    "/api/marketplace-rails",
+    "/api/marketplace-search-candidates",
+    "/api/marketplace-search-page",
+    "/api/marketplace-seller-settings",
+    "/api/marketplace-seller-shop",
+    "/api/marketplace-shipping-options",
+    "/api/marketplace-suggest",
+    "/api/marketplace-tcgplayer-history",
+    "/api/marketplace-version-set",
+    "/api/marketplace-watchlist",
+    "/api/money-request",
+    "/api/news-event",
+    "/api/news-stats",
+    "/api/poko-market",
+    "/api/poko/news",
+    "/api/powertools-connect",
+    "/api/remove-profile-picture",
+    "/api/request-pkn-withdraw",
+    "/api/scan-batch",
+    "/api/scan-pair",
+    "/api/scan-phone",
+    "/api/scan-session",
+    "/api/scan-stream",
+    "/api/scan/catalogs",
+    "/api/scan/health",
+    "/api/scan/identify",
+    "/api/scan/identify-album",
+    "/api/scan/print",
+    "/api/searchbar-cancel",
+    "/api/searchbar-cards",
+    "/api/searchbar-token-predict",
+    "/api/seller-api-grants",
+    "/api/seller-api/v1",
+    "/api/social-autopost",
+    "/api/social-autopost/hot-card",
+    "/api/social-post-agent",
+    "/api/stripe-connect-onboard",
+    "/api/stripe-webhook",
+    "/api/tcgplayer-redirect",
+    "/api/top-up-account-balance",
+    "/api/transfer-account-balance",
+    "/api/unlock-silver",
+    "/api/upload-profile-picture",
+    "/api/user-photos/:kind/:uid/:file",
+    "/api/wallet-link",
+    "/api/wpkn-exchange/:action",
+    "/api/wpkn-pkn-quote",
+];
+
+/// A parameter of a route pattern, and what its position holds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Param {
+    /// Digits: a numeric id, a year.
+    Num,
+    /// An id of any ordinary shape, kept after the value rules.
+    Id,
+    /// A language code: `en`, `zh-hant`.
+    Lang,
+    /// A card, set or artist slug.
+    Slug,
+    /// A lowercase word: a photo kind, an exchange action.
+    Word,
+    /// Somebody: a uid, a shop handle, a listing id. Keyed, as the tables key it.
+    Keyed,
+    /// A value that says something no report asks for: an invite code, a location.
+    Opaque,
 }
 
-fn is_opaque_name(name: &str) -> bool {
-    name.eq_ignore_ascii_case("slug")
+/// The class of each `:name` used by [`ROUTE_PATTERNS`]. A name missing here is
+/// [`Param::Opaque`] too — the list is written out so the reader sees that an invite code
+/// and a location are deliberately hidden, not merely unclassified.
+pub const PARAM_CLASSES: [(&str, Param); 20] = [
+    ("lang", Param::Lang),
+    ("slug", Param::Slug),
+    ("artistSlug", Param::Slug),
+    ("eraId", Param::Slug),
+    ("file", Param::Slug),
+    ("cardId", Param::Id),
+    ("deckId", Param::Id),
+    ("decklistId", Param::Id),
+    ("id", Param::Id),
+    ("categoryId", Param::Num),
+    ("topicId", Param::Num),
+    ("year", Param::Num),
+    ("kind", Param::Word),
+    ("action", Param::Word),
+    ("listingId", Param::Keyed),
+    ("uid", Param::Keyed),
+    ("username", Param::Keyed),
+    ("playerId", Param::Keyed),
+    // An invite code is bearer-ish and a city name says who someone is: neither is asked
+    // for by any report, so neither leaves the archive in any form.
+    ("code", Param::Opaque),
+    ("location", Param::Opaque),
+];
+
+fn param_of(name: &str) -> Param {
+    PARAM_CLASSES
+        .iter()
+        .find(|(listed, _)| *listed == name)
+        .map(|(_, param)| *param)
+        .unwrap_or(Param::Opaque)
+}
+
+#[derive(Clone, Debug)]
+enum Part {
+    Lit(String),
+    Any(Param),
+    Opt(Param),
+}
+
+#[derive(Clone, Debug)]
+struct Route {
+    parts: Vec<Part>,
+}
+
+struct Routes {
+    routes: Vec<Route>,
+    literals: Vec<String>,
+}
+
+static ROUTES: OnceLock<Routes> = OnceLock::new();
+
+fn routes() -> &'static Routes {
+    ROUTES.get_or_init(|| {
+        let parsed = ROUTE_PATTERNS
+            .iter()
+            .map(|pattern| Route {
+                parts: pattern
+                    .split('/')
+                    .skip(1)
+                    .map(|segment| match segment.strip_prefix(':') {
+                        Some(name) => {
+                            let optional = name.ends_with('?');
+                            let param = param_of(name.trim_end_matches('?'));
+                            if optional {
+                                Part::Opt(param)
+                            } else {
+                                Part::Any(param)
+                            }
+                        }
+                        None => Part::Lit(segment.to_string()),
+                    })
+                    .collect(),
+            })
+            .collect::<Vec<_>>();
+        let mut literals = parsed
+            .iter()
+            .flat_map(|route| route.parts.iter())
+            .filter_map(|part| match part {
+                Part::Lit(text) => Some(text.clone()),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        literals.sort_unstable();
+        literals.dedup();
+        Routes {
+            routes: parsed,
+            literals,
+        }
+    })
+}
+
+/// What the value rules make of one already-decoded string.
+enum Fate {
+    /// Written as it came, byte for byte.
+    Kept,
+    /// Rewritten by the rules: a uid inside it became its key.
+    Rewritten(String),
+    /// The whole value goes.
+    Hidden,
 }
 
 /// `NN`, `%zz` and a truncated escape are errors, not data.
@@ -111,14 +624,128 @@ fn percent_decode(text: &str) -> Option<String> {
     String::from_utf8(out).ok()
 }
 
-/// `%40` written by a client that escaped an `@`, upper or lower case.
-fn carries_at(text: &str) -> bool {
-    let lower = text.to_lowercase();
-    text.contains('@') || lower.contains("%40")
+enum Decoded {
+    Settled(String),
+    Unparsable,
 }
 
-fn is_uid_shaped(token: &str) -> bool {
-    token.len() == UID_LEN && token.bytes().all(|byte| byte.is_ascii_alphanumeric())
+/// Percent-decoding repeated until the text stops changing. A client that escaped a url
+/// twice or three times hides an `@` behind `%2540`, and a rule that decodes once sees
+/// neither. Text still changing after [`DECODE_ROUNDS`] is not a value anyone typed.
+fn decode_fully(raw: &str) -> Decoded {
+    let mut text = raw.to_string();
+    for _ in 0..DECODE_ROUNDS {
+        match percent_decode(&text) {
+            Some(next) if next != text => text = next,
+            Some(_) => return Decoded::Settled(text),
+            None => return Decoded::Unparsable,
+        }
+    }
+    Decoded::Unparsable
+}
+
+/// The rules that hold on every string this module keeps, written by the browser or by
+/// the database. An `@` at any encoding depth destroys the value; an exact 28-character
+/// run becomes the account key of that run; a run of 20 or more that mixes upper case,
+/// lower case and digits — a uid inside base64, a uid with a prefix, a token — destroys
+/// the value rather than being trusted to be nothing.
+fn value(salt: &Salt, decoded: &str) -> Fate {
+    if decoded.contains('@') {
+        return Fate::Hidden;
+    }
+    let bytes = decoded.as_bytes();
+    let mut out = String::with_capacity(decoded.len());
+    let mut at = 0;
+    let mut touched = false;
+    while at < bytes.len() {
+        let start = at;
+        if bytes[at].is_ascii_alphanumeric() {
+            while at < bytes.len() && bytes[at].is_ascii_alphanumeric() {
+                at += 1;
+            }
+            let run = &decoded[start..at];
+            if run.len() == UID_LEN {
+                out.push_str(&keys::user_key(salt, run));
+                touched = true;
+            } else if run.len() >= TOKEN_LEN && looks_like_token(run) {
+                return Fate::Hidden;
+            } else {
+                out.push_str(run);
+            }
+        } else {
+            while at < bytes.len() && !bytes[at].is_ascii_alphanumeric() {
+                at += 1;
+            }
+            out.push_str(&decoded[start..at]);
+        }
+    }
+    if touched {
+        Fate::Rewritten(out)
+    } else {
+        Fate::Kept
+    }
+}
+
+fn looks_like_token(run: &str) -> bool {
+    let (mut upper, mut lower, mut digit) = (false, false, false);
+    for byte in run.bytes() {
+        upper |= byte.is_ascii_uppercase();
+        lower |= byte.is_ascii_lowercase();
+        digit |= byte.is_ascii_digit();
+    }
+    upper && lower && digit
+}
+
+/// The raw spelling when no rule fired, the rewritten text if one did, `redacted` when a
+/// rule destroyed it.
+fn render(salt: &Salt, raw: &str, decoded: &str) -> String {
+    match value(salt, decoded) {
+        Fate::Kept => raw.to_string(),
+        Fate::Rewritten(text) => text,
+        Fate::Hidden => REDACTED.to_string(),
+    }
+}
+
+fn shaped(text: &str, max: usize, allow: impl Fn(u8) -> bool) -> bool {
+    !text.is_empty() && text.len() <= max && text.bytes().all(allow)
+}
+
+fn is_int(text: &str) -> bool {
+    shaped(text.strip_prefix('-').unwrap_or(text), 12, |byte| {
+        byte.is_ascii_digit()
+    })
+}
+
+fn is_bool_word(text: &str) -> bool {
+    ["true", "false", "on", "off", "yes", "no", "0", "1"]
+        .iter()
+        .any(|word| text.eq_ignore_ascii_case(word))
+}
+
+fn is_word(text: &str) -> bool {
+    shaped(text, 32, |byte| {
+        byte.is_ascii_lowercase() || byte.is_ascii_digit() || matches!(byte, b'_' | b'-')
+    }) && !text.starts_with(|letter: char| letter.is_ascii_digit())
+}
+
+fn is_slug(text: &str) -> bool {
+    shaped(text, 128, |byte| {
+        byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.')
+    })
+}
+
+fn is_id(text: &str) -> bool {
+    shaped(text, 40, |byte| {
+        byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.')
+    })
+}
+
+fn is_lang(text: &str) -> bool {
+    let Some((head, tail)) = text.split_once('-') else {
+        return shaped(text, 3, |byte| byte.is_ascii_alphabetic());
+    };
+    shaped(head, 3, |byte| byte.is_ascii_alphabetic())
+        && shaped(tail, 4, |byte| byte.is_ascii_alphanumeric())
 }
 
 /// `^[0-9]+((,|%2C|%2c)[0-9]+)*$`: a list of numeric ids, which are cards and not people,
@@ -150,165 +777,298 @@ fn is_numeric_id_list(text: &str) -> bool {
     }
 }
 
-/// Every maximal alphanumeric run of `UID_LEN` becomes the account key of that run.
-fn keyed_uids(salt: &Salt, text: &str) -> String {
-    let bytes = text.as_bytes();
-    let mut out = String::with_capacity(text.len());
-    let mut at = 0;
-    while at < bytes.len() {
-        let start = at;
-        if bytes[at].is_ascii_alphanumeric() {
-            while at < bytes.len() && bytes[at].is_ascii_alphanumeric() {
-                at += 1;
-            }
-            let run = &text[start..at];
-            if is_uid_shaped(run) {
-                out.push_str(&keys::user_key(salt, run));
-            } else {
-                out.push_str(run);
-            }
-        } else {
-            while at < bytes.len() && !bytes[at].is_ascii_alphanumeric() {
-                at += 1;
-            }
-            out.push_str(&text[start..at]);
+fn shape_allows(shape: Shape, decoded: &str) -> bool {
+    match shape {
+        Shape::Int => is_int(decoded),
+        Shape::Bool => is_bool_word(decoded),
+        Shape::NumList => is_numeric_id_list(decoded),
+        Shape::Word => is_word(decoded),
+        Shape::Slug => is_slug(decoded),
+        // Search text is anything, which is why it is clipped and read by the value rules
+        // rather than by a shape, and a list key is decided by its kind.
+        Shape::Search | Shape::Key => true,
+    }
+}
+
+fn clip(text: &str, max: usize) -> String {
+    text.chars().take(max).collect()
+}
+
+fn search_text(salt: &Salt, decoded: &str) -> String {
+    let clipped = clip(decoded, SEARCH_MAX);
+    match value(salt, &clipped) {
+        Fate::Kept => clipped,
+        Fate::Rewritten(text) => text,
+        Fate::Hidden => REDACTED.to_string(),
+    }
+}
+
+/// A parameter named one of these holds an account: its value is keyed, so the person is
+/// the same `u_…` here as in the tables.
+pub fn is_account_name(name: &str) -> bool {
+    let lower = name.to_lowercase();
+    lower.ends_with("uid")
+        || ACCOUNT_NAMES.contains(&lower.as_str())
+        || ACCOUNT_NEEDLES.iter().any(|needle| lower.contains(*needle))
+}
+
+/// The `key` of the list page, decided by the `kind` of the same query: a catalogue kind
+/// names a page and is kept, a shop or artist kind names a person and is keyed, and a kind
+/// that is in neither list says nothing about what the value is, so nothing is kept.
+fn list_key(salt: &Salt, route: &str, kind: Option<&str>, raw: &str, decoded: &str) -> String {
+    if !route.eq_ignore_ascii_case(LIST_KEY_PATH) {
+        return REDACTED.to_string();
+    }
+    let person = |name: &str| {
+        LIST_PERSON_KINDS
+            .iter()
+            .any(|kind| kind.eq_ignore_ascii_case(name))
+    };
+    let catalogue = |name: &str| {
+        LIST_CATALOGUE_KINDS
+            .iter()
+            .any(|kind| kind.eq_ignore_ascii_case(name))
+    };
+    match kind {
+        Some(kind) if person(kind) => keys::user_key(salt, decoded),
+        Some(kind) if catalogue(kind) && (is_slug(decoded) || is_numeric_id_list(decoded)) => {
+            render(salt, raw, decoded)
         }
+        _ => REDACTED.to_string(),
     }
-    out
 }
 
-/// The rules that hold whatever the name says, on one already-decoded value.
-fn keyed_shape(salt: &Salt, raw: &str, decoded: &str, exempt_len: bool) -> Option<String> {
-    if carries_at(raw) || carries_at(decoded) {
-        return Some(REDACTED.to_string());
-    }
-    if !exempt_len && !is_numeric_id_list(decoded) && decoded.chars().count() >= OPAQUE_LEN {
-        return Some(REDACTED.to_string());
-    }
-    let keyed = keyed_uids(salt, decoded);
-    (keyed != decoded).then_some(keyed)
+/// One query parameter as it arrived and as it reads: the browser's own spelling of the
+/// name and value is kept for the output, so a parameter this module leaves alone is
+/// written exactly as it came.
+struct Pair<'a> {
+    name_raw: &'a str,
+    name: String,
+    value: Option<(&'a str, String)>,
 }
 
-/// The one exempted pair: this path's `key` is the public list page it opened.
-fn is_list_key(path: &str, name: &str) -> bool {
-    path.eq_ignore_ascii_case(LIST_KEY_PATH) && name.eq_ignore_ascii_case(LIST_KEY_NAME)
-}
-
-/// A query whose request path is known, so the list-page exemption can be read. A query
-/// this cannot parse is `redacted` whole: an unparsable url is never written as it came.
-pub fn query_at(salt: &Salt, path: &str, raw: &str) -> String {
-    let mut parts: Vec<String> = Vec::new();
-    for part in raw.split('&') {
-        let (name, value) = match part.split_once('=') {
+/// A query whose request path is known, so the list-page exemption can be read from it. A
+/// query this cannot decode is `redacted` whole: an unparsable url is never written as it
+/// came. A `;` separates parameters exactly as `&` does, and the rebuilt query uses `&`.
+pub fn query_at(salt: &Salt, route: &str, raw: &str) -> String {
+    let mut pairs: Vec<Pair> = Vec::new();
+    for part in raw.split(['&', ';']) {
+        let (name_raw, value_raw) = match part.split_once('=') {
             Some((name, value)) => (name, Some(value)),
             None => (part, None),
         };
-        let Some(decoded_name) = percent_decode(name) else {
-            return REDACTED.to_string();
+        let name = match decode_fully(name_raw) {
+            Decoded::Settled(text) => text,
+            Decoded::Unparsable => return REDACTED.to_string(),
         };
-        let Some(value) = value else {
-            parts.push(part.to_string());
+        let value = match value_raw {
+            None => None,
+            Some(value_raw) => match decode_fully(value_raw) {
+                Decoded::Settled(text) => Some((value_raw, text)),
+                Decoded::Unparsable => return REDACTED.to_string(),
+            },
+        };
+        pairs.push(Pair {
+            name_raw,
+            name,
+            value,
+        });
+    }
+    let kind = pairs
+        .iter()
+        .find(|pair| pair.name.eq_ignore_ascii_case(LIST_KIND_NAME))
+        .and_then(|pair| pair.value.as_ref())
+        .map(|(_, text)| text.clone());
+    let mut parts = Vec::with_capacity(pairs.len());
+    for pair in pairs {
+        let Pair {
+            name_raw,
+            name,
+            value,
+        } = pair;
+        let Some((value_raw, decoded)) = value else {
+            parts.push(name_raw.to_string());
             continue;
         };
-        let Some(decoded_value) = percent_decode(value) else {
-            return REDACTED.to_string();
+        if decoded.is_empty() {
+            parts.push(format!("{name_raw}={value_raw}"));
+            continue;
+        }
+        if is_account_name(&name) {
+            parts.push(format!("{name_raw}={}", keys::user_key(salt, &decoded)));
+            continue;
+        }
+        let Some((_, shape)) = QUERY_KEEP
+            .iter()
+            .find(|(listed, _)| listed.eq_ignore_ascii_case(&name))
+        else {
+            parts.push(format!("{name_raw}={REDACTED}"));
+            continue;
         };
-        if decoded_value.is_empty() {
-            parts.push(part.to_string());
-            continue;
-        }
-        let listed = is_list_key(path, &decoded_name);
-        if !listed && is_secret_name(&decoded_name) && !is_account_name(&decoded_name) {
-            parts.push(format!("{name}={REDACTED}"));
-            continue;
-        }
-        if is_account_name(&decoded_name) {
-            parts.push(format!("{name}={}", keys::user_key(salt, &decoded_value)));
-            continue;
-        }
-        let exempt_len = listed || is_opaque_name(&decoded_name);
-        match keyed_shape(salt, value, &decoded_value, exempt_len) {
-            Some(text) => parts.push(format!("{name}={text}")),
-            None => parts.push(part.to_string()),
-        }
+        let text = match shape {
+            Shape::Key => list_key(salt, route, kind.as_deref(), value_raw, &decoded),
+            Shape::Search => search_text(salt, &decoded),
+            shape if shape_allows(*shape, &decoded) => render(salt, value_raw, &decoded),
+            _ => REDACTED.to_string(),
+        };
+        parts.push(format!("{name_raw}={text}"));
     }
     parts.join("&")
 }
 
-/// A query on its own: nothing here is exempt as a public list key, because no path says so.
+/// A query on its own: nothing here can be a public list key, because no path says so.
 pub fn query(salt: &Salt, raw: &str) -> String {
     query_at(salt, "", raw)
 }
 
-/// One path: the segments a route table says are a person are keyed, and the
-/// shape rules run on every segment of what is left.
+impl Param {
+    fn write(self, salt: &Salt, text: &str) -> String {
+        if text.is_empty() {
+            return String::new();
+        }
+        match self {
+            Param::Num if is_int(text) => text.to_string(),
+            Param::Lang if is_lang(text) => text.to_string(),
+            Param::Id if is_id(text) => render(salt, text, text),
+            Param::Slug if is_slug(text) => render(salt, text, text),
+            Param::Word if is_word(text) => render(salt, text, text),
+            Param::Keyed => keys::user_key(salt, text),
+            _ => HIDDEN.to_string(),
+        }
+    }
+}
+
+impl Part {
+    fn accepts(&self, text: &str) -> bool {
+        match self {
+            Part::Lit(lit) => lit.eq_ignore_ascii_case(text),
+            _ => true,
+        }
+    }
+}
+
+fn matches(route: &Route, segments: &[String]) -> bool {
+    let longest = route.parts.len();
+    let shortest = if matches!(route.parts.last(), Some(Part::Opt(_))) {
+        longest.saturating_sub(1)
+    } else {
+        longest
+    };
+    segments.len() >= shortest
+        && segments.len() <= longest
+        && route
+            .parts
+            .iter()
+            .zip(segments)
+            .all(|(part, text)| part.accepts(text))
+}
+
+/// One path: only what the route tables say is not a person survives, and the value rules
+/// run on every segment of what is left. A path this cannot decode is `redacted` whole.
 pub fn path(salt: &Salt, raw: &str) -> String {
     let mut segments: Vec<String> = Vec::new();
-    for segment in raw.split('/') {
-        match percent_decode(segment) {
-            Some(decoded) => segments.push(decoded),
-            None => return REDACTED.to_string(),
+    for segment in raw.split('/').skip(1) {
+        match decode_fully(segment) {
+            Decoded::Settled(text) => segments.push(text),
+            Decoded::Unparsable => return REDACTED.to_string(),
         }
     }
-    let mut keyed = vec![false; segments.len()];
-    for (marker, after) in PERSON_SEGMENT {
-        let mut at = 0;
-        let Some(first) = marker.first() else {
-            continue;
-        };
-        while let Some(offset) = segments[at..]
+    if segments.is_empty() {
+        return String::new();
+    }
+    let table = routes();
+    // A game basename is part of the url, not of the route: the same shop is
+    // `/marketplace/it/users/x` on the apex and `/one-piece/marketplace/it/users/x`.
+    let prefixed = segments
+        .first()
+        .is_some_and(|first| GAME_SLUGS.contains(&first.as_str()));
+    let rest = if prefixed {
+        &segments[1..]
+    } else {
+        &segments[..]
+    };
+    let route = table.routes.iter().find(|route| matches(route, rest));
+    let marker = rest.iter().position(|segment| {
+        PERSON_MARKERS
             .iter()
-            .position(|segment| segment.eq_ignore_ascii_case(first))
-        {
-            let start = at + offset;
-            at = start + 1;
-            if !follows_marker(&segments, start, marker) {
-                continue;
-            }
-            let person = start + marker.len() + after;
-            if let Some(segment) = segments.get_mut(person) {
-                if !segment.is_empty() {
-                    let key = keys::user_key(salt, segment);
-                    *segment = key;
-                    keyed[person] = true;
-                }
-            }
-        }
+            .any(|name| name.eq_ignore_ascii_case(segment))
+    });
+    let mut out: Vec<String> = Vec::with_capacity(segments.len());
+    if prefixed {
+        out.push(segments[0].clone());
     }
-    for (index, segment) in segments.iter_mut().enumerate() {
-        if keyed[index] || segment.is_empty() {
+    for (index, segment) in rest.iter().enumerate() {
+        if segment.is_empty() {
+            out.push(String::new());
             continue;
         }
-        if let Some(text) = keyed_shape(salt, segment, segment, false) {
-            *segment = text;
-        }
+        let part = route.and_then(|route| route.parts.get(index));
+        let below = marker.filter(|at| index > *at);
+        let written = match part {
+            // The marker word itself is one of the nine known ones: it says the url names
+            // a person, which is a fact about the route and not about anybody.
+            _ if marker == Some(index) => segment.clone(),
+            Some(Part::Lit(_)) if below.is_none() => segment.clone(),
+            Some(Part::Any(param)) | Some(Part::Opt(param)) if below.is_none() => {
+                param.write(salt, segment)
+            }
+            // Below a person marker the url has named somebody: the next segment is the
+            // account and whatever follows it is that person's data.
+            _ if below.is_some_and(|at| index == at + 1) => match part {
+                Some(Part::Any(param)) | Some(Part::Opt(param)) => param.write(salt, segment),
+                _ => keys::user_key(salt, segment),
+            },
+            _ if table
+                .literals
+                .iter()
+                .any(|lit| lit.eq_ignore_ascii_case(segment)) =>
+            {
+                segment.clone()
+            }
+            _ => HIDDEN.to_string(),
+        };
+        out.push(written);
     }
-    segments.join("/")
+    format!("/{}", out.join("/"))
 }
 
-fn follows_marker(segments: &[String], start: usize, marker: &[&str]) -> bool {
-    marker.iter().enumerate().all(|(offset, name)| {
-        segments
-            .get(start + offset)
-            .is_some_and(|segment| segment.eq_ignore_ascii_case(name))
-    })
+/// Whether the request came at one of our own hosts.
+pub fn is_pokoin_host(host: &str) -> bool {
+    POKOIN_HOSTS
+        .iter()
+        .any(|name| name.eq_ignore_ascii_case(host.trim()))
 }
 
-/// The event fields this module owns. The path goes first: the query's one exemption is read
-/// from the path this row will actually write.
+/// The event fields this module owns. The path goes first: the query's one exemption is
+/// read from the path this row will actually write. A row that came at a host that is not
+/// ours describes somebody else's site, so its path is cut to its first segment and its
+/// query is destroyed.
 pub fn row(salt: &Salt, row: &mut serde_json::Map<String, serde_json::Value>) {
+    let foreign = text_field(row, HOST_FIELD)
+        .map(|host| !is_pokoin_host(&host))
+        .unwrap_or(false);
     let route = text_field(row, PATH_FIELD);
     let search = text_field(row, QUERY_FIELD);
-    let listed = match route {
-        Some(text) => {
-            let keyed = path(salt, &text);
-            row.insert(PATH_FIELD.into(), serde_json::Value::String(keyed.clone()));
-            keyed
-        }
+    let written = match route.as_deref() {
+        Some(text) if foreign => match text.split_once('/') {
+            Some((_, rest)) => path(salt, &format!("/{}", rest.split('/').next().unwrap_or(""))),
+            None => String::new(),
+        },
+        Some(text) => path(salt, text),
         None => String::new(),
     };
+    if route.is_some() {
+        row.insert(
+            PATH_FIELD.into(),
+            serde_json::Value::String(written.clone()),
+        );
+    }
     if let Some(raw) = search {
-        let keyed = query_at(salt, &listed, &raw);
+        let keyed = if foreign {
+            REDACTED.to_string()
+        } else {
+            query_at(salt, &written, &raw)
+        };
         row.insert(QUERY_FIELD.into(), serde_json::Value::String(keyed));
     }
 }
@@ -319,10 +1079,96 @@ fn text_field(row: &serde_json::Map<String, serde_json::Value>, field: &str) -> 
         .map(str::to_string)
 }
 
+/// The value rules on one plain text column, so a kept column cannot carry an account the
+/// url rules would have caught. A text the rules destroy is written `redacted` rather than
+/// dropped, so the row keeps the shape its header says it has.
+pub fn text(salt: &Salt, raw: &str) -> String {
+    match decode_fully(raw) {
+        Decoded::Unparsable => REDACTED.to_string(),
+        Decoded::Settled(decoded) => match value(salt, &decoded) {
+            Fate::Kept => decoded,
+            Fate::Rewritten(text) => text,
+            Fate::Hidden => REDACTED.to_string(),
+        },
+    }
+}
+
+/// One json column as the archive writes it: only the keys `columns.rs` lists survive,
+/// each behind its shape, and every string among them through the value rules. `None` is
+/// SQL NULL, written when nothing of the object is keepable or it is not an object at all.
+pub fn json(salt: &Salt, fields: &'static [JsonField], raw: &str) -> Option<String> {
+    let value: serde_json::Value = serde_json::from_str(raw).ok()?;
+    let object = value.as_object()?;
+    let mut out = serde_json::Map::new();
+    for field in fields {
+        let Some(found) = object.get(field.name) else {
+            continue;
+        };
+        if field.shape == JsonShape::Num {
+            if let Some(number) = found.as_i64() {
+                out.insert(field.name.to_string(), json!(number));
+                continue;
+            }
+        }
+        let Some(text) = found.as_str() else {
+            continue;
+        };
+        let decoded = match decode_fully(text) {
+            Decoded::Settled(text) => text,
+            Decoded::Unparsable => REDACTED.to_string(),
+        };
+        let written = match field.shape {
+            JsonShape::Account => keys::user_key(salt, &decoded),
+            JsonShape::Path => path(salt, &decoded),
+            JsonShape::Search => search_text(salt, &decoded),
+            JsonShape::Num if is_int(&decoded) => render(salt, text, &decoded),
+            JsonShape::Word if is_word(&decoded) => render(salt, text, &decoded),
+            JsonShape::Slug if is_slug(&decoded) => render(salt, text, &decoded),
+            JsonShape::Image if image_url(&decoded) => render(salt, text, &decoded),
+            _ => continue,
+        };
+        if !written.is_empty() {
+            out.insert(field.name.to_string(), serde_json::Value::String(written));
+        }
+    }
+    if out.is_empty() {
+        return None;
+    }
+    Some(serde_json::Value::Object(out).to_string())
+}
+
+/// One exported cell as the archive writes it, so the collector and `scrub` classify a
+/// column identically: an account column becomes its key, a path column goes through the
+/// url rules, a json column through the key list of `columns.rs`, and any other kept text
+/// through the value rules. A column that reads NULL stays NULL — keying an absent uid
+/// would invent a customer.
+pub fn cell(salt: &Salt, policy: Policy, raw: Option<String>) -> Option<String> {
+    let text = raw?;
+    match policy {
+        Policy::Drop => None,
+        Policy::Replace => Some(keys::user_key(salt, &text)),
+        Policy::Path => Some(path(salt, &text)),
+        Policy::Json(spec) => json(salt, spec.fields(), &text),
+        Policy::Keep => Some(self::text(salt, &text)),
+    }
+}
+
+/// A card image url: one of our own cdn paths, with no query, no fragment and no account in
+/// it. An image url from anywhere else is somebody else's file name.
+fn image_url(text: &str) -> bool {
+    let Some(rest) = text
+        .strip_prefix("https://cdn.pokoin.com/")
+        .or_else(|| text.strip_prefix("https://pokoin.com/"))
+    else {
+        return false;
+    };
+    !rest.is_empty() && !rest.contains(['?', '#', '@', ' ', '\\']) && rest.split('/').all(is_slug)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serde_json::json;
+    use crate::columns::{table, JsonSpec, Policy};
 
     fn salt() -> Salt {
         Salt([7u8; 32])
@@ -331,6 +1177,7 @@ mod tests {
     /// Made-up ids of the measured shape: a firebase uid is 28 url-safe characters.
     const FAKE_UID: &str = "A1b2C3d4E5f6G7h8I9j0K1l2M3n4";
     const FAKE_HANDLE: &str = "madeupshop";
+    const LIST_KEY: &str = "storm-emeralda-set-page";
 
     fn key(text: &str) -> String {
         keys::user_key(&salt(), text)
@@ -344,11 +1191,17 @@ mod tests {
             .to_string()
     }
 
-    #[test]
-    fn a_seller_uid_query_parameter_becomes_the_same_key_the_tables_write() {
-        let out = query(&salt(), &format!("sellerUid={FAKE_UID}&nativeOnly=1"));
-        assert_eq!(out, format!("sellerUid={}&nativeOnly=1", key(FAKE_UID)));
-        assert!(!out.contains(FAKE_UID), "{out}");
+    fn row_of(route: &str, search: &str) -> String {
+        let mut fields = json!({
+            PATH_FIELD: route,
+            QUERY_FIELD: search,
+            HOST_FIELD: "pokoin.com",
+        })
+        .as_object()
+        .expect("object")
+        .clone();
+        self::row(&salt(), &mut fields);
+        written(&fields, QUERY_FIELD)
     }
 
     #[test]
@@ -371,87 +1224,111 @@ mod tests {
             "handle",
             "holder",
             "holder_key",
+            "seller_id",
+            "sellerId",
+            "user[id]",
+            "shop",
+            "shopName",
+            "memberId",
+            "accountId",
+            "account_owner",
+            "players_user",
         ] {
             let out = query(&salt(), &format!("{name}={FAKE_HANDLE}"));
             assert_eq!(out, format!("{name}={}", key(FAKE_HANDLE)), "{name}");
+            assert!(!out.contains(FAKE_HANDLE), "{out}");
         }
     }
 
     #[test]
-    fn a_token_named_parameter_is_removed_not_hashed() {
+    fn a_name_that_is_not_listed_keeps_itself_and_loses_its_value() {
         for name in [
-            "key",
             "api_key",
-            "APIKEY",
             "token",
             "access_token",
-            "auth",
-            "signature",
-            "sig",
-            "password",
-            "pass",
+            "signupToken",
             "code",
-            "session",
+            "session_id",
+            "eur_session",
             "email",
-            "mail",
-            "phone",
-            "home_address",
+            "name",
             "cardname",
+            "displayName",
+            "referrer",
+            "ref",
+            "from",
+            "to",
+            "value",
+            "focus",
+            "book",
+            "listing",
+            "redirectPath",
+            "walletAddress",
+            "payload",
         ] {
-            let out = query(&salt(), &format!("{name}=0123456789abcdef0123456789abcdef"));
+            let out = query(&salt(), &format!("{name}=whatever-one-wants"));
             assert_eq!(out, format!("{name}={REDACTED}"), "{name}");
         }
-        // The 40-character `key=` seen in the real export.
-        let long = "k".repeat(40);
-        let out = query(&salt(), &format!("key={long}&limit=20"));
-        assert_eq!(out, format!("key={REDACTED}&limit=20"));
-    }
-
-    #[test]
-    fn a_uid_shaped_token_is_keyed_whatever_it_is_named() {
-        let out = query(&salt(), &format!("filter=owner:{FAKE_UID}"));
-        assert_eq!(out, format!("filter=owner:{}", key(FAKE_UID)));
-        // A run of another length is not a uid.
+        // The 40-character `key=` seen in the real export, and `key` with no list path.
         assert_eq!(
-            query(&salt(), "filter=owner:A1b2C3d4"),
-            "filter=owner:A1b2C3d4"
-        );
-        assert_eq!(
-            query(&salt(), &format!("x={FAKE_UID}9")),
-            format!("x={FAKE_UID}9")
+            query(&salt(), &format!("key={}&limit=20", "k".repeat(40))),
+            format!("key={REDACTED}&limit=20")
         );
     }
 
     #[test]
-    fn an_email_or_a_very_long_value_never_survives_a_query() {
+    fn a_listed_name_is_kept_only_when_the_value_matches_its_shape() {
+        assert_eq!(query(&salt(), "limit=20"), "limit=20");
+        assert_eq!(query(&salt(), "limit=abc"), format!("limit={REDACTED}"));
         assert_eq!(
-            query(&salt(), "to=seller%40pokoin.com"),
-            format!("to={REDACTED}")
+            query(&salt(), &format!("limit={}", "9".repeat(13))),
+            format!("limit={REDACTED}"),
+            "a 13-digit integer is not a page size"
+        );
+        assert_eq!(query(&salt(), "nativeOnly=1"), "nativeOnly=1");
+        assert_eq!(query(&salt(), "nativeOnly=true"), "nativeOnly=true");
+        assert_eq!(
+            query(&salt(), "nativeOnly=maybe"),
+            format!("nativeOnly={REDACTED}")
+        );
+        assert_eq!(query(&salt(), "game=pokemon"), "game=pokemon");
+        assert_eq!(query(&salt(), "sort=price_desc"), "sort=price_desc");
+        assert_eq!(
+            query(&salt(), "game=Charizard"),
+            format!("game={REDACTED}"),
+            "an uppercase word is not an enumeration"
         );
         assert_eq!(
-            query(&salt(), "to=seller@pokoin.com"),
-            format!("to={REDACTED}")
+            query(&salt(), "slug=base-set-cover-a"),
+            "slug=base-set-cover-a"
         );
         assert_eq!(
-            query(&salt(), &format!("blob={}", "b".repeat(63))),
-            format!("blob={}", "b".repeat(63)),
-            "63 characters is under the rule"
+            query(&salt(), "slug=../../etc/passwd"),
+            format!("slug={REDACTED}")
+        );
+        assert_eq!(query(&salt(), "ids=7,8,9"), "ids=7,8,9");
+        assert_eq!(query(&salt(), "q=charizard"), "q=charizard");
+    }
+
+    #[test]
+    fn a_semicolon_separates_parameters_exactly_as_an_ampersand_does() {
+        assert_eq!(
+            row_of(LIST_KEY_PATH, "kind=set;key=base-set;limit=20"),
+            "kind=set&key=base-set&limit=20"
         );
         assert_eq!(
-            query(&salt(), &format!("blob={}", "b".repeat(64))),
-            format!("blob={REDACTED}")
+            query(&salt(), "kind=set;evil=secret"),
+            format!("kind=set&evil={REDACTED}")
         );
     }
 
-    /// The public list-page key as the day's traffic actually used it, plus a long one.
-    const LIST_KEY: &str = "storm-emeralda-set-page";
-
     #[test]
-    fn the_list_page_key_is_kept_because_it_names_a_page_and_not_a_token() {
+    fn the_list_page_key_is_kept_only_for_a_catalogue_kind() {
         for search in [
-            format!("key={LIST_KEY}&limit=20"),
-            format!("key={LIST_KEY}-{LIST_KEY}-{LIST_KEY}&offset=40"),
-            format!("KEY={LIST_KEY}&game=pokemon"),
+            format!("kind=set&key={LIST_KEY}&limit=20"),
+            "kind=expansion&key=base-set&game=pokemon".to_string(),
+            "KEY=1,2,3&kind=species&offset=40".to_string(),
+            format!("kind=set&KEY={LIST_KEY}-{LIST_KEY}-{LIST_KEY}"),
         ] {
             assert_eq!(
                 query_at(&salt(), LIST_KEY_PATH, &search),
@@ -462,120 +1339,205 @@ mod tests {
     }
 
     #[test]
-    fn the_same_key_name_on_any_other_path_is_still_redacted() {
+    fn a_shop_kind_keys_its_key_and_an_unknown_or_missing_kind_keeps_nothing() {
+        // The reviewer's own input: `kind=seller` takes a shop handle as its key.
         assert_eq!(
-            query(&salt(), &format!("key={LIST_KEY}")),
-            format!("key={REDACTED}"),
-            "a query with no path around it claims nothing"
+            query_at(&salt(), LIST_KEY_PATH, "kind=seller&key=redshakkio"),
+            format!("kind=seller&key={}", key("redshakkio"))
         );
+        for kind in ["artist", "user", "shop", "player"] {
+            assert_eq!(
+                query_at(
+                    &salt(),
+                    LIST_KEY_PATH,
+                    &format!("kind={kind}&key=redshakkio")
+                ),
+                format!("kind={kind}&key={}", key("redshakkio")),
+                "{kind}"
+            );
+        }
+        for (search, want) in [
+            ("key=redshakkio".to_string(), format!("key={REDACTED}")),
+            (
+                "key=redshakkio&kind=".to_string(),
+                "key=redacted&kind=".to_string(),
+            ),
+            (
+                "key=redshakkio&kind=something-new".to_string(),
+                format!("key={REDACTED}&kind=something-new"),
+            ),
+            (
+                format!("key=redshakkio&sellerUid={FAKE_UID}"),
+                format!("key={REDACTED}&sellerUid={}", key(FAKE_UID)),
+            ),
+        ] {
+            assert_eq!(query_at(&salt(), LIST_KEY_PATH, &search), want, "{search}");
+        }
+        // The kind that comes after the key still decides it.
+        assert_eq!(
+            query_at(&salt(), LIST_KEY_PATH, "key=base-set&kind=set"),
+            "key=base-set&kind=set"
+        );
+    }
+
+    #[test]
+    fn the_key_of_any_other_path_is_still_a_token() {
         for route in [
+            "",
             "/api/marketplace-lists",
             "/api/marketplace-list/extra",
             "/api/marketplace-list/",
             "/marketplace/en/lists",
         ] {
             assert_eq!(
-                query_at(&salt(), route, &format!("key={LIST_KEY}")),
-                format!("key={REDACTED}"),
+                query_at(&salt(), route, "kind=set&key=base-set"),
+                format!("kind=set&key={REDACTED}"),
                 "{route}"
             );
         }
-        // Only that name is exempt on that path: another token name is still a token.
+        // Only that name is exempt on that path: another name is still unlisted.
         assert_eq!(
-            query_at(&salt(), LIST_KEY_PATH, "token=abc123"),
-            format!("token={REDACTED}")
+            query_at(&salt(), LIST_KEY_PATH, "kind=set&token=abc"),
+            format!("kind=set&token={REDACTED}")
         );
     }
 
     #[test]
     fn a_list_key_that_hides_an_account_is_rewritten_anyway() {
         assert_eq!(
-            query_at(&salt(), LIST_KEY_PATH, &format!("key={FAKE_UID}")),
-            format!("key={}", key(FAKE_UID))
+            query_at(&salt(), LIST_KEY_PATH, &format!("kind=set&key={FAKE_UID}")),
+            format!("kind=set&key={}", key(FAKE_UID))
         );
         assert_eq!(
             query_at(
                 &salt(),
                 LIST_KEY_PATH,
-                &format!("key={LIST_KEY}/{FAKE_UID}")
+                &format!("kind=set&key=base-set-{FAKE_UID}")
             ),
-            format!("key={LIST_KEY}/{}", key(FAKE_UID))
+            format!("kind=set&key=base-set-{}", key(FAKE_UID))
         );
+        for email in [
+            "seller%40pokoin.com",
+            "seller@pokoin.com",
+            "seller%2540pokoin.com",
+        ] {
+            assert_eq!(
+                query_at(&salt(), LIST_KEY_PATH, &format!("kind=set&key={email}")),
+                format!("kind=set&key={REDACTED}"),
+                "{email}"
+            );
+        }
         assert_eq!(
-            query_at(&salt(), LIST_KEY_PATH, "key=seller%40pokoin.com"),
-            format!("key={REDACTED}")
-        );
-        assert_eq!(
-            query_at(&salt(), LIST_KEY_PATH, "key=seller@pokoin.com"),
-            format!("key={REDACTED}")
+            query_at(
+                &salt(),
+                LIST_KEY_PATH,
+                "kind=seller&key=redshakkio@pokoin.com"
+            ),
+            format!("kind=seller&key={}", key("redshakkio@pokoin.com")),
+            "a person kind's value is keyed whatever it holds"
         );
     }
 
     #[test]
-    fn a_list_of_numeric_ids_keeps_its_length_whatever_it_is_named() {
+    fn a_numeric_id_list_keeps_its_length_whatever_it_is_named() {
         let joined = (1..=40)
-            .map(|n| n.to_string())
+            .map(|number| number.to_string())
             .collect::<Vec<_>>()
             .join(",");
         let ids = format!("ids={joined}");
-        assert!(joined.len() > OPAQUE_LEN, "the list must be over the rule");
+        assert!(joined.len() > 64, "the list must be over any length rule");
         assert_eq!(query(&salt(), &ids), ids);
         assert_eq!(query(&salt(), "recent=1%2C22%2c333"), "recent=1%2C22%2c333");
         let cart = format!("cart={}", "9".repeat(200));
         assert_eq!(query(&salt(), &cart), cart);
         assert_eq!(
-            self::path(&salt(), &format!("/api/cards/{}", "9".repeat(200))),
-            format!("/api/cards/{}", "9".repeat(200)),
-            "a numeric segment is an id in a path too"
+            query(&salt(), &format!("card_id={}", "7".repeat(300))),
+            format!("card_id={}", "7".repeat(300))
         );
     }
 
     #[test]
-    fn a_numeric_list_with_one_other_item_is_subject_to_the_length_rule_again() {
-        let mixed = format!("ids={},{}", "1".repeat(60), "card");
-        assert_eq!(query(&salt(), &mixed), format!("ids={REDACTED}"));
-        let trailing = format!("ids={},", "7".repeat(70));
-        assert_eq!(query(&salt(), &trailing), format!("ids={REDACTED}"));
-        let spaced = format!("ids={} 7", "7".repeat(70));
-        assert_eq!(query(&salt(), &spaced), format!("ids={REDACTED}"));
+    fn a_numeric_list_with_one_other_item_is_not_a_list_of_ids() {
+        for value in [
+            &format!("{},card", "1".repeat(60)),
+            &format!("{},", "7".repeat(70)),
+            &format!("{} 7", "7".repeat(70)),
+            "1|2",
+            "077-17",
+        ] {
+            assert_eq!(
+                query(&salt(), &format!("ids={value}")),
+                format!("ids={REDACTED}"),
+                "{value}"
+            );
+        }
     }
 
     #[test]
-    fn a_row_keeps_the_list_key_that_its_own_path_grants() {
-        let fields = json!({
-            "clientRequestPath": LIST_KEY_PATH,
-            "clientRequestQuery": format!("key={LIST_KEY}&uid={FAKE_UID}"),
-        })
-        .as_object()
-        .expect("object")
-        .clone();
-        let mut with_path = fields.clone();
-        self::row(&salt(), &mut with_path);
-        assert_eq!(written(&with_path, PATH_FIELD), LIST_KEY_PATH);
+    fn free_search_text_is_kept_but_never_whole() {
+        assert_eq!(query(&salt(), "q=luffy+gear+5"), "q=luffy+gear+5");
         assert_eq!(
-            written(&with_path, QUERY_FIELD),
-            format!("key={LIST_KEY}&uid={}", key(FAKE_UID))
+            query(&salt(), &format!("q={}", "b".repeat(63))),
+            format!("q={}", "b".repeat(63)),
+            "63 characters is nothing to the length of a search"
         );
-        // Without the path in the row, nothing grants the exemption.
-        let mut pathless = json!({"clientRequestQuery": format!("key={LIST_KEY}")})
-            .as_object()
-            .expect("object")
-            .clone();
-        self::row(&salt(), &mut pathless);
-        assert_eq!(written(&pathless, QUERY_FIELD), format!("key={REDACTED}"));
+        let out = query(&salt(), &format!("q={}", "b".repeat(400)));
+        assert_eq!(out.chars().count(), 2 + SEARCH_MAX, "{out}");
+        assert!(out.starts_with("q=bbbb"), "{out}");
     }
 
     #[test]
-    fn a_set_slug_keeps_its_length_because_a_path_asks_for_it() {
-        let slug = "s".repeat(70);
+    fn a_uid_is_keyed_wherever_it_sits_in_a_kept_value() {
         assert_eq!(
-            query(&salt(), &format!("slug={slug}")),
-            format!("slug={slug}")
+            query(&salt(), &format!("q=owner:{FAKE_UID}")),
+            format!("q=owner:{}", key(FAKE_UID))
         );
+        assert_eq!(query(&salt(), "q=owner:A1b2C3d4"), "q=owner:A1b2C3d4");
         assert_eq!(
-            query(&salt(), &format!("name={slug}")),
-            format!("name={REDACTED}")
+            row_of(LIST_KEY_PATH, &format!("kind=set&key={FAKE_UID}")),
+            format!("kind=set&key={}", key(FAKE_UID))
         );
+    }
+
+    #[test]
+    fn a_uid_wearing_a_wrapper_is_destroyed_rather_than_keyed() {
+        // The reviewer's shapes: a base64-length run that holds a uid, a uid with an
+        // alphanumeric prefix, and a token of ordinary length.
+        let wrapped = format!("{FAKE_UID}Zx");
+        let prefixed = format!("pokoin{FAKE_UID}");
+        for value in [
+            wrapped.as_str(),
+            prefixed.as_str(),
+            &"Ab1".repeat(21),
+            &"Zx9".repeat(10),
+            &"aGVsbG8gd29ybGQgx1".repeat(2),
+        ] {
+            let out = query(&salt(), &format!("q={value}"));
+            assert_eq!(out, format!("q={REDACTED}"), "{value} survived");
+            assert!(!out.contains(FAKE_UID), "{out}");
+        }
+        for email in [
+            "q=mario@example.com",
+            "q=mario%40example.com",
+            "q=mario%2540example.com",
+            "q=mario%252540example.com",
+            "q=%4d%61%72%69%6f%40example.com",
+        ] {
+            assert_eq!(
+                query(&salt(), email),
+                format!("q={REDACTED}"),
+                "{email} survived"
+            );
+        }
+    }
+
+    #[test]
+    fn a_value_that_never_stops_decoding_is_not_kept() {
+        let mut nested = "mario@example.com".to_string();
+        for _ in 0..8 {
+            nested = nested.replace('%', "%25").replace('@', "%40");
+        }
+        assert_eq!(query(&salt(), &format!("q={nested}")), REDACTED);
     }
 
     #[test]
@@ -586,41 +1548,46 @@ mod tests {
             "sellerUid=A1b2%zzC3",
             "q=%E0%A4%A",
             "a=%2",
+            "evil=%zz&limit=1",
         ] {
             assert_eq!(query(&salt(), raw), REDACTED, "{raw} was passed through");
         }
     }
 
     #[test]
+    fn the_day_measured_keeps_everything_it_carried() {
+        let raw = "limit=20&offset=40&game=pokemon&q=charizard&condition=nm&sort=price\
+                   &nativeOnly=1&fresh=1&v=2&dict=1&slug=base-set&slices=4&stackSize=25\
+                   &card_id=806390&search_language=it&kind=set&cart=1,2&recent=3&action=list";
+        assert_eq!(query(&salt(), raw), raw);
+    }
+
+    #[test]
     fn a_person_segment_of_a_measured_route_is_keyed() {
-        for (path, marker) in [
-            (format!("/marketplace/en/users/{FAKE_HANDLE}"), "users"),
-            (format!("/messages/{FAKE_HANDLE}"), "messages"),
+        for (raw, account) in [
+            (format!("/marketplace/en/users/{FAKE_HANDLE}"), FAKE_HANDLE),
+            (format!("/messages/{FAKE_HANDLE}"), FAKE_HANDLE),
             (
                 format!("/marketplace/competitive/players/{FAKE_HANDLE}"),
-                "players",
+                FAKE_HANDLE,
             ),
-            (format!("/api/cardtrader-webhook/{FAKE_UID}"), "webhook"),
+            (format!("/api/cardtrader-webhook/{FAKE_UID}"), FAKE_UID),
             (
                 format!("/api/user-photos/avatar/{FAKE_UID}/card.webp"),
-                "user-photos",
+                FAKE_UID,
             ),
             (
                 format!("/one-piece/marketplace/it/users/{FAKE_HANDLE}"),
-                "game-prefixed",
+                FAKE_HANDLE,
             ),
+            (format!("/marketplace/portfolio/{FAKE_UID}"), FAKE_UID),
         ] {
-            let out = self::path(&salt(), &path);
+            let out = self::path(&salt(), &raw);
+            assert!(out.contains(&key(account)), "{raw} -> {out}");
             assert!(
-                !out.contains(FAKE_HANDLE) && !out.contains(FAKE_UID),
-                "{marker}: {out}"
+                !out.contains(FAKE_UID) && !out.contains(FAKE_HANDLE),
+                "{raw} -> {out}"
             );
-            let wanted = if marker == "user-photos" || marker == "webhook" {
-                key(FAKE_UID)
-            } else {
-                key(FAKE_HANDLE)
-            };
-            assert!(out.contains(&wanted), "{marker}: {out} has no {wanted}");
         }
     }
 
@@ -633,41 +1600,92 @@ mod tests {
             ),
             format!("/api/user-photos/avatar/{}/card-back.webp", key(FAKE_UID))
         );
-        // The route names its person in the third segment, so whatever sits there is
-        // treated as one: a card slug two segments deeper is still written as it came.
+        // A route the table does not have at that depth says nothing about its segments,
+        // so none of them is written as it came.
         assert_eq!(
-            self::path(
-                &salt(),
-                "/api/user-photos/original/pokoin/base-set/cover.webp"
-            ),
-            format!(
-                "/api/user-photos/original/{}/base-set/cover.webp",
-                key("pokoin")
-            )
+            self::path(&salt(), "/api/user-photos/avatar/uid/../x"),
+            "/api/user-photos/:x/:x/:x/:x"
         );
     }
 
     #[test]
-    fn a_uid_in_another_path_segment_is_keyed_too() {
-        let out = self::path(&salt(), &format!("/mypokoin/import/{FAKE_UID}/edit"));
-        assert_eq!(out, format!("/mypokoin/import/{}/edit", key(FAKE_UID)));
-        let encoded = self::path(&salt(), "/marketplace/en/users/Simone%20Di%20Blasi");
-        assert_eq!(
-            encoded,
-            format!("/marketplace/en/users/{}", key("Simone Di Blasi"))
-        );
+    fn a_path_the_tables_do_not_know_is_reduced_to_its_literals() {
+        for (raw, want) in [
+            (
+                format!("/mypokoin/import/{FAKE_UID}/edit"),
+                "/mypokoin/import/:x/edit".to_string(),
+            ),
+            (
+                format!("/shop/{FAKE_HANDLE}"),
+                format!("/shop/{}", key(FAKE_HANDLE)),
+            ),
+            (
+                format!("/u/{FAKE_HANDLE}"),
+                format!("/u/{}", key(FAKE_HANDLE)),
+            ),
+            (
+                format!("/seller/{FAKE_HANDLE}/photos"),
+                format!("/seller/{}/:x", key(FAKE_HANDLE)),
+            ),
+            (
+                format!("/messages/{FAKE_HANDLE}/thread-7"),
+                format!("/messages/{}/:x", key(FAKE_HANDLE)),
+            ),
+            ("/totally/unknown/deep".to_string(), "/:x/:x/:x".to_string()),
+            ("/join/FR33H4ND".to_string(), "/join/:x".to_string()),
+            (
+                "/mypokoin/location/milan-italia".to_string(),
+                "/mypokoin/location/:x".to_string(),
+            ),
+            (
+                "/profile/806390".to_string(),
+                format!("/profile/{}", key("806390")),
+            ),
+            (
+                "/docs/seller@pokoin.com".to_string(),
+                "/docs/:x".to_string(),
+            ),
+            (
+                "/files/seller%40pokoin.com".to_string(),
+                "/:x/:x".to_string(),
+            ),
+        ] {
+            let out = self::path(&salt(), &raw);
+            assert_eq!(out, want, "{raw}");
+            assert!(
+                !out.contains(FAKE_UID) && !out.contains(FAKE_HANDLE),
+                "{raw}"
+            );
+        }
     }
 
     #[test]
     fn a_path_is_left_alone_when_it_names_nobody() {
         for raw in [
             "/marketplace/en/cards/806390/pikachu",
+            "/marketplace/eras/ex",
             "/api/marketplace-listings",
+            "/api/scan-batch",
             "/news/2026/storm-emeralda",
+            "/news/delta-reign-prerelease-promos-revealed",
+            "/one-piece/marketplace/sets/treasure-cup",
+            "/dashboard/scan",
+            "/marketplace/search",
             "/",
+            "/messages",
+            "/marketplace",
         ] {
             assert_eq!(self::path(&salt(), raw), raw, "{raw}");
         }
+    }
+
+    #[test]
+    fn a_player_page_is_named_by_its_key_and_not_by_its_number() {
+        assert_eq!(
+            self::path(&salt(), "/marketplace/competitive/players/17"),
+            format!("/marketplace/competitive/players/{}", key("17")),
+            "the route says a player, so the archive keys the number it was given"
+        );
     }
 
     #[test]
@@ -677,14 +1695,39 @@ mod tests {
     }
 
     #[test]
-    fn a_path_segment_that_is_a_token_or_an_email_is_redacted() {
+    fn a_segment_of_the_wrong_shape_is_hidden_and_a_token_is_destroyed() {
+        // `/news/:slug` is a known route, so its segment is read as a slug: 140 characters
+        // is not a slug, and a mixed run that is one trips the token rule.
         assert_eq!(
-            self::path(&salt(), &format!("/docs/{}", "d".repeat(64))),
-            format!("/docs/{REDACTED}")
+            self::path(&salt(), &format!("/news/{}", "d".repeat(140))),
+            format!("/news/{HIDDEN}"),
+            "140 characters is not a slug"
         );
         assert_eq!(
-            self::path(&salt(), "/files/seller%40pokoin.com"),
-            "/files/redacted"
+            self::path(&salt(), &format!("/news/{}", "Ab3".repeat(21))),
+            format!("/news/{REDACTED}")
+        );
+        assert_eq!(
+            self::path(&salt(), "/news/seller%40pokoin.com"),
+            format!("/news/{HIDDEN}"),
+            "an @ is not a slug character"
+        );
+    }
+
+    #[test]
+    fn a_card_desk_url_of_a_wrong_shape_does_not_survive_as_it_came() {
+        assert_eq!(
+            self::path(&salt(), &format!("/marketplace/en/cards/{FAKE_UID}")),
+            format!("/marketplace/en/cards/{}", key(FAKE_UID)),
+            "a uid in the card slot is still keyed"
+        );
+        assert_eq!(
+            self::path(&salt(), "/marketplace/en/cards/not%20an%20id"),
+            format!("/marketplace/en/cards/{HIDDEN}")
+        );
+        assert_eq!(
+            self::path(&salt(), "/marketplace/en/users/Simone%20Di%20Blasi"),
+            format!("/marketplace/en/users/{}", key("Simone Di Blasi"))
         );
     }
 
@@ -692,18 +1735,60 @@ mod tests {
     fn an_empty_value_stays_empty_because_there_is_nothing_in_it() {
         assert_eq!(query(&salt(), "sellerUid=&limit=10"), "sellerUid=&limit=10");
         assert_eq!(query(&salt(), "flag&limit=10"), "flag&limit=10");
+        assert_eq!(query(&salt(), "q="), "q=");
     }
 
     #[test]
-    fn the_ordinary_query_parameters_the_reports_ask_for_survive() {
-        let raw =
-            "limit=20&offset=40&game=pokemon&q=charizard&condition=nm&sort=price&nativeOnly=1";
-        assert_eq!(query(&salt(), raw), raw);
+    fn a_row_from_a_host_that_is_not_ours_keeps_a_segment_and_loses_a_query() {
+        for host in [
+            "evil.example",
+            "pokoin.com.attacker.net",
+            "cdn.pokoin.com.evil.io",
+            "test.pokoin.com.evil.io",
+        ] {
+            let mut fields = json!({
+                PATH_FIELD: "/marketplace/en/users/madeupshop",
+                QUERY_FIELD: "sellerUid=whatever&limit=20",
+                HOST_FIELD: host,
+            })
+            .as_object()
+            .expect("object")
+            .clone();
+            self::row(&salt(), &mut fields);
+            assert_eq!(written(&fields, PATH_FIELD), "/marketplace", "{host}");
+            assert_eq!(written(&fields, QUERY_FIELD), REDACTED, "{host}");
+        }
+        // A host we do not know at all is reduced the same way, whatever its path.
+        let mut stranger = json!({ PATH_FIELD: "/madeupshop", HOST_FIELD: "other.example" })
+            .as_object()
+            .expect("object")
+            .clone();
+        self::row(&salt(), &mut stranger);
+        assert_eq!(written(&stranger, PATH_FIELD), format!("/{HIDDEN}"));
+        for host in POKOIN_HOSTS {
+            let mut fields = json!({
+                PATH_FIELD: "/messages/madeupshop",
+                QUERY_FIELD: "limit=20",
+                HOST_FIELD: host,
+            })
+            .as_object()
+            .expect("object")
+            .clone();
+            self::row(&salt(), &mut fields);
+            assert_eq!(
+                written(&fields, PATH_FIELD),
+                format!("/messages/{}", key("madeupshop")),
+                "{host}"
+            );
+            assert_eq!(written(&fields, QUERY_FIELD), "limit=20", "{host}");
+        }
+        assert!(!is_pokoin_host("test.pokoin.com.evil.io"));
+        assert!(is_pokoin_host(" CDN.pokoin.com "));
     }
 
     #[test]
     fn no_account_of_a_measured_request_survives_while_the_reports_lose_nothing() {
-        // The three shapes measured in the real export, with made-up ids.
+        // The shapes measured in the real export, with made-up ids.
         let rows = [
             (
                 "/api/marketplace-listings".to_string(),
@@ -721,12 +1806,17 @@ mod tests {
                 format!("/marketplace/en/users/{FAKE_HANDLE}"),
                 format!("key={}", "k".repeat(40)),
             ),
+            (
+                LIST_KEY_PATH.to_string(),
+                "kind=seller&key=redshakkio&limit=20".to_string(),
+            ),
         ];
         let mut packed = String::new();
         for (route, search) in rows {
             let mut fields = json!({
-                "clientRequestPath": route,
-                "clientRequestQuery": search,
+                PATH_FIELD: route,
+                QUERY_FIELD: search,
+                HOST_FIELD: "pokoin.com",
             })
             .as_object()
             .expect("object")
@@ -735,13 +1825,12 @@ mod tests {
             packed.push_str(&serde_json::Value::Object(fields).to_string());
             packed.push('\n');
         }
-        for secret in [FAKE_UID, FAKE_HANDLE, &"k".repeat(40)] {
+        for secret in [FAKE_UID, FAKE_HANDLE, "redshakkio", &"k".repeat(40)] {
             assert!(
                 !packed.contains(secret),
                 "a real reference reached disk:\n{packed}"
             );
         }
-        // what a report asks for is all still there
         for kept in [
             "limit=20",
             "offset=40",
@@ -749,6 +1838,7 @@ mod tests {
             "q=charizard",
             "nativeOnly=1",
             "fresh=1",
+            "kind=seller",
             "cardrails-membership",
             "marketplace-seller-shop",
         ] {
@@ -756,15 +1846,19 @@ mod tests {
         }
         assert_eq!(packed.matches(&key(FAKE_UID)).count(), 3, "uid keys");
         assert_eq!(packed.matches(&key(FAKE_HANDLE)).count(), 2, "handle keys");
-        assert_eq!(packed.matches(REDACTED).count(), 1, "the token was kept");
+        assert_eq!(
+            packed.matches(REDACTED).count(),
+            1,
+            "the token of the shop page"
+        );
     }
 
     #[test]
     fn a_row_rewrites_both_url_fields_and_keeps_the_rest() {
         let mut row = json!({
-            "clientRequestPath": format!("/messages/{FAKE_HANDLE}"),
-            "clientRequestQuery": format!("sellerUid={FAKE_UID}&limit=20"),
-            "clientRequestHTTPHost": "pokoin.com",
+            PATH_FIELD: format!("/messages/{FAKE_HANDLE}"),
+            QUERY_FIELD: format!("sellerUid={FAKE_UID}&limit=20"),
+            HOST_FIELD: "pokoin.com",
             "action": "block",
         });
         self::row(&salt(), row.as_object_mut().expect("object"));
@@ -774,14 +1868,14 @@ mod tests {
             "{text}"
         );
         assert_eq!(
-            row["clientRequestQuery"].as_str().expect("text"),
+            row[QUERY_FIELD].as_str().expect("text"),
             format!("sellerUid={}&limit=20", key(FAKE_UID))
         );
         assert_eq!(
-            row["clientRequestPath"].as_str().expect("text"),
+            row[PATH_FIELD].as_str().expect("text"),
             format!("/messages/{}", key(FAKE_HANDLE))
         );
-        assert_eq!(row["clientRequestHTTPHost"], "pokoin.com");
+        assert_eq!(row[HOST_FIELD], "pokoin.com");
         assert_eq!(row["action"], "block");
     }
 
@@ -792,8 +1886,39 @@ mod tests {
         let wanted = key(FAKE_HANDLE);
         assert_eq!(in_query, format!("uid={wanted}"));
         assert_eq!(in_path, format!("/messages/{wanted}"));
+        assert_eq!(
+            text(&salt(), FAKE_UID),
+            key(FAKE_UID),
+            "a uid in a column is the same account as in a url"
+        );
+        assert_eq!(text(&salt(), FAKE_HANDLE), FAKE_HANDLE);
         assert_eq!(wanted.len(), 2 + keys::KEY_CHARS);
         assert!(wanted.starts_with("u_"));
+    }
+
+    #[test]
+    fn a_plain_text_column_is_written_after_the_value_rules() {
+        assert_eq!(text(&salt(), "pikachu"), "pikachu");
+        assert_eq!(
+            text(&salt(), "2026-11-30 10:04:00+00"),
+            "2026-11-30 10:04:00+00"
+        );
+        assert_eq!(
+            text(&salt(), &format!("watching {FAKE_UID} now")),
+            format!("watching {} now", key(FAKE_UID))
+        );
+        assert_eq!(text(&salt(), "mario@example.com"), REDACTED);
+        assert_eq!(
+            text(&salt(), "mario%252540example.com"),
+            REDACTED,
+            "a triple-encoded @ is an email"
+        );
+        assert_eq!(
+            text(&salt(), &format!("blob={}", "Ab9".repeat(9))),
+            REDACTED,
+            "a token inside a text column"
+        );
+        assert_eq!(text(&salt(), "%zz"), REDACTED, "an escape that is not one");
     }
 
     #[test]
@@ -803,5 +1928,218 @@ mod tests {
             query(&salt(), &format!("uid={FAKE_HANDLE}")),
             query(&other, &format!("uid={FAKE_HANDLE}"))
         );
+    }
+
+    #[test]
+    fn every_route_pattern_and_parameter_name_is_usable() {
+        let table = routes();
+        assert_eq!(table.routes.len(), ROUTE_PATTERNS.len());
+        assert!(!table.literals.is_empty());
+        for pattern in ROUTE_PATTERNS {
+            assert!(pattern.starts_with('/'), "{pattern} is not a path");
+            assert!(
+                !pattern.ends_with('/'),
+                "{pattern} would match an empty segment"
+            );
+            for segment in pattern.split('/').skip(1) {
+                assert!(!segment.is_empty(), "{pattern} has an empty segment");
+                if let Some(name) = segment.strip_prefix(':') {
+                    let known = PARAM_CLASSES
+                        .iter()
+                        .any(|(listed, _)| *listed == name.trim_end_matches('?'));
+                    assert!(known, "{pattern} uses a name {name} no class knows");
+                } else {
+                    assert!(!name(segment), "{pattern} segment {segment} is odd");
+                }
+            }
+        }
+        assert!(table.literals.iter().any(|lit| lit == "marketplace"));
+        assert!(table.literals.iter().any(|lit| lit == "cardtrader-webhook"));
+    }
+
+    fn name(segment: &str) -> bool {
+        segment.contains('@') || segment.contains('%')
+    }
+
+    #[test]
+    fn every_listed_query_name_is_lowercase_and_unique() {
+        let mut seen = std::collections::HashSet::new();
+        for (listed, _) in QUERY_KEEP {
+            assert_eq!(*listed, listed.to_lowercase(), "{listed} is not lowercase");
+            assert!(seen.insert(*listed), "{listed} is listed twice");
+        }
+        for (listed, _) in PARAM_CLASSES {
+            assert!(!listed.starts_with(':'), "{listed} is written as a name");
+        }
+    }
+
+    // ---- json columns --------------------------------------------------------
+
+    fn metadata(raw: &str) -> Option<String> {
+        json(&salt(), JsonSpec::CardEvent.fields(), raw)
+    }
+
+    #[test]
+    fn an_email_inside_the_free_metadata_is_never_written() {
+        // The reviewer's input, verbatim: the key is the study's, the value is not.
+        assert_eq!(
+            metadata(r#"{"query":"mario@example.com"}"#),
+            Some(format!(r#"{{"query":"{REDACTED}"}}"#))
+        );
+        assert_eq!(
+            metadata(r#"{"query":"mario%252540example.com"}"#),
+            Some(format!(r#"{{"query":"{REDACTED}"}}"#))
+        );
+        assert_eq!(
+            metadata(&format!(r#"{{"query":"pikachu {FAKE_UID}"}}"#)),
+            Some(format!(r#"{{"query":"pikachu {}"}}"#, key(FAKE_UID)))
+        );
+    }
+
+    #[test]
+    fn metadata_keeps_only_the_listed_keys_and_in_their_shapes() {
+        let raw = json!({
+            "set": "base-set",
+            "name": "pikachu",
+            "type": "card",
+            "number": 102,
+            "rarity": "rare",
+            "source": "search",
+            "productType": "jumbo",
+            "itemKind": "single",
+            "imageUrl": "https://cdn.pokoin.com/leftovers/123456.webp",
+            "resultRank": 3,
+            "resultCount": 20,
+            "sessionId": "7f2c9a1b-4d6e-4a8c-9b1f-3e5d7a9c1b3f",
+            "visitorId": "0f1e2d3c-4b5a-4987-6543-210fedcba987",
+            "path": "/marketplace/en/cards/806390/pikachu",
+            "query": "pika chu",
+            "ctId": FAKE_UID,
+            "trainerName": FAKE_HANDLE,
+            "language": "it",
+            "tags": ["one", "two"],
+            "email": "mario@example.com",
+            "homepageImageUrl": "https://evil.example/a.png",
+        });
+        let kept: serde_json::Value =
+            serde_json::from_str(&metadata(&raw.to_string()).expect("kept")).expect("json");
+        let object = kept.as_object().expect("object");
+        let fields = JsonSpec::CardEvent.fields();
+        assert_eq!(object.len(), fields.len(), "{object:?}");
+        for field in fields {
+            assert!(object.contains_key(field.name), "{} lost", field.name);
+        }
+        assert_eq!(
+            object["sessionId"],
+            key("7f2c9a1b-4d6e-4a8c-9b1f-3e5d7a9c1b3f")
+        );
+        assert_eq!(
+            object["visitorId"],
+            key("0f1e2d3c-4b5a-4987-6543-210fedcba987")
+        );
+        assert_eq!(object["number"], json!(102));
+        assert_eq!(object["resultRank"], json!(3));
+        assert_eq!(object["path"], "/marketplace/en/cards/806390/pikachu");
+        assert_eq!(object["query"], "pika chu");
+        let text = kept.to_string();
+        for secret in [FAKE_UID, FAKE_HANDLE, "mario@example.com", "evil.example"] {
+            assert!(!text.contains(secret), "{secret} survived: {text}");
+        }
+    }
+
+    #[test]
+    fn a_metadata_object_of_nothing_keepable_is_written_as_null() {
+        assert_eq!(metadata("{}"), None);
+        assert_eq!(metadata(r#"{"ctId":"x","payload":{"a":1}}"#), None);
+        assert_eq!(metadata("not json at all"), None);
+        assert_eq!(metadata("[1,2,3]"), None);
+        assert_eq!(metadata(r#"{"query":""}"#), None);
+        // A key whose value is the wrong shape is dropped, not written raw.
+        assert_eq!(
+            metadata(r#"{"set":"Base Set Two","name":"pikachu"}"#),
+            Some(r#"{"name":"pikachu"}"#.to_string())
+        );
+        assert_eq!(
+            metadata(&format!(
+                r#"{{"imageUrl":"https://cdn.pokoin.com/a/../b?x={FAKE_UID}"}}"#
+            )),
+            None
+        );
+        assert_eq!(
+            metadata(r#"{"imageUrl":"https://pokoin.com/leftovers/9.jpg"}"#),
+            Some(r#"{"imageUrl":"https://pokoin.com/leftovers/9.jpg"}"#.to_string())
+        );
+    }
+
+    #[test]
+    fn a_path_column_is_classified_as_a_path_and_a_json_column_as_a_shape_list() {
+        assert_eq!(
+            policy_of("flutter_debug_logs", "route_path"),
+            Some(Policy::Path)
+        );
+        assert_eq!(policy_of("news_events", "article_path"), Some(Policy::Path));
+        assert_eq!(
+            policy_of("marketplace_card_events", "metadata"),
+            Some(Policy::Json(JsonSpec::CardEvent))
+        );
+        assert_eq!(policy_of("news_events", "metadata"), Some(Policy::Drop));
+        assert_eq!(
+            self::path(&salt(), &format!("/messages/{FAKE_HANDLE}")),
+            format!("/messages/{}", key(FAKE_HANDLE))
+        );
+    }
+
+    fn policy_of(table_name: &str, column: &str) -> Option<Policy> {
+        crate::columns::policy(table(table_name).expect("table"), column)
+    }
+
+    #[test]
+    fn a_cell_is_written_by_the_class_its_column_declared() {
+        let events = table("marketplace_card_events").expect("table");
+        assert_eq!(
+            cell(
+                &salt(),
+                policy_of("marketplace_card_events", "user_uid").expect("policy"),
+                Some(FAKE_UID.into())
+            ),
+            Some(key(FAKE_UID))
+        );
+        assert_eq!(
+            cell(
+                &salt(),
+                policy_of("news_events", "article_path").expect("policy"),
+                Some("/news/seller@pokoin.com".to_string())
+            ),
+            Some(format!("/news/{HIDDEN}"))
+        );
+        assert_eq!(
+            cell(
+                &salt(),
+                crate::columns::policy(events, "metadata").expect("policy"),
+                Some(r#"{"query":"mario@example.com"}"#.into())
+            ),
+            Some(format!(r#"{{"query":"{REDACTED}"}}"#)),
+            "the key is the study's, the value is not"
+        );
+        assert_eq!(
+            cell(
+                &salt(),
+                crate::columns::policy(events, "metadata").expect("policy"),
+                Some(r#"{"ctId":"x"}"#.into())
+            ),
+            None,
+            "an object that holds no listed key is a null, not the browser's text"
+        );
+        assert_eq!(
+            cell(&salt(), Policy::Keep, Some(format!("watching {FAKE_UID}"))),
+            Some(format!("watching {}", key(FAKE_UID)))
+        );
+        assert_eq!(
+            cell(&salt(), Policy::Keep, Some("2026-11-30 10:04:00+00".into())),
+            Some("2026-11-30 10:04:00+00".into())
+        );
+        for policy in [Policy::Keep, Policy::Replace, Policy::Path] {
+            assert_eq!(cell(&salt(), policy, None), None, "{policy:?}");
+        }
     }
 }

@@ -13,7 +13,6 @@ use sqlx::{PgConnection, PgPool, Row};
 use crate::columns::{self, Policy, Table};
 use crate::csv;
 use crate::day::Day;
-use crate::keys;
 use crate::out;
 use crate::salt::Salt;
 
@@ -93,7 +92,7 @@ fn text_cast(column: &str, data_type: &str) -> String {
 
 fn unclassified(spec: &Table, column: &str) -> String {
     format!(
-        "{}.{} is neither kept, replaced nor dropped: classify it in columns.rs",
+        "{}.{} is neither kept, replaced, dropped, read as a path nor read as json: classify it in columns.rs",
         spec.name, column
     )
 }
@@ -104,7 +103,9 @@ pub fn exported(spec: &Table, live: &[(String, String)]) -> Result<Vec<(String, 
     for (column, data_type) in live {
         match columns::policy(spec, column).ok_or_else(|| unclassified(spec, column))? {
             Policy::Drop => {}
-            Policy::Keep | Policy::Replace => out.push((column.clone(), data_type.clone())),
+            Policy::Keep | Policy::Replace | Policy::Path | Policy::Json(_) => {
+                out.push((column.clone(), data_type.clone()))
+            }
         }
     }
     if out.is_empty() {
@@ -273,10 +274,9 @@ async fn export_one(
                 let value = row
                     .try_get::<Option<String>, _>(index)
                     .map_err(|error| error.to_string())?;
-                record.push(match columns::policy(spec, column) {
-                    Some(Policy::Replace) => value.map(|raw| keys::user_key(salt, &raw)),
-                    _ => value,
-                });
+                let policy =
+                    columns::policy(spec, column).ok_or_else(|| unclassified(spec, column))?;
+                record.push(crate::redact::cell(salt, policy, value));
             }
             csv::write_record(&mut encoder, &record).map_err(|error| write(&error))?;
             rows += 1;
@@ -424,10 +424,35 @@ mod tests {
         let error = exported(spec, &live).expect_err("must refuse");
         assert_eq!(
             error,
-            "news_events.ip_addr is neither kept, replaced nor dropped: classify it in columns.rs"
+            "news_events.ip_addr is neither kept, replaced, dropped, read as a path nor read as json: classify it in columns.rs"
         );
         let error = select_sql(spec, &live).expect_err("must refuse");
         assert!(error.contains("news_events.ip_addr"), "{error}");
+    }
+
+    #[test]
+    fn a_path_or_json_column_is_selected_like_any_kept_one() {
+        let spec = table("marketplace_card_events").expect("table");
+        let events = live(&[
+            ("metadata", "jsonb"),
+            ("occurred_at", "timestamp with time zone"),
+        ]);
+        let chosen = exported(spec, &events).expect("classified");
+        assert_eq!(
+            chosen
+                .iter()
+                .map(|(name, _)| name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["metadata", "occurred_at"],
+            "the rules run on the value, not on whether the column is read"
+        );
+        let news = live(&[
+            ("article_path", "text"),
+            ("created_at", "timestamp with time zone"),
+        ]);
+        assert!(select_sql(table("news_events").expect("table"), &news)
+            .expect("sql")
+            .contains("\"article_path\"::text"));
     }
 
     #[test]

@@ -8,12 +8,123 @@
 /// What `collect` writes for one column.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Policy {
-    /// As the database text.
+    /// The database text, after the value rules of `redact::text`.
     Keep,
     /// As `u_<16 hex>` of the keyed value; the raw value is never written.
     Replace,
     /// Not selected at all.
     Drop,
+    /// A request or article path: through `redact::path`, so a url that names a
+    /// person is written as the route table says.
+    Path,
+    /// Free-form JSON: `redact::json` keeps the keys of `JsonSpec::fields` and
+    /// rewrites every one of them by its shape. A column with no spec here is refused.
+    Json(JsonSpec),
+}
+
+/// Which json object a column holds, so its keys can be classified.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum JsonSpec {
+    /// The `metadata` of `marketplace_card_events`, whose keys the cart journey writes.
+    CardEvent,
+}
+
+/// One surviving key of a json column, and the shape that decides whether a value
+/// of it is written at all. The classes are the ones `redact` knows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct JsonField {
+    pub name: &'static str,
+    pub shape: JsonShape,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum JsonShape {
+    /// A lowercase catalogue word: `set`, `type`, `rarity`, `itemKind`.
+    Word,
+    /// A numeric card, set or dex id: `number`, `resultRank`, `resultCount`.
+    Num,
+    /// A card or set slug: `name`.
+    Slug,
+    /// A request path, so the path rules of `redact`: `path`.
+    Path,
+    /// Free text a visitor typed, clipped: `query`.
+    Search,
+    /// A card image url, kept only when it is a plain pokoin cdn path: `imageUrl`.
+    Image,
+    /// An account or session reference: `sessionId`, `visitorId`.
+    Account,
+}
+
+pub const CARD_EVENT_JSON: &[JsonField] = &[
+    JsonField {
+        name: "set",
+        shape: JsonShape::Word,
+    },
+    JsonField {
+        name: "name",
+        shape: JsonShape::Slug,
+    },
+    JsonField {
+        name: "type",
+        shape: JsonShape::Word,
+    },
+    JsonField {
+        name: "number",
+        shape: JsonShape::Num,
+    },
+    JsonField {
+        name: "rarity",
+        shape: JsonShape::Word,
+    },
+    JsonField {
+        name: "source",
+        shape: JsonShape::Word,
+    },
+    JsonField {
+        name: "productType",
+        shape: JsonShape::Word,
+    },
+    JsonField {
+        name: "itemKind",
+        shape: JsonShape::Word,
+    },
+    JsonField {
+        name: "imageUrl",
+        shape: JsonShape::Image,
+    },
+    JsonField {
+        name: "resultRank",
+        shape: JsonShape::Num,
+    },
+    JsonField {
+        name: "resultCount",
+        shape: JsonShape::Num,
+    },
+    JsonField {
+        name: "sessionId",
+        shape: JsonShape::Account,
+    },
+    JsonField {
+        name: "visitorId",
+        shape: JsonShape::Account,
+    },
+    JsonField {
+        name: "path",
+        shape: JsonShape::Path,
+    },
+    JsonField {
+        name: "query",
+        shape: JsonShape::Search,
+    },
+];
+
+impl JsonSpec {
+    /// The keys of this object that survive, and what each one goes through.
+    pub fn fields(self) -> &'static [JsonField] {
+        match self {
+            JsonSpec::CardEvent => CARD_EVENT_JSON,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -61,6 +172,14 @@ const fn drop(column: &'static str) -> (&'static str, Policy) {
     (column, Policy::Drop)
 }
 
+const fn path(column: &'static str) -> (&'static str, Policy) {
+    (column, Policy::Path)
+}
+
+const fn json(column: &'static str, spec: JsonSpec) -> (&'static str, Policy) {
+    (column, Policy::Json(spec))
+}
+
 pub const TABLES: &[Table] = &[
     Table {
         name: "marketplace_card_events",
@@ -71,7 +190,7 @@ pub const TABLES: &[Table] = &[
             replace("user_uid"),
             keep("event_type"),
             keep("weight"),
-            keep("metadata"),
+            json("metadata", JsonSpec::CardEvent),
             keep("occurred_at"),
             keep("ct_id"),
         ],
@@ -123,7 +242,7 @@ pub const TABLES: &[Table] = &[
             keep("created_at"),
             keep("event_type"),
             keep("article_id"),
-            keep("article_path"),
+            path("article_path"),
             replace("pv"),
             replace("visitor"),
             keep("source"),
@@ -145,7 +264,7 @@ pub const TABLES: &[Table] = &[
             replace("session_id"),
             replace("debug_user_uid"),
             replace("client_user_id"),
-            keep("route_path"),
+            path("route_path"),
             drop("browser_url"),
             drop("event_name"),
             keep("category"),
@@ -360,25 +479,6 @@ mod tests {
     }
 
     #[test]
-    fn free_json_survives_only_where_the_journey_needs_it() {
-        let events = table("marketplace_card_events").expect("table");
-        assert_eq!(policy(events, "metadata"), Some(Policy::Keep));
-        for spec in TABLES {
-            if spec.name == "marketplace_card_events" {
-                continue;
-            }
-            for column in DROP_JSON {
-                assert_ne!(
-                    policy(spec, column),
-                    Some(Policy::Keep),
-                    "{}.{column} is free text from a browser",
-                    spec.name
-                );
-            }
-        }
-    }
-
-    #[test]
     fn a_column_nobody_classified_has_no_policy_rather_than_a_default() {
         let spec = table("news_events").expect("table");
         for column in ["secret", "ip", "customer", "referrer", "cookie", "raw_ua"] {
@@ -387,10 +487,97 @@ mod tests {
     }
 
     #[test]
+    fn free_json_survives_only_as_an_allowlist_of_keyed_shapes() {
+        let events = table("marketplace_card_events").expect("table");
+        assert_eq!(
+            policy(events, "metadata"),
+            Some(Policy::Json(JsonSpec::CardEvent))
+        );
+        for spec in TABLES {
+            for (column, declared) in spec.columns {
+                if DROP_JSON.contains(column) && *declared != Policy::Json(JsonSpec::CardEvent) {
+                    assert_eq!(
+                        *declared,
+                        Policy::Drop,
+                        "{}.{column} is free text from a browser",
+                        spec.name
+                    );
+                }
+            }
+        }
+        // Every other table's `metadata` is dropped, so nothing unclassified is read.
+        for name in ["news_events", "flutter_debug_logs", "scan_sessions"] {
+            assert_eq!(
+                policy(table(name).expect("table"), "metadata"),
+                Some(Policy::Drop)
+            );
+        }
+    }
+
+    #[test]
+    fn every_json_key_has_one_shape_and_the_person_keys_among_them_are_keyed() {
+        let fields = JsonSpec::CardEvent.fields();
+        assert_eq!(fields.len(), 15);
+        for field in fields {
+            let lower = field.name.to_lowercase();
+            match field.shape {
+                // The two references the reviewer asked to keep are account or session
+                // references, so they leave as `u_…` and never as the browser wrote them.
+                JsonShape::Account => assert!(
+                    lower.contains("session") || lower.contains("visitor"),
+                    "{} names neither",
+                    field.name
+                ),
+                JsonShape::Search => assert_eq!(field.name, "query"),
+                JsonShape::Path => assert_eq!(field.name, "path"),
+                JsonShape::Image => assert!(lower.ends_with("url"), "{} is not a url", field.name),
+                _ => {}
+            }
+            // A secret or a contact address never appears in the surviving keys.
+            for needle in ["email", "phone", "token", "secret", "ctid", "trainer"] {
+                assert!(
+                    !lower.contains(needle),
+                    "{} would keep a {needle}",
+                    field.name
+                );
+            }
+        }
+        let names = fields
+            .iter()
+            .map(|field| field.name)
+            .collect::<std::collections::HashSet<_>>();
+        assert_eq!(names.len(), fields.len(), "a key is listed twice");
+    }
+
+    #[test]
+    fn a_path_column_is_read_as_a_url_and_never_as_plain_text() {
+        assert_eq!(
+            policy(table("news_events").expect("table"), "article_path"),
+            Some(Policy::Path)
+        );
+        assert_eq!(
+            policy(table("flutter_debug_logs").expect("table"), "route_path"),
+            Some(Policy::Path)
+        );
+        for spec in TABLES {
+            for (column, declared) in spec.columns {
+                if column.ends_with("_path") {
+                    assert_eq!(
+                        *declared,
+                        Policy::Path,
+                        "{}.{column} is a url and would keep one raw",
+                        spec.name
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
     fn the_explicit_list_wins_over_the_name_rules() {
         let spec = table("flutter_debug_logs").expect("table");
         // `route_path` would be dropped by no rule and kept by no rule: it is written here.
-        assert_eq!(policy(spec, "route_path"), Some(Policy::Keep));
+        assert_eq!(policy(spec, "route_path"), Some(Policy::Path));
         assert_eq!(policy(spec, "client_user_id"), Some(Policy::Replace));
         assert_eq!(policy(spec, "payload"), Some(Policy::Drop));
     }
