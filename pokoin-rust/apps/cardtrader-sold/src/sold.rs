@@ -259,7 +259,7 @@ pub fn sold_rows(engine: &Engine, strings: &Strings, from: Day, to: Day) -> Vec<
 
 /// The same roll, reporting per removed day how many sale rows the outlier guard
 /// skipped. A skipped sale is pending, not lost: a level its facet keeps returning
-/// to to counts, and the days that waited for it stay out of the series.
+/// to counts, and the days that waited for it stay out of the series.
 pub fn sold_rows_guarded(
     engine: &Engine,
     strings: &Strings,
@@ -292,7 +292,7 @@ pub fn sold_rows_guarded(
     let mut groups: BTreeMap<SoldKey, (Vec<f64>, i64, BTreeSet<String>)> = BTreeMap::new();
     let mut skipped: BTreeMap<Day, usize> = BTreeMap::new();
     let mut counted: VecDeque<(Day, f64)> = VecDeque::new();
-    let mut pending: VecDeque<Pending> = VecDeque::new();
+    let mut pending: Vec<Pending> = Vec::new();
     let mut facet: Option<FacetKey> = None;
     for sale in sales.iter() {
         // The replay reaches further back than the roll writes: an older day only
@@ -309,17 +309,12 @@ pub fn sold_rows_guarded(
         {
             counted.pop_front();
         }
-        while pending
-            .front()
-            .is_some_and(|seen| seen.day < sale.key.day - OUTLIER_MEDIAN_DAYS)
-        {
-            pending.pop_front();
-        }
+        pending.retain(|seen| seen.day >= sale.key.day - OUTLIER_MEDIAN_DAYS);
         let ask = asks.get(&sale.facet).copied();
         if !counts_as_sale(sale.price, ask, median_before(&counted, sale.key.day))
             && !level_recovers(sale.key.day, sale.price, sale.seller, &pending)
         {
-            pending.push_back(Pending {
+            pending.push(Pending {
                 day: sale.key.day,
                 price: sale.price,
                 seller: sale.seller,
@@ -446,12 +441,7 @@ mod tests {
         // A second seller asking the same level is a market, not one shop.
         assert!(level_recovers(6, 300.0, 8, &two_days));
         // The day must be earlier: a rejection of the day under judgment says nothing.
-        assert!(!level_recovers(
-            4,
-            300.0,
-            8,
-            &[two_days[0].clone(), two_days[1].clone()]
-        ));
+        assert!(!level_recovers(4, 300.0, 8, &two_days));
         // Two rejections of one day are still one event.
         assert!(!level_recovers(
             6,

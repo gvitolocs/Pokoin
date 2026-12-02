@@ -480,11 +480,11 @@ fn eight_days_of_real_sales_under_a_two_pkn_ask_floor_still_sell() {
     let asks: Vec<serde_json::Value> = (0..2)
         .map(|row| product(700 + row, 1, 20 + row, 1, 1))
         .collect();
-    for day in 0..15 {
+    for day in 0..15i32 {
         let mut all: Vec<serde_json::Value> = sales
             .iter()
             .enumerate()
-            .filter(|(row, _)| day < row + 4)
+            .filter(|(row, _)| day < (*row as i32) + 4)
             .map(|(_, listing)| listing.clone())
             .collect();
         all.extend(asks.iter().cloned());
@@ -533,7 +533,7 @@ fn a_pulled_stack_counts_as_a_level_only_with_a_second_seller() {
         let first = product(10, 1, 7, 1, 150);
         let second = product(11, 1, 7, 1, 150);
         let third = product(12, 1, third, 1, 150);
-        for day in 0..36 {
+        for day in 0..36i32 {
             let mut all = asks.clone();
             all.push(keeper());
             if day < 4 {
@@ -580,13 +580,13 @@ fn a_price_that_moves_and_stays_counts_from_the_third_day_at_it() {
     let dear: Vec<serde_json::Value> = (0..3)
         .map(|row| product(20 + row, 5, 9 + row, 1, 750))
         .collect();
-    for day in 0..12 {
+    for day in 0..12i32 {
         let mut all: Vec<serde_json::Value> = vec![anchor.clone()];
         all.extend(cheap.iter().enumerate().filter_map(|(row, listing)| {
-            (day < row + 4).then(|| listing.clone())
+            (day < row as i32 + 4).then(|| listing.clone())
         }));
         all.extend(dear.iter().enumerate().filter_map(|(row, listing)| {
-            (day < row + 6).then(|| listing.clone())
+            (day < row as i32 + 6).then(|| listing.clone())
         }));
         b.night(day, &all);
     }
