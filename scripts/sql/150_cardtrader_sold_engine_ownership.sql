@@ -73,13 +73,13 @@ create table if not exists public.cardtrader_sold_daily_owner (
 -- migration 124 may or may not be there.
 do $$
 declare
-    reader name;
+    reader text;
 begin
     for reader in
         select unnest(array['pokoin_marketplace', 'pokoin_jobs', 'pokoin_api_read',
                             'pokoin_api_write'])
     loop
-        if exists (select 1 from pg_roles where rolname = reader) then
+        if exists (select 1 from pg_roles where rolname::text = reader) then
             if reader in ('pokoin_api_read', 'pokoin_api_write') then
                 execute format('grant select on public.cardtrader_sold_daily_owner to %I', reader);
             else
@@ -95,7 +95,7 @@ declare
     args text;
     rettype text;
     definer boolean;
-    owner name;
+    func_owner name;
     original aclitem[];
     grantee name;
     grantor name;
@@ -103,7 +103,7 @@ declare
 begin
     select p.oid, pg_get_function_identity_arguments(p.oid), p.prorettype::regtype::text,
            p.prosecdef, r.rolname, p.proacl
-      into proc, args, rettype, definer, owner, original
+      into proc, args, rettype, definer, func_owner, original
       from pg_proc p
       join pg_roles r on r.oid = p.proowner
      where p.proname = 'refresh_cardtrader_sold_daily'
@@ -131,8 +131,8 @@ begin
         raise notice 'already guarded: refresh_cardtrader_sold_daily_oracle(date) exists, leaving it alone';
         return;
     end if;
-    raise notice 'guarding refresh_cardtrader_sold_daily(%) — security definer: %, owner: %, acl: %',
-        args, definer, owner, coalesce(original::text[], '(defaults)');
+    raise notice 'guarding refresh_cardtrader_sold_daily(%) — security definer: %, owner: %, acl entries: %',
+        args, definer, func_owner, coalesce(array_length(original, 1), 0);
     alter function public.refresh_cardtrader_sold_daily(target_day date)
         rename to refresh_cardtrader_sold_daily_oracle;
 
@@ -173,7 +173,15 @@ begin
     -- caller had them there before this file ran.
     execute format('alter function public.refresh_cardtrader_sold_daily(target_day date) %s',
                    case when definer then 'security definer' else 'security invoker' end);
-    execute format('alter function public.refresh_cardtrader_sold_daily(target_day date) owner to %I', owner);
+    begin
+        execute format('alter function public.refresh_cardtrader_sold_daily(target_day date) owner to %I', func_owner);
+    exception when insufficient_privilege then
+        -- Applying role is not a member of the function's owner role (this writer's function
+        -- may be owned by postgres). The guard still works owned by the applying role; the
+        -- notice says who has to run the ALTER.
+        raise warning 'guard stays owned by current_user: run "alter function public.refresh_cardtrader_sold_daily(target_day date) owner to %" as %',
+            func_owner, func_owner;
+    end;
 
     -- The guard's EXECUTE privileges are the original function's, exactly: the captured
     -- proacl is replayed onto it, grant for grant, and PUBLIC is revoked first so a version

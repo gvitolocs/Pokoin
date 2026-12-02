@@ -575,7 +575,8 @@ fn compare_diff(before: &[SoldRow], after: &[SoldRow], top: usize) -> Value {
         .iter()
         .filter_map(|old| {
             let new = after.iter().find(|row| row.key == old.key)?;
-            (new.median_pkn - old.median_pkn).abs() > 0.0001.then_some((old, new))
+            let delta = (new.median_pkn - old.median_pkn).abs();
+            (delta > 0.0001).then_some((old, new))
         })
         .collect();
     let sum: f64 = changes
