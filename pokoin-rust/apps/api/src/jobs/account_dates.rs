@@ -387,11 +387,11 @@ mod tests {
             params.created_at,
             ["2025-12-01T10:30:00.123Z", "2025-12-01T10:30:00.123Z"]
         );
-        assert_eq!(params.last_sign_in, ["2025-12-01T14:40:00.000Z", ""]);
+        assert_eq!(params.last_sign_in, ["2025-12-01T14:40:00Z", ""]);
         assert_eq!(params.provider_ids, ["password,google.com", ""]);
         assert_eq!(params.email_verified, [true, true]);
         assert_eq!(params.disabled, [false, false]);
-        assert_eq!(params.synced_at, "2025-12-02T00:00:00.000Z");
+        assert_eq!(params.synced_at, "2025-12-02T00:00:00Z");
         // Arrays of one length are what `unnest` zips.
         assert_eq!(params.last_sign_in.len(), params.rows());
         assert_eq!(params.provider_ids.len(), params.rows());
@@ -437,9 +437,9 @@ mod tests {
     fn the_millisecond_stamp_becomes_an_rfc3339_timestamptz() {
         let params = params(&[row(CREATED, Some(SIGNED_IN), &[])], NOW);
         assert_eq!(params.created_at[0], "2025-12-01T10:30:00.123Z");
-        assert_eq!(params.last_sign_in[0], "2025-12-01T14:40:00.000Z");
+        assert_eq!(params.last_sign_in[0], "2025-12-01T14:40:00Z");
         let params = params(&[], 0);
-        assert_eq!(params.synced_at, "1970-01-01T00:00:00.000Z");
+        assert_eq!(params.synced_at, "1970-01-01T00:00:00Z");
         assert_eq!(params.rows(), 0);
     }
 
