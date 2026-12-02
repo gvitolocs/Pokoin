@@ -402,6 +402,19 @@ async fn live_picks(pool: &PgPool) -> i64 {
         .unwrap()
 }
 
+/// The live picks of one item only. A test that works a second item after the
+/// first keeps the first item's row live, so its counts are of the item under
+/// test; `live_picks` stays the whole-database count.
+async fn item_live_picks(pool: &PgPool, item: &str) -> i64 {
+    sqlx::query_scalar(
+        "select count(*) from public.cardtrader_zero_picks where state = 'picked' and item_id = $1",
+    )
+    .bind(item)
+    .fetch_one(pool)
+    .await
+    .unwrap()
+}
+
 #[tokio::test]
 async fn one_copy_is_claimed_by_one_line_of_the_order() {
     let Some((pool, app)) = claims_app("zero_picks_claims").await else {
@@ -871,15 +884,36 @@ async fn a_bare_line_key_and_the_tied_key_of_one_item_are_one_line() {
     assert_eq!(status, StatusCode::CONFLICT, "{late}");
     assert_eq!(late["code"], "line_already_picked");
     assert_eq!(row(&pool, &q).await, (1, "active".into(), "box·Q".into()));
-    assert_eq!(live_picks(&pool).await, 1);
+    assert_eq!(
+        item_live_picks(&pool, "12").await,
+        1,
+        "one line, one live pick"
+    );
+    // Item 11's pick from the first half of this test is still live, so the
+    // database total is two: a line is counted on its own item.
+    assert_eq!(item_live_picks(&pool, "11").await, 1);
+    assert_eq!(live_picks(&pool).await, 2, "one live pick per item");
     let (status, same_copy) = post(line_body("12", "12", &p, Some(&sold2), "pick")).await;
     assert_eq!(status, StatusCode::OK, "{same_copy}");
+    assert_eq!(same_copy["inventory"], "unchanged");
     assert_eq!(same_copy["pick"]["id"], first["pick"]["id"]);
+    assert_eq!(
+        item_live_picks(&pool, "12").await,
+        1,
+        "the replay wrote no row"
+    );
     // Undo under the bare key of the tied-key pick.
     let (status, undone) = post(line_body("12", "12", &p, Some(&sold2), "undo")).await;
     assert_eq!(status, StatusCode::OK, "{undone}");
     assert_eq!(undone["pick"]["state"], "undone");
-    assert_eq!(live_picks(&pool).await, 0);
+    assert_eq!(undone["inventory"], "restored");
+    assert_eq!(row(&pool, &p).await, (1, "active".into(), "box·P".into()));
+    assert_eq!(
+        row(&pool, &sold2).await,
+        (0, "sold_out".into(), "box·T".into())
+    );
+    assert_eq!(item_live_picks(&pool, "12").await, 0);
+    assert_eq!(live_picks(&pool).await, 1, "only item 11's pick is left");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
