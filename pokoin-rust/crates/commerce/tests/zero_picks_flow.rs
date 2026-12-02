@@ -712,7 +712,10 @@ async fn hold_picks_table(db: &str) -> sqlx::postgres::PgConnection {
     let mut conn = sqlx::postgres::PgConnection::connect(&format!("{server}/{db}"))
         .await
         .expect("blocker connection");
-    sqlx::raw_sql("begin").execute(&mut conn).await.expect("begin");
+    sqlx::raw_sql("begin")
+        .execute(&mut conn)
+        .await
+        .expect("begin");
     sqlx::raw_sql("lock table public.cardtrader_zero_picks in exclusive mode")
         .execute(&mut conn)
         .await
@@ -721,7 +724,10 @@ async fn hold_picks_table(db: &str) -> sqlx::postgres::PgConnection {
 }
 
 async fn release_picks_table(mut conn: sqlx::postgres::PgConnection) {
-    sqlx::raw_sql("commit").execute(&mut conn).await.expect("release");
+    sqlx::raw_sql("commit")
+        .execute(&mut conn)
+        .await
+        .expect("release");
 }
 
 fn spawn_pick(app: &Router, body: Value) -> tokio::task::JoinHandle<(StatusCode, Value)> {
@@ -780,7 +786,11 @@ async fn a_line_picking_two_boxes_at_once_leaves_one_pick() {
     assert_eq!(cleared.len(), 1, "one box gave its place up: {answers:?}");
     for (copy, place) in [(&x, "box·X"), (&y, "box·Y")] {
         if cleared[0] != *copy {
-            assert_eq!(row(&pool, copy).await.2, place, "the other box is untouched");
+            assert_eq!(
+                row(&pool, copy).await.2,
+                place,
+                "the other box is untouched"
+            );
         }
     }
     assert_eq!(
@@ -834,7 +844,10 @@ async fn a_bare_line_key_and_the_tied_key_of_one_item_are_one_line() {
     assert_eq!(status, StatusCode::OK, "{undone}");
     assert_eq!(undone["inventory"], "restored");
     assert_eq!(row(&pool, &x).await, (1, "active".into(), "box·X".into()));
-    assert_eq!(row(&pool, &sold).await, (0, "sold_out".into(), "box·S".into()));
+    assert_eq!(
+        row(&pool, &sold).await,
+        (0, "sold_out".into(), "box·S".into())
+    );
     assert_eq!(live_picks(&pool).await, 0);
     // The line is free again: either key form may pick a box now.
     let (status, again) = post(line_body("11", "11", &y, Some(&sold), "pick")).await;
@@ -845,7 +858,14 @@ async fn a_bare_line_key_and_the_tied_key_of_one_item_are_one_line() {
     let sold2 = insert(&pool, 0, "sold_out", "box·T", "ct:932", "NM").await;
     let p = insert(&pool, 1, "active", "box·P", "ct:932", "NM").await;
     let q = insert(&pool, 1, "active", "box·Q", "ct:932", "NM").await;
-    let (status, first) = post(line_body("12", &format!("12@{p}"), &p, Some(&sold2), "pick")).await;
+    let (status, first) = post(line_body(
+        "12",
+        &format!("12@{p}"),
+        &p,
+        Some(&sold2),
+        "pick",
+    ))
+    .await;
     assert_eq!(status, StatusCode::OK, "{first}");
     let (status, late) = post(line_body("12", "12", &q, Some(&sold2), "pick")).await;
     assert_eq!(status, StatusCode::CONFLICT, "{late}");
@@ -876,8 +896,14 @@ async fn an_item_split_over_two_boxes_still_picks_both_at_once() {
     let y = insert(&pool, 1, "active", "box·Y", "ct:941", "NM").await;
     let blocker = hold_picks_table(db).await;
     let pending = vec![
-        spawn_pick(&app, line_body("13", &format!("13@{a1}"), &x, Some(&a1), "pick")),
-        spawn_pick(&app, line_body("13", &format!("13@{a2}"), &y, Some(&a2), "pick")),
+        spawn_pick(
+            &app,
+            line_body("13", &format!("13@{a1}"), &x, Some(&a1), "pick"),
+        ),
+        spawn_pick(
+            &app,
+            line_body("13", &format!("13@{a2}"), &y, Some(&a2), "pick"),
+        ),
     ];
     tokio::time::sleep(std::time::Duration::from_millis(500)).await;
     for handle in &pending {
@@ -919,7 +945,14 @@ async fn an_item_split_over_two_boxes_still_picks_both_at_once() {
     .await;
     assert_eq!(status, StatusCode::OK, "{undone}");
     assert_eq!(row(&pool, &x).await, (1, "active".into(), "box·X".into()));
-    assert_eq!(row(&pool, &a1).await, (0, "sold_out".into(), "box·A1".into()));
-    assert_eq!(row(&pool, &y).await.0, 0, "the other line keeps its copy out");
+    assert_eq!(
+        row(&pool, &a1).await,
+        (0, "sold_out".into(), "box·A1".into())
+    );
+    assert_eq!(
+        row(&pool, &y).await.0,
+        0,
+        "the other line keeps its copy out"
+    );
     assert_eq!(live_picks(&pool).await, 1);
 }
