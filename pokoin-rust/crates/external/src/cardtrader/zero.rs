@@ -5252,6 +5252,43 @@ mod tests {
     }
 
     #[test]
+    fn a_bare_key_pick_settles_the_items_tied_line() {
+        // The pick row was written from a list that names only the item (the
+        // copy was unknown); the reload ties the same line to its copy. One
+        // sale line either way, so the list shows it picked and offers it no
+        // other box, exactly where the handler answers `line_already_picked`.
+        let before = vec![
+            stocked(N1, 1, "active", "box1·1", "2026-09-01T00:00:00.000Z"),
+            stocked(N2, 1, "active", "box2·1", "2026-09-02T00:00:00.000Z"),
+            stocked(N3, 1, "active", "box3·1", "2026-09-03T00:00:00.000Z"),
+        ];
+        let items = || {
+            vec![
+                item("11", "101", 1, 10),
+                item("12", "101", 1, 10),
+                item("13", "101", 1, 10),
+            ]
+        };
+        // Line 11 took N3's only copy under the bare key "11"; N1 gained it.
+        let mut after = before.clone();
+        after[0]["quantity_available"] = json!(2);
+        after[2] = stocked(N3, 0, "sold_out", "", "2026-09-03T00:00:00.000Z");
+        let picks = [live_pick("11", "11", N3, N1, "swap", 1, "box3·1")];
+        let out = annotated(items(), &before, &after, &picks, &HashMap::new());
+        assert_eq!(out[0]["lineKey"], json!(format!("11@{N1}")));
+        assert_eq!(out[0]["picked"], 1, "the bare-key row is this line's pick");
+        assert_eq!(out[0]["ownTaken"], false, "its own pick never takes its box");
+        assert_eq!(candidate(&out[0], N2)["taken"], true, "one line, one box");
+        assert_eq!(
+            out[0]["pickedFrom"],
+            json!([{ "listingId": N3, "location": "box3·1", "quantity": 1 }])
+        );
+        // A bare key is one item's line, never another item's: 13 keeps N1.
+        assert_eq!(out[2]["picked"], 0);
+        assert_eq!(candidate(&out[2], N1)["taken"], false);
+    }
+
+    #[test]
     fn the_first_finalize_of_a_sold_out_box_takes_it_from_the_other_lines() {
         let before = vec![
             stocked(N1, 0, "sold_out", "box1·1", "2026-09-01T00:00:00.000Z"),

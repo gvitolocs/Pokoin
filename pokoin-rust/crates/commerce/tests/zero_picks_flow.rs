@@ -679,3 +679,247 @@ async fn a_pick_must_be_a_copy_of_the_lines_own_finish() {
     assert_eq!(swapped["inventory"], "swapped");
     assert_eq!(row(&pool, &plain).await.0, 0);
 }
+
+// ---------------------------------------------- one line, whatever key form
+//
+// The Zero list names a line `{itemId}@{listingId}` when it ties it to a copy
+// and the bare `{itemId}` when it cannot (`zero.rs` `make_line`); a reload of
+// the same sale can therefore arrive with either key form. Both are one sale
+// line: one box, one pick. These three tests are that rule and the per-line
+// lock that makes it hold when the two requests race.
+
+/// A pick or undo body naming the line key the client actually sends.
+fn line_body(
+    item: &str,
+    line_key: &str,
+    listing: &str,
+    allocated: Option<&str>,
+    action: &str,
+) -> Value {
+    json!({
+        "action": action, "orderId": "9001", "orderCode": "CT9001", "itemId": item, "lineKey": line_key,
+        "listingId": listing, "allocatedListingId": allocated, "quantity": 1, "unitCents": 120, "currency": "eur",
+    })
+}
+
+/// A connection holding the picks table in EXCLUSIVE mode: a plain read of it
+/// still passes, an insert waits for this transaction. The window in which the
+/// requests under test have read the picks and not yet written theirs.
+async fn hold_picks_table(db: &str) -> sqlx::postgres::PgConnection {
+    use sqlx::Connection as _;
+    let url = std::env::var("POKOIN_TEST_DATABASE_URL").expect("test url");
+    let (server, _) = url.rsplit_once('/').unwrap();
+    let mut conn = sqlx::postgres::PgConnection::connect(&format!("{server}/{db}"))
+        .await
+        .expect("blocker connection");
+    sqlx::raw_sql("begin").execute(&mut conn).await.expect("begin");
+    sqlx::raw_sql("lock table public.cardtrader_zero_picks in exclusive mode")
+        .execute(&mut conn)
+        .await
+        .expect("table lock");
+    conn
+}
+
+async fn release_picks_table(mut conn: sqlx::postgres::PgConnection) {
+    sqlx::raw_sql("commit").execute(&mut conn).await.expect("release");
+}
+
+fn spawn_pick(app: &Router, body: Value) -> tokio::task::JoinHandle<(StatusCode, Value)> {
+    let app = app.clone();
+    tokio::spawn(async move { send(&app, "POST", "/api/cardtrader-zero-pick", Some(body)).await })
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_line_picking_two_boxes_at_once_leaves_one_pick() {
+    let db = "zero_picks_one_line_race";
+    let Some((pool, app)) = claims_app(db).await else {
+        return;
+    };
+    // One line, no allocation, two sold-out boxes of one card: whichever tab
+    // commits first owns the line, the other is told to undo it first.
+    let x = insert(&pool, 0, "sold_out", "box·X", "ct:921", "NM").await;
+    let y = insert(&pool, 0, "sold_out", "box·Y", "ct:921", "NM").await;
+    let blocker = hold_picks_table(db).await;
+    let pending: Vec<_> = [&x, &y]
+        .into_iter()
+        .map(|copy| spawn_pick(&app, line_body("96", "96", copy, None, "pick")))
+        .collect();
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    for handle in &pending {
+        assert!(
+            !handle.is_finished(),
+            "both requests are inside the window the table lock holds open"
+        );
+    }
+    release_picks_table(blocker).await;
+    let answers: Vec<(StatusCode, Value)> = futures_util::future::join_all(pending)
+        .await
+        .into_iter()
+        .map(|done| done.expect("pick request"))
+        .collect();
+    let won: Vec<_> = answers
+        .iter()
+        .filter(|(status, _)| *status == StatusCode::OK)
+        .collect();
+    assert_eq!(won.len(), 1, "one line, one pick: {answers:?}");
+    assert_eq!(won[0].1["pick"]["kind"], "finalize");
+    let lost = answers
+        .iter()
+        .find(|(status, _)| *status != StatusCode::OK)
+        .expect("the other request");
+    assert_eq!(lost.0, StatusCode::CONFLICT, "{answers:?}");
+    assert_eq!(lost.1["code"], "line_already_picked");
+    assert_eq!(live_picks(&pool).await, 1);
+    // The sale emptied one box and left the other as it was, and wrote once.
+    let mut cleared: Vec<String> = Vec::new();
+    for copy in [&x, &y] {
+        if row(&pool, copy).await.2.is_empty() {
+            cleared.push(copy.clone());
+        }
+    }
+    assert_eq!(cleared.len(), 1, "one box gave its place up: {answers:?}");
+    for (copy, place) in [(&x, "box·X"), (&y, "box·Y")] {
+        if cleared[0] != *copy {
+            assert_eq!(row(&pool, copy).await.2, place, "the other box is untouched");
+        }
+    }
+    assert_eq!(
+        won[0].1["pick"]["listingId"].as_str().unwrap(),
+        cleared[0].as_str()
+    );
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("select count(*) from public.marketplace_outbox")
+            .fetch_one(&pool)
+            .await
+            .unwrap(),
+        1,
+        "one listing row changed"
+    );
+}
+
+#[tokio::test]
+async fn a_bare_line_key_and_the_tied_key_of_one_item_are_one_line() {
+    let Some((pool, app)) = claims_app("zero_picks_line_key_forms").await else {
+        return;
+    };
+    let post = |body: Value| send(&app, "POST", "/api/cardtrader-zero-pick", Some(body));
+
+    // --- the degraded list names the item, the reload ties it to copy X.
+    let sold = insert(&pool, 0, "sold_out", "box·S", "ct:931", "NM").await;
+    let x = insert(&pool, 1, "active", "box·X", "ct:931", "NM").await;
+    let y = insert(&pool, 1, "active", "box·Y", "ct:931", "NM").await;
+    let (status, bare) = post(line_body("11", "11", &x, Some(&sold), "pick")).await;
+    assert_eq!(status, StatusCode::OK, "{bare}");
+    assert_eq!(bare["inventory"], "swapped");
+    assert_eq!(bare["pick"]["lineKey"], "11");
+    assert_eq!(row(&pool, &x).await, (0, "sold_out".into(), String::new()));
+    assert_eq!(row(&pool, &sold).await.0, 1);
+    // The healthy line {item}@X asking for another box is the same line: it has
+    // its box already, so Y keeps its copy and nothing is written.
+    let tied = format!("11@{x}");
+    let (status, refused) = post(line_body("11", &tied, &y, Some(&x), "pick")).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{refused}");
+    assert_eq!(refused["code"], "line_already_picked");
+    assert_eq!(row(&pool, &y).await, (1, "active".into(), "box·Y".into()));
+    assert_eq!(live_picks(&pool).await, 1, "one line, one live pick");
+    // The copy it did pick, asked again under the tied key: the replay of that
+    // row, never "taken by another line".
+    let (status, replay) = post(line_body("11", &tied, &x, Some(&sold), "pick")).await;
+    assert_eq!(status, StatusCode::OK, "{replay}");
+    assert_eq!(replay["inventory"], "unchanged");
+    assert_eq!(replay["pick"]["id"], bare["pick"]["id"]);
+    assert_eq!(live_picks(&pool).await, 1);
+    // An undo sent under the tied key reverses the bare-key pick.
+    let (status, undone) = post(line_body("11", &tied, &x, Some(&sold), "undo")).await;
+    assert_eq!(status, StatusCode::OK, "{undone}");
+    assert_eq!(undone["inventory"], "restored");
+    assert_eq!(row(&pool, &x).await, (1, "active".into(), "box·X".into()));
+    assert_eq!(row(&pool, &sold).await, (0, "sold_out".into(), "box·S".into()));
+    assert_eq!(live_picks(&pool).await, 0);
+    // The line is free again: either key form may pick a box now.
+    let (status, again) = post(line_body("11", "11", &y, Some(&sold), "pick")).await;
+    assert_eq!(status, StatusCode::OK, "{again}");
+    assert_eq!(row(&pool, &y).await, (0, "sold_out".into(), String::new()));
+
+    // --- the reverse order: the tied key picks first, the bare key asks another.
+    let sold2 = insert(&pool, 0, "sold_out", "box·T", "ct:932", "NM").await;
+    let p = insert(&pool, 1, "active", "box·P", "ct:932", "NM").await;
+    let q = insert(&pool, 1, "active", "box·Q", "ct:932", "NM").await;
+    let (status, first) = post(line_body("12", &format!("12@{p}"), &p, Some(&sold2), "pick")).await;
+    assert_eq!(status, StatusCode::OK, "{first}");
+    let (status, late) = post(line_body("12", "12", &q, Some(&sold2), "pick")).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{late}");
+    assert_eq!(late["code"], "line_already_picked");
+    assert_eq!(row(&pool, &q).await, (1, "active".into(), "box·Q".into()));
+    assert_eq!(live_picks(&pool).await, 1);
+    let (status, same_copy) = post(line_body("12", "12", &p, Some(&sold2), "pick")).await;
+    assert_eq!(status, StatusCode::OK, "{same_copy}");
+    assert_eq!(same_copy["pick"]["id"], first["pick"]["id"]);
+    // Undo under the bare key of the tied-key pick.
+    let (status, undone) = post(line_body("12", "12", &p, Some(&sold2), "undo")).await;
+    assert_eq!(status, StatusCode::OK, "{undone}");
+    assert_eq!(undone["pick"]["state"], "undone");
+    assert_eq!(live_picks(&pool).await, 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_item_split_over_two_boxes_still_picks_both_at_once() {
+    let db = "zero_picks_split_race";
+    let Some((pool, app)) = claims_app(db).await else {
+        return;
+    };
+    // One item, two sale lines: the webhook sold two copies of it, so the list
+    // ties each line to its own box. They are two lines, never one group.
+    let a1 = insert(&pool, 0, "sold_out", "box·A1", "ct:941", "NM").await;
+    let a2 = insert(&pool, 0, "sold_out", "box·A2", "ct:941", "NM").await;
+    let x = insert(&pool, 1, "active", "box·X", "ct:941", "NM").await;
+    let y = insert(&pool, 1, "active", "box·Y", "ct:941", "NM").await;
+    let blocker = hold_picks_table(db).await;
+    let pending = vec![
+        spawn_pick(&app, line_body("13", &format!("13@{a1}"), &x, Some(&a1), "pick")),
+        spawn_pick(&app, line_body("13", &format!("13@{a2}"), &y, Some(&a2), "pick")),
+    ];
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    for handle in &pending {
+        assert!(!handle.is_finished(), "both requests are inside the window");
+    }
+    release_picks_table(blocker).await;
+    let answers: Vec<(StatusCode, Value)> = futures_util::future::join_all(pending)
+        .await
+        .into_iter()
+        .map(|done| done.expect("pick request"))
+        .collect();
+    for answer in &answers {
+        assert_eq!(answer.0, StatusCode::OK, "{answer:?}");
+        assert_eq!(answer.1["inventory"], "swapped", "{answers:?}");
+    }
+    assert_eq!(live_picks(&pool).await, 2);
+    let mut ids: Vec<String> = answers
+        .iter()
+        .map(|(_, body)| body["pick"]["id"].to_string())
+        .collect();
+    ids.sort();
+    ids.dedup();
+    assert_eq!(ids.len(), 2, "two rows, not one replay");
+    for copy in [&x, &y] {
+        let after = row(&pool, copy).await;
+        assert_eq!(after.0, 0, "{copy} lost its copy: {after:?}");
+        assert_eq!(after.2, "", "the emptied box lost its place: {after:?}");
+    }
+    for allocated in [&a1, &a2] {
+        assert_eq!(row(&pool, allocated).await.0, 1);
+    }
+    // Undoing one line leaves the other's pick live.
+    let (status, undone) = send(
+        &app,
+        "POST",
+        "/api/cardtrader-zero-pick",
+        Some(line_body("13", &format!("13@{a1}"), &x, Some(&a1), "undo")),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{undone}");
+    assert_eq!(row(&pool, &x).await, (1, "active".into(), "box·X".into()));
+    assert_eq!(row(&pool, &a1).await, (0, "sold_out".into(), "box·A1".into()));
+    assert_eq!(row(&pool, &y).await.0, 0, "the other line keeps its copy out");
+    assert_eq!(live_picks(&pool).await, 1);
+}
