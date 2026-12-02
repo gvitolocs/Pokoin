@@ -333,6 +333,7 @@ class GpuOcrDeviceAndThreads(unittest.TestCase):
         self.assertIn("--threads", text)
         self.assertIn("POKOIN_ORT_ROCM_DIR", text)
         self.assertIn("1..64", text)
+        self.assertIn("clamped", text)
 
 
 class GpuEnvironmentPreparation(unittest.TestCase):
@@ -388,11 +389,13 @@ class GpuEnvironmentPreparation(unittest.TestCase):
 
     def test_apply_threads_keeps_an_exported_value_when_unset(self):
         env = {"OMP_NUM_THREADS": "9"}
-        GPU.apply_threads(env, 4, False)
+        self.assertEqual(GPU.apply_threads(env, 4, False), 9)
         self.assertEqual(env["OMP_NUM_THREADS"], "9")
-        GPU.apply_threads(env, 4, True)
+        self.assertEqual(GPU.apply_threads(env, 4, True), 4)
         self.assertEqual(env["OMP_NUM_THREADS"], "4")
-        GPU.apply_threads({}, 4, False)
+        fresh = {}
+        self.assertEqual(GPU.apply_threads(fresh, 4, False), 4)
+        self.assertEqual(fresh, {"OMP_NUM_THREADS": "4"})
 
 
 class GpuOcrEngine(unittest.TestCase):
@@ -400,12 +403,39 @@ class GpuOcrEngine(unittest.TestCase):
         self.assertEqual(GPU.ENGINES["gpu"], "ppocrv5-onnx-rocm")
         self.assertEqual(GPU.ENGINES["cpu"], "ppocrv5-onnx-cpu")
 
-    def test_record_engine_follows_the_device(self):
-        chosen = {"cpu": "ppocrv5-onnx-cpu", "gpu": "ppocrv5-onnx-rocm"}
+
+class GpuOcrThreadDecision(unittest.TestCase):
+    """The decisions main() takes from --threads and --device."""
+
+    def test_flag_beats_an_exported_value(self):
+        self.assertEqual(GPU.effective_threads(12, True, {"OMP_NUM_THREADS": "9"}), 12)
+
+    def test_exported_value_is_effective_without_the_flag(self):
+        self.assertEqual(GPU.effective_threads(4, False, {"OMP_NUM_THREADS": "9"}), 9)
+        self.assertEqual(GPU.effective_threads(4, False, {"OMP_NUM_THREADS": " 9 "}), 9)
+
+    def test_default_when_nothing_is_given_or_exported(self):
+        self.assertEqual(GPU.effective_threads(4, False, {}), 4)
+        self.assertEqual(GPU.effective_threads(4, False, {"OMP_NUM_THREADS": "all"}), 4)
+
+    def test_session_hint_is_clamped_to_the_cpu_count(self):
+        self.assertEqual(GPU.clamp_threads(32, 8), (8, True))
+        self.assertEqual(GPU.clamp_threads(8, 8), (8, False))
+        self.assertEqual(GPU.clamp_threads(6, 8), (6, False))
+        self.assertEqual(GPU.clamp_threads(32, None), (32, False))
+
+    def test_rocm_patch_is_gpu_only(self):
+        self.assertTrue(GPU.use_rocm_patch("gpu"))
+        self.assertFalse(GPU.use_rocm_patch("cpu"))
+
+    def test_prepare_runtime_settles_on_the_effective_count(self):
         with tempfile.TemporaryDirectory() as raw:
-            for device, engine in chosen.items():
-                args = gpu_args(raw, "--device", device)
-                self.assertEqual(GPU.ENGINES[args.device], engine)
+            args = gpu_args(raw, "--device", "cpu")
+            env = {"OMP_NUM_THREADS": "9"}
+            GPU.prepare_runtime(args, env, [])
+            self.assertEqual(args.threads, 9)
+            self.assertEqual(env, {"OMP_NUM_THREADS": "9"})
+            self.assertEqual(GPU.clamp_threads(args.threads, 4), (4, True))
 
 
 class GpuOrtRuntimeDir(unittest.TestCase):
