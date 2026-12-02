@@ -108,6 +108,33 @@ def needs_footer_retry(row: dict | None) -> bool:
     return bool(row.get("junk"))
 
 
+def first_bad_id_row(rows: list[dict]) -> tuple[int, str, str] | None:
+    """(csv line, column, value) of the first row whose ct_id or card_id is not an int."""
+    for line, row in enumerate(rows, start=1):
+        for column in ("ct_id", "card_id"):
+            value = str(row.get(column)) if row.get(column) is not None else ""
+            try:
+                int(value)
+            except ValueError:
+                return (line, column, value)
+    return None
+
+
+def dedupe_rows_by_ct_id(rows: list[dict]) -> tuple[list[dict], int]:
+    """Keep the first row per ct_id; also return how many duplicate rows were dropped."""
+    seen: set[int] = set()
+    kept: list[dict] = []
+    dropped = 0
+    for row in rows:
+        ct_id = int(row["ct_id"])
+        if ct_id in seen:
+            dropped += 1
+            continue
+        seen.add(ct_id)
+        kept.append(row)
+    return kept, dropped
+
+
 def patch_rapidocr_rocm() -> None:
     from rapidocr_onnxruntime.utils import infer_engine as ie
 
@@ -168,7 +195,9 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
         action="store_true",
         help=(
             "OCR only the bottom strip of every CSV row and stamp crop=footer, "
-            "ignoring earlier output. For the Latin Illus. line on JP/CN/KR prints."
+            "ignoring earlier output. For the Latin Illus. line on JP/CN/KR prints. "
+            "Repeated ct_id rows are read once (the first). A rerun reads every row "
+            "again and appends, so a consumer takes the LAST record per ct_id."
         ),
     )
     args = parser.parse_args(argv)
@@ -228,6 +257,11 @@ def main() -> None:
 
     mod = load_cpu_mod()
     rows = mod.load_csv(Path(args.csv))
+    bad = first_bad_id_row(rows)
+    if bad is not None:
+        usage_error(
+            f"--csv {args.csv} line {bad[0]}: {bad[1]} is not an integer: {bad[2]!r}"
+        )
     mod.attach_paths(rows)
     out = Path(args.out)
     out.parent.mkdir(parents=True, exist_ok=True)
@@ -236,8 +270,9 @@ def main() -> None:
     ]
     prior = {} if args.footer_only else latest_ocr_rows(out, *[Path(p) for p in also])
     parity = args.parity
+    dup_dropped = 0
     if args.footer_only:
-        todo = list(rows)
+        todo, dup_dropped = dedupe_rows_by_ct_id(rows)
         done = set()
         parity = "all"
     elif args.retry_junk_footer:
@@ -257,7 +292,8 @@ def main() -> None:
         todo = todo[: args.limit]
     print(
         f"gpu ppocrv5-onnx-rocm todo {len(todo)} resume {len(done)} "
-        f"parity={parity} footer={args.retry_junk_footer} footer_only={args.footer_only}",
+        f"parity={parity} footer={args.retry_junk_footer} footer_only={args.footer_only} "
+        f"dup_dropped={dup_dropped}",
         flush=True,
     )
     if not todo:
