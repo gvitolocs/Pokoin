@@ -182,11 +182,11 @@ pub async fn matches(db:&DbPools,game:&str,id:&str,hint:&str,locale:&str)->ApiRe
   assert_eq!(product_ids(&json!({"card_market_ids":[918850]})),vec![918850]);
   assert_eq!(product_ids(&json!({"card_market_ids":["918850"]})),vec![918850]);
   assert_eq!(product_ids(&json!({"card_market_ids":[1,1,2]})),vec![1,2]);
-  assert_eq!(product_ids(&json!({"card_market_ids":null})),vec![]);
-  assert_eq!(product_ids(&json!({"card_market_ids":"x"})),vec![]);
-  assert_eq!(product_ids(&json!({"card_market_ids":{"a":1}})),vec![]);
-  assert_eq!(product_ids(&json!({"card_market_ids":[0,-3]})),vec![]);
-  assert_eq!(product_ids(&json!({"name":"Rotom"})),vec![]);
+  assert!(product_ids(&json!({"card_market_ids":null})).is_empty());
+  assert!(product_ids(&json!({"card_market_ids":"x"})).is_empty());
+  assert!(product_ids(&json!({"card_market_ids":{"a":1}})).is_empty());
+  assert!(product_ids(&json!({"card_market_ids":[0,-3]})).is_empty());
+  assert!(product_ids(&json!({"name":"Rotom"})).is_empty());
  }
  #[test]fn one_product_id_opens_the_product_page_not_a_search(){
   let row=json!({"card_id":"836960","name":"Rotom","expansion_name":"Delta Reign","expansion_number":"034","card_market_ids":[918850]});
