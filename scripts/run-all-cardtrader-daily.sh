@@ -9,11 +9,11 @@ mkdir -p "$POKOIN_CATALOG_RUN_ROOT"
 run_started_at=$(date -u +%FT%TZ)
 result=0
 # Per-stage memory caps. Every stage runs in its own systemd scope below, which is outside
-# this unit's cgroup, so these values are the only thing bounding it: on 2026-11-28 the
-# unit-wide MemoryMax let the listing dump grow to 3.9 GB and the kernel killed the artwork
-# stage and then the dump, and every later stage with them. THE LEAD REPLACES THESE DEFAULTS
-# WITH MEASURED VALUES BEFORE THE MERGE. Each is overridable from the environment; an override
-# set to empty stays empty, and run_stage refuses that stage instead of starting it uncapped.
+# this unit's cgroup, so the only thing bounding that stage is its own cap: on 2026-11-28 the
+# listing dump grew to 3.9 GB of the unit's 4 GB, the kernel killed the artwork stage and then
+# the dump, and every stage after them with them. Each value here is the MemoryMax of that
+# stage's scope and can be overridden from the environment; an override set to empty stays
+# empty, and run_stage refuses that stage instead of starting it uncapped.
 POKOIN_DAILY_SLICE="${POKOIN_DAILY_SLICE:-pokoin-daily.slice}"
 POKOIN_DAILY_MEM_PREFLIGHT="${POKOIN_DAILY_MEM_PREFLIGHT-512M}"
 POKOIN_DAILY_MEM_CATALOG="${POKOIN_DAILY_MEM_CATALOG-2G}"
