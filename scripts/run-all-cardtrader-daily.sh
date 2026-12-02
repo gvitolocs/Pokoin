@@ -34,21 +34,32 @@ run_stamp=$(date -u +%Y%m%dT%H%M%SZ)
 # a signal leaves it, so a stage that was still running can be read afterwards. Empty when the
 # run root is unusable, and then the stages run directly.
 scope_dir=$(mktemp -d "$POKOIN_CATALOG_RUN_ROOT/.scopes.XXXXXX" 2>/dev/null) || scope_dir=""
+# The stop state is a file, not only a variable, and it is named before the first stage runs:
+# the dump is a subshell forked long before any handler can set a variable in its parent, so a
+# variable there always reads 0 and the dump scope can still start behind the summary. Without
+# a marker directory the run root carries it, under a name no other run shares. A run root
+# nothing can be written to leaves the variable for this shell and nothing for the dump's.
+if [[ -n "$scope_dir" ]]; then
+  stop_file="$scope_dir/stopping"
+else
+  stop_file="$POKOIN_CATALOG_RUN_ROOT/.stopping.$run_stamp.$$"
+fi
 # Stages report only once they have finished, so an interrupted run never shows a
 # stage that did not run as passed.
 stage_args=()
 dump_pid=""
-# Recorded before the dump is started: a signal can arrive in the window between `&` and
-# dump_pid=$!, and by then the unit name and the marker path are already known.
+# Recorded before the dump is started, and only when the dump is going to run in a scope: a
+# signal can arrive in the window between `&` and dump_pid=$!, and a stage that runs directly
+# has no unit for anyone to stop.
 dump_unit=""
 # The stage that is running right now, so a signal can stop it: a scope is outside the
 # unit, so `systemctl stop` of the unit no longer reaches it.
 running_stage=""
 running_unit=""
 running_pid=""
+# Decided by the probe before the first stage runs, and only ever downgraded.
 daily_scope_mode=""
-# Set by the signal handler before it stops anything: after it is set, no stage command may
-# be started any more, so an interrupted run cannot leave a stage running behind the summary.
+# This shell's copy of the stop state; the file is the copy the subshells see.
 stopping=0
 # Whether this shell has already printed the run-wide "no scopes" line, for the case where the
 # marker directory itself cannot be written and so cannot carry that notice either.
@@ -80,10 +91,15 @@ notify() {
 stage_unit() { printf 'pokoin-daily-%s-%s' "$1" "$run_stamp"; }
 scope_marker_path() { [[ -n "$scope_dir" && -n "$1" ]] && printf '%s/%s' "$scope_dir" "$1"; }
 scope_lost() { [[ -n "$scope_dir" && -e "$scope_dir/lost" ]]; }
+# Would the next stage run in a scope of its own? The dump names its unit with this same test,
+# so a stage that is going to run directly is never asked of systemd afterwards.
+use_scope() { [[ "$daily_scope_mode" == scope && -n "$scope_dir" ]] && ! scope_lost; }
 
 # Decide once per run whether scopes can be used at all: without systemd-run, or without a
 # marker directory to tell a started stage from a failed scope, the stages run directly,
-# bounded only by the unit, and say so once. POKOIN_DAILY_SCOPES=off forces that.
+# bounded only by the unit, and say so once. POKOIN_DAILY_SCOPES=off forces that. Called from
+# the main shell only, before the first stage and before the dump's unit name is recorded: the
+# probe unit carries this run's stamp, so a second caller would ask for the same unit twice.
 probe_scopes() {
   [[ -n "$daily_scope_mode" ]] && return 0
   if [[ "${POKOIN_DAILY_SCOPES:-on}" == off ]]; then
@@ -97,7 +113,7 @@ probe_scopes() {
       --unit="pokoin-scope-probe-$run_stamp" -p MemoryMax=64M -p MemorySwapMax=0 -- true \
       >/dev/null 2>&1; then
     daily_scope_mode=direct
-    echo "run-all-cardtrader-daily: stages run without their own scope (systemd-run --user --scope unavailable)" >&2
+    echo "run-all-cardtrader-daily: stages run without their own scope (no marker directory, or systemd-run --user --scope unavailable)" >&2
   else
     daily_scope_mode=scope
   fi
@@ -132,6 +148,7 @@ no_start_marker() {
 # exactly as they were. The caller tells "the scope started" from "systemd-run failed" by the
 # marker's existence; a marker that cannot be written costs only the scopes of the later
 # stages, never a second start of this one.
+# shellcheck disable=SC2016 # $$ and $1 expand inside the stage, when the wrapper runs, not here
 scope_marker_script='printf %s "$$" >"$1" 2>/dev/null; shift; exec "$@"'
 
 # run_stage <stage> <cap> -- <cmd> [args...]: start the stage's command exactly once, inside
@@ -150,28 +167,29 @@ run_stage() {
     echo "run-all-cardtrader-daily: stage $stage has no memory cap; stage refused" >&2
     return 2
   fi
-  if (( stopping )); then
-    # The handler is already running: the interrupted summary is on its way, and a stage
-    # started now would still be running behind it. The script awaits every stage before
-    # naming the next one, so this cannot be reached in the handler's own shell.
-    echo "run-all-cardtrader-daily: $stage: not started, the run was interrupted" >&2
-    return 143
-  fi
   if [[ "$$" != "$BASHPID" ]]; then
     # Called with `&` (the background dump): the main shell's handler is the one that stops
     # this stage and sends the summary, so this subshell must never run it a second time.
     trap - TERM INT
   fi
-  probe_scopes
   marker="$(scope_marker_path "$stage")"
-  if [[ "$daily_scope_mode" == scope && -n "$marker" ]] && ! scope_lost; then
+  if use_scope; then
     unit="$(stage_unit "$stage")"
   else
     unit=""
   fi
-  # Started as a job the script waits on, so a signal can stop it without first waiting for
-  # the stage to finish on its own. In direct mode the job is the command itself; in the
-  # dump's subshell the subshell becomes it, so the caller's $! is the pid to wait on.
+  # Read immediately before the launch, and it is a file because a variable cannot reach this
+  # subshell: the handler of the parent shell sets it while the dump is already on its way, and
+  # a stage started behind the interrupted summary is a stage nobody reports on any more.
+  if (( stopping )) || [[ -e "$stop_file" ]]; then
+    echo "run-all-cardtrader-daily: $stage: not started, the run was interrupted" >&2
+    return 143
+  fi
+  # Started as a job the script waits on, so a signal can stop it without first waiting for the
+  # stage to finish on its own. In direct mode the job is the command itself; in the dump's
+  # subshell the subshell becomes it, so the caller's $! is the pid to wait on. Note what a
+  # background job of a non-interactive bash is: its stdin is /dev/null and it ignores SIGINT,
+  # so a Ctrl-C at the terminal reaches a stage only through this unit's handler and its TERM.
   running_stage="$stage"
   running_unit="$unit"
   if [[ -z "$unit" ]]; then
@@ -201,6 +219,7 @@ run_stage() {
 
 # The direct children of a pid. A stage that is a shell keeps a pending SIGTERM until its own
 # child returns, so the children have to be signalled too for the stage to end.
+# shellcheck disable=SC2317,SC2329 # reached only through the signal handler below
 children_of() {
   local parent="$1" stat line child
   for stat in /proc/[0-9]*/stat; do
@@ -216,12 +235,20 @@ children_of() {
   return 0
 }
 
-# TERM a job and everything below it, deepest first. Nothing here waits for any of them: the
-# handler has to reach the summary.
+# TERM a job, then its children, then what is below them. The parent is signalled before any
+# child is, and the children are read twice: before the signal, because a job that has already
+# exited has no children left to find (they were moved to init by then), and after it, because a
+# stage that traps the signal keeps running and can fork on its way out. Nothing here waits for
+# any of them: the handler has to reach the summary, and a stage that ends its own work on
+# SIGTERM goes on its own.
+# shellcheck disable=SC2317,SC2329 # reached only through the signal handler below
 term_tree() {
   local pid="$1" child
-  for child in $(children_of "$pid"); do term_tree "$child"; done
+  local -a before=() after=()
+  mapfile -t before < <(children_of "$pid")
   kill "$pid" 2>/dev/null
+  mapfile -t after < <(children_of "$pid")
+  for child in "${before[@]}" "${after[@]}"; do term_tree "$child"; done
   return 0
 }
 
@@ -230,11 +257,12 @@ term_tree() {
 # the interrupted summary goes out. A scope is registered a moment after systemd-run starts it,
 # so a request that fails is made again, up to three times half a second apart. If it still
 # fails the line says so, and the job kill in the handler is what ends the stage.
+# shellcheck disable=SC2317,SC2329 # reached only through the signal handler below
 stop_unit() {
-  local stage="$1" unit="$2" retry
+  local stage="$1" unit="$2"
   [[ -n "$unit" ]] || return 0
   if systemctl --user stop --no-block "$unit" 2>/dev/null; then return 0; fi
-  for retry in 1 2 3; do
+  for _ in 1 2 3; do
     sleep 0.5
     if systemctl --user stop --no-block "$unit" 2>/dev/null; then return 0; fi
   done
@@ -244,20 +272,25 @@ stop_unit() {
 
 # `systemctl stop`, a timeout or a shutdown sends SIGTERM to the whole unit. Still send
 # the summary, marked interrupted: the run killed at 06:44 UTC on 2026-10-15 sent nothing.
-# Nothing here waits for a stage to end: the scope stops on its own and the jobs are signalled.
+# Nothing here waits for a stage to end: the jobs are signalled, the scopes are asked, and both
+# go on without this shell.
 # shellcheck disable=SC2317,SC2329 # invoked by trap
 on_signal() {
   local sig="$1" code="$2" pid
-  trap - TERM INT
-  # Set before anything is stopped, and read by run_stage: from here on no stage command can
-  # be started any more, in this shell or in the dump's.
+  # First, before anything is stopped or said: the stop state is a file, because a variable of
+  # this shell cannot reach the dump's subshell, which was forked before any handler could set
+  # one. From here on run_stage launches nothing, in any mode; a stage that had already reached
+  # its systemd-run is stopped by the kill below, and a scope that outlived both by systemd.
   stopping=1
+  { : >"$stop_file"; } 2>/dev/null
+  trap - TERM INT
+  # The jobs of this shell and their processes go first, scope mode and direct mode alike, so
+  # nothing this script started survives it.
+  for pid in $(jobs -p); do term_tree "$pid"; done
+  # Then the scopes, which only systemd can end. The marker directory stays: this run did not
+  # reach its normal end, and a stage that was still running can still be read there.
   stop_unit "$running_stage" "$running_unit"
   stop_unit dump "$dump_unit"
-  # Scope mode and direct mode alike: every job of this shell goes with its own processes, so
-  # nothing this script started survives it. The marker directory stays: this run did not reach
-  # its normal end, and a stage that was still running can still be read there afterwards.
-  for pid in $(jobs -p); do term_tree "$pid"; done
   echo "run-all-cardtrader-daily: stopped by SIG$sig" >&2
   notify "$code" --stage-result "interrupted=$code"
   exit "$code"
@@ -265,6 +298,11 @@ on_signal() {
 
 trap 'on_signal TERM 143' TERM
 trap 'on_signal INT 130' INT
+
+# Once, here, before the first stage that can run and before the dump's unit name is computed:
+# the answer decides scope mode for every stage, and the probe unit carries this run's stamp, so
+# no second caller could ask for it again.
+probe_scopes
 
 preflight_result=0
 run_stage preflight "$POKOIN_DAILY_MEM_PREFLIGHT" -- bash scripts/cardtrader-daily-preflight.sh || preflight_result=$?
@@ -276,9 +314,12 @@ run_stage catalog "$POKOIN_DAILY_MEM_CATALOG" -- node scripts/refresh-all-cardtr
 (( catalog_result == 0 )) || result=1
 stage_args+=(--stage-result "catalog=$catalog_result")
 # Listing books: the Rust dump (docs/CARDTRADER_DAILY_DUMP.md) once installed,
-# else the Python one. Both write listing-dump-status.json for the notifier. Its scope unit
-# is recorded before the start: a signal between `&` and dump_pid=$! still has to stop it.
-if [[ "$daily_scope_mode" == scope ]]; then dump_unit="$(stage_unit dump)"; fi
+# else the Python one. Both write listing-dump-status.json for the notifier. The scope unit is
+# recorded before the start, because a signal can arrive in the window between `&` and
+# dump_pid=$!, and only when the dump is going to run in a scope: a stage that runs directly has
+# no unit, and naming one would send four doomed stop requests and print a failure that did not
+# happen.
+if use_scope; then dump_unit="$(stage_unit dump)"; fi
 if [[ -x "$DUMP_BIN" ]]; then
   run_stage dump "$POKOIN_DAILY_MEM_DUMP" -- "$DUMP_BIN" &
 else
@@ -354,8 +395,12 @@ fi
 (( sold_result == 0 )) || result=1
 stage_args+=(--stage-result "sold=$sold_result")
 # Normal end: every stage and the dump has been waited for, so no marker is of any use now and
-# the per-run directory goes. This is the only place it is removed: a run ended by a signal
-# leaves it, so a stage that was still running when the unit went down can be read afterwards.
-[[ -n "$scope_dir" ]] && rm -rf "$scope_dir"
+# the per-run directory goes. This is the only place they are removed: a run ended by a signal
+# leaves them, so a stage that was still running when the unit went down can be read afterwards.
+if [[ -n "$scope_dir" ]]; then
+  rm -rf "$scope_dir"
+else
+  rm -f "$stop_file"
+fi
 notify "$result"
 exit "$result"
