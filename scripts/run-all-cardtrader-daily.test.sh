@@ -110,6 +110,21 @@ printf '#!/usr/bin/env bash\nexit 0\n' >"$tmp/bin/no-exec-price"
 # case count how often that stage was started.
 printf '#!/usr/bin/env bash\necho "preflight ran" >>"%s"\nexit 0\n' "$log" \
   >"$tmp/repo/scripts/cardtrader-daily-preflight.sh"
+# mktemp hook: POKOIN_TEST_SCOPES_RO=1 hands the runner a marker directory it cannot write to,
+# so a scope runs its command but no marker ever appears there. That is what a full disk or a
+# read-only run root looks like to the runner. Every other call is the real mktemp.
+real_mktemp="$(command -v mktemp)"
+cat >"$tmp/bin/mktemp" <<STUB
+#!/usr/bin/env bash
+if [[ -n "\${POKOIN_TEST_SCOPES_RO:-}" && "\$*" == *.scopes.XXXXXX ]]; then
+  for template in "\$@"; do :; done
+  dir="\${template%.XXXXXX}\$\$"
+  mkdir -p "\$dir" && chmod 500 "\$dir" && printf '%s\n' "\$dir" && exit 0
+  exit 1
+fi
+exec $real_mktemp "\$@"
+STUB
+chmod +x "$tmp/bin/mktemp"
 # PATH for the "systemd-run is not installed" case: same stubs and host tools, no systemd-run.
 mkdir -p "$tmp/bin-nosr"
 cp -a "$tmp/bin/." "$tmp/bin-nosr/"
@@ -423,5 +438,93 @@ for pair in "prices:POKOIN_CT_PRICE_BIN" "sold:POKOIN_CT_SOLD_BIN"; do
   grep -q "not executable: $tmp/bin" "$tmp/err" || fail "$stage directory: nothing named the path: $(cat "$tmp/err")"
   grep -q -- "--unit=pokoin-daily-$stage-" "$log" && fail "$stage directory: a scope was started for it"
 done
+
+# 15. Scenario: SIGTERM arrives while only the background dump is still running (every stage up
+#     to the dump wait has finished and the script is waiting on the dump alone). The handler
+#     stops the dump's scope, signals the job, sends the interrupted summary and exits. The dump
+#     command is started once in the whole log, and it is still started once after the script is
+#     gone: a subshell that finds no marker must not start the stage again directly. The marker
+#     directory, unlike a normal run, is left behind.
+cat >"$tmp/bin/slow-dump" <<STUB
+#!/usr/bin/env bash
+echo "dump start" >>"$log"
+sleep "\${DUMP_SLEEP:-30}"
+echo "dump end" >>"$log"
+STUB
+chmod +x "$tmp/bin/slow-dump"
+: >"$log"
+setsid env "${scoped[@]}" POKOIN_CATALOG_RUN_ROOT="$tmp/run15" \
+  POKOIN_CT_DUMP_BIN="$tmp/bin/slow-dump" bash "$runner" >/dev/null 2>"$tmp/err" &
+pid=$!
+for _ in $(seq 200); do grep -q '^cards stage$' "$log" 2>/dev/null && break; sleep 0.1; done
+grep -q '^dump start$' "$log" || fail "dump only: the dump never started: $(cat "$log")"
+grep -q '^cards stage$' "$log" || fail "dump only: the stages before the wait never finished: $(cat "$log")"
+[[ "$(grep -c '^dump start$' "$log")" == 1 ]] || fail "dump only: the dump was started more than once already"
+kill -TERM "$pid"
+code=0
+wait "$pid" || code=$?
+[[ "$code" == 143 ]] || fail "dump only: runner exit $code, want 143"
+notify_line="$(grep 'cardtrader-daily-notify.py' "$log" || true)"
+[[ -n "$notify_line" && "$notify_line" == *"--exit-code 143"* && "$notify_line" == *"interrupted=143"* ]] \
+  || fail "dump only: summary $notify_line"
+[[ "$notify_line" != *"dump="* ]] || fail "dump only: the unfinished dump was reported: $notify_line"
+grep -q '^systemctl --user stop --no-block pokoin-daily-dump-[0-9]\{8\}T[0-9]\{6\}Z$' "$log" \
+  || fail "dump only: the dump scope was not stopped without blocking: $(grep '^systemctl' "$log")"
+sleep 2
+dump_starts="$(grep -c '^dump start$' "$log")"
+[[ "$dump_starts" == 1 ]] || fail "dump only: the dump command ran $dump_starts times, want exactly once"
+grep -q '^dump end$' "$log" && fail "dump only: the dump outlived the interrupted run"
+[[ -n "$(find "$tmp/run15" -maxdepth 1 -name '.scopes.*' 2>/dev/null)" ]] \
+  || fail "dump only: the marker directory did not survive the interrupted run"
+
+# 16. Scenario: a scope starts its command but writes no marker, because the marker directory
+#     cannot be written (a full disk looks the same). Every stage command still runs exactly
+#     once, the first scoped stage says so once with the status it returned, and the remaining
+#     stages run without their own scope.
+: >"$log"
+code=0
+env "${scoped[@]}" POKOIN_CATALOG_RUN_ROOT="$tmp/run16" POKOIN_TEST_SCOPES_RO=1 \
+  bash "$runner" >"$tmp/out" 2>"$tmp/err" || code=$?
+[[ "$code" == 0 ]] || fail "no marker: runner exited $code with every stage passing: $(cat "$tmp/err")"
+grep -q '^run-all-cardtrader-daily: preflight: no start marker (systemd-run status 0); the remaining stages run without their own scope$' "$tmp/err" \
+  || fail "no marker: the first scoped stage is not named with its status: $(cat "$tmp/err")"
+[[ "$(grep -c 'no start marker' "$tmp/err")" == 1 ]] \
+  || fail "no marker: want one stage line, got $(grep -c 'no start marker' "$tmp/err")"
+[[ "$(grep -c '^run-all-cardtrader-daily: stages run without their own scope' "$tmp/err")" == 1 ]] \
+  || fail "no marker: want one run-wide line, got $(grep -c '^run-all-cardtrader-daily: stages run without their own scope' "$tmp/err")"
+[[ "$(grep -c -- '--unit=pokoin-daily-' "$log")" == 1 ]] \
+  || fail "no marker: a later stage was still scoped: $(grep -- '--unit=pokoin-daily-' "$log")"
+for once in "preflight ran" "node scripts/refresh-all-cardtrader-catalogues.cjs --apply" \
+  "ok" "ai-python scripts/refresh-all-cardtrader-pictures.py" \
+  "python3 scripts/sync-catalog-pictures.py" \
+  "ai-python scripts/match-refreshed-pokemon-artwork.py" \
+  "cards stage" "prices stage" "sold stage"; do
+  once_count="$(grep -Fxc "$once" "$log" || true)"
+  [[ "$once_count" == 1 ]] || fail "no marker: '$once' ran $once_count times, want exactly once"
+done
+notify_line="$(grep 'cardtrader-daily-notify.py' "$log")"
+[[ "$notify_line" == *"preflight=0"* && "$notify_line" == *"sold=0"* ]] \
+  || fail "no marker: summary $notify_line"
+
+# 17. The same stop without scopes: SIGTERM reaches only the runner, and the handler signals
+#     every job of the shell with its own processes. A stage that ignores SIGTERM ends when its
+#     child is signalled, so nothing started by the script survives the interrupted run.
+: >"$log"
+setsid env "${scoped[@]}" POKOIN_DAILY_SCOPES=off POKOIN_CARD_REFRESH_BIN="$tmp/bin/stubborn-cards" \
+  bash "$runner" >/dev/null 2>"$tmp/err" &
+pid=$!
+for _ in $(seq 100); do grep -q '^stubborn kid$' "$log" 2>/dev/null && break; sleep 0.1; done
+kill -TERM "$pid"
+code=0
+wait "$pid" || code=$?
+[[ "$code" == 143 ]] || fail "direct stop: runner exit $code, want 143"
+for _ in $(seq 40); do grep -q '^stubborn child gone: ' "$log" 2>/dev/null && break; sleep 0.1; done
+kid="$(sed -n 's/^stubborn child gone: //p' "$log" | head -1)"
+[[ -n "$kid" ]] || fail "direct stop: the stage child was never signalled: $(cat "$log")"
+kill -0 "$kid" 2>/dev/null && fail "direct stop: the stage child $kid outlived the runner"
+notify_line="$(grep 'cardtrader-daily-notify.py' "$log" || true)"
+[[ -n "$notify_line" && "$notify_line" == *"--exit-code 143"* && "$notify_line" == *"interrupted=143"* ]] \
+  || fail "direct stop: summary $notify_line"
+grep -q -- '--unit=' "$log" && fail "direct stop: a scope was started with POKOIN_DAILY_SCOPES=off"
 
 echo "run-all-cardtrader-daily: ok"
