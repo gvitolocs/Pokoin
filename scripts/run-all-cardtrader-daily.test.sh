@@ -8,7 +8,7 @@ trap 'rm -rf "$tmp"' EXIT
 fail() { echo "FAIL: $*" >&2; exit 1; }
 
 mkdir -p "$tmp/bin" "$tmp/repo/scripts"
-cp "$repo/scripts/run-all-cardtrader-daily.sh" "$tmp/repo/scripts/"
+cp "$repo/scripts/run-all-cardtrader-daily.sh" "$repo/scripts/cardtrader-daily-paths.sh" "$tmp/repo/scripts/"
 log="$tmp/calls.log"
 # node: the catalogue stage; sleeps when NODE_SLEEP is set.
 cat >"$tmp/bin/node" <<STUB
