@@ -1193,7 +1193,12 @@ fn ask_graph(block: &Value, weekly: bool) -> Value {
 
 /// The `tcgplayer` block of the graph answer: the one plotted series, told where
 /// its price stopped.
-fn tcgplayer_graph(block: &Value, reverse: bool, weekly: bool, rates: &FxRates) -> Value {
+pub(crate) fn tcgplayer_graph(
+    block: &Value,
+    reverse: bool,
+    weekly: bool,
+    rates: &FxRates,
+) -> Value {
     let series = block.get("series").and_then(Value::as_array);
     let kept: Vec<Value> = series
         .and_then(|rows| chosen_series(rows, reverse))
