@@ -93,10 +93,6 @@ fn percent_decode(text: &str) -> Option<String> {
     String::from_utf8(out).ok()
 }
 
-fn hex_digit(byte: u8) -> bool {
-    byte.is_ascii_hexdigit()
-}
-
 /// `%40` written by a client that escaped an `@`, upper or lower case.
 fn carries_at(text: &str) -> bool {
     let lower = text.to_lowercase();
@@ -113,12 +109,11 @@ fn keyed_uids(salt: &Salt, text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut at = 0;
     while at < bytes.len() {
-        let is_run = bytes[at].is_ascii_alphanumeric();
         let start = at;
-        while at < bytes.len() && bytes[at].is_ascii_alphanumeric() {
-            at += 1;
-        }
-        if is_run {
+        if bytes[at].is_ascii_alphanumeric() {
+            while at < bytes.len() && bytes[at].is_ascii_alphanumeric() {
+                at += 1;
+            }
             let run = &text[start..at];
             if is_uid_shaped(run) {
                 out.push_str(&keys::user_key(salt, run));
@@ -126,6 +121,9 @@ fn keyed_uids(salt: &Salt, text: &str) -> String {
                 out.push_str(run);
             }
         } else {
+            while at < bytes.len() && !bytes[at].is_ascii_alphanumeric() {
+                at += 1;
+            }
             out.push_str(&text[start..at]);
         }
     }
@@ -372,11 +370,11 @@ mod tests {
     fn a_set_slug_keeps_its_length_because_a_path_asks_for_it() {
         let slug = "s".repeat(70);
         assert_eq!(
-            query(&salt(), format!("slug={slug}")),
+            query(&salt(), &format!("slug={slug}")),
             format!("slug={slug}")
         );
         assert_eq!(
-            query(&salt(), format!("name={slug}")),
+            query(&salt(), &format!("name={slug}")),
             format!("name={REDACTED}")
         );
     }
@@ -512,7 +510,7 @@ mod tests {
         // The three shapes measured in the real export, with made-up ids.
         let rows = [
             (
-                format!("/api/marketplace-listings"),
+                "/api/marketplace-listings".to_string(),
                 format!("sellerUid={FAKE_UID}&nativeOnly=1&limit=20&offset=40"),
             ),
             (
@@ -529,16 +527,16 @@ mod tests {
             ),
         ];
         let mut packed = String::new();
-        for (path, query) in rows {
-            let mut row = json!({
-                "clientRequestPath": path,
-                "clientRequestQuery": query,
+        for (route, search) in rows {
+            let mut fields = json!({
+                "clientRequestPath": route,
+                "clientRequestQuery": search,
             })
             .as_object()
             .expect("object")
             .clone();
-            row(&salt(), &mut row);
-            packed.push_str(&row.to_string());
+            self::row(&salt(), &mut fields);
+            packed.push_str(&serde_json::Value::Object(fields).to_string());
             packed.push('\n');
         }
         for secret in [FAKE_UID, FAKE_HANDLE, &"k".repeat(40)] {
@@ -572,22 +570,19 @@ mod tests {
             "clientRequestQuery": format!("sellerUid={FAKE_UID}&limit=20"),
             "clientRequestHTTPHost": "pokoin.com",
             "action": "block",
-        })
-        .as_object()
-        .expect("object")
-        .clone();
-        row(&salt(), &mut row);
+        });
+        self::row(&salt(), row.as_object_mut().expect("object"));
         let text = row.to_string();
         assert!(
             !text.contains(FAKE_HANDLE) && !text.contains(FAKE_UID),
             "{text}"
         );
         assert_eq!(
-            row["clientRequestQuery"],
+            row["clientRequestQuery"].as_str().expect("text"),
             format!("sellerUid={}&limit=20", key(FAKE_UID))
         );
         assert_eq!(
-            row["clientRequestPath"],
+            row["clientRequestPath"].as_str().expect("text"),
             format!("/messages/{}", key(FAKE_HANDLE))
         );
         assert_eq!(row["clientRequestHTTPHost"], "pokoin.com");
