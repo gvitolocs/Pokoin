@@ -208,7 +208,9 @@ The card page's "All" graph — `fields=graph` on
 `built_through` (the single row of `tcg_graph_series_state`) as a
 `market_cents` array starting at `first_day`: a null element is a day the view
 has no row for, `-1` is a day whose market price is null, any other value is
-the price in cents. Days after `built_through` still come from the view. The
+the price in cents. A series row may carry no subtype, because 834,980 source
+rows have none, and the merged order sorts that null last the way `ORDER BY`
+does. Days after `built_through` still come from the view. The
 API keeps `built_through` in process memory for 10 minutes and falls back to
 the view for the whole range — one warning at most per minute — when the state
 row or either table is missing or the series query fails, so a request never
