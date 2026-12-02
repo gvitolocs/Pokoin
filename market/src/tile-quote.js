@@ -3,15 +3,6 @@ import { availableForAsk, cheapestAvailableListing } from './cart-offer.js';
 
 const CODE = (value) => String(value || '').trim().toUpperCase();
 
-/** The first listed key on `card` that is a finite positive number, else 0. */
-function firstPositive(card, keys) {
-  for (const key of keys) {
-    const amount = Number(card?.[key]);
-    if (Number.isFinite(amount) && amount > 0) return amount;
-  }
-  return 0;
-}
-
 /** A CardTrader LIVE offer: merged into the listings GET, bought by redirect, never added by id. */
 function isCardtraderLive(row) {
   const source = String(row?.source || '').toLowerCase();
@@ -40,21 +31,25 @@ export function medianSoldPkn(card) {
 }
 
 /**
- * The ONE ask the tile shows (PH-C051): either a listing the cart can add or,
- * when the cheapest is a redirect-only CardTrader offer, that price as a link.
+ * The ONE ask the tile shows (PH-C051), drawn ONLY from a real listing — never
+ * from a median or a combined market price (N1).
  *
- *   'ask'  → cheapest cart-addable listing (native Pokoin + CardTrader
- *            seller-import, every game), with ITS facet and the concrete id the
- *            button adds. Sourced from the live merged offers when the card
- *            carries them, else from the server-stamped ask columns.
- *   'link' → a cheaper CardTrader LIVE offer than any addable listing (or the
- *            only offer). The tile links to the desk buy flow at that price,
- *            it is never an add button and never falls back to "Last sold".
- *   null   → nothing to buy or link; the Ask half becomes sold / none.
+ *   'ask'  → a cart-addable listing the button adds by id: the cheapest of the
+ *            live merged offers when the card carries them, else the server-
+ *            stamped ask (an `askListingId` with `askPricePkn > 0`). Its facet is
+ *            the concrete listing's condition + language.
+ *   'link' → a cheaper CardTrader offer a buyer can only reach by redirect, whose
+ *            facet is known. The tile links to the desk buy flow at that price.
+ *   'cardtrader' → the same cheaper CardTrader price but WITHOUT a known facet.
+ *            "buy=1 alone only lands on the card page", so it is not a link: the
+ *            tile shows the figure as text labelled "CardTrader" (N1/Also).
+ *   null   → nothing buyable or linkable; the Ask half becomes sold / none.
  *
  * The card-page primary buy is a uuid of marketplace_user_listings
  * (crates/commerce/src/handlers/orders.rs), so a listing outside that table —
- * a CardTrader-live offer — cannot be added by id, only linked.
+ * a CardTrader-live offer — cannot be added by id, only linked or shown. A card
+ * with no listing and only a median returns null here; `askHalf` then renders it
+ * as "Last sold", never as an Ask.
  */
 export function askFromCard(card) {
   const offers = Array.isArray(card?.offers) && card.offers.length ? card.offers : null;
@@ -71,9 +66,12 @@ export function askFromCard(card) {
         offers: Math.max(1, offers.filter(availableForAsk).length),
       };
     }
+    // The cheapest redirect-only CardTrader LIVE offer, with its own facet.
     const live = cheapestRow(offers.filter(isCardtraderLive));
     if (live) ct = live;
   } else {
+    // Stamped rail: the button needs a REAL addable listing — its id and a
+    // positive price. A combined `price` / market figure is never the ask.
     const listingId = String(card?.askListingId || '');
     const pricePkn = Number(card?.askPricePkn);
     if (listingId && Number.isFinite(pricePkn) && pricePkn > 0) {
@@ -85,25 +83,25 @@ export function askFromCard(card) {
         offers: Math.max(1, Number(card?.offers) || 1),
       };
     }
-    // A stamped rail has no live merged offers, so it cannot confirm a current
-    // CardTrader price (the nightly combined `price` can lag a removed native row
-    // and would promise a stale figure). It therefore LINKS only when there is no
-    // addable ask at all — the "nothing to buy by id, but the market shows a price"
-    // case that must not fall to "Last sold". With a live addable ask it is a button.
-    if (!ask) {
-      const combined = firstPositive(card, ['marketPkn', 'market_pkn', 'traderPricePkn', 'trader_price_pkn', 'lowest_price_pkn', 'price']);
-      if (combined > 0) {
-        ct = {
-          pricePkn: combined,
-          condition: '',
-          language: '',
-          offers: Math.max(1, Number(card?.cardtraderEligibleListingCount ?? card?.cardtrader_eligible_listing_count) || 1),
-        };
-      }
+    // A stamped tile has no live merged offers, so the only honest link it can
+    // draw is an explicitly stamped CardTrader ask link carrying its own live
+    // price and facet — never the nightly combined `price` (which can lag a
+    // removed row and would promise a stale figure). Absent those, no link.
+    const linkPrice = Number(card?.askLinkPricePkn ?? card?.ask_link_price_pkn);
+    if (Number.isFinite(linkPrice) && linkPrice > 0) {
+      ct = {
+        pricePkn: linkPrice,
+        condition: CODE(card?.askLinkCondition ?? card?.ask_link_condition),
+        language: CODE(card?.askLinkLanguage ?? card?.ask_link_language),
+        offers: Math.max(1, Number(card?.askLinkOffers ?? card?.ask_link_offers) || 1),
+      };
     }
   }
-  if (ask && (!ct || ask.pricePkn <= ct.pricePkn)) return { kind: 'ask', ...ask };
-  if (ct) return { kind: 'link', ...ct };
+  if (ask && ask.pricePkn > 0 && (!ct || ask.pricePkn <= ct.pricePkn)) return { kind: 'ask', ...ask };
+  if (ct && ct.pricePkn > 0) {
+    const facet = facetLabel(ct.condition, ct.language);
+    return facet ? { kind: 'link', ...ct, facet } : { kind: 'cardtrader', ...ct, facet };
+  }
   return null;
 }
 
@@ -152,10 +150,13 @@ export function quoteAmount(pkn, { preferPkn = false, currency = 'EUR', currency
 }
 
 /**
- * The Ask half of the bar (D1). `ask` present → a buyable button ("Ask × N ·
- * COND · LANG"). No ask listing → NOT a button: "Last sold X" when there is a
- * median, otherwise "No offers" (a tile is never a bare picture). Amount is the
- * currency-gated label; when it is still loading the amount is hidden.
+ * The Ask half of the bar (D1). kind 'ask' → a buyable button ("Ask × N ·
+ * COND · LANG"); kind 'link' → a CardTrader redirect link at that price/facet;
+ * kind 'cardtrader' → the same price shown as text labelled "CardTrader" (no
+ * facet to carry). None of those come from a median. With no listing at all the
+ * half is not a button: "Last sold X" when there is a median, otherwise
+ * "No offers" (a tile is never a bare picture). Amount is the currency-gated
+ * label; when it is still loading the amount is hidden.
  */
 export function askHalf(card, opts) {
   const ask = askFromCard(card);

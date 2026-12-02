@@ -861,3 +861,15 @@ test('a sold day over the axis is an arrow that quotes its own price', () => {
   // The tooltip quotes the row's own median, never the height it was pinned to.
   assert.match(graph, /const price = \(\) => \(active\(\) \? formatValue\(active\(\)\.medianPkn\) : ''\);/);
 });
+
+test('a deep link honours only a known URL condition / language (PH-C051 N5)', () => {
+  assert.match(page, /import \{ conditionChipSrc, conditionTone, listingLanguageCode, publicListingSellerName, sellerHref \} from '@market\/listing-meta\.js'/);
+  // Both the sell and the buy effect gate the URL value through the normalizers;
+  // an unknown code drops to '' and is never fed raw into the pick.
+  assert.match(page, /const cond = conditionTone\(rawSellCond\) \? rawSellCond : '';/);
+  assert.match(page, /const lang = listingLanguageCode\(rawSellLang\) \? rawSellLang : '';/);
+  assert.match(page, /const cond = conditionTone\(rawBuyCond\) \? rawBuyCond : '';/);
+  assert.match(page, /const lang = listingLanguageCode\(rawBuyLang\) \? rawBuyLang : '';/);
+  // The raw query value is no longer read straight into cond / lang anywhere.
+  assert.doesNotMatch(page, /const cond = String\(searchParams\.condition \|\| ''\)\.toUpperCase\(\);/);
+});

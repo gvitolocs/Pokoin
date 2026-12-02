@@ -100,7 +100,7 @@ import { game, gameHref, publicGamePath } from '@market/game.js';
 import { cardDocumentTitle, displayName, printingIdentity } from '@market/identity.js';
 import { deskLanguageChips, deskLanguageChoice } from '@market/listing-languages.js';
 import { applyListingLive, subscribeListingLive } from '@market/listing-live.js';
-import { conditionChipSrc, publicListingSellerName, sellerHref } from '@market/listing-meta.js';
+import { conditionChipSrc, conditionTone, listingLanguageCode, publicListingSellerName, sellerHref } from '@market/listing-meta.js';
 import { listingsKnown, rememberListingRows } from '@market/listings-cache.js';
 import { flagSrc, languagesForNationality } from '@market/locale.js';
 import { currencyFromSearch, fiatFromPkn, pknRateLabel } from '@market/pkn.js';
@@ -1183,8 +1183,12 @@ function CardDesk(props) {
     () => [String(searchParams.sell), buy.known()],
     ([sell, bookKnown]) => {
       if (sellDeepLinkFired || sell !== '1' || !bookKnown) return;
-      const cond = String(searchParams.condition || '').toUpperCase();
-      const lang = String(searchParams.language || '').toUpperCase();
+      // PH-C051 N5: only a KNOWN condition / language from the URL is honoured; an
+      // unknown value is ignored (never fed raw into the sell target's facets).
+      const rawSellCond = String(searchParams.condition || '').toUpperCase();
+      const rawSellLang = String(searchParams.language || '').toUpperCase();
+      const cond = conditionTone(rawSellCond) ? rawSellCond : '';
+      const lang = listingLanguageCode(rawSellLang) ? rawSellLang : '';
       const target = untrack(() => {
         if (cond || lang) {
           const facets = {
@@ -1210,8 +1214,12 @@ function CardDesk(props) {
     ([buy, ready]) => {
       if (buyDeepLinkFired || buy !== '1' || !ready) return;
       buyDeepLinkFired = true;
-      const cond = String(searchParams.condition || '').toUpperCase();
-      const lang = String(searchParams.language || '').toUpperCase();
+      // PH-C051 N5: same URL validation on the buy side — an unknown condition /
+      // language is ignored, the desk opens on its own default facet.
+      const rawBuyCond = String(searchParams.condition || '').toUpperCase();
+      const rawBuyLang = String(searchParams.language || '').toUpperCase();
+      const cond = conditionTone(rawBuyCond) ? rawBuyCond : '';
+      const lang = listingLanguageCode(rawBuyLang) ? rawBuyLang : '';
       if (!cond && !lang) return;
       untrack(() => {
         if (lang) pickDealLang(lang);

@@ -160,6 +160,11 @@ test('PH-C051: a single-card grid tile becomes a stock quote (ask / bid / trend)
   assert.match(tile, /<Show when=\{askView\(\)\.kind === 'ask'\} fallback=\{/);
   assert.match(tile, /class="quote-ask is-static"[\s\S]*?Last sold/);
   assert.match(tile, /<span class="quote-tag">No offers<\/span>/);
+  // PH-C051 Also/N1: a CardTrader-cheapest price with no facet is TEXT labelled
+  // "CardTrader" (never a bare buy=1 link) drawn in the static half, and its
+  // accessible name says "on CardTrader".
+  assert.match(tile, /<Show when=\{askView\(\)\.kind === 'cardtrader'\}>[\s\S]*?<span class="quote-tag">CardTrader<\/span>/);
+  assert.match(tile, /view\.kind === 'cardtrader' && view\.hasAmount[\s\S]*?Cheapest on CardTrader/);
   // Item 2 (PH-C051): a cheaper CardTrader-live offer is a LINK to the desk buy
   // flow (buyQuery), NOT an add button and NOT "Last sold".
   assert.match(tile, /const askHref = \(\) => `\$\{deskUrl\(\)\}\$\{buyQuery\(askView\(\)\)\}`/);

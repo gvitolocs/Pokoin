@@ -184,6 +184,9 @@ export default function CardTile(props) {
     if (view.kind === 'link' && view.hasAmount) {
       return `Cheapest on CardTrader: ${view.amount} ${view.code}, ${view.offers} offers — open the card to buy`;
     }
+    if (view.kind === 'cardtrader' && view.hasAmount) {
+      return `Cheapest on CardTrader: ${view.amount} ${view.code}, ${view.offers} offers`;
+    }
     if (view.kind === 'sold') return 'No listing; shows the median sold price';
     return 'No offers on this card';
   };
@@ -248,6 +251,11 @@ export default function CardTile(props) {
               <Show when={askView().kind === 'ask'} fallback={
                 <Show when={askView().kind === 'link'} fallback={
                   <span class="quote-ask is-static" title={askName()}>
+                    <Show when={askView().kind === 'cardtrader'}>
+                      <span class="quote-tag">CardTrader</span>
+                      <span class="quote-amt">{askView().amount}</span>
+                      <span class="quote-cur">{askView().code}</span>
+                    </Show>
                     <Show when={askView().kind === 'sold'}>
                       <span class="quote-tag">Last sold</span>
                       <span class="quote-amt">{askView().amount}</span>

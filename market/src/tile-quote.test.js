@@ -226,19 +226,56 @@ test('PH-C051 Ask: a non-Pokémon card still gets a quote', () => {
   assert.equal(askHalf({ game: 'yugioh', askListingId: 'y-1', askPricePkn: 12, offers: 1 }, { preferPkn: true }).isButton, true);
 });
 
-test('PH-C051 Ask: a rail tile (stamped, no fetched offers) links only when nothing is addable', () => {
-  // No cart-addable listing, but the market cache shows a price → a link, never "Last sold".
-  const onlyMarket = { price: 5, cardtraderEligibleListingCount: 3 };
-  const ask = askFromCard(onlyMarket);
-  assert.equal(ask.kind, 'link');
-  assert.equal(ask.pricePkn, 5);
-  assert.equal(ask.offers, 3);
-  // With a live addable ask the rail stays a button, even if the (possibly stale)
-  // nightly cache price is lower — never promise a figure the cart cannot add now.
+test('PH-C051 Ask: a stamped rail never borrows a median or market price for the Ask (N1)', () => {
+  // A card with only a combined `price` / market figure and no real listing is NOT
+  // an Ask: no askListingId, no askLink → null → askHalf renders "Last sold"/"none".
+  const onlyMarket = { price: 5, cardtraderEligibleListingCount: 3, medianSoldEur: 0.02 };
+  assert.equal(askFromCard(onlyMarket), null);
+  assert.equal(askHalf(onlyMarket, { preferPkn: true }).kind, 'sold');
+  assert.equal(askHalf(onlyMarket, { preferPkn: true }).isButton, false);
+  // A payload carrying none of the view's fields → No offers.
+  assert.equal(askFromCard({}), null);
+  assert.equal(askHalf({}, { preferPkn: true }).kind, 'none');
+  // A live addable ask wins even when a (possibly stale) nightly price is lower.
   assert.equal(askFromCard({ askListingId: 'nat-1', askPricePkn: 9, offers: 1, price: 5 }).kind, 'ask');
   assert.equal(askFromCard({ askListingId: 'nat-1', askPricePkn: 5, offers: 1, price: 8 }).kind, 'ask');
-  // Nothing addable and nothing in the market cache → sold / none.
-  assert.equal(askFromCard({ medianSoldEur: 0.02 }), null);
+});
+
+test('PH-C051 Ask: a stamped CardTrader link needs its own price, and a facet to be a link (N1/Also)', () => {
+  // An explicit stamped ask link WITH a facet → a real buy link.
+  const linked = askFromCard({
+    askLinkPricePkn: 6, askLinkCondition: 'NM', askLinkLanguage: 'EN', askLinkOffers: 3,
+  });
+  assert.equal(linked.kind, 'link');
+  assert.equal(linked.pricePkn, 6);
+  assert.equal(linked.facet, 'NM · EN');
+  // A stamped ask link WITHOUT a facet → text, not a link ("buy=1 alone only
+  // lands on the card page"), rendered as "CardTrader".
+  const bare = askFromCard({ askLinkPricePkn: 6, askLinkOffers: 3 });
+  assert.equal(bare.kind, 'cardtrader');
+  assert.equal(askHalf({ askLinkPricePkn: 6, askLinkOffers: 3 }, { preferPkn: true }).isLink, false);
+  // The lower real addable ask still wins over a stamped link.
+  assert.equal(askFromCard({ askListingId: 'n', askPricePkn: 4, offers: 1, askLinkPricePkn: 6, askLinkCondition: 'NM' }).kind, 'ask');
+});
+
+test('PH-C051 Ask: a live CardTrader offer with no facet is text, not a link (Also)', () => {
+  const rows = [{ id: 'cardtrader:live:c1', pricePkn: 5, source: 'cardtrader_live' }];
+  const ask = askFromCard({ offers: rows });
+  assert.equal(ask.kind, 'cardtrader');
+  assert.equal(ask.pricePkn, 5);
+  const view = askHalf({ offers: rows }, { preferPkn: true });
+  assert.equal(view.isButton, false);
+  assert.equal(view.isLink, false);
+});
+
+test('PH-C051 Ask: a reserve-only listing is never the ask (N3 client)', () => {
+  const reserve = listing('r-1', 3, 'NM', 'EN', { reserveAvailable: true });
+  // Only a reserve listing → nothing addable → no ask (falls to sold / none).
+  assert.equal(askFromCard({ offers: [reserve] }), null);
+  // A reserve plus a real listing → the button is the real one, not the reserve.
+  const ask = askFromCard({ offers: [reserve, listing('n-1', 8, 'NM', 'EN')] });
+  assert.equal(ask.kind, 'ask');
+  assert.equal(ask.listingId, 'n-1');
 });
 
 test('PH-C051 buyQuery opens the desk buy flow with the facet when known', () => {
