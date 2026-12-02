@@ -1,3 +1,10 @@
+-- Since scripts/sql/150_cardtrader_sold_engine_ownership.sql the name refresh_cardtrader_sold_daily
+-- is the ownership guard: re-run this against refresh_cardtrader_sold_daily_oracle instead, or it
+-- silently replaces that guard. Comment only, nothing below this block changed.
+-- db: writer
+-- phase: contract
+-- destructive: truncate public.cardtrader_sold_daily and re-derive it from the stored listing
+-- history, which is what a sold-graph sanitizer exists to do.
 -- Lazy CardTrader language + 11 Sep complete-book cutover.
 --
 -- 1. Empty pokemon_language is not English. Sellers skip the field; we had

@@ -1,3 +1,10 @@
+-- Since scripts/sql/150_cardtrader_sold_engine_ownership.sql the name refresh_cardtrader_sold_daily
+-- is the ownership guard: re-run this against refresh_cardtrader_sold_daily_oracle instead, or it
+-- silently replaces that guard. Comment only, nothing below this block changed.
+-- db: writer
+-- phase: contract
+-- destructive: truncate public.cardtrader_sold_daily and re-derive it from the stored listing
+-- history, which is what a sold-graph sanitizer exists to do.
 -- CardTrader marketplace product ids rotate when a seller edits a live
 -- stack (price tweak). Pokoin then archives the old id as inferred_sale
 -- with the full quantity, while the same seller still lists the same

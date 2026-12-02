@@ -1,3 +1,10 @@
+-- Since scripts/sql/150_cardtrader_sold_engine_ownership.sql the name refresh_cardtrader_sold_daily
+-- is the ownership guard: re-run this against refresh_cardtrader_sold_daily_oracle instead, or it
+-- silently replaces that guard. Comment only, nothing below this block changed.
+-- db: writer
+-- phase: contract
+-- destructive: truncate public.cardtrader_sold_daily and re-derive it from the stored listing
+-- history, which is what a sold-graph sanitizer exists to do.
 -- Cheap-25 inferred_sale (through 10 Sep) is leftover stacks that left the
 -- 25-wide window, not sold units. Persist keyed snapshots on CardTrader
 -- product.id, so a price edit archived the old id at full qty while the

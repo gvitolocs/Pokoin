@@ -1,3 +1,10 @@
+-- Since scripts/sql/150_cardtrader_sold_engine_ownership.sql the name refresh_cardtrader_sold_daily
+-- is the ownership guard: re-run this against refresh_cardtrader_sold_daily_oracle instead, or it
+-- silently replaces that guard. Comment only, nothing below this block changed.
+-- db: writer
+-- phase: contract
+-- destructive: truncate public.cardtrader_sold_daily and re-derive it from the stored listing
+-- history, which is what a sold-graph sanitizer exists to do.
 -- Listed-median rows were rolled from Pi snapshots on 2026-09-06 20:23 UTC
 -- into marketplace_price_observations as source=cardtrader_removed_sale,
 -- language EN, qty 1. They are asks, not sales. They became every
