@@ -1,0 +1,21 @@
+[Unit]
+Description=Daily anonymised visitor archive: Cloudflare events and the marketplace day tables onto mybook
+After=network-online.target
+OnFailure=pokoin-notify@%n.service
+
+[Service]
+Type=oneshot
+# CLOUDFLARE_API_EMAIL, CLOUDFLARE_API_KEY and CLOUDFLARE_ZONE_ID for the GraphQL side, and
+# UX_COLLECT_DATABASE_URL for the read-only market dump: the same nezopt marketplace login the
+# other batch units carry, as a url. Secrets stay in these files, never in the unit or in argv.
+EnvironmentFile=-%h/.config/pokoin/cloudflare.env
+EnvironmentFile=-%h/.config/pokoin/ux-collect.env
+# The archive writes into <out>/<day>/ and the salt must survive every run, so a mybook that is
+# not mounted is a reason not to start: on the root disk the tool would create the tree anyway.
+ExecStartPre=/usr/bin/mountpoint -q /home/nez/mnt/mybook
+# Installed as the other nezopt batch binaries are: a release directory and a `current` symlink.
+# One salt file for every day, or the pseudonyms of a visitor change between exports.
+ExecStart=%h/services/pokoin-ux-collect/current/pokoin-ux-collect --out /home/nez/mnt/mybook/Data/pokoin-ux/daily --salt-file %h/.config/pokoin/ux-collect.salt
+Nice=10
+IOSchedulingClass=idle
+TimeoutStartSec=2h
