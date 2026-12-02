@@ -69,6 +69,8 @@ import {
   cleanPath,
   canUseNativeShare,
   catalogPrintings,
+  canonicalCondition,
+  canonicalLanguage,
   CONDITIONS,
   copyText,
   DEAL_CONDS,
@@ -100,7 +102,7 @@ import { game, gameHref, publicGamePath } from '@market/game.js';
 import { cardDocumentTitle, displayName, printingIdentity } from '@market/identity.js';
 import { deskLanguageChips, deskLanguageChoice } from '@market/listing-languages.js';
 import { applyListingLive, subscribeListingLive } from '@market/listing-live.js';
-import { conditionChipSrc, conditionTone, listingLanguageCode, publicListingSellerName, sellerHref } from '@market/listing-meta.js';
+import { conditionChipSrc, publicListingSellerName, sellerHref } from '@market/listing-meta.js';
 import { listingsKnown, rememberListingRows } from '@market/listings-cache.js';
 import { flagSrc, languagesForNationality } from '@market/locale.js';
 import { currencyFromSearch, fiatFromPkn, pknRateLabel } from '@market/pkn.js';
@@ -1183,12 +1185,11 @@ function CardDesk(props) {
     () => [String(searchParams.sell), buy.known()],
     ([sell, bookKnown]) => {
       if (sellDeepLinkFired || sell !== '1' || !bookKnown) return;
-      // PH-C051 N5: only a KNOWN condition / language from the URL is honoured; an
-      // unknown value is ignored (never fed raw into the sell target's facets).
-      const rawSellCond = String(searchParams.condition || '').toUpperCase();
-      const rawSellLang = String(searchParams.language || '').toUpperCase();
-      const cond = conditionTone(rawSellCond) ? rawSellCond : '';
-      const lang = listingLanguageCode(rawSellLang) ? rawSellLang : '';
+      // PH-C051 N5: the URL facet is mapped to a CANONICAL desk code by exact,
+      // trimmed, case-insensitive match against the desk's own condition / language
+      // codes. "NM ZZZ" / "ENXYZ" are not codes, so they are ignored (never fed raw).
+      const cond = canonicalCondition(searchParams.condition);
+      const lang = canonicalLanguage(searchParams.language);
       const target = untrack(() => {
         if (cond || lang) {
           const facets = {
@@ -1214,12 +1215,11 @@ function CardDesk(props) {
     ([buy, ready]) => {
       if (buyDeepLinkFired || buy !== '1' || !ready) return;
       buyDeepLinkFired = true;
-      // PH-C051 N5: same URL validation on the buy side — an unknown condition /
-      // language is ignored, the desk opens on its own default facet.
-      const rawBuyCond = String(searchParams.condition || '').toUpperCase();
-      const rawBuyLang = String(searchParams.language || '').toUpperCase();
-      const cond = conditionTone(rawBuyCond) ? rawBuyCond : '';
-      const lang = listingLanguageCode(rawBuyLang) ? rawBuyLang : '';
+      // PH-C051 N5: same canonical exact-match URL validation on the buy side — a
+      // value that is not a desk condition / language code is ignored, the desk opens
+      // on its own default facet.
+      const cond = canonicalCondition(searchParams.condition);
+      const lang = canonicalLanguage(searchParams.language);
       if (!cond && !lang) return;
       untrack(() => {
         if (lang) pickDealLang(lang);

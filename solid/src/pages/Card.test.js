@@ -863,13 +863,17 @@ test('a sold day over the axis is an arrow that quotes its own price', () => {
 });
 
 test('a deep link honours only a known URL condition / language (PH-C051 N5)', () => {
-  assert.match(page, /import \{ conditionChipSrc, conditionTone, listingLanguageCode, publicListingSellerName, sellerHref \} from '@market\/listing-meta\.js'/);
-  // Both the sell and the buy effect gate the URL value through the normalizers;
-  // an unknown code drops to '' and is never fed raw into the pick.
-  assert.match(page, /const cond = conditionTone\(rawSellCond\) \? rawSellCond : '';/);
-  assert.match(page, /const lang = listingLanguageCode\(rawSellLang\) \? rawSellLang : '';/);
-  assert.match(page, /const cond = conditionTone\(rawBuyCond\) \? rawBuyCond : '';/);
-  assert.match(page, /const lang = listingLanguageCode\(rawBuyLang\) \? rawBuyLang : '';/);
-  // The raw query value is no longer read straight into cond / lang anywhere.
+  // The URL facet goes through the EXACT canonical desk-code matchers, not the
+  // lenient conditionTone / listingLanguageCode (which let "NM ZZZ" / "ENXYZ" pass).
+  assert.match(page, /canonicalCondition,[\s\S]*?canonicalLanguage,[\s\S]*?\} from '@market\/card-desk\.js'/);
+  assert.doesNotMatch(page, /import \{ conditionChipSrc, conditionTone, listingLanguageCode, publicListingSellerName, sellerHref \} from '@market\/listing-meta\.js'/);
+  // Both the sell and the buy effect map searchParams straight through the matcher.
+  assert.match(page, /const cond = canonicalCondition\(searchParams\.condition\);/);
+  assert.match(page, /const lang = canonicalLanguage\(searchParams\.language\);/);
+  assert.equal((page.match(/const cond = canonicalCondition\(searchParams\.condition\);/g) || []).length, 2);
+  assert.equal((page.match(/const lang = canonicalLanguage\(searchParams\.language\);/g) || []).length, 2);
+  // No raw / lenient URL read survives on either side.
+  assert.doesNotMatch(page, /conditionTone\(raw/);
+  assert.doesNotMatch(page, /listingLanguageCode\(raw/);
   assert.doesNotMatch(page, /const cond = String\(searchParams\.condition \|\| ''\)\.toUpperCase\(\);/);
 });
