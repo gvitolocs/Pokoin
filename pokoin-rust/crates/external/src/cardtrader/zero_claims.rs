@@ -123,20 +123,49 @@ pub fn taken(kind: ClaimKind, stock: i64, claims: BoxClaims, quantity: i64) -> b
     check_claim(kind, stock, claims, quantity) == Err(Refusal::CopyAlreadyPicked)
 }
 
+/// Whether two line keys name one sale line of `item_id`.
+///
+/// The list ties a line to a copy as `{itemId}@{listingId}` and names only the
+/// item when it cannot (docs/CARDTRADER_ZERO.md "One line per box", `zero.rs`
+/// `make_line`), so one line reaches the server under either form and at
+/// different times: a pick stored under the bare item id and a reload whose
+/// line is tied to a copy are the same sale, and so are their picks. Two
+/// different `{itemId}@{...}` keys stay two lines: an item the webhook spread
+/// over several copies has one line per copy, and each of them picks a box.
+/// A key of another item is never this line, bare or tied: the tie is cut at a
+/// real `@` after the whole item id, so `12@N1` is not item `11`'s line and
+/// `112@N1` is not either. Item ids carry no `@` (the pick request's
+/// `invalid_item` / `invalid_line` validation).
+pub fn same_line(a: &str, b: &str, item_id: &str) -> bool {
+    if item_id.is_empty() {
+        // No id to cut at: only the identical key is the same line.
+        return a == b;
+    }
+    let of_item = |key: &str| {
+        key == item_id
+            || key
+                .strip_prefix(item_id)
+                .is_some_and(|rest| rest.starts_with('@'))
+    };
+    of_item(a) && of_item(b) && (a == b || a == item_id || b == item_id)
+}
+
 /// The copies a line already holds on a box other than `listing_id`.
 ///
 /// A line is one box of one item (docs/CARDTRADER_ZERO.md "One line per box"),
-/// so its first live pick settles it: a pick of the same line key from another
+/// so its first live pick settles it: a pick of the same line from another
 /// copy would move two boxes for one sale. `rows` are the item's live picks on
 /// every copy (`(line_key, listing_id, quantity)`); the same copy is not
-/// counted — it is the idempotent replay.
+/// counted: it is the idempotent replay. Lines are compared with
+/// [`same_line`], so a row stored under either key form of the line counts.
 pub fn line_picked_elsewhere(
     rows: &[(String, String, i64)],
+    item_id: &str,
     line_key: &str,
     listing_id: &str,
 ) -> i64 {
     rows.iter()
-        .filter(|(key, copy, _)| key == line_key && copy != listing_id)
+        .filter(|(key, copy, _)| same_line(key, line_key, item_id) && copy != listing_id)
         .map(|(_, _, quantity)| *quantity)
         .sum()
 }
@@ -270,15 +299,56 @@ mod tests {
         };
         // Two tabs, one line: the pick of the other box is what is refused.
         let two_boxes = rows(&[("11@N1", "N2", 1)]);
-        assert_eq!(line_picked_elsewhere(&two_boxes, "11@N1", "N3"), 1);
+        assert_eq!(line_picked_elsewhere(&two_boxes, "11", "11@N1", "N3"), 1);
         // The copy it already picked stays the idempotent replay.
-        assert_eq!(line_picked_elsewhere(&two_boxes, "11@N1", "N2"), 0);
+        assert_eq!(line_picked_elsewhere(&two_boxes, "11", "11@N1", "N2"), 0);
         // Another line of the same item (a webhook split) is another line.
-        assert_eq!(line_picked_elsewhere(&two_boxes, "11@N9", "N3"), 0);
+        assert_eq!(line_picked_elsewhere(&two_boxes, "11", "11@N9", "N3"), 0);
         // A line is settled by any live copies of it, however many rows.
         let spread = rows(&[("11@N1", "N2", 1), ("11@N1", "N3", 2), ("12@N1", "N2", 4)]);
-        assert_eq!(line_picked_elsewhere(&spread, "11@N1", "N4"), 3);
-        assert_eq!(line_picked_elsewhere(&[], "11@N1", "N2"), 0);
+        assert_eq!(line_picked_elsewhere(&spread, "11", "11@N1", "N4"), 3);
+        assert_eq!(line_picked_elsewhere(&[], "11", "11@N1", "N2"), 0);
+        // The key form does not make it another line: a row stored under the
+        // bare item id settles the tied line, and a tied row settles the bare.
+        let bare = rows(&[("11", "N2", 1)]);
+        assert_eq!(line_picked_elsewhere(&bare, "11", "11@N1", "N3"), 1);
+        assert_eq!(line_picked_elsewhere(&bare, "11", "11@N2", "N2"), 0);
+        assert_eq!(line_picked_elsewhere(&two_boxes, "11", "11", "N3"), 1);
+        // Another item's rows are never this line's, bare or tied.
+        assert_eq!(
+            line_picked_elsewhere(&rows(&[("12", "N2", 4)]), "11", "11", "N3"),
+            0
+        );
+        assert_eq!(
+            line_picked_elsewhere(&rows(&[("12@N2", "N2", 4)]), "11", "11", "N3"),
+            0
+        );
+    }
+
+    #[test]
+    fn a_line_is_one_line_whichever_key_form_it_sends() {
+        // The line, and either key form of it.
+        for (a, b) in [
+            ("11", "11"),
+            ("11@N1", "11@N1"),
+            ("11", "11@N1"),
+            ("11@N1", "11"),
+            ("11", "11@N2"),
+        ] {
+            assert!(same_line(a, b, "11"), "{a} and {b} are one line");
+        }
+        // Two tied keys of one item are its two lines, and another item's key
+        // (bare or tied, even one that shares a prefix) is never this line.
+        for (a, b) in [
+            ("11@N1", "11@N2"),
+            ("11@N1", "12@N1"),
+            ("11", "12"),
+            ("11", "12@N1"),
+            ("11", "112@N1"),
+            ("1@N", "11@N"),
+        ] {
+            assert!(!same_line(a, b, "11"), "{a} is not the line {b}");
+        }
     }
 
     #[test]
