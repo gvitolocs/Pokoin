@@ -232,20 +232,37 @@ create table "newset_flow_placeholder".marketplace_cm_product_parsing (
     blueprint_id bigint primary key,
     match_status text not null default ''
 );
+-- What the artist step is supposed to call after it writes: the real one
+-- denormalizes counts onto the card rows, this one only records that it ran.
+create table "newset_flow_placeholder".newset_flow_refresh_calls (
+    called_at timestamptz not null default now()
+);
+create function "newset_flow_placeholder".refresh_marketplace_artist_card_counts()
+returns void language plpgsql as $$
+begin
+    insert into "newset_flow_placeholder".newset_flow_refresh_calls default values;
+end
+$$;
 "#;
 
 /// One card per decision the pipeline can reach:
 ///
 /// | ct_id | set | picture | OCR | artist row |
 /// |-------|-----|---------|-----|------------|
-/// | 9101 | western | yes | accepted credit | no |
-/// | 9102 | western | yes | credit nobody carries | no |
+/// | 9101 | western | yes | the real credit sample | no |
+/// | 9102 | western | yes | credit + set-code junk | no (3 rows exist, none vote) |
 /// | 9103 | western | yes | no credit line | no |
 /// | 9104 | western | yes | empty | no |
 /// | 9105 | western | no | none | no |
 /// | 9106 | western | yes | none | yes |
 /// | 9111 | japanese | yes | none | no |
-/// | 9201..9203 | seed | yes | credit | yes (the three votes) |
+/// | 9201..9203 | seed | yes | credit | yes — three votes for `Kouki Saitou` |
+/// | 9211..9213 | seed | yes | junk credit | yes — three rows, `ocr_illus` and
+///   `same_artwork`, so zero votes |
+///
+/// 9201..9203 and 9211..9213 differ only in the `source` of their artist rows, and
+/// that is the point: a name this tool or CLIP wrote is not evidence, so the first
+/// name is accepted and the second stays `unknown_name`.
 fn seed(schema: &str) -> String {
     let cards = [
         (
@@ -287,7 +304,12 @@ insert into "{schema}".pokoin_pokemon_blueprints (id, name, cdn_object_key) valu
 {blueprints}
     (9201, 'Seed One', 'objects/9201.jpg'),
     (9202, 'Seed Two', 'objects/9202.jpg'),
-    (9203, 'Seed Three', 'objects/9203.jpg');
+    (9203, 'Seed Three', 'objects/9203.jpg'),
+    (9211, 'Ghost One', 'objects/9211.jpg'),
+    (9212, 'Ghost Two', 'objects/9212.jpg'),
+    (9213, 'Ghost Three', 'objects/9213.jpg'),
+    (9221, 'Self One', 'objects/9221.jpg'),
+    (9222, 'Clip One', 'objects/9222.jpg');
 
 insert into "{schema}".marketplace_cards
     (ct_id, card_id, name, set_name, card_number, item_kind, product_type, imported_at)
@@ -297,21 +319,35 @@ values
     (9202, 18404, 'Seed Two', 'Seed Set', '2/1', 'single', 'card', now()),
     (9203, 18406, 'Seed Three', 'Seed Set', '3/1', 'single', 'card', now());
 
--- The three printings that make Kouki Saitou an accepted name, and 9106, which
--- already has an artist: neither is a candidate.
+-- The three printings that make Kouki Saitou a known name, and 9106, which already
+-- has an artist: neither is a candidate. Only the first three sources vote —
+-- CardTrader, a western OCR run, pkmncards. `ocr_illus` is this tool's own output
+-- and `same_artwork` is CLIP copying a neighbour, so neither is evidence.
 insert into "{schema}".marketplace_blueprint_artists
     (blueprint_id, ct_id, artist, illustrator, normalized_artist, source, confidence, match_reason)
 values
-    (9201, 9201, 'Kouki Saitou', 'Kouki Saitou', 'kouki saitou', 'ocr_illus', 0.9, 'seed'),
-    (9202, 9202, 'Kouki Saitou', 'Kouki Saitou', 'kouki saitou', 'ocr_illus', 0.9, 'seed'),
-    (9203, 9203, 'Kouki Saitou', 'Kouki Saitou', 'kouki saitou', 'ocr_illus', 0.9, 'seed'),
-    (9106, 9106, 'Hitoshi Arita', 'Hitoshi Arita', 'hitoshi arita', 'ocr_illus', 0.9, 'seed');
+    (9201, 9201, 'Kouki Saitou', 'Kouki Saitou', 'kouki saitou', 'cardtrader', 0.95, 'ct_exact'),
+    (9202, 9202, 'Kouki Saitou', 'Kouki Saitou', 'kouki saitou', 'ocr_western', 0.9, 'illus_ocr'),
+    (9203, 9203, 'Kouki Saitou', 'Kouki Saitou', 'kouki saitou', 'pkmncards', 0.9, 'page'),
+    -- Two more rows for the same name from the two sources that must not count: a
+    -- known name is three outside votes, not five rows.
+    (9221, 9221, 'Kouki Saitou', 'Kouki Saitou', 'kouki saitou', 'ocr_illus', 0.9, 'self'),
+    (9222, 9222, 'Kouki Saitou', 'Kouki Saitou', 'kouki saitou', 'same_artwork', 0.9, 'clip'),
+    -- Three rows for Zbiorek Qwertyuiop, none of which votes, so the credit 9102
+    -- reads stays unknown: the tool cannot confirm itself.
+    (9211, 9211, 'Zbiorek Qwertyuiop', 'Zbiorek Qwertyuiop', 'zbiorek qwertyuiop', 'ocr_illus', 0.9, 'self'),
+    (9212, 9212, 'Zbiorek Qwertyuiop', 'Zbiorek Qwertyuiop', 'zbiorek qwertyuiop', 'same_artwork', 0.9, 'clip'),
+    (9213, 9213, 'Zbiorek Qwertyuiop', 'Zbiorek Qwertyuiop', 'zbiorek qwertyuiop', 'ocr_illus', 0.9, 'self'),
+    (9106, 9106, 'Hitoshi Arita', 'Hitoshi Arita', 'hitoshi arita', 'manual', 1.0, 'human');
 
 insert into "{schema}".marketplace_card_ocr (card_id, leftover_id, text, ok) values
+    -- The real sample: the set code sits on the line under the credit.
     ('18202', 9101, 'Pikachu 60
 Illus. Kouki Saitou
+G PARD 028/182 
 weakness 2', true),
-    ('18204', 9102, 'Illus. Zbiqwerty Qwertyuiop', true),
+    -- The other real shape: a footer strip, credit and code on one line.
+    ('18204', 9102, 'Illus. Zbiorek Qwertyuiop G PARD 028/182', true),
     ('18206', 9103, 'Bulbasaur 40
 weakness 2
 retreat 1', true),
@@ -444,8 +480,12 @@ async fn the_new_set_flow_lists_writes_notes_and_reports() {
     // ---- artists ------------------------------------------------------------
     let jsonl = fix.path("ocr.jsonl");
     let records = [
-        (9101i64, true, "Pikachu 60\nIllus. Kouki Saitou\nweakness 2"),
-        (9102, true, "Illus. Zbiqwerty Qwertyuiop"),
+        (
+            9101i64,
+            true,
+            "Pikachu 60\nIllus. Kouki Saitou\nG PARD 028/182 \nweakness 2",
+        ),
+        (9102, true, "Illus. Zbiorek Qwertyuiop G PARD 028/182"),
         (9103, true, "Bulbasaur 40\nweakness 2\nretreat 1"),
         (9104, false, ""),
     ];
@@ -468,10 +508,13 @@ async fn the_new_set_flow_lists_writes_notes_and_reports() {
     );
     assert_eq!(code, 0, "{out}");
     assert!(
-        out.contains("would insert 9101 artist=Kouki Saitou"),
-        "{out}"
+        out.contains("would insert 9101 artist=Kouki Saitou tokens=2 credit=Kouki Saitou"),
+        "the set code under the credit line must not eat the name: {out}"
     );
-    assert!(out.contains("would note 9102 artist/unknown_name"), "{out}");
+    assert!(
+        out.contains("would note 9102 artist/unknown_name Zbiorek Qwertyuiop G PARD"),
+        "three rows this tool or CLIP wrote are not a known name: {out}"
+    );
     assert!(
         out.contains("would note 9103 artist/no_illus_line"),
         "{out}"
@@ -492,7 +535,7 @@ async fn the_new_set_flow_lists_writes_notes_and_reports() {
         ))
         .await
         .unwrap(),
-        vec!["4".to_string()],
+        vec!["9".to_string()],
         "a dry run inserts nothing"
     );
 
@@ -510,11 +553,24 @@ async fn the_new_set_flow_lists_writes_notes_and_reports() {
         ],
     );
     assert_eq!(code, 0, "{out}");
+    assert!(out.contains("newset artists: inserted 1/1"), "{out}");
+    assert!(out.contains("artist counts: refreshed"), "{out}");
+    assert!(out.contains("refresh=1"), "{out}");
+    assert_eq!(
+        fix.texts(&format!(
+            "select count(*)::text from \"{schema}\".newset_flow_refresh_calls"
+        ))
+        .await
+        .unwrap(),
+        vec!["1".to_string()],
+        "the count refresh runs once, after the inserts"
+    );
     let artists = fix
         .texts(&format!(
             "select blueprint_id::text || ':' || artist || ':' || illustrator || ':' || \
                     normalized_artist || ':' || source || ':' || source_card_id || ':' || \
-                    coalesce(confidence::text,'') || ':' || match_reason \
+                    source_url || ':' || coalesce(confidence::text,'') || ':' || match_reason \
+                    || ':' || raw_metadata::text \
                from \"{schema}\".marketplace_blueprint_artists order by blueprint_id"
         ))
         .await
@@ -524,10 +580,13 @@ async fn the_new_set_flow_lists_writes_notes_and_reports() {
             .iter()
             .find(|line| line.starts_with("9101:"))
             .map(String::as_str),
-        Some("9101:Kouki Saitou:Kouki Saitou:kouki saitou:ocr_illus:9101:0.9:ocr_illus_3plus"),
-        "the row is shaped like the JS insert: {artists:?}"
+        Some(
+            "9101:Kouki Saitou:Kouki Saitou:kouki saitou:ocr_illus:9101::0.9:ocr_illus_3plus:\
+             {\"ocr_credit\": \"Kouki Saitou\", \"tokens_used\": 2}"
+        ),
+        "the row is the JS row, with the credit it read in raw_metadata: {artists:?}"
     );
-    assert_eq!(artists.len(), 5, "the seed four plus 9101: {artists:?}");
+    assert_eq!(artists.len(), 10, "the seed nine plus 9101: {artists:?}");
     assert_eq!(
         fix.texts(&format!(
             "select blueprint_id::text || ':' || facet || ':' || reason || ':' || detail \
@@ -536,7 +595,7 @@ async fn the_new_set_flow_lists_writes_notes_and_reports() {
         .await
         .unwrap(),
         vec![
-            "9102:artist:unknown_name:Zbiqwerty Qwertyuiop".to_string(),
+            "9102:artist:unknown_name:Zbiorek Qwertyuiop G PARD".to_string(),
             "9103:artist:no_illus_line:Bulbasaur 40 weakness 2 retreat 1".to_string(),
             "9104:artist:no_ocr:empty text".to_string(),
             "9105:artist:no_picture:".to_string(),
@@ -574,6 +633,11 @@ async fn the_new_set_flow_lists_writes_notes_and_reports() {
         out.contains("notes_written=0"),
         "an unchanged note is not rewritten: {out}"
     );
+    assert!(out.contains("refresh=0"), "{out}");
+    assert!(
+        !out.contains("artist counts:"),
+        "nothing was written, so the counts function is not called: {out}"
+    );
     let after = fix
         .texts(&format!(
             "select max(noted_at)::text from \"{schema}\".marketplace_card_pipeline_notes"
@@ -587,8 +651,8 @@ async fn the_new_set_flow_lists_writes_notes_and_reports() {
         ))
         .await
         .unwrap(),
-        vec!["5".to_string()],
-        "the seed four plus 9101: an existing row is never updated"
+        vec!["10".to_string()],
+        "the seed nine plus 9101: an existing row is never updated"
     );
 
     // A note dies when another pipeline answers the question it recorded.
@@ -709,6 +773,200 @@ async fn the_new_set_flow_lists_writes_notes_and_reports() {
     );
     assert_eq!(code, 0, "an empty window is not a failure: {out}");
     assert!(!out.contains(WESTERN), "{out}");
+
+    // ---- a test URL may not write the default schema ------------------------
+    // The database-name rule alone would pass here: this very database is where the
+    // tool is allowed to write with a test URL. The schema is the point.
+    let (code, out) = newset(
+        &url,
+        "public",
+        nowriter,
+        &["artists", "--from-table", "--set", WESTERN, "--apply"],
+    );
+    assert_eq!(code, 1, "NEWSET_SCHEMA=public with a test URL must refuse: {out}");
+    assert!(out.contains("NEWSET_SCHEMA is not set"), "{out}");
+    assert!(out.contains("refusing to write"), "{out}");
+    assert!(!out.contains(&url), "the refusal never echoes the URL: {out}");
+    assert_eq!(
+        fix.texts(&format!(
+            "select count(*)::text from \"{schema}\".marketplace_blueprint_artists"
+        ))
+        .await
+        .unwrap(),
+        vec!["10".to_string()],
+        "the refusal wrote nothing anywhere"
+    );
+
+    // ---- a month-old missing-text note is a hint, not a verdict -------------
+    fix.run(&format!(
+        "update \"{schema}\".marketplace_card_pipeline_notes \
+            set noted_at = now() - interval '31 days' \
+          where facet = 'artist' and reason in ('no_ocr', 'no_illus_line')"
+    ))
+    .await
+    .unwrap();
+    let (code, out) = newset(
+        &url,
+        &schema,
+        nowriter,
+        &["worklist", "ocr", "--mode", "footer", "--out", &foot],
+    );
+    assert_eq!(code, 0, "{out}");
+    let body = std::fs::read_to_string(&foot).unwrap();
+    assert!(
+        body.contains(",9103,Bulbasaur,"),
+        "an expired no_illus_line lists the card again: {body}"
+    );
+    assert!(
+        body.contains(",9111,Pichu,"),
+        "an expired no_ocr lists the card again: {body}"
+    );
+    assert!(
+        !body.contains("9102"),
+        "unknown_name waits for a human forever: {body}"
+    );
+    assert!(
+        !body.contains(",9105,"),
+        "no_picture waits for a picture forever: {body}"
+    );
+    // The ocr facet obeys the same rule, and a fresh note is still obeyed.
+    fix.run(&format!(
+        "insert into \"{schema}\".marketplace_card_pipeline_notes \
+            (blueprint_id, facet, reason) values (9106, 'ocr', 'no_ocr')"
+    ))
+    .await
+    .unwrap();
+    let aged = fix.path("aged.csv");
+    let (code, out) = newset(
+        &url,
+        &schema,
+        nowriter,
+        &[
+            "worklist", "ocr", "--mode", "full", "--out", &aged, "--set", WESTERN,
+        ],
+    );
+    assert_eq!(code, 0, "{out}");
+    assert!(
+        !std::fs::read_to_string(&aged).unwrap().contains("9106"),
+        "a note written today keeps the card out of the OCR list"
+    );
+    fix.run(&format!(
+        "update \"{schema}\".marketplace_card_pipeline_notes \
+            set noted_at = now() - interval '31 days' \
+          where blueprint_id = 9106 and facet = 'ocr'"
+    ))
+    .await
+    .unwrap();
+    let (code, out) = newset(
+        &url,
+        &schema,
+        nowriter,
+        &[
+            "worklist", "ocr", "--mode", "full", "--out", &aged, "--set", WESTERN,
+        ],
+    );
+    assert_eq!(code, 0, "{out}");
+    assert!(
+        std::fs::read_to_string(&aged)
+            .unwrap()
+            .contains("9106,Weedle"),
+        "thirty days later the card is OCR work again: {out}"
+    );
+
+    // ---- a picture that arrives retires its no_picture note -----------------
+    fix.run(&format!(
+        "update \"{schema}\".pokoin_pokemon_blueprints \
+            set cdn_object_key = 'objects/9105.jpg' where id = 9105"
+    ))
+    .await
+    .unwrap();
+    let (code, out) = newset(
+        &url,
+        &schema,
+        nowriter,
+        &[
+            "worklist", "ocr", "--mode", "full", "--out", &aged, "--set", WESTERN, "--apply",
+        ],
+    );
+    assert_eq!(code, 0, "{out}");
+    assert!(out.contains("picture_notes_cleared=1"), "{out}");
+    let body = std::fs::read_to_string(&aged).unwrap();
+    assert!(
+        body.contains("18210,9105,Caterpie,11/10,9105.jpg"),
+        "the card is real OCR work now: {body}"
+    );
+    assert_eq!(
+        fix.texts(&format!(
+            "select count(*)::text from \"{schema}\".marketplace_card_pipeline_notes \
+              where facet = 'ocr' and blueprint_id = 9105"
+        ))
+        .await
+        .unwrap(),
+        vec!["0".to_string()],
+        "the stale no_picture note is gone, not merely ignored"
+    );
+
+    // ---- the refresh is called only when the schema has the function --------
+    fix.run(&format!(
+        "drop function \"{schema}\".refresh_marketplace_artist_card_counts()"
+    ))
+    .await
+    .unwrap();
+    fix.run(&format!(
+        "insert into \"{schema}\".pokoin_pokemon_blueprints (id, name, cdn_object_key) \
+         values (9112, 'Eevee', 'objects/9112.jpg')"
+    ))
+    .await
+    .unwrap();
+    fix.run(&format!(
+        "insert into \"{schema}\".marketplace_cards \
+            (ct_id, card_id, name, set_name, card_number, item_kind, product_type, imported_at) \
+         values (9112, 18224, 'Eevee', '{western}', '14/10', 'single', 'card', now())"
+    ))
+    .await
+    .unwrap();
+    fix.run(&format!(
+        "insert into \"{schema}\".marketplace_card_ocr (card_id, leftover_id, text, ok) \
+         values ('18224', 9112, 'Illus. Kouki Saitou G PARD', true)"
+    ))
+    .await
+    .unwrap();
+    let (code, out) = newset(
+        &url,
+        &schema,
+        nowriter,
+        &["artists", "--from-table", "--set", WESTERN, "--apply"],
+    );
+    assert_eq!(code, 0, "{out}");
+    assert!(
+        out.contains("artist counts: function absent, not refreshed"),
+        "{out}"
+    );
+    assert!(out.contains("refresh=0"), "{out}");
+    let wrote = fix
+        .texts(&format!(
+            "select artist || ':' || raw_metadata::text \
+               from \"{schema}\".marketplace_blueprint_artists where blueprint_id = 9112"
+        ))
+        .await
+        .unwrap();
+    assert_eq!(
+        wrote,
+        vec![
+            "Kouki Saitou:{{\"ocr_credit\": \"Kouki Saitou G PARD\", \"tokens_used\": 2}}"
+                .to_string()
+        ],
+        "the set code on the credit line is cut, the book's spelling is written"
+    );
+    assert_eq!(
+        fix.texts(&format!(
+            "select count(*)::text from \"{schema}\".newset_flow_refresh_calls"
+        ))
+        .await
+        .unwrap(),
+        vec!["1".to_string()],
+        "an absent function is a line on the console, not an error"
+    );
 
     // ---- the write guard ----------------------------------------------------
     // The guard is a database-name check, so it needs a URL whose database is
