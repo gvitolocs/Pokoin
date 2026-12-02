@@ -16,9 +16,37 @@ fn key(salt: &Salt, value: &str) -> String {
     hex::encode(mac.finalize().into_bytes())[..KEY_CHARS].to_string()
 }
 
-/// The visitor key that replaces a Cloudflare `clientIP`.
+/// The visitor key that replaces a Cloudflare `clientIP`. An IPv6 address is keyed on its
+/// /64: the interface identifier below it rotates, so the whole address would name a new
+/// visitor every day while the prefix is the same connection.
 pub fn visitor_key(salt: &Salt, ip: &str) -> String {
-    key(salt, ip)
+    key(salt, &network_of(ip))
+}
+
+fn network_of(ip: &str) -> String {
+    let trimmed = ip.trim();
+    match trimmed.parse::<std::net::IpAddr>() {
+        Ok(std::net::IpAddr::V6(six)) => {
+            let bytes = six.octets();
+            let mut prefix = [0u8; 8];
+            prefix.copy_from_slice(&bytes[..8]);
+            std::net::Ipv6Addr::from(prefix).to_string()
+        }
+        Ok(parsed) => parsed.to_string(),
+        Err(_) => trimmed.to_string(),
+    }
+}
+
+/// A value that is already one of this tool's account keys: the prefix plus exactly the
+/// hex this crate writes. Anything else is raw and gets keyed.
+pub fn is_keyed(text: &str) -> bool {
+    let Some(rest) = text.strip_prefix(USER_PREFIX) else {
+        return false;
+    };
+    rest.len() == KEY_CHARS
+        && rest
+            .bytes()
+            .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
 }
 
 /// The account key that replaces a uid column. `None` stays `None`: hashing an
@@ -52,6 +80,54 @@ mod tests {
         assert!(visitor_key(&salt(1), "2001:db8::42")
             .chars()
             .all(|c| c.is_ascii_hexdigit()));
+    }
+
+    #[test]
+    fn an_ipv6_visitor_is_keyed_on_its_network_not_its_interface() {
+        // One /64 hands a single connection every address below it, and the interface
+        // identifier rotates: the whole address would name a new visitor every day.
+        let salt = salt(5);
+        assert_eq!(
+            visitor_key(&salt, "2001:db8:1:2:1111:2222:3333:4444"),
+            visitor_key(&salt, "2001:db8:1:2:aaaa:bbbb:cccc:dddd"),
+        );
+        assert_eq!(
+            visitor_key(&salt, "2001:0DB8:0001:0002::9"),
+            visitor_key(&salt, "2001:db8:1:2:aaaa:bbbb:cccc:dddd"),
+        );
+        assert_ne!(
+            visitor_key(&salt, "2001:db8:1:2::1"),
+            visitor_key(&salt, "2001:db8:1:3::1")
+        );
+        // v4 has no such split; only the whitespace of the header is ignored
+        assert_eq!(
+            visitor_key(&salt, " 198.51.100.4 "),
+            visitor_key(&salt, "198.51.100.4")
+        );
+        assert_ne!(
+            visitor_key(&salt, "198.51.100.4"),
+            visitor_key(&salt, "198.51.100.5")
+        );
+    }
+
+    #[test]
+    fn only_this_tools_own_key_counts_as_already_keyed() {
+        let key = user_key(&salt(6), "made-up-uid");
+        assert_eq!(key.len(), USER_PREFIX.len() + KEY_CHARS);
+        assert!(is_keyed(&key), "{key}");
+        assert!(!is_keyed(&key.to_uppercase()), "case is part of the shape");
+        for not in [
+            "",
+            "u_",
+            &format!("u_{}", "a".repeat(KEY_CHARS - 1)),
+            &format!("u_{}", "a".repeat(KEY_CHARS + 1)),
+            &format!("v_{}", "a".repeat(KEY_CHARS)),
+            &format!("u_{}", "g".repeat(KEY_CHARS)),
+            &visitor_key(&salt(6), "198.51.100.4"),
+            "A1b2C3d4E5f6G7h8I9j0K1l2M3n4",
+        ] {
+            assert!(!is_keyed(not), "{not:?} read as keyed");
+        }
     }
 
     #[test]

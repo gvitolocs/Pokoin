@@ -21,12 +21,31 @@ pub fn ensure_dir(path: &Path) -> Result<(), String> {
     if path.exists() {
         return Ok(());
     }
+    // `create_dir_all` runs the umask over the mode it asks for, and it creates every
+    // missing ancestor too: the mode is set again on each directory this call makes, not
+    // only on the leaf, or a day's archive sits under a group-readable parent.
+    let created = missing_ancestors(path);
     std::fs::create_dir_all(path).map_err(|error| format!("{}: {error}", path.display()))?;
-    // `create_dir_all` runs the umask over the mode it asks for, so the bits are
-    // set again on the fresh directory.
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(DIR_MODE))
-        .map_err(|error| format!("{}: {error}", path.display()))?;
+    for made in created {
+        std::fs::set_permissions(&made, std::fs::Permissions::from_mode(DIR_MODE))
+            .map_err(|error| format!("{}: {error}", made.display()))?;
+    }
     Ok(())
+}
+
+/// The directories of `path` that are not there yet, shallowest first.
+fn missing_ancestors(path: &Path) -> Vec<PathBuf> {
+    let mut missing = Vec::new();
+    let mut at = path;
+    while !at.exists() {
+        missing.push(at.to_path_buf());
+        match at.parent() {
+            Some(parent) => at = parent,
+            None => break,
+        }
+    }
+    missing.reverse();
+    missing
 }
 
 /// The mode a path actually has, for the tests that prove 0700 and 0600.
@@ -197,6 +216,16 @@ mod tests {
         assert_eq!(mode_of(&dir).expect("mode"), DIR_MODE);
         ensure_dir(&dir).expect("a second run is not an error");
         assert_eq!(mode_of(&dir).expect("mode"), DIR_MODE);
+    }
+
+    #[test]
+    fn every_directory_a_call_creates_is_owner_only() {
+        let scratch = Scratch::new("out-tree");
+        let deep = scratch.path().join("Data").join("pokoin-ux").join("daily");
+        ensure_dir(&deep).expect("created");
+        for at in [deep.clone(), deep.parent().expect("Data").to_path_buf()] {
+            assert_eq!(mode_of(&at).expect("mode"), DIR_MODE, "{}", at.display());
+        }
     }
 
     #[test]

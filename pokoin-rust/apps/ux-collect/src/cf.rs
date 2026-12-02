@@ -198,14 +198,21 @@ pub fn parse_groups(body: &str) -> Result<Vec<Value>, String> {
 }
 
 /// `clientIP` out, `visitorKey` in, and the two url fields stripped of the account
-/// references they carry. A row without an IP keeps its own fields but is still
-/// stripped: no real account reference reaches the disk either way.
+/// references they carry. A row that carries no address is written with
+/// `visitorKey: null`: keying the empty string would make every edge row without an
+/// IP — bot fight challenges, for one — the same visitor.
 pub fn visitor_row(salt: &Salt, row: &Value) -> Value {
     let mut out = serde_json::Map::new();
     for (key, value) in row.as_object().into_iter().flatten() {
         if key == IP_FIELD {
-            let ip = value.as_str().unwrap_or_default();
-            out.insert(VISITOR_FIELD.into(), json!(keys::visitor_key(salt, ip)));
+            let ip = value.as_str().map(str::trim).filter(|ip| !ip.is_empty());
+            out.insert(
+                VISITOR_FIELD.into(),
+                match ip {
+                    Some(ip) => json!(keys::visitor_key(salt, ip)),
+                    None => Value::Null,
+                },
+            );
         } else {
             out.insert(key.clone(), value.clone());
         }
@@ -697,9 +704,20 @@ mod tests {
     }
 
     #[test]
-    fn a_row_without_an_address_is_written_as_it_arrived() {
+    fn a_row_without_an_address_is_keyed_as_no_visitor_at_all() {
         let row = json!({"datetime": "2026-11-30T00:00:00Z", "action": "log"});
-        assert_eq!(visitor_row(&salt(), &row), row);
+        let written = visitor_row(&salt(), &row);
+        assert_eq!(written["visitorKey"], Value::Null, "{written}");
+        assert_eq!(written["datetime"], "2026-11-30T00:00:00Z");
+        assert_eq!(written["action"], "log");
+        // a blank address is the same absence, not one visitor shared by every blank
+        for blank in [json!({ IP_FIELD: "" }), json!({ IP_FIELD: "   " })] {
+            assert_eq!(
+                visitor_row(&salt(), &blank)[VISITOR_FIELD],
+                Value::Null,
+                "{blank}"
+            );
+        }
     }
 
     #[test]

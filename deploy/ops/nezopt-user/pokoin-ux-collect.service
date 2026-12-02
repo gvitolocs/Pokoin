@@ -19,3 +19,10 @@ ExecStart=%h/services/pokoin-ux-collect/current/pokoin-ux-collect --out /home/ne
 Nice=10
 IOSchedulingClass=idle
 TimeoutStartSec=2h
+# The job needs no privilege, no host /tmp and nothing writable except its own archive tree
+# and the folder that holds its salt; a bug in it must not be able to touch the rest of the
+# machine, and a secret must not be able to be written somewhere unexpected.
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ReadWritePaths=/home/nez/mnt/mybook/Data/pokoin-ux %h/.config/pokoin

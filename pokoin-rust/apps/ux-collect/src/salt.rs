@@ -10,8 +10,16 @@ use std::path::Path;
 pub const SALT_LEN: usize = 32;
 pub const SALT_MODE: u32 = 0o600;
 
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct Salt(pub [u8; SALT_LEN]);
+
+/// A salt is a key: a `{:?}` in a log line or an assertion message would publish every
+/// pseudonym in the archive, so the bytes are never printed.
+impl std::fmt::Debug for Salt {
+    fn fmt(&self, form: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(form, "Salt(<{SALT_LEN} bytes, not printed>)")
+    }
+}
 
 impl Salt {
     /// Reads `path`, creating it when missing. A file that is not mode 0600 is
