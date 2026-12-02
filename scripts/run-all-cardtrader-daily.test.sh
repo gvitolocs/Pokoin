@@ -171,6 +171,7 @@ for pair in \
   # The scope starts the marker wrapper, which execs into the stage: same binaries, same
   # arguments, same environment. The wrapper writes its own pid, so the runner can tell a
   # stage that began from a systemd-run that never started one.
+  # shellcheck disable=SC2016 # the literal wrapper: its $$ and $1 expand inside the stage, not here
   [[ "$line" == *'-- bash -c printf %s "$$" >"$1" 2>/dev/null; shift; exec "$@" _ '* ]] \
     || fail "scoped run: $stage not started through the marker wrapper: $line"
   payload="${line#* -- bash -c }" payload="${payload#* _ }" payload="${payload#* }"
@@ -526,5 +527,136 @@ notify_line="$(grep 'cardtrader-daily-notify.py' "$log" || true)"
 [[ -n "$notify_line" && "$notify_line" == *"--exit-code 143"* && "$notify_line" == *"interrupted=143"* ]] \
   || fail "direct stop: summary $notify_line"
 grep -q -- '--unit=' "$log" && fail "direct stop: a scope was started with POKOIN_DAILY_SCOPES=off"
+
+# 18. Scenario: SIGTERM arrives in the window in which the dump's scope is being started. The
+#     systemd-run below sleeps a second before it becomes the command, so the dump process does
+#     not exist yet when the run is interrupted: the handler signals the job that is starting it
+#     and the process that would become it, and the dump command never runs at all, not even
+#     seconds later. The stop state is the first thing the handler writes, and it goes in the
+#     marker directory so that a subshell forked before the handler could ever set a variable in
+#     its parent can read it.
+mkdir -p "$tmp/bin-sr-slow"
+cat >"$tmp/bin-sr-slow/systemd-run" <<STUB
+#!/usr/bin/env bash
+echo "systemd-run \$*" >>"$log"
+while [[ "\$#" -gt 1 && "\$1" != -- ]]; do shift; done
+[[ "\$1" == -- ]] && shift
+sleep "\${SR_SLEEP:-1}"
+exec "\$@"
+STUB
+cp -a "$tmp/bin/systemctl" "$tmp/bin-sr-slow/systemctl"
+chmod +x "$tmp/bin-sr-slow/systemd-run"
+: >"$log"
+rm -rf "$tmp/run18"
+setsid env PATH="$tmp/bin-sr-slow:$PATH" "${scoped[@]}" POKOIN_CATALOG_RUN_ROOT="$tmp/run18" \
+  POKOIN_CT_DUMP_BIN="$tmp/bin/slow-dump" bash "$runner" >/dev/null 2>"$tmp/err" &
+pid=$!
+for _ in $(seq 100); do grep -q -- '--unit=pokoin-daily-dump-' "$log" 2>/dev/null && break; sleep 0.05; done
+grep -q -- '--unit=pokoin-daily-dump-' "$log" || fail "dump window: the dump scope was never requested: $(cat "$log")"
+[[ "$(grep -c '^dump start$' "$log")" == 0 ]] || fail "dump window: the dump command ran before its scope had started"
+sleep 0.2
+kill -TERM "$pid"
+code=0
+wait "$pid" || code=$?
+[[ "$code" == 143 ]] || fail "dump window: runner exit $code, want 143"
+sleep 3
+notify_line="$(grep 'cardtrader-daily-notify.py' "$log" || true)"
+[[ -n "$notify_line" && "$notify_line" == *"--exit-code 143"* && "$notify_line" == *"interrupted=143"* ]] \
+  || fail "dump window: summary $notify_line"
+[[ "$(grep -c '^dump start$' "$log")" == 0 ]] \
+  || fail "dump window: the dump command ran after the run was interrupted: $(cat "$log")"
+grep -q '^dump end$' "$log" && fail "dump window: the dump outlived the interrupted run"
+[[ "$(grep -c -- '--unit=pokoin-daily-dump-' "$log")" == 1 ]] \
+  || fail "dump window: the dump scope was started more than once: $(grep -- '--unit=pokoin-daily-dump-' "$log")"
+[[ "$notify_line" != *"dump="* ]] || fail "dump window: the dump was reported although it never ran: $notify_line"
+[[ "$notify_line" != *"pictures="* ]] || fail "dump window: the stage running at the signal was reported: $notify_line"
+mdir="$(find "$tmp/run18" -maxdepth 1 -type d -name '.scopes.*' 2>/dev/null | head -1)"
+[[ -n "$mdir" && -e "$mdir/stopping" ]] \
+  || fail "dump window: no marker directory carrying the stop file the subshells read (marker: ${mdir:-none})"
+
+# 19. Scenario: the stages before the dump have no cap and are refused before anything was
+#     probed. The probe runs once, in the main shell, before the first stage and before the
+#     dump's unit name is computed, so the dump still gets its own scope and SIGTERM still stops
+#     it by that name, and the probe unit of this run is asked for exactly once.
+: >"$log"
+rm -rf "$tmp/run19"
+setsid env "${scoped[@]}" POKOIN_CATALOG_RUN_ROOT="$tmp/run19" POKOIN_CT_DUMP_BIN="$tmp/bin/slow-dump" \
+  POKOIN_DAILY_MEM_PREFLIGHT= POKOIN_DAILY_MEM_CATALOG= bash "$runner" >/dev/null 2>"$tmp/err" &
+pid=$!
+for _ in $(seq 200); do grep -q '^dump start$' "$log" 2>/dev/null && break; sleep 0.1; done
+grep -q '^dump start$' "$log" || fail "refused caps: the dump never ran: $(cat "$log")"
+grep -q '^systemd-run --user.*--unit=pokoin-daily-dump-' "$log" \
+  || fail "refused caps: the dump ran without its own scope: $(grep '^systemd-run' "$log")"
+[[ "$(grep -c -- '--unit=pokoin-scope-probe-' "$log")" == 1 ]] \
+  || fail "refused caps: the probe unit was asked for more than once: $(grep -c -- '--unit=pokoin-scope-probe-' "$log")"
+kill -TERM "$pid"
+code=0
+wait "$pid" || code=$?
+[[ "$code" == 143 ]] || fail "refused caps: runner exit $code, want 143"
+notify_line="$(grep 'cardtrader-daily-notify.py' "$log" || true)"
+[[ -n "$notify_line" && "$notify_line" == *"--exit-code 143"* && "$notify_line" == *"interrupted=143"* ]] \
+  || fail "refused caps: summary $notify_line"
+[[ "$notify_line" == *"preflight=2"* && "$notify_line" == *"catalog=2"* ]] \
+  || fail "refused caps: the uncapped stages are not both reported as refused: $notify_line"
+[[ "$notify_line" != *"dump="* ]] || fail "refused caps: the unfinished dump was reported: $notify_line"
+grep -q '^systemctl --user stop --no-block pokoin-daily-dump-[0-9]\{8\}T[0-9]\{6\}Z$' "$log" \
+  || fail "refused caps: the dump scope was not stopped by its unit name: $(grep '^systemctl' "$log")"
+# The refused stages were never started, so nothing that imports a catalogue ran.
+grep -q '^preflight ran$' "$log" && fail "refused caps: preflight ran without a cap"
+grep -q 'refresh-all-cardtrader-catalogues.cjs' "$log" && fail "refused caps: the catalogue import ran without a cap"
+# The dump's unit is only named when the dump is going to run in a scope.
+[[ "$(grep -c '^systemctl --user stop --no-block pokoin-daily-dump-' "$log")" == 1 ]] \
+  || fail "refused caps: want one stop request for the dump: $(grep '^systemctl' "$log")"
+
+# 20. Scenario: mktemp fails, so there is no marker directory. The run says once that the stages
+#     go without their own scope, no stage is scoped, every stage command runs exactly once and
+#     the run ends normally with no stop file left behind. A signal in the same situation writes
+#     its stop file under the run root, under a name no other run shares.
+mkdir -p "$tmp/bin-nomk"
+printf '#!/usr/bin/env bash\necho "mktemp \$*" >>"%s"\nexit 1\n' "$log" >"$tmp/bin-nomk/mktemp"
+chmod +x "$tmp/bin-nomk/mktemp"
+: >"$log"
+rm -rf "$tmp/run20" "$tmp/run20b"
+code=0
+PATH="$tmp/bin-nomk:$PATH" env "${scoped[@]}" POKOIN_CATALOG_RUN_ROOT="$tmp/run20" \
+  bash "$runner" >"$tmp/out" 2>"$tmp/err" || code=$?
+[[ "$code" == 0 ]] || fail "no marker dir: runner exited $code with every stage passing: $(cat "$tmp/err")"
+grep -q '^mktemp ' "$log" || fail "no marker dir: mktemp was never asked"
+[[ "$(grep -c '^run-all-cardtrader-daily: stages run without their own scope' "$tmp/err")" == 1 ]] \
+  || fail "no marker dir: want one run-wide line, got $(grep -c '^run-all-cardtrader-daily: stages run without their own scope' "$tmp/err")"
+grep -q 'no start marker' "$tmp/err" && fail "no marker dir: a marker was looked for although there is none"
+grep -q -- '--unit=' "$log" && fail "no marker dir: a stage was scoped without a marker directory"
+for once in "preflight ran" "node scripts/refresh-all-cardtrader-catalogues.cjs --apply" \
+  "ok" "ai-python scripts/refresh-all-cardtrader-pictures.py" \
+  "python3 scripts/sync-catalog-pictures.py" \
+  "ai-python scripts/match-refreshed-pokemon-artwork.py" \
+  "cards stage" "prices stage" "sold stage"; do
+  once_count="$(grep -Fxc "$once" "$log" || true)"
+  [[ "$once_count" == 1 ]] || fail "no marker dir: '$once' ran $once_count times, want exactly once"
+done
+[[ -z "$(find "$tmp/run20" -maxdepth 1 -name '.stopping.*' 2>/dev/null)" ]] \
+  || fail "no marker dir: the stop file survived a run that ended normally"
+notify_line="$(grep 'cardtrader-daily-notify.py' "$log")"
+[[ "$notify_line" == *"preflight=0"* && "$notify_line" == *"sold=0"* ]] || fail "no marker dir: summary $notify_line"
+# The same run interrupted while its dump runs directly: the stop file goes under the run root.
+: >"$log"
+setsid env PATH="$tmp/bin-nomk:$PATH" "${scoped[@]}" POKOIN_CATALOG_RUN_ROOT="$tmp/run20b" \
+  POKOIN_CT_DUMP_BIN="$tmp/bin/slow-dump" bash "$runner" >/dev/null 2>"$tmp/err" &
+pid=$!
+for _ in $(seq 200); do grep -q '^dump start$' "$log" 2>/dev/null && break; sleep 0.1; done
+grep -q '^dump start$' "$log" || fail "no marker dir, stop: the dump never ran: $(cat "$log")"
+kill -TERM "$pid"
+code=0
+wait "$pid" || code=$?
+[[ "$code" == 143 ]] || fail "no marker dir, stop: runner exit $code, want 143"
+sleep 1
+[[ "$(grep -c '^dump start$' "$log")" == 1 ]] \
+  || fail "no marker dir, stop: the dump ran $(grep -c '^dump start$' "$log") times, want exactly once"
+grep -q '^dump end$' "$log" && fail "no marker dir, stop: the dump outlived the interrupted run"
+sfile="$(find "$tmp/run20b" -maxdepth 1 -name '.stopping.*' 2>/dev/null | head -1)"
+[[ -n "$sfile" ]] || fail "no marker dir, stop: no stop file under the run root for the subshells to read"
+notify_line="$(grep 'cardtrader-daily-notify.py' "$log" || true)"
+[[ -n "$notify_line" && "$notify_line" == *"--exit-code 143"* && "$notify_line" == *"interrupted=143"* ]] \
+  || fail "no marker dir, stop: summary $notify_line"
 
 echo "run-all-cardtrader-daily: ok"
