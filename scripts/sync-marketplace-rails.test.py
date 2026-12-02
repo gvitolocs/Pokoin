@@ -414,7 +414,7 @@ class StockQuoteTilePayloadTests(unittest.TestCase):
         self.assertNotIn("marketplace_buy_orders", sql)
 
     def test_tile_quote_view_sql_defines_the_shared_ask_bid(self):
-        sql = Path("scripts/sql/148_marketplace_tile_quote.sql").read_text(encoding="utf-8")
+        sql = Path("scripts/sql/150_marketplace_tile_quote.sql").read_text(encoding="utf-8")
         self.assertIn("create or replace view public.marketplace_tile_quote", sql)
         # cheapest available listing over ALL facets (the D1 rule), with its facet,
         # matching GET /api/marketplace-listings for a buyer exactly.
@@ -438,7 +438,7 @@ class StockQuoteTilePayloadTests(unittest.TestCase):
         self.assertIn("-- db: writer", head)
         self.assertIn("-- phase: expand", head)
         # Rule (g): a new numbered migration is undoable — the revert exists.
-        self.assertTrue(Path("scripts/sql-reverts/148_marketplace_tile_quote.revert.sql").exists())
+        self.assertTrue(Path("scripts/sql-reverts/150_marketplace_tile_quote.revert.sql").exists())
 
     def test_quote_row_to_payload_maps_snake_to_camel(self):
         row = {
