@@ -175,8 +175,8 @@ export default function SoldPriceGraph(props) {
   // props.sources = [{ key, label, short, color, dashed, gapDays, carry, days,
   // lastObservedDay, lastListing }]: one line per other price source, Pokoin's own
   // listings among them.
-  // props.nowPoint is the cheapest live Pokoin listing today, props.range the
-  // window the history was read for, and props.onRange(key) asks for another one.
+  // props.nowPoint is the cheapest live Pokoin listing of the pick today, props.range
+  // the window the history was read for, and props.onRange(key) asks for another one.
   // Without them the chart is the one that has always been here: the sold median
   // and its overlays.
   const bounds = createMemo(() => soldGraphRangeBounds(props.range));
