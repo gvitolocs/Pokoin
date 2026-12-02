@@ -540,7 +540,7 @@ pub fn to_react_card(row: &Value) -> Value {
     card.insert("availabilityKnown".into(), Value::Bool(availability_known));
 
     // PH-C051 — the stock-quote fields (Ask listing, best Bid, weekly trend).
-    // They are batch-computed upstream (the marketplace_tile_quote view and the
+    // They are batch-computed upstream (the marketplace_tile_quote function and the
     // rails script) and carried on the payload; a card that has none of them
     // simply gets no key, so the client renders "Last sold" / "No offers"
     // instead of a bare picture. Passing them through here is what makes the

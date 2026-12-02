@@ -440,7 +440,7 @@ mod stable_order_tests {
 fn rank_record(row:&serde_json::Value,weight:f64,order:usize)->SearchRow {
  use pokoin_catalog::card::{text,number};
  // PH-C051: the batch ask / bid / offers were stamped onto the row (snake_case)
- // by `catalog_api::cards` from the shared marketplace_tile_quote view; surface
+ // by `catalog_api::cards` from the shared marketplace_tile_quote function; surface
 // them camelCase for the tile, only when a concrete ask or bid is present.
  let quote = {
   let mut map = serde_json::Map::new();

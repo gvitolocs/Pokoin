@@ -102,7 +102,7 @@ pub fn react_record(row: &Value) -> Value {
     if !scans.is_empty(){card["langScans"]=json!(scans);}
     // PH-C051 stock-quote tile: the ask listing, the best bid and the weekly
     // trend pass through only when the prebuilt payload (the marketplace_tile_quote
-    // view, applied by the rails script) carried them, so rails/home/expansion/
+    // function, applied by the rails script) carried them, so rails/home/expansion/
     // version-set/recommendations/related render the full quote. Presence is tested
     // on the KEY, not the value, so a real trendPct 0.0 (flat market), a sold-out
     // bid (bids 0 / bidPkn null) and a zero-less ask survive; search/list surfaces
@@ -112,9 +112,9 @@ pub fn react_record(row: &Value) -> Value {
         ("askPricePkn", ["askPricePkn", "ask_price_pkn"]),
         ("askCondition", ["askCondition", "ask_condition"]),
         ("askLanguage", ["askLanguage", "ask_language"]),
-        ("offers", ["offers"]),
+        ("offers", ["offers", "offers"]),
         ("bidPkn", ["bidPkn", "bid_pkn"]),
-        ("bids", ["bids"]),
+        ("bids", ["bids", "bids"]),
         ("bidCondition", ["bidCondition", "bid_condition"]),
         ("bidLanguage", ["bidLanguage", "bid_language"]),
         ("trendPct", ["trendPct", "trend_pct"]),
