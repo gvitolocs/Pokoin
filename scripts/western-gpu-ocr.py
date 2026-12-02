@@ -18,10 +18,6 @@ import sys
 import time
 from pathlib import Path
 
-os.environ.setdefault("HIP_VISIBLE_DEVICES", "0")
-os.environ.setdefault("HSA_OVERRIDE_GFX_VERSION", "11.0.0")
-os.environ.setdefault("OMP_NUM_THREADS", "4")
-
 ORT = "/tmp/pokoin-ort-rocm"
 ROCM_HOME = str(Path.home() / ".local/rocm")
 SONAMES = str(Path.home() / ".local/lib/rocm-sonames")
@@ -42,19 +38,27 @@ PARITY_HELP = {
 }
 PARITY_CHOICES = tuple(PARITY_HELP)
 
-os.environ.setdefault("ROCM_PATH", ROCM_HOME)
-os.environ.setdefault("HIP_PATH", ROCM_HOME)
-inc = str(Path(ROCM_HOME) / "include")
-os.environ["CPATH"] = inc + os.pathsep + os.environ.get("CPATH", "")
-os.environ["CPLUS_INCLUDE_PATH"] = inc + os.pathsep + os.environ.get(
-    "CPLUS_INCLUDE_PATH", ""
-)
-ld = [p for p in (SONAMES, TORCH_LIB) if Path(p).is_dir()]
-os.environ["LD_LIBRARY_PATH"] = os.pathsep.join(
-    ld + ([os.environ["LD_LIBRARY_PATH"]] if os.environ.get("LD_LIBRARY_PATH") else [])
-)
-if ORT not in sys.path:
-    sys.path.insert(0, ORT)
+
+def prepare_gpu_env(env: dict, path_entries: list) -> None:
+    """ROCm environment plus the private onnxruntime-rocm build.
+
+    This ran at module import; moving it here keeps importing the file free of
+    side effects, and main() still runs it before the heavy imports.
+    """
+    env.setdefault("HIP_VISIBLE_DEVICES", "0")
+    env.setdefault("HSA_OVERRIDE_GFX_VERSION", "11.0.0")
+    env.setdefault("OMP_NUM_THREADS", "4")
+    env.setdefault("ROCM_PATH", ROCM_HOME)
+    env.setdefault("HIP_PATH", ROCM_HOME)
+    inc = str(Path(ROCM_HOME) / "include")
+    env["CPATH"] = inc + os.pathsep + env.get("CPATH", "")
+    env["CPLUS_INCLUDE_PATH"] = inc + os.pathsep + env.get("CPLUS_INCLUDE_PATH", "")
+    ld = [p for p in (SONAMES, TORCH_LIB) if Path(p).is_dir()]
+    if env.get("LD_LIBRARY_PATH"):
+        ld.append(env["LD_LIBRARY_PATH"])
+    env["LD_LIBRARY_PATH"] = os.pathsep.join(ld)
+    if ORT not in path_entries:
+        path_entries.insert(0, ORT)
 
 
 def load_cpu_mod():
@@ -221,6 +225,8 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
 
 def main() -> None:
     args = parse_args(sys.argv[1:])
+
+    prepare_gpu_env(os.environ, sys.path)
 
     import numpy as np
     import onnxruntime as ort
