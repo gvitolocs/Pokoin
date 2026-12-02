@@ -1,15 +1,21 @@
 //! `pokoin-newset artists`: the OCR half of
-//! `scripts/fill-missing-artists-from-ocr-io.js`, with the pokemontcg.io half
+//! `scripts/fill-missing-artists-from-ocr-io.js`, with the pokemontcg.io lookup
 //! replaced by the rule the brief of change SP-C003 sets — a cleaned credit is
-//! accepted when at least three other printings already carry it.
+//! accepted when the artist book already trusts that name.
 //!
-//! The insert is byte-for-byte the JS one: `artist` and `illustrator` both get
-//! the credit as written, `normalized_artist` gets the folded form,
-//! `source='ocr_illus'`, `source_card_id` is the ct_id (not the public card id),
-//! `confidence=0.9`, `raw_metadata='{}'`, and `on conflict (blueprint_id) do
-//! nothing`. `match_reason` names the rule that actually fired.
+//! Real OCR puts the set code on the line after the credit, so a candidate reads
+//! `Kouki Saitou G PARD`, not `Kouki Saitou`. A candidate is therefore matched by
+//! its longest token prefix (`match_credit`) against the names the book agrees on
+//! [`Known`], and what is written is the KNOWN spelling, not the OCR text.
+//!
+//! The insert is the JS one: `artist` and `illustrator` both get the name,
+//! `normalized_artist` gets the folded form, `source='ocr_illus'`,
+//! `source_card_id` is the ct_id (not the public card id), `confidence=0.9`,
+//! `match_reason='ocr_illus_3plus'`, and `on conflict (blueprint_id) do nothing`;
+//! `raw_metadata` carries the credit that was read and how many tokens of it the
+//! match needed.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
 
 use serde_json::Value;
@@ -19,15 +25,27 @@ use crate::db::Db;
 use crate::illus;
 use crate::notes::{self, Note};
 
-/// The vote count: how many OTHER printings must already carry a name before
-/// this tool trusts an OCR credit enough to write it.
+/// How many rows NOT written by this pipeline a name needs before the tool trusts
+/// it: `marketplace_blueprint_artists` rows whose `source` is neither `ocr_illus`
+/// (this tool's own output) nor `same_artwork` (CLIP copying a neighbour), so the
+/// vote comes from a real credit — CardTrader, OCR of a western scan, pkmncards.
 pub const ACCEPT_VOTES: i64 = 3;
+/// A one-token prefix — `PLANETA`, `Kouki` — is a whole word of nothing else, so
+/// it needs many more votes before it is trusted, and never wins on three.
+pub const SOLO_VOTES: i64 = 10;
+/// How many leading tokens of a credit a match may consume at most: a name is
+/// two or three words, and the fourth is where set codes live.
+pub const CREDIT_TOKENS: usize = 4;
 /// Rows per transaction, as the JS script chunked them.
 pub const CHUNK: usize = 400;
 /// `fill-missing-artists-from-ocr-io.js` wrote `0.9` for every OCR fill.
 pub const CONFIDENCE: &str = "0.9";
 pub const SOURCE: &str = "ocr_illus";
 pub const MATCH_REASON: &str = "ocr_illus_3plus";
+/// `scripts/fill-missing-artists-from-ocr-io.js:227-231`: the SQL function that
+/// denormalizes the artist book onto the card rows. Called once after `--apply`
+/// wrote something, never when nothing was written.
+pub const REFRESH_FN: &str = "refresh_marketplace_artist_card_counts()";
 
 #[derive(Clone, Debug, Default)]
 pub struct OcrText {
@@ -107,32 +125,137 @@ pub fn merge(map: &mut HashMap<i64, OcrText>, ct_id: i64, record: OcrText) {
     }
 }
 
+/// An accepted card: the name to write plus the credit it was read from.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Accepted {
+    /// The spelling from the artist book, never the OCR text.
+    pub artist: String,
+    /// The whole cleaned candidate, for `raw_metadata.ocr_credit`.
+    pub credit: String,
+    /// How many leading tokens of that credit the match consumed.
+    pub tokens: usize,
+}
+
 /// What the artist step decided for one card.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Outcome {
-    /// The credit, cleaned: write this artist.
-    Accept(String),
+    Accept(Accepted),
     Note {
         reason: &'static str,
         detail: String,
     },
 }
 
+/// The names the artist book already agrees on, keyed by `foldArtistKey`
+/// (`market/src/ocr-artists.js:232-239`, ported as [`illus::fold_artist_key`]).
+///
+/// One key holds the TOTAL votes of every spelling that folds to it — `Kouki
+/// Saitou` twice and `Kouki  Saitou` twice is one known name with four votes, not
+/// two unknown ones — and the display form is the most frequent spelling, the
+/// shorter one on a tie. The vote count decides whether a prefix is trusted at
+/// all, and is what keeps a one-token prefix like `Kouki` — the given name of a
+/// two-word artist — out.
+#[derive(Clone, Debug, Default)]
+pub struct Known {
+    by_key: HashMap<String, KnownName>,
+}
+
+/// Votes for one folded key: the total, and the spelling they came mostly from.
+#[derive(Clone, Debug, Default)]
+struct KnownName {
+    display: String,
+    votes: i64,
+    top: i64,
+}
+
+impl Known {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn len(&self) -> usize {
+        self.by_key.len()
+    }
+
+    /// The book is allowed to be empty — a fresh test schema has no votes at all
+    /// — and an empty book means every credit is `unknown_name`.
+    pub fn is_empty(&self) -> bool {
+        self.by_key.is_empty()
+    }
+
+    /// Add one spelling and its vote count. A name that folds to nothing (a bare
+    /// collector number) is not a name and is not recorded.
+    pub fn record(&mut self, display: &str, votes: i64) {
+        let display = display.trim();
+        let key = illus::fold_artist_key(display);
+        if key.is_empty() || display.is_empty() || votes <= 0 {
+            return;
+        }
+        let entry = self.by_key.entry(key).or_default();
+        entry.votes += votes;
+        if votes > entry.top || (votes == entry.top && display.len() < entry.display.len()) {
+            entry.display = display.to_string();
+            entry.top = votes;
+        }
+    }
+
+    /// Total votes behind the key this name folds to.
+    pub fn votes(&self, display: &str) -> Option<i64> {
+        self.by_key
+            .get(&illus::fold_artist_key(display))
+            .map(|name| name.votes)
+    }
+}
+
+/// The accepted rule: `credit` names a known artist when one of its leading token
+/// prefixes — the longest first, at most [`CREDIT_TOKENS`] tokens — folds to a
+/// known key, and a single-token prefix only counts when that one word is known
+/// with [`SOLO_VOTES`] votes of its own.
+///
+/// The real sample `Kouki Saitou G PARD` is the case the whole-string comparison
+/// lost: `G PARD` is the next line of the scan — the expansion code and the
+/// collector number — that the credit regex swallowed because it runs to the
+/// following blank line. The 2-token prefix is the artist, so the trailing junk
+/// costs nothing.
+pub fn match_credit(credit: &str, known: &Known) -> Option<(String, usize)> {
+    let tokens: Vec<&str> = credit.split_whitespace().collect();
+    let take = tokens.len().min(CREDIT_TOKENS);
+    for count in (1..=take).rev() {
+        let joined = tokens[..count].join(" ");
+        let key = illus::fold_artist_key(&joined);
+        if key.is_empty() {
+            continue;
+        }
+        let need = if count == 1 { SOLO_VOTES } else { ACCEPT_VOTES };
+        if let Some((display, votes)) = known
+            .by_key
+            .get(&key)
+            .filter(|(_, votes)| *votes >= need)
+        {
+            return Some((display.clone(), count));
+        }
+    }
+    None
+}
+
 /// The decision for one card, as a pure function of its OCR text, whether a
-/// picture is stored, and the names three or more printings already agree on.
+/// picture is stored, and the names the artist book agrees on.
 ///
 /// Text wins over the picture: a card that has usable OCR but no stored picture
 /// now still gets its artist, and `no_picture` is left for the cards that can
 /// never be read at all.
-pub fn decide(record: Option<&OcrText>, has_picture: bool, accepted: &HashSet<String>) -> Outcome {
+pub fn decide(record: Option<&OcrText>, has_picture: bool, known: &Known) -> Outcome {
     let text = record.map(|record| record.text.trim()).unwrap_or("");
     if !text.is_empty() {
         let names = illus::parse_ocr_artists(text);
-        if let Some(name) = names
-            .iter()
-            .find(|name| accepted.contains(&illus::normalized_artist_key(name)))
-        {
-            return Outcome::Accept(name.clone());
+        for name in &names {
+            if let Some((artist, tokens)) = match_credit(name, known) {
+                return Outcome::Accept(Accepted {
+                    artist,
+                    credit: name.clone(),
+                    tokens,
+                });
+            }
         }
         if names.is_empty() {
             // No credit token, or one whose every part cleaned away: the JS
@@ -144,7 +267,7 @@ pub fn decide(record: Option<&OcrText>, has_picture: bool, accepted: &HashSet<St
         }
         return Outcome::Note {
             reason: notes::REASON_UNKNOWN_NAME,
-            detail: notes::detail(&names.join(" / ")),
+            detail: notes::detail(&names[0]),
         };
     }
     if has_picture {
@@ -172,7 +295,7 @@ pub fn offered_names(record: Option<&OcrText>) -> Vec<String> {
 #[derive(Debug, Default)]
 pub struct Plan {
     pub candidates: usize,
-    pub accepted: Vec<(i64, String)>,
+    pub accepted: Vec<(i64, Accepted)>,
     pub notes: Vec<Note>,
     pub by_reason: BTreeMap<&'static str, usize>,
     pub stale_notes: i64,
@@ -182,8 +305,11 @@ impl Plan {
     /// The rows `--apply` would put in the database, one line each: an insert,
     /// a note, or a note that the next run removes.
     pub fn print_would_write(&self) {
-        for (ct_id, artist) in &self.accepted {
-            println!("would insert {ct_id} artist={artist}");
+        for (ct_id, hit) in &self.accepted {
+            println!(
+                "would insert {ct_id} artist={} tokens={} credit={}",
+                hit.artist, hit.tokens, hit.credit
+            );
         }
         for note in &self.notes {
             println!(
@@ -211,14 +337,19 @@ impl Plan {
     }
 }
 
-/// Names three or more printings already carry, folded the way
-/// `normalized_artist` is stored.
-pub async fn accepted_names(db: &mut Db) -> Result<HashSet<String>, String> {
+/// The names the artist book agrees on, with the display spelling of each. Only
+/// rows this tool did not write count as a vote: `ocr_illus` is this command's own
+/// output and `same_artwork` is CLIP copying a neighbour, so including them would
+/// let one credit confirm itself and reach three votes on its own printings.
+pub async fn known_names(db: &mut Db) -> Result<Known, String> {
     let sql = format!(
-        r#"select normalized_artist from {}
-          where coalesce(normalized_artist, '') <> ''
-          group by normalized_artist
-         having count(*) >= $1"#,
+        r#"select coalesce(nullif(a.artist, ''), nullif(a.illustrator, '')) as display,
+                  count(*) as votes
+             from {} a
+            where a.source is null or a.source not in ('{SOURCE}', 'same_artwork')
+            group by 1
+           having count(*) >= $1
+            order by 2 desc, 1"#,
         db.t("marketplace_blueprint_artists")
     );
     let rows = sqlx::query(&sql)
@@ -226,11 +357,13 @@ pub async fn accepted_names(db: &mut Db) -> Result<HashSet<String>, String> {
         .fetch_all(&mut db.conn)
         .await
         .map_err(|error| db.why("the artist name vote failed", error))?;
-    Ok(rows
-        .iter()
-        .filter_map(|row| row.try_get::<String, _>("normalized_artist").ok())
-        .map(|name| name.to_lowercase())
-        .collect())
+    let mut known = Known::new();
+    for row in rows {
+        let display: String = row.try_get("display").unwrap_or_default();
+        let votes: i64 = row.try_get("votes").unwrap_or(0);
+        known.record(&display, votes);
+    }
+    Ok(known)
 }
 
 /// Singles with no artist row. A row whose artist is empty is NOT a candidate:
@@ -346,7 +479,7 @@ pub async fn plan(
     limit: Option<i64>,
     from_table: bool,
 ) -> Result<Plan, String> {
-    let accepted = accepted_names(db).await?;
+    let known = known_names(db).await?;
     let rows = candidates(db, sets, limit).await?;
     if from_table {
         let ids: Vec<i64> = rows.iter().map(|card| card.ct_id).collect();
@@ -358,9 +491,9 @@ pub async fn plan(
     };
     for card in rows {
         let record = texts.get(&card.ct_id);
-        let outcome = decide(record, card.object_key.is_some(), &accepted);
+        let outcome = decide(record, card.object_key.is_some(), &known);
         match outcome {
-            Outcome::Accept(name) => out.accepted.push((card.ct_id, name)),
+            Outcome::Accept(hit) => out.accepted.push((card.ct_id, hit)),
             Outcome::Note { reason, detail } => {
                 *out.by_reason.entry(reason).or_insert(0) += 1;
                 out.notes.push(Note {
@@ -383,18 +516,33 @@ pub async fn plan(
     Ok(out)
 }
 
+/// The credit that produced a match and how much of it the match needed.
+pub fn raw_metadata(credit: &str, tokens: usize) -> Value {
+    serde_json::json!({ "ocr_credit": credit, "tokens_used": tokens })
+}
+
+/// One artist row, exactly eleven columns and eleven values in the order
+/// [`insert_sql`] lists them: the ct_id in both id columns, the same name in both
+/// spelling columns, `source='ocr_illus'`, `source_card_id` the ct_id as text, no
+/// source url, `confidence` 0.9, `match_reason` naming the rule that fired and the
+/// credit as `raw_metadata`. `on conflict do nothing`, so an artist a human wrote
+/// first is never overwritten.
+pub fn insert_sql(table: &str) -> String {
+    format!(
+        "insert into {table}
+   (blueprint_id, ct_id, artist, illustrator, normalized_artist, source, source_card_id,
+    source_url, confidence, match_reason, raw_metadata)
+ values ($1, $1, $2, $2, $3, '{SOURCE}', cast($1 as text), '', cast({CONFIDENCE} as numeric),
+         '{MATCH_REASON}', $4::jsonb)
+on conflict (blueprint_id) do nothing"
+    )
+}
+
 /// The inserts, chunked like the JS script. Returns how many rows went in.
 pub async fn apply(db: &mut Db, plan: &Plan) -> Result<usize, String> {
     let artists = db.t("marketplace_blueprint_artists");
     let notes_table = db.t(crate::db::NOTES_TABLE);
-    let sql = format!(
-        r#"insert into {artists}
-  (blueprint_id, ct_id, artist, illustrator, normalized_artist, source, source_card_id,
-   source_url, confidence, match_reason, raw_metadata)
-values ($1, $1, $2, $2, $3, '{SOURCE}', cast($1 as text), '', cast({CONFIDENCE} as numeric),
-        '{MATCH_REASON}', '{{}}'::jsonb)
-on conflict (blueprint_id) do nothing"#
-    );
+    let sql = insert_sql(&artists);
     let mut inserted = 0usize;
     for chunk in plan.accepted.chunks(CHUNK) {
         sqlx::query("begin")
@@ -403,11 +551,14 @@ on conflict (blueprint_id) do nothing"#
             .map_err(|error| db.why("begin failed", error))?;
         let mut mine = 0usize;
         let mut failed: Option<String> = None;
-        for (ct_id, artist) in chunk {
+        for (ct_id, hit) in chunk {
+            let normalized = illus::normalized_artist_key(&hit.artist);
+            let raw = raw_metadata(&hit.credit, hit.tokens);
             let result = sqlx::query(&sql)
                 .bind(ct_id)
-                .bind(artist)
-                .bind(illus::normalized_artist_key(artist))
+                .bind(&hit.artist)
+                .bind(normalized)
+                .bind(raw)
                 .execute(&mut db.conn)
                 .await;
             match result {
@@ -427,10 +578,7 @@ on conflict (blueprint_id) do nothing"#
             .await
             .map_err(|error| db.why("commit failed", error))?;
         inserted += mine;
-        println!(
-            "newset artists: inserted {inserted}/{}",
-            plan.accepted.len()
-        );
+        println!("newset artists: inserted {inserted}/{}", plan.accepted.len());
     }
     let noted = notes::write(db, &notes_table, &plan.notes).await?;
     let cleared = notes::clear_stale_artist(db, &notes_table, &artists).await?;
@@ -438,15 +586,61 @@ on conflict (blueprint_id) do nothing"#
     Ok(inserted)
 }
 
+/// `scripts/fill-missing-artists-from-ocr-io.js:227-231`: the card rows carry a
+/// denormalized artist count and the JS script refreshed it after every write.
+/// Called once, after the inserts, and only when something went in; no trigger is
+/// disabled to make the refresh cheap. Returns 1 when the function ran, 0 when it
+/// is not in this schema — the summary line's `refresh=` key.
+pub async fn refresh_counts(db: &mut Db, inserted: usize) -> Result<u8, String> {
+    if inserted == 0 {
+        return Ok(0);
+    }
+    let call = format!("\"{}\".{REFRESH_FN}", db.schema.name());
+    let exists: Option<String> = sqlx::query_scalar("select to_regprocedure($1::text)::text")
+        .bind(&call)
+        .fetch_optional(&mut db.conn)
+        .await
+        .map_err(|error| db.why("cannot look for the artist count refresh", error))?;
+    if exists.is_none() {
+        println!("artist counts: function absent, not refreshed");
+        return Ok(0);
+    }
+    sqlx::query(&format!("select {call}"))
+        .execute(&mut db.conn)
+        .await
+        .map_err(|error| db.why("the artist count refresh failed", error))?;
+    println!("artist counts: refreshed");
+    Ok(1)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn accepted(names: &[&str]) -> HashSet<String> {
-        names
-            .iter()
-            .map(|n| illus::normalized_artist_key(n))
-            .collect()
+    /// The book as `known_names` builds it: every name with exactly the minimum
+    /// number of votes, so a match is the rule and not a coincidence.
+    fn known(names: &[&str]) -> Known {
+        let mut out = Known::new();
+        for name in names {
+            out.record(name, ACCEPT_VOTES);
+        }
+        out
+    }
+
+    fn known_votes(named: &[(&str, i64)]) -> Known {
+        let mut out = Known::new();
+        for (name, votes) in named {
+            out.record(name, *votes);
+        }
+        out
+    }
+
+    fn hit(artist: &str, credit: &str, tokens: usize) -> Outcome {
+        Outcome::Accept(Accepted {
+            artist: artist.to_string(),
+            credit: credit.to_string(),
+            tokens,
+        })
     }
 
     fn record(text: &str) -> OcrText {
@@ -457,48 +651,152 @@ mod tests {
     }
 
     #[test]
-    fn a_name_three_printings_already_carry_is_accepted() {
-        let known = accepted(&["Kouki Saitou", "Atsuko Nishida"]);
+    fn a_name_the_book_already_agrees_on_is_accepted() {
+        let book = known(&["Kouki Saitou", "Atsuko Nishida"]);
         let got = decide(
             Some(&record("attack 60\nIllus. Kouki Saitou\nweakness 2")),
             true,
-            &known,
+            &book,
         );
-        assert_eq!(got, Outcome::Accept("Kouki Saitou".to_string()));
+        assert_eq!(got, hit("Kouki Saitou", "Kouki Saitou", 2));
     }
 
     #[test]
-    fn the_vote_is_counted_on_the_folded_name() {
-        // The table stores `normalized_artist`; the OCR credit has the accents.
-        let known = accepted(&["eleonore guillaume"]);
+    fn the_fold_matches_the_spelling_not_the_characters() {
+        // The book holds the display name; the OCR credit has the accents, and
+        // `foldArtistKey` folds them away. The name written is the book's.
+        let book = known(&["Éléonore Guillaume"]);
         let got = decide(
             Some(&record(
-                "attack 60\nIllus. Éléonore Guillaume\nweakness 2\n112/185",
+                "attack 60\nIllus. Eleonore Guillaume\nweakness 2\n112/185",
             )),
             true,
-            &known,
+            &book,
         );
-        assert_eq!(got, Outcome::Accept("Éléonore Guillaume".to_string()));
+        assert_eq!(got, hit("Éléonore Guillaume", "Eleonore Guillaume", 2));
+    }
+
+    #[test]
+    fn the_set_code_after_the_credit_does_not_stop_the_match() {
+        // What real OCR yields: the expansion code sits on the next line and the
+        // credit regex runs to the blank line, so the candidate is the name plus
+        // junk. The longest token prefix that is known wins.
+        let book = known(&[
+            "Kouki Saitou",
+            "Anesaki Dynamic",
+            "Yukiko Baba",
+            "Mitsuhiro Arita",
+            "5ban Graphics",
+        ]);
+        for (credit, artist, tokens) in [
+            ("Kouki Saitou G PARD", "Kouki Saitou", 2),
+            ("Anesaki Dynamic PAR EN", "Anesaki Dynamic", 2),
+            ("Yukiko Baba SVI EN", "Yukiko Baba", 2),
+            ("Mitsuhiro Arita PAR EN", "Mitsuhiro Arita", 2),
+            ("5ban Graphics PAR EN", "5ban Graphics", 2),
+        ] {
+            let got = decide(Some(&record(&format!("Illus. {credit}\n"))), true, &book);
+            assert_eq!(got, hit(artist, credit, tokens), "{credit} -> {got:?}");
+        }
+    }
+
+    #[test]
+    fn a_folded_misspelling_of_a_studio_is_the_studio() {
+        // `sbon grophics` folds to `bangraphics` exactly like `5ban Graphics`,
+        // because the fold repairs the two known misspellings and then drops the
+        // digits — no fuzzy scoring involved.
+        let book = known(&["5ban Graphics"]);
+        for credit in ["sbon grophics", "5ban grophics", "5ban Graphics PAR EN"] {
+            let got = decide(Some(&record(&format!("Illus. {credit}\n"))), true, &book);
+            assert_eq!(got, hit("5ban Graphics", credit, 2), "{credit} -> {got:?}");
+        }
+    }
+
+    #[test]
+    fn a_one_token_prefix_needs_ten_votes_not_three() {
+        // `PLANETA` alone is a studio; `Yukiko` alone is half of a person.
+        let book = known_votes(&[
+            ("PLANETA", 12),
+            ("Kouki Saitou", ACCEPT_VOTES),
+            ("Yukiko Baba", ACCEPT_VOTES),
+        ]);
+        let got = decide(Some(&record("Illus. PLANETA SVI EN\n")), true, &book);
+        assert_eq!(got, hit("PLANETA", "PLANETA SVI EN", 1));
+        let got = decide(Some(&record("Illus. PLANETA\n")), true, &book);
+        assert_eq!(got, hit("PLANETA", "PLANETA", 1));
+        // Three votes are not enough for a single word.
+        let weak = known_votes(&[("PLANETA", SOLO_VOTES - 1)]);
+        let got = decide(Some(&record("Illus. PLANETA SVI EN\n")), true, &weak);
+        assert_eq!(
+            got,
+            Outcome::Note {
+                reason: notes::REASON_UNKNOWN_NAME,
+                detail: "PLANETA SVI EN".to_string()
+            }
+        );
+        // A first name is never an artist on its own.
+        let got = decide(Some(&record("Illus. Yukiko SVI EN\n")), true, &book);
+        assert_eq!(
+            got,
+            Outcome::Note {
+                reason: notes::REASON_UNKNOWN_NAME,
+                detail: "Yukiko SVI EN".to_string()
+            }
+        );
+        let got = decide(Some(&record("Illus. Kouki\n")), true, &book);
+        assert_eq!(
+            got,
+            Outcome::Note {
+                reason: notes::REASON_UNKNOWN_NAME,
+                detail: "Kouki".to_string()
+            }
+        );
+    }
+
+    #[test]
+    fn a_junk_credit_stays_unknown_and_says_what_was_read() {
+        let book = known(&["Atsuko Nishida"]);
+        // `G PARD` is a code and a rarity, not a name: no prefix of it is known.
+        for credit in ["G PARD", "Zbiorek Qwertyuiop", "028"] {
+            let got = decide(Some(&record(&format!("Illus. {credit}\n"))), true, &book);
+            assert_eq!(
+                got,
+                Outcome::Note {
+                    reason: notes::REASON_UNKNOWN_NAME,
+                    detail: credit.to_string()
+                },
+                "{credit} -> {got:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn at_most_four_tokens_of_a_credit_are_tried() {
+        let book = known(&["Janwil John van de Laar"]);
+        let got = match_credit("Janwil John van de Laar SVI EN", &book);
+        assert!(got.is_none(), "four tokens are not a whole name");
+        let got = match_credit("Janwil John van SVI", &book);
+        assert!(got.is_none(), "the known name needs five tokens");
     }
 
     #[test]
     fn the_first_credit_that_passes_wins_as_the_js_took_hits_zero() {
-        let known = accepted(&["Hitoshi Arita"]);
+        let book = known(&["Hitoshi Arita"]);
         let got = decide(
             Some(&record("Illus. Kouki Saitou & Hitoshi Arita")),
             true,
-            &known,
+            &book,
         );
-        assert_eq!(got, Outcome::Accept("Hitoshi Arita".to_string()));
+        assert_eq!(got, hit("Hitoshi Arita", "Hitoshi Arita", 2));
     }
 
     #[test]
     fn a_name_nobody_agrees_with_waits_for_a_human() {
-        let known = accepted(&["Atsuko Nishida"]);
+        let book = known(&["Atsuko Nishida"]);
         let got = decide(
             Some(&record("attack 60\nIllus. Zbiorek Qwertyuiop\nweakness 2")),
             true,
-            &known,
+            &book,
         );
         assert_eq!(
             got,
@@ -511,13 +809,13 @@ mod tests {
 
     #[test]
     fn text_without_a_credit_line_is_a_different_answer() {
-        let known = accepted(&["Kouki Saitou"]);
+        let book = known(&["Kouki Saitou"]);
         let got = decide(
             Some(&record(
                 "Pikachu 60\nThunder Shock 30\nweakness 2\nretreat 1",
             )),
             true,
-            &known,
+            &book,
         );
         assert_eq!(
             got,
@@ -533,7 +831,7 @@ mod tests {
             "Illus: Kouki Saitou",
             "IIlus. Kouki Saitou",
         ] {
-            let got = decide(Some(&record(noise)), true, &known);
+            let got = decide(Some(&record(noise)), true, &book);
             assert!(
                 matches!(&got, Outcome::Note { reason, .. } if *reason == notes::REASON_NO_ILLUS_LINE),
                 "{noise} -> {got:?}"
@@ -543,8 +841,8 @@ mod tests {
 
     #[test]
     fn no_text_is_no_ocr_when_a_picture_exists_and_no_picture_otherwise() {
-        let known = HashSet::new();
-        let got = decide(None, true, &known);
+        let book = Known::new();
+        let got = decide(None, true, &book);
         assert_eq!(
             got,
             Outcome::Note {
@@ -552,7 +850,7 @@ mod tests {
                 detail: "no record".to_string()
             }
         );
-        let got = decide(Some(&record("   ")), true, &known);
+        let got = decide(Some(&record("   ")), true, &book);
         assert_eq!(
             got,
             Outcome::Note {
@@ -560,12 +858,22 @@ mod tests {
                 detail: "empty text".to_string()
             }
         );
-        let got = decide(None, false, &known);
+        let got = decide(None, false, &book);
         assert_eq!(
             got,
             Outcome::Note {
                 reason: notes::REASON_NO_PICTURE,
                 detail: String::new()
+            }
+        );
+        // An empty book is not a crash: it simply accepts nothing.
+        assert!(book.is_empty());
+        let got = decide(Some(&record("Illus. Kouki Saitou\n")), true, &book);
+        assert_eq!(
+            got,
+            Outcome::Note {
+                reason: notes::REASON_UNKNOWN_NAME,
+                detail: "Kouki Saitou".to_string()
             }
         );
     }
@@ -630,41 +938,51 @@ mod tests {
 
     #[test]
     fn the_insert_mirrors_the_js_row_and_never_touches_an_existing_one() {
-        let sql = format!(
-            "insert into {{artists}} (blueprint_id, ct_id, artist, illustrator, normalized_artist, \
-             source, source_card_id, source_url, confidence, match_reason, raw_metadata) \
-             values ($1, $1, $2, $2, $3, '{SOURCE}', cast($1 as text), '', \
-             cast({CONFIDENCE} as numeric), '{MATCH_REASON}', '{{}}'::jsonb) \
-             on conflict (blueprint_id) do nothing"
-        );
-        for column in [
-            "blueprint_id",
-            "ct_id",
-            "artist",
-            "illustrator",
-            "normalized_artist",
-            "source",
-            "source_card_id",
-            "source_url",
-            "confidence",
-            "match_reason",
-            "raw_metadata",
-        ] {
-            assert!(sql.contains(column), "missing column {column}");
-        }
-        assert!(
-            sql.contains("on conflict (blueprint_id) do nothing"),
-            "{sql}"
+        // A literal, not a rebuilt copy: rename a column, swap a value, drop the
+        // conflict clause and this fails.
+        let sql = insert_sql("\"newset_t\".marketplace_blueprint_artists");
+        assert_eq!(
+            sql,
+            "insert into \"newset_t\".marketplace_blueprint_artists
+   (blueprint_id, ct_id, artist, illustrator, normalized_artist, source, source_card_id,
+    source_url, confidence, match_reason, raw_metadata)
+ values ($1, $1, $2, $2, $3, 'ocr_illus', cast($1 as text), '', cast(0.9 as numeric),
+         'ocr_illus_3plus', $4::jsonb)
+on conflict (blueprint_id) do nothing"
         );
         assert!(!sql.contains("update set"), "the tool never updates a row");
         assert_eq!(SOURCE, "ocr_illus");
+        assert_eq!(MATCH_REASON, "ocr_illus_3plus");
+        assert_eq!(CONFIDENCE, "0.9");
+    }
+
+    #[test]
+    fn the_metadata_names_the_credit_and_how_much_of_it_was_used() {
+        let raw = raw_metadata("Kouki Saitou G PARD", 2);
+        assert_eq!(
+            raw["ocr_credit"],
+            Value::String("Kouki Saitou G PARD".to_string())
+        );
+        assert_eq!(raw["tokens_used"], Value::from(2));
+        assert_eq!(
+            raw.as_object().map(|map| map.len()),
+            Some(2),
+            "the write carries nothing else"
+        );
     }
 
     #[test]
     fn the_summary_line_names_every_count() {
         let mut plan = Plan {
             candidates: 10,
-            accepted: vec![(1, "Kouki Saitou".into())],
+            accepted: vec![(
+                1,
+                Accepted {
+                    artist: "Kouki Saitou".into(),
+                    credit: "Kouki Saitou G PARD".into(),
+                    tokens: 2,
+                },
+            )],
             notes: vec![Note {
                 blueprint_id: 2,
                 facet: notes::FACET_ARTIST,
