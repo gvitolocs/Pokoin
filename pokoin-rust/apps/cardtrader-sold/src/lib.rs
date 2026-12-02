@@ -6,7 +6,10 @@
 //! (seller-stack identity, 3-day minimum age, 3 complete absences, continuity,
 //! vacation, store withdrawal) over the nights already on disk and writes only
 //! `cardtrader_sold_daily` into each game database, so the per-listing history
-//! never reaches the Pi replica. See `docs/CARDTRADER_DAILY_DUMP.md`.
+//! never reaches the Pi replica. An inferred sale is capped by the cheapest copy
+//! of its facet still on sale the day it vanished, and `--lowest-ask` supplies
+//! that ask from `cardtrader_facet_prices` for the nights whose book is gone.
+//! See `docs/CARDTRADER_DAILY_DUMP.md`.
 
 pub mod db;
 pub mod engine;
