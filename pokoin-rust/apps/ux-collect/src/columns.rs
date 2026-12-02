@@ -43,8 +43,13 @@ pub enum JsonShape {
     Word,
     /// A numeric card, set or dex id: `number`, `resultRank`, `resultCount`.
     Num,
-    /// A card or set slug: `name`.
+    /// A card or set slug.
     Slug,
+    /// Catalogue text as printed: capitals, spaces and punctuation, at most 160 characters,
+    /// under the value rules: `name`, `rarity`.
+    Text,
+    /// A collector number, written as the number it is or as printed (`025/165`): `number`.
+    NumText,
     /// A request path, so the path rules of `redact`: `path`.
     Path,
     /// Free text a visitor typed, clipped: `query`.
@@ -62,7 +67,7 @@ pub const CARD_EVENT_JSON: &[JsonField] = &[
     },
     JsonField {
         name: "name",
-        shape: JsonShape::Slug,
+        shape: JsonShape::Text,
     },
     JsonField {
         name: "type",
@@ -70,11 +75,11 @@ pub const CARD_EVENT_JSON: &[JsonField] = &[
     },
     JsonField {
         name: "number",
-        shape: JsonShape::Num,
+        shape: JsonShape::NumText,
     },
     JsonField {
         name: "rarity",
-        shape: JsonShape::Word,
+        shape: JsonShape::Text,
     },
     JsonField {
         name: "source",
