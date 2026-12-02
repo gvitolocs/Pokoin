@@ -27,10 +27,9 @@ fn network_of(ip: &str) -> String {
     let trimmed = ip.trim();
     match trimmed.parse::<std::net::IpAddr>() {
         Ok(std::net::IpAddr::V6(six)) => {
-            let bytes = six.octets();
-            let mut prefix = [0u8; 8];
-            prefix.copy_from_slice(&bytes[..8]);
-            std::net::Ipv6Addr::from(prefix).to_string()
+            let mut bytes = six.octets();
+            bytes[8..].fill(0);
+            std::net::Ipv6Addr::from(bytes).to_string()
         }
         Ok(parsed) => parsed.to_string(),
         Err(_) => trimmed.to_string(),
