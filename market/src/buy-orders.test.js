@@ -456,3 +456,20 @@ test('the caller\'s open offers are the ids a board row is marked with', () => {
   assert.equal(openBuyOrderIds(null).size, 0);
   assert.equal(openBuyOrderIds([]).size, 0);
 });
+
+test('an offer label is a price the seller can type back', () => {
+  // Quick Sell prefills its "Your price" field with the offer line's own digits and
+  // compares the typed amount through that round trip: 21 PKN shows as 0.83 DKK on
+  // the offer line, so the field says 0.83 too, and a prefill nobody edited stays
+  // the offer rather than becoming a price of the seller's own.
+  for (const unit of ['PKN', 'EUR', 'USD', 'DKK']) {
+    for (let whole = 1; whole <= 300; whole++) {
+      for (const pkn of [whole, whole / 4]) {
+        const typed = offerPriceLabel(pkn, unit).replace(/[^0-9.]/g, '');
+        const back = offerPricePkn(typed, unit);
+        assert.notEqual(back, null, `${unit} ${pkn} reads back as no price`);
+        assert.equal(offerPriceLabel(back, unit), offerPriceLabel(pkn, unit), `${unit} ${pkn} does not survive the field`);
+      }
+    }
+  }
+});

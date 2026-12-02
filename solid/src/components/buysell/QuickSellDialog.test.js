@@ -38,7 +38,7 @@ test('the dialog prices the exact target it was handed, in the saved unit', () =
 });
 
 test('the copies stepper walks the order’s own remaining', () => {
-  assert.match(dialog, /const remaining = \(\) => Math\.max\(1, Number\(target\(\)\.remaining\) \|\| 1\);/);
+  assert.match(dialog, /const offerRemaining = \(\) => Math\.max\(1, Number\(target\(\)\.remaining\) \|\| 1\);/);
   // A facet change that lowers the cap also caps the copies already chosen.
   assert.match(dialog, /const copies = \(\) => Math\.min\(qty\(\), remaining\(\)\);/);
   assert.match(dialog, /setQty\(Math\.min\(remaining\(\), Math\.max\(1, copies\(\) \+ delta\)\)\)/);
@@ -58,14 +58,14 @@ test('the note is optional, counted by the same rules as the wire, and blocks th
   assert.match(dialog, /house\(\) \? 'Note to Pokoin \(optional\)' : 'Message to buyer \(optional\)'/);
   assert.match(dialog, /house\(\) \? 'Sent to Pokoin with the notification\.' : 'Sent to the buyer with the notification\.'\} This is not a chat\./);
   // Over the limit is a red counter and no sale: the button is the blocked one.
-  assert.match(dialog, /const blocked = \(\) => busy\(\) \|\| Boolean\(noteBad\(\)\);/);
+  assert.match(dialog, /const blocked = \(\) => busy\(\) \|\| Boolean\(askProblem\(\)\) \|\| \(sendsNote\(\) && Boolean\(noteBad\(\)\)\);/);
   assert.match(dialog, /disabled=\{blocked\(\)\} onClick=\{submit\}/);
 });
 
 test('a listing is called a listing, in the form and after it', () => {
   assert.match(dialog, /"This creates a listing at Pokoin's starting price\. Pokoin is not charged automatically; you are paid only if it buys it\."/);
   assert.match(dialog, /"This creates a listing at the buyer's offered price\. They are not charged automatically; you are paid only if they buy it\."/);
-  assert.match(dialog, /busy\(\) \? 'Listing…' : `List at \$\{price\(\)\}`/);
+  assert.match(dialog, /busy\(\) \? 'Listing…' : `List at \$\{askLabel\(\)\}`/);
   const done = dialog.slice(dialog.indexOf('<Show when={done()}>'));
   assert.match(done, /`Listed at \$\{price\(\)\}\. Pokoin will be notified\.`/);
   assert.match(done, /`Listed at \$\{price\(\)\}\. The buyer will be notified\.`/);
@@ -89,6 +89,95 @@ test('submit posts once against the target and answers every failure in place', 
   assert.match(dialog, /setError\(errorMessage\(err\)\);/);
   assert.match(dialog, /if \(err\.status === 409\) props\.onDone\?\.\(\)/);
   assert.match(dialog, /finally \{\s*setBusy\(false\);/);
+});
+
+test('the seller sets their own price, prefilled with the offer in the unit shown', () => {
+  // One new row, and it starts as the offer's own amount in the offer's own unit:
+  // a seller who touches nothing types exactly what the dialog already says.
+  assert.match(dialog, /const fieldNumber = \(pkn\) => offerPriceLabel\(pkn, unit\(\)\)\.replace\(\/\[\^0-9\.\]\/g, ''\);/);
+  assert.match(dialog, /const \[ask, setAsk\] = createSignal\(fieldNumber\(pricePkn\(\)\)\);/);
+  assert.match(dialog, /const askPkn = \(\) => offerPricePkn\(ask\(\), unit\(\)\);/);
+  assert.match(dialog, /const askLabel = \(\) => offerPriceLabel\(askPkn\(\) \?\? pricePkn\(\), unit\(\)\);/);
+  assert.match(dialog, /value=\{ask\(\)\}\n\s*disabled=\{busy\(\)\}\n\s*onInput=\{\(event\) => setAsk\(event\.currentTarget\.value\)\}/);
+  assert.equal(dialog.match(/<span class="qs-label">Your price<\/span>/g).length, 1, 'one price row, no other new label');
+  // It sits between the offer and the copies, unwrapped: the BuySell board hands no
+  // facet choices and still gets the row, exactly like the desk.
+  const row = dialog.indexOf('<span class="qs-label">Your price</span>');
+  assert.ok(dialog.indexOf('class="qs-offer-price"') < row, 'under the offer');
+  assert.ok(row < dialog.indexOf('<div class="qs-copies">'), 'above the copies');
+  assert.doesNotMatch(dialog.slice(row, dialog.indexOf('<div class="qs-copies">')), /when=/, 'nothing hides the price row');
+});
+
+test('a price that equals the offer sells exactly as before the row existed', () => {
+  // Above, not at: at the offer the press goes down the path it always took, with
+  // the offer's cap and the note still sent.
+  assert.match(dialog, /const offerAskPkn = \(\) => offerPricePkn\(fieldNumber\(pricePkn\(\)\), unit\(\)\) \?\? pricePkn\(\);/);
+  assert.match(dialog, /const ownPrice = \(\) => askPkn\(\) != null && askPkn\(\) > offerAskPkn\(\);/);
+  assert.match(dialog, /const sendsNote = \(\) => !ownPrice\(\);/);
+  assert.match(dialog, /const remaining = \(\) => \(ownPrice\(\) \? LISTING_MAX_COPIES : offerRemaining\(\)\);/);
+  assert.match(dialog, /const result = ownPrice\(\)\n\s*\? await listOwnPrice\(token\)\n\s*: house\(\)\n\s*\? await sellToHouse\(\{[\s\S]*: await sellIntoBuyOrder\(target\(\)\.orderId, copies\(\), token, text\);/);
+});
+
+test('above the offer the press is the sell form\'s own listing call, with the dialog\'s facets', () => {
+  const listing = dialog.slice(dialog.indexOf('function listOwnPrice(token)'), dialog.indexOf('async function submit'));
+  assert.match(listing, /createListing\(listingCreateBody\(\{/);
+  assert.match(listing, /amount: askPkn\(\),/);
+  assert.match(listing, /quantity: copies\(\),/);
+  assert.match(listing, /condition: target\(\)\.condition,/);
+  assert.match(listing, /language: target\(\)\.language,/);
+  assert.match(listing, /foil: target\(\)\.reverse \? 'reverse' : 'standard',/);
+  assert.match(listing, /flags: \{ firstEd: Boolean\(target\(\)\.firstEdition\), shipping: true \},/);
+  assert.match(listing, /sellerCountry: shipFrom\(\),/);
+  // One conversion, owned by the offer unit helpers and the shared body: the dialog
+  // does no money math of its own, and never reaches for the offer calls.
+  assert.doesNotMatch(listing, /fiatFromPkn|listingPriceToPkn|parseListAmount/);
+  assert.doesNotMatch(listing, /sellToHouse|sellIntoBuyOrder/, 'a listing at your price never touches the offer');
+  assert.doesNotMatch(listing, /buyerMessage|comment/, 'the note has no reader on a listing');
+  // The desk's "List yours" form builds its body through the same helper.
+  const form = read('../desk/ListingForm.jsx');
+  assert.match(form, /createListing\(listingCreateBody\(\{/);
+  assert.match(form, /import \{[^}]*listingCreateBody[^}]*\} from '@market\/listing-row-edit\.js';/);
+});
+
+test('below the offer, or not a price, the press is disabled and the line says why', () => {
+  assert.match(dialog, /const invalid = listingAskProblem\(askPkn\(\), copies\(\)\);/);
+  assert.match(dialog, /return askPkn\(\) < offerAskPkn\(\) \? `The offer is \$\{price\(\)\}\. List at that price or higher\.` : '';/);
+  // 21 PKN is €0.105, which the field can only say as €0.11: the offer is compared
+  // through that same display, so an untouched prefill is never read as a raise.
+  assert.doesNotMatch(dialog, /askPkn\(\) [<>] pricePkn\(\)/);
+  assert.match(dialog, /<Show when=\{askProblem\(\) \|\| error\(\)\}><p class="sell-msg error">\{askProblem\(\) \|\| error\(\)\}<\/p><\/Show>/);
+  assert.equal(dialog.match(/class="sell-msg error"/g).length, 1, 'one error line, shared with the server');
+  assert.match(dialog, /const blocked = \(\) => busy\(\) \|\| Boolean\(askProblem\(\)\)/);
+});
+
+test('a facet chip re-resolves the offer and the typed price follows it', () => {
+  // A price that still reaches the new offer is the seller's; one under it, or no
+  // price at all, falls back to the new offer.
+  assert.match(dialog, /createEffect\(on\(pricePkn, \(\) => \{\n\s*const typed = askPkn\(\);\n\s*if \(typed == null \|\| typed < offerAskPkn\(\)\) setAsk\(fieldNumber\(pricePkn\(\)\)\);\n\s*\}, \{ defer: true \}\)\);/);
+  assert.match(dialog, /function pick\(key, value\) \{\n\s*if \(busy\(\)\) return;[\s\S]*setPicked\(\{ \.\.\.picked\(\), \[key\]: value \}\);\n\s*setError\(''\);\n\s*\}/);
+});
+
+test('the texts follow the price, and a listing at your price tells nobody', () => {
+  assert.match(dialog, /'This creates a listing at your price\. Buyers see it under Cheapest listings; nobody is charged until they buy it\.'/);
+  assert.match(dialog, /`Listed at \$\{askLabel\(\)\}\.`/);
+  const done = dialog.slice(dialog.indexOf('<Show when={done()}>'));
+  const okLine = done.slice(done.indexOf('<p class="sell-msg ok">'), done.indexOf('</p>'));
+  assert.match(okLine, /\{ownPrice\(\)\n\s*\? `Listed at \$\{askLabel\(\)\}\.`\n\s*: house\(\)/);
+  assert.doesNotMatch(okLine.match(/\? `([^`]+)`/)[1], /notified/, 'the own-price sentence names no buyer');
+  // Above the offer there is nothing to send, so the field and its help leave.
+  const note = dialog.slice(dialog.indexOf('<Show when={sendsNote()}>'), dialog.indexOf('<p class="qs-fine">'));
+  assert.match(note, /Message to buyer \(optional\)/);
+  assert.match(note, /This is not a chat\./);
+  // A normal listing is not capped by what one buyer wants.
+  assert.match(dialog, /\{ownPrice\(\) \? `up to \$\{LISTING_MAX_COPIES\} copies` : remaining\(\) === 1 \? 'only 1 wanted'/);
+});
+
+test('the price row is built from classes the dialog and the form already style', () => {
+  assert.match(dialog, /<label class="sell-field qs-field">\n\s*<span class="qs-label">Your price<\/span>/);
+  assert.notEqual(css.indexOf('.sell-field'), -1, 'the field is the sell form\'s');
+  for (const name of new Set([...dialog.matchAll(/qs-[a-z]+(?:-[a-z]+)*/g)].map((match) => match[0]))) {
+    assert.notEqual(css.indexOf(`.${name}`), -1, `${name} is already styled`);
+  }
 });
 
 test('the dialog traps focus, closes on Escape and backdrop, and hands focus back', () => {

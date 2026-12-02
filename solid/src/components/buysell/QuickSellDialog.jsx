@@ -1,22 +1,27 @@
-import { createMemo, createSignal, For, onSettled, Show } from 'solid-js';
+import { createEffect, createMemo, createSignal, For, on, onSettled, Show } from 'solid-js';
 import { Portal } from '@solidjs/web';
+import { createListing } from '@market/api.js';
 import {
   BUYER_MESSAGE_MAX,
   buyerMessageError,
   buyerMessageLength,
   errorMessage,
   offerPriceLabel,
+  offerPricePkn,
   sellIntoBuyOrder,
   sellToHouse,
   storedOfferUnit,
 } from '@market/buy-orders.js';
 import { conditionChipSrc } from '@market/listing-meta.js';
+import { LISTING_MAX_COPIES, listingAskProblem, listingCreateBody } from '@market/listing-row-edit.js';
 import { flagSrc } from '@market/locale.js';
 import { formatPkn } from '@market/pkn.js';
 import { authFrom } from '@market/punchouts.js';
+import { sellerNameOf } from '@market/auth-session.js';
 import { useGameNavigate } from '../../lib/game-navigate.js';
-import { getBearer, signedIn } from '../../stores/auth.js';
-import { buyerCurrency } from '../../stores/buyer.js';
+import { authUser, getBearer, signedIn } from '../../stores/auth.js';
+import { buyerCurrency, sellerSettings } from '../../stores/buyer.js';
+import { profile } from '../../stores/session.js';
 import AppLink from '../AppLink.jsx';
 
 const FOCUSABLE = 'button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), a[href], [tabindex]:not([tabindex="-1"])';
@@ -42,6 +47,12 @@ let titleSeq = 0;
  * exact printing (its best buyer offer, or Pokoin's starting one), so the price,
  * the buyer and the copies limit follow. Without them (a BuySell row is one
  * buyer's order) the facets are the order's own and only shown.
+ *
+ * The "Your price" field prefills with the offer and takes the dialog's unit. At
+ * the offer it is the same sale as before; above it the press is a normal listing
+ * at that price (`listingCreateBody`), the offer stands unfilled and nobody is
+ * told, so the note and the wanted-copies cap leave the dialog. Below the offer,
+ * or not a price, the press is disabled with the reason.
  */
 export default function QuickSellDialog(props) {
   const navigate = useGameNavigate();
@@ -71,7 +82,10 @@ export default function QuickSellDialog(props) {
     setError('');
   }
   const house = () => Boolean(target().house);
-  const remaining = () => Math.max(1, Number(target().remaining) || 1);
+  const offerRemaining = () => Math.max(1, Number(target().remaining) || 1);
+  // A normal listing is not capped by what one buyer wants: above the offer the
+  // ceiling is the one the sell form uses.
+  const remaining = () => (ownPrice() ? LISTING_MAX_COPIES : offerRemaining());
   // A smaller offer after a facet change caps the copies already chosen.
   const copies = () => Math.min(qty(), remaining());
   const pricePkn = () => Number(target().pricePkn) || 0;
@@ -79,6 +93,30 @@ export default function QuickSellDialog(props) {
   // dialog and the Define offer popup never say two different amounts.
   const unit = () => storedOfferUnit(buyerCurrency(props.pinned));
   const price = () => offerPriceLabel(pricePkn(), unit());
+  // The seller's own ask, prefilled with the offer in the unit the dialog shows, so
+  // leaving it alone is the same sale it always was. The prefill takes the offer
+  // line's own digits — 21 PKN is 0.83 DKK there, not the 0.79 a plain conversion
+  // says — and the offer is compared through that same round trip: the field never
+  // disagrees with the line above it, and an untouched prefill is never a raise.
+  const fieldNumber = (pkn) => offerPriceLabel(pkn, unit()).replace(/[^0-9.]/g, '');
+  const [ask, setAsk] = createSignal(fieldNumber(pricePkn()));
+  const askPkn = () => offerPricePkn(ask(), unit());
+  const offerAskPkn = () => offerPricePkn(fieldNumber(pricePkn()), unit()) ?? pricePkn();
+  const ownPrice = () => askPkn() != null && askPkn() > offerAskPkn();
+  const askLabel = () => offerPriceLabel(askPkn() ?? pricePkn(), unit());
+  // Below the offer, or not a price at all, nothing can be listed. The validity
+  // sentence is the sell form's own, so both surfaces say the same thing.
+  const askProblem = () => {
+    const invalid = listingAskProblem(askPkn(), copies());
+    if (invalid) return invalid;
+    return askPkn() < offerAskPkn() ? `The offer is ${price()}. List at that price or higher.` : '';
+  };
+  // A facet chip re-resolves the offer. The typed price stays while it still
+  // reaches the new one, else the field goes back to the new offer.
+  createEffect(on(pricePkn, () => {
+    const typed = askPkn();
+    if (typed == null || typed < offerAskPkn()) setAsk(fieldNumber(pricePkn()));
+  }, { defer: true }));
   const pknLine = () => (unit() === 'PKN' ? '' : formatPkn(pricePkn()));
   const facets = () => [
     target().condition,
@@ -89,7 +127,12 @@ export default function QuickSellDialog(props) {
   const who = () => (house() ? '' : String(props.buyerName || '').trim() || 'A buyer');
   const count = () => buyerMessageLength(note());
   const noteBad = () => buyerMessageError(note());
-  const blocked = () => busy() || Boolean(noteBad());
+  // The note reaches a buyer or Pokoin only when this dialog sells into an offer;
+  // a listing at the seller's own price goes to nobody, so nothing is written.
+  const sendsNote = () => !ownPrice();
+  const sellerName = () => sellerNameOf(authUser(), profile());
+  const shipFrom = () => String(sellerSettings()?.shipFromCountry || '').toUpperCase();
+  const blocked = () => busy() || Boolean(askProblem()) || (sendsNote() && Boolean(noteBad()));
 
   function close() {
     if (busy()) return;
@@ -102,6 +145,25 @@ export default function QuickSellDialog(props) {
 
   function step(delta) {
     setQty(Math.min(remaining(), Math.max(1, copies() + delta)));
+  }
+
+  /** Above the offer this is a normal listing: same path and body as the sell form's. */
+  function listOwnPrice(token) {
+    return createListing(listingCreateBody({
+      cardId: props.cardId,
+      sellerName: sellerName(),
+      sellerCountry: shipFrom(),
+      amount: askPkn(),
+      quantity: copies(),
+      condition: target().condition,
+      language: target().language,
+      foil: target().reverse ? 'reverse' : 'standard',
+      flags: { firstEd: Boolean(target().firstEdition), shipping: true },
+      cardName: props.card?.name || '',
+      cardImageUrl: props.card?.imageUrl || '',
+      setName: props.card?.set || '',
+      collectorNumber: props.card?.number || '',
+    }), token);
   }
 
   async function submit() {
@@ -124,18 +186,20 @@ export default function QuickSellDialog(props) {
         return;
       }
       const text = note();
-      const result = house()
-        ? await sellToHouse({
-          cardId: props.cardId,
-          condition: target().condition,
-          language: target().language,
-          reverse: target().reverse,
-          firstEdition: target().firstEdition,
-          quantity: copies(),
-          card: props.card,
-          buyerMessage: text,
-        }, token)
-        : await sellIntoBuyOrder(target().orderId, copies(), token, text);
+      const result = ownPrice()
+        ? await listOwnPrice(token)
+        : house()
+          ? await sellToHouse({
+            cardId: props.cardId,
+            condition: target().condition,
+            language: target().language,
+            reverse: target().reverse,
+            firstEdition: target().firstEdition,
+            quantity: copies(),
+            card: props.card,
+            buyerMessage: text,
+          }, token)
+          : await sellIntoBuyOrder(target().orderId, copies(), token, text);
       setDone(true);
       props.onDone?.(result);
     } catch (err) {
@@ -308,6 +372,15 @@ export default function QuickSellDialog(props) {
               </Show>
             </span>
           </div>
+          <label class="sell-field qs-field">
+            <span class="qs-label">Your price</span>
+            <input
+              inputmode="decimal"
+              value={ask()}
+              disabled={busy()}
+              onInput={(event) => setAsk(event.currentTarget.value)}
+            />
+          </label>
           <div class="qs-copies">
             <span class="qs-label" id={`${titleId()}-copies`}>Copies</span>
             <span class="qs-stepper" role="group" aria-labelledby={`${titleId()}-copies`}>
@@ -315,35 +388,41 @@ export default function QuickSellDialog(props) {
               <span class="qs-qty">{copies()}</span>
               <button type="button" class="qs-step" disabled={busy() || copies() >= remaining()} onClick={() => step(1)} aria-label="One copy more">+</button>
             </span>
-            <span class="qs-hint">{remaining() === 1 ? 'only 1 wanted' : `up to ${remaining()} wanted`}</span>
+            <span class="qs-hint">{ownPrice() ? `up to ${LISTING_MAX_COPIES} copies` : remaining() === 1 ? 'only 1 wanted' : `up to ${remaining()} wanted`}</span>
           </div>
-          <label class="sell-field qs-field">
-            <span class="qs-label-line">
-              <span class="qs-label">{house() ? 'Note to Pokoin (optional)' : 'Message to buyer (optional)'}</span>
-              <span class={['qs-count', { 'is-over': count() > BUYER_MESSAGE_MAX }]} aria-live="polite">{count()}/{BUYER_MESSAGE_MAX}</span>
-            </span>
-            <textarea
-              rows="3"
-              placeholder="Sleeved since opening, ready to ship…"
-              value={note()}
-              onInput={(event) => setNote(event.currentTarget.value)}
-            />
-          </label>
-          <p class="qs-help">{house() ? 'Sent to Pokoin with the notification.' : 'Sent to the buyer with the notification.'} This is not a chat.</p>
+          <Show when={sendsNote()}>
+            <label class="sell-field qs-field">
+              <span class="qs-label-line">
+                <span class="qs-label">{house() ? 'Note to Pokoin (optional)' : 'Message to buyer (optional)'}</span>
+                <span class={['qs-count', { 'is-over': count() > BUYER_MESSAGE_MAX }]} aria-live="polite">{count()}/{BUYER_MESSAGE_MAX}</span>
+              </span>
+              <textarea
+                rows="3"
+                placeholder="Sleeved since opening, ready to ship…"
+                value={note()}
+                onInput={(event) => setNote(event.currentTarget.value)}
+              />
+            </label>
+            <p class="qs-help">{house() ? 'Sent to Pokoin with the notification.' : 'Sent to the buyer with the notification.'} This is not a chat.</p>
+          </Show>
           <p class="qs-fine">
-            {house()
-              ? "This creates a listing at Pokoin's starting price. Pokoin is not charged automatically; you are paid only if it buys it."
-              : "This creates a listing at the buyer's offered price. They are not charged automatically; you are paid only if they buy it."}
+            {ownPrice()
+              ? 'This creates a listing at your price. Buyers see it under Cheapest listings; nobody is charged until they buy it.'
+              : house()
+                ? "This creates a listing at Pokoin's starting price. Pokoin is not charged automatically; you are paid only if it buys it."
+                : "This creates a listing at the buyer's offered price. They are not charged automatically; you are paid only if they buy it."}
           </p>
-          <Show when={error()}><p class="sell-msg error">{error()}</p></Show>
+          <Show when={askProblem() || error()}><p class="sell-msg error">{askProblem() || error()}</p></Show>
           <div class="sell-now-actions">
-            <button type="button" class="btn" disabled={blocked()} onClick={submit}>{busy() ? 'Listing…' : `List at ${price()}`}</button>
+            <button type="button" class="btn" disabled={blocked()} onClick={submit}>{busy() ? 'Listing…' : `List at ${askLabel()}`}</button>
             <button type="button" class="btn ghost" disabled={busy()} onClick={close}>Cancel</button>
           </div>
         </Show>
         <Show when={done()}>
           <p class="sell-msg ok">
-            {house() ? `Listed at ${price()}. Pokoin will be notified.` : `Listed at ${price()}. The buyer will be notified.`}
+            {ownPrice()
+              ? `Listed at ${askLabel()}.`
+              : house() ? `Listed at ${price()}. Pokoin will be notified.` : `Listed at ${price()}. The buyer will be notified.`}
           </p>
           <div class="sell-now-actions">
             <AppLink class="btn" to="/mypokoin">See your listings</AppLink>
