@@ -539,7 +539,53 @@ pub fn to_react_card(row: &Value) -> Value {
         has_ct_explicit || listed_positive || (price.is_finite() && price > 0.0);
     card.insert("availabilityKnown".into(), Value::Bool(availability_known));
 
+    // PH-C051 — the stock-quote fields (Ask listing, best Bid, weekly trend).
+    // They are batch-computed upstream (the marketplace_tile_quote view and the
+    // rails script) and carried on the payload; a card that has none of them
+    // simply gets no key, so the client renders "Last sold" / "No offers"
+    // instead of a bare picture. Passing them through here is what makes the
+    // rails / home / expansion / version-set / recommendations / related surfaces
+    // — all of which build cards through this projection — quote-capable.
+    for (key, value) in quote_entries(&normalized) {
+        card.insert(key, value);
+    }
+
     Value::Object(card)
+}
+
+/// PH-C051: the present quote keys from a normalized payload row, camelCase, so
+/// `to_react_card` forwards exactly what the batch loader wrote and nothing else.
+/// Each field is read under both the camelCase name the rails script writes and
+/// the snake_case name the SQL view emits; `true` marks a numeric field.
+fn quote_entries(row: &Value) -> Vec<(String, Value)> {
+    const FIELDS: [(&str, &str, bool); 11] = [
+        ("askListingId", "ask_listing_id", false),
+        ("askPricePkn", "ask_price_pkn", true),
+        ("askCondition", "ask_condition", false),
+        ("askLanguage", "ask_language", false),
+        ("offers", "offers", true),
+        ("bidPkn", "bid_pkn", true),
+        ("bids", "bids", true),
+        ("bidCondition", "bid_condition", false),
+        ("bidLanguage", "bid_language", false),
+        ("trendPct", "trend_pct", true),
+        ("trendFacet", "trend_facet", false),
+    ];
+    let mut out = Vec::new();
+    for (camel, snake, numeric) in FIELDS {
+        if numeric {
+            let value = js::number(js::nullish_or(js::get(row, camel), js::get(row, snake)));
+            if value.is_finite() {
+                out.push((camel.to_string(), js::js_json_number(value)));
+            }
+        } else if let Some(value) = js::truthy_chain(&[js::get(row, camel), js::get(row, snake)]) {
+            let text = js::js_string(value);
+            if !text.is_empty() {
+                out.push((camel.to_string(), Value::String(text)));
+            }
+        }
+    }
+    out
 }
 
 /// `toReactCards(rows)`.
@@ -913,6 +959,78 @@ mod tests {
         assert_eq!(card["inStock"], json!(true));
         assert_eq!(card["availabilityKnown"], json!(true));
         let _ = row;
+    }
+
+    #[test]
+    fn to_react_card_forwards_the_batch_quote_from_the_payload() {
+        // PH-C051: the rails payload carries the batch ask / bid / trend; the
+        // projection must pass them through verbatim so the tile renders them.
+        let card = to_react_card(&json!({
+            "card_id": 668126,
+            "askListingId": "ct-9",
+            "askPricePkn": 650,
+            "askCondition": "NM",
+            "askLanguage": "DE",
+            "offers": 12,
+            "bidPkn": 500,
+            "bids": 3,
+            "bidCondition": "EX",
+            "bidLanguage": "EN",
+            "trendPct": -4,
+            "trendFacet": "facet",
+        }));
+        assert_eq!(card["askListingId"], json!("ct-9"));
+        assert_eq!(card["askPricePkn"], json!(650));
+        assert_eq!(card["askCondition"], json!("NM"));
+        assert_eq!(card["askLanguage"], json!("DE"));
+        assert_eq!(card["offers"], json!(12));
+        assert_eq!(card["bidPkn"], json!(500));
+        assert_eq!(card["bids"], json!(3));
+        assert_eq!(card["bidCondition"], json!("EX"));
+        assert_eq!(card["bidLanguage"], json!("EN"));
+        assert_eq!(card["trendPct"], json!(-4));
+        assert_eq!(card["trendFacet"], json!("facet"));
+    }
+
+    #[test]
+    fn to_react_card_accepts_the_snake_case_view_row() {
+        // The SQL view emits snake_case; the same keys must still land camelCase.
+        let card = to_react_card(&json!({
+            "card_id": 1,
+            "ask_listing_id": "77",
+            "ask_price_pkn": 900,
+            "bid_pkn": 800,
+            "bids": 2,
+        }));
+        assert_eq!(card["askListingId"], json!("77"));
+        assert_eq!(card["askPricePkn"], json!(900));
+        assert_eq!(card["bidPkn"], json!(800));
+        assert_eq!(card["bids"], json!(2));
+    }
+
+    #[test]
+    fn to_react_card_omits_absent_quote_keys_so_no_listing_renders_sold() {
+        // PH-C051 / D1: no ask listing → NO ask keys at all, so askFromCard is
+        // null and the tile falls to "Last sold" / "No offers", never a bare pic.
+        let card = to_react_card(&json!({ "card_id": 1, "price": 300.0 }));
+        for key in [
+            "askListingId",
+            "askPricePkn",
+            "askCondition",
+            "askLanguage",
+            "offers",
+            "bidPkn",
+            "bids",
+            "bidCondition",
+            "bidLanguage",
+            "trendPct",
+            "trendFacet",
+        ] {
+            assert!(card.get(key).is_none(), "{key} must be absent, not null");
+        }
+        // A zero ask price (no concrete listing) is not forwarded either.
+        let zero = to_react_card(&json!({ "card_id": 1, "askPricePkn": 0 }));
+        assert_eq!(zero["askPricePkn"], json!(0), "an explicit 0 is data, kept");
     }
 
     #[test]

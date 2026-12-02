@@ -100,14 +100,25 @@ pub fn react_record(row: &Value) -> Value {
     // when there is none, so rows without it keep their exact shape.
     let scans=text(row,&["langScans","lang_scans"]);
     if !scans.is_empty(){card["langScans"]=json!(scans);}
-    // PH-C051 stock-quote tile: ask count already rides (cardtraderEligibleListingCount);
-    // the bid + trend numbers pass through only when the prebuilt payload carried
-    // them. Presence is tested on the key, not the value, so a real trendPct 0.0
-    // (flat market) and bids 0 survive; related/list/search surfaces omit them.
+    // PH-C051 stock-quote tile: the ask listing, the best bid and the weekly
+    // trend pass through only when the prebuilt payload (the marketplace_tile_quote
+    // view, applied by the rails script) carried them, so rails/home/expansion/
+    // version-set/recommendations/related render the full quote. Presence is tested
+    // on the KEY, not the value, so a real trendPct 0.0 (flat market), a sold-out
+    // bid (bids 0 / bidPkn null) and a zero-less ask survive; search/list surfaces
+    // that never fetched the quote omit every key and the tile falls back to text.
     for (target, keys) in [
-        ("trendPct", ["trendPct", "trend_pct"]),
+        ("askListingId", ["askListingId", "ask_listing_id"]),
+        ("askPricePkn", ["askPricePkn", "ask_price_pkn"]),
+        ("askCondition", ["askCondition", "ask_condition"]),
+        ("askLanguage", ["askLanguage", "ask_language"]),
+        ("offers", ["offers"]),
         ("bidPkn", ["bidPkn", "bid_pkn"]),
         ("bids", ["bids"]),
+        ("bidCondition", ["bidCondition", "bid_condition"]),
+        ("bidLanguage", ["bidLanguage", "bid_language"]),
+        ("trendPct", ["trendPct", "trend_pct"]),
+        ("trendFacet", ["trendFacet", "trend_facet"]),
     ] {
         if let Some(v) = keys.iter().find_map(|k| row.get(k)) {
             card[target] = v.clone();
@@ -147,6 +158,23 @@ mod tests {
         assert_eq!(card["bidPkn"], 2290.0);
         assert_eq!(card["bids"], 3);
         assert_eq!(card["cardtraderEligibleListingCount"], 12.0);
+        // PH-C051 D1: the full ask listing and bid facet ride too, so the tile
+        // adds the concrete listing it showed and names its condition + language.
+        let ask = react_record(&json!({
+            "card_id": 20, "ct_id": 10,
+            "ask_listing_id": "ct-9", "ask_price_pkn": 650,
+            "ask_condition": "NM", "ask_language": "DE",
+            "offers": 12, "bid_condition": "EX", "bid_language": "EN",
+            "trend_facet": "facet",
+        }));
+        assert_eq!(ask["askListingId"], "ct-9");
+        assert_eq!(ask["askPricePkn"], 650);
+        assert_eq!(ask["askCondition"], "NM");
+        assert_eq!(ask["askLanguage"], "DE");
+        assert_eq!(ask["offers"], 12);
+        assert_eq!(ask["bidCondition"], "EX");
+        assert_eq!(ask["bidLanguage"], "EN");
+        assert_eq!(ask["trendFacet"], "facet");
         // A flat market (0.0) and a sold-out bid (0 count, null best) keep their value.
         let flat = react_record(
             &json!({"card_id":20,"ct_id":10,"trend_pct":0.0,"bid_pkn":Value::Null,"bids":0}),
@@ -154,12 +182,12 @@ mod tests {
         assert_eq!(flat["trendPct"], 0.0);
         assert!(flat["bidPkn"].is_null());
         assert_eq!(flat["bids"], 0);
-        // Surfaces without the prebuilt quote payload omit all three keys entirely.
+        // Surfaces without the prebuilt quote payload omit every quote key entirely.
         let bare = react_record(&json!({"card_id":20,"ct_id":10}));
         assert!(
-            bare.get("trendPct").is_none()
-                && bare.get("bidPkn").is_none()
-                && bare.get("bids").is_none()
+            ["trendPct", "bidPkn", "bids", "askListingId", "askPricePkn", "offers"]
+                .iter()
+                .all(|k| bare.get(*k).is_none())
         );
     }
  #[test] fn multigame_ids_are_not_rewritten() {
