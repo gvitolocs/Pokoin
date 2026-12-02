@@ -10,8 +10,11 @@ import {
   dropsUnsavedEdits,
   editListingBody,
   identityFromInventoryRow,
+  listingAskProblem,
+  listingCreateBody,
   listingFormEdited,
   listingFormState,
+  LISTING_MAX_COPIES,
   listingPresets,
   listingRowNode,
   listingSaveOutcome,
@@ -512,4 +515,104 @@ test('the drawer keeps Sealed and Shipping out of the card\'s properties', () =>
   assert.deepEqual(split.listing.map((chip) => chip.key), ['sealed', 'shipping']);
   assert.deepEqual(drawerChipSplit([]), { property: [], listing: [] });
   assert.deepEqual(drawerChipSplit(null), { property: [], listing: [] });
+});
+
+test('a new listing has one body, whichever sell form writes it', () => {
+  assert.deepEqual(listingCreateBody({
+    cardId: '222410',
+    sellerName: 'nez',
+    sellerCountry: 'DK',
+    amount: 2642,
+    quantity: '3',
+    condition: 'NM',
+    language: 'EN',
+    foil: 'reverse',
+    flags: { firstEd: true, sealed: false, graded: false, shipping: true },
+    comment: ' sharp edges ',
+    location: 'box1·2',
+    cardName: 'Charizard',
+    cardImageUrl: 'https://cdn/c.jpg',
+    setName: 'Base Set',
+    collectorNumber: '4/102',
+  }), {
+    cardId: '222410',
+    sellerName: 'nez',
+    sellerCountry: 'DK',
+    shipFromCountry: 'DK',
+    sellerReputationLabel: 'New',
+    targets: { pokoin: true, cardtrader: false },
+    condition: 'NM',
+    language: 'EN',
+    pricePkn: 2642,
+    quantityAvailable: 3,
+    signed: false,
+    reverse: true,
+    firstEdition: true,
+    foilState: 'reverse',
+    sealed: false,
+    graded: false,
+    gradingCompany: null,
+    grade: null,
+    certificationId: null,
+    shippingAvailable: true,
+    reserveAvailable: false,
+    nftAvailable: false,
+    sellerComment: 'sharp edges',
+    location: 'box1·2',
+    source: 'pokoin_user_listing',
+    cardName: 'Charizard',
+    cardImageUrl: 'https://cdn/c.jpg',
+    setName: 'Base Set',
+    collectorNumber: '4/102',
+  });
+});
+
+test('what a surface does not show takes the desk form\'s default, never a guess', () => {
+  // Quick Sell has the facets and the copies only: no pricing targets to pick,
+  // no grading fields, no comment, and the listing goes to Pokoin.
+  const body = listingCreateBody({
+    cardId: '991',
+    amount: 40,
+    quantity: 2,
+    condition: 'EX',
+    language: 'JP',
+    foil: 'standard',
+    flags: { firstEd: false, shipping: true },
+  });
+  assert.deepEqual(body.targets, { pokoin: true, cardtrader: false });
+  assert.equal(body.reverse, false);
+  assert.equal(body.foilState, 'standard');
+  assert.equal(body.graded, false);
+  assert.equal(body.gradingCompany, null);
+  assert.equal(body.location, '');
+  // A private note to a buyer has no place here: the public comment stays empty.
+  assert.equal(body.sellerComment, '');
+  const withNote = listingCreateBody({ cardId: '991', amount: 40, quantity: 2, buyerMessage: 'sleeved since opening' });
+  assert.equal(JSON.stringify(withNote).includes('sleeved'), false, 'the body has no path for a note');
+});
+
+test('the graded line is filled only by a graded listing, and CardTrader only by a choice', () => {
+  const graded = listingCreateBody({
+    flags: { graded: true },
+    company: ' PSA ',
+    grade: ' 10 ',
+    cert: ' 1234 ',
+    targets: { cardtrader: true },
+  });
+  assert.equal(graded.graded, true);
+  assert.deepEqual([graded.gradingCompany, graded.grade, graded.certificationId], ['PSA', '10', '1234']);
+  assert.deepEqual(graded.targets, { pokoin: true, cardtrader: true }, 'an explicit pokoin:false still lists on Pokoin');
+  assert.deepEqual(listingCreateBody({ flags: { graded: false }, company: 'PSA' }).gradingCompany, null);
+});
+
+test('the ask check is the sentence both sell forms show', () => {
+  assert.equal(listingAskProblem(2642, 1), '');
+  assert.equal(listingAskProblem(0.5, '3'), '', 'a sub-PKN ask is still a price, and a string qty is a count');
+  assert.equal(listingAskProblem(LISTING_MAX_COPIES, String(LISTING_MAX_COPIES)), '');
+  assert.equal(listingAskProblem(0, 1), 'Enter a valid price and quantity.');
+  assert.equal(listingAskProblem(null, 1), 'Enter a valid price and quantity.', 'an empty price field');
+  assert.equal(listingAskProblem(Number.NaN, 1), 'Enter a valid price and quantity.');
+  assert.equal(listingAskProblem(10, 0), 'Enter a valid price and quantity.');
+  assert.equal(listingAskProblem(10, LISTING_MAX_COPIES + 1), 'Enter a valid price and quantity.');
+  assert.equal(listingAskProblem(10, ''), 'Enter a valid price and quantity.');
 });
