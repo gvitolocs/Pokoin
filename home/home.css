@@ -1028,6 +1028,12 @@ html:not(.js) .home-rail {
   background: #222128;
 }
 
+/* A keyboard-focused tile enlarges like a hovered one and must stack over its
+   neighbours, not be sliced by the next tile in the rail. */
+.landing-rail .tile:focus-visible {
+  z-index: 4;
+}
+
 .landing-rail .tile-art {
   display: block;
   width: 100%;
@@ -1058,10 +1064,11 @@ html:not(.js) .home-rail {
 }
 
 /* The hovered tile grows its own image frame, so the tile's edge crop travels
-   with the enlargement; the first and last tile of a rail grow inward. */
+   with the enlargement; a skeleton or an empty frame stays put, and the first
+   and last tile of the rail grow inward. */
 @media (hover: hover) {
-  .landing-rail .tile:hover > .tile-art,
-  .landing-rail .tile:focus-visible > .tile-art {
+  .landing-rail .tile:not(.tile-skel):hover > .tile-art:has(> img),
+  .landing-rail .tile:not(.tile-skel):focus-visible > .tile-art:has(> img) {
     transform: scale(1.1);
     filter: drop-shadow(0 14px 22px rgb(0 0 0 / 0.5));
   }
@@ -1958,8 +1965,8 @@ a:hover > .tool-arrow {
     transition: none;
   }
 
-  .landing-rail .tile:hover > .tile-art,
-  .landing-rail .tile:focus-visible > .tile-art,
+  .landing-rail .tile:not(.tile-skel):hover > .tile-art:has(> img),
+  .landing-rail .tile:not(.tile-skel):focus-visible > .tile-art:has(> img),
   .landing-rail .tile:hover img,
   .landing-rail .tile:focus-visible img {
     transform: none;

@@ -1158,9 +1158,19 @@ main { flex: 1; padding: 1.25rem; }
    html:has(.page.home) is the pan lock; do not clip html/body on artist desks. */
 .page.home {
   overflow: clip;
-  /* The clip stops the pan, not the hovered tile: its art grows ~18px past the
-     column, so let that much paint out before slicing. */
-  overflow-clip-margin: 24px;
+  /* The clip is the pan lock, and it is also what slices a zoomed tile in the
+     browse grid's outer column. Nothing is asked to hang past it: 1.12 grows the
+     art (1.12 - 1) / 2 = 6% of its own width sideways, and the widest a .grid
+     tile ever gets is a half column right before auto-fill adds a third track,
+     ((3 * 10.5rem) + 0.85rem) / 2 = 258.8px, so the reach is 6% of that = 15.5px.
+     Below 480px the grid is two fixed columns of a narrower track, less reach. */
+  --tile-zoom-reach: calc((1.12 - 1) / 2 * ((3 * 10.5rem + 0.85rem) / 2));
+}
+/* The grid buys that room as an inset of its own, which keeps the column and its
+   centre line untouched and needs no overflow-clip-margin support: an outer tile
+   now sits further from the clip than it grows. Track rounding gets some slack. */
+.page.home .grid {
+  padding-inline: calc(var(--tile-zoom-reach) + 0.25rem);
 }
 html:has(.page.home) {
   overflow-x: clip;
@@ -1930,6 +1940,12 @@ html:has(.mobile-panel.on) .cookie-banner { display: none; }
   z-index: 4;
 }
 
+/* A keyboard-focused tile enlarges like a hovered one, so it must stack over
+   its neighbours instead of being sliced by the next tile in the row. */
+.tile:focus-visible {
+  z-index: 4;
+}
+
 .tile.is-selected {
   outline: 2px solid var(--yellow);
   outline-offset: 2px;
@@ -2015,16 +2031,16 @@ html.is-card-banding * {
 }
 
 @media (hover: hover) {
-  .tile:not(.tile-album):not(.tile-row):hover > .tile-art,
-  .tile:not(.tile-album):not(.tile-row):focus-visible > .tile-art {
+  .tile:not(.tile-album):not(.tile-row):not(.tile-skel):hover > .tile-art:has(> img),
+  .tile:not(.tile-album):not(.tile-row):not(.tile-skel):focus-visible > .tile-art:has(> img) {
     transform: scale(1.12);
     filter: drop-shadow(0 14px 22px rgb(0 0 0 / 0.5));
   }
 
   /* The scan leaves the frame with the tile's own rounding, and the cover crop
      keeps showing the same region at the bigger size. */
-  .tile:not(.tile-album):not(.tile-row):hover > .tile-art > img,
-  .tile:not(.tile-album):not(.tile-row):focus-visible > .tile-art > img {
+  .tile:not(.tile-album):not(.tile-row):not(.tile-skel):hover > .tile-art > img,
+  .tile:not(.tile-album):not(.tile-row):not(.tile-skel):focus-visible > .tile-art > img {
     border-radius: inherit;
   }
 
@@ -2375,10 +2391,11 @@ html.is-card-banding * {
   top: 0;
 }
 
-/* Touch devices keep today's behaviour exactly: no hover frame to grow, so the
-   bare scan enlargement is what their tiles have always done. */
+/* A tap surface has no hover frame to grow, so the bare scan enlarges as it
+   always did. List thumbs keep their own transform: none further down, so rows
+   stay flat here exactly as they were before the tile itself ever grew. */
 @media (hover: none) {
-  .tile:not(.tile-album):not(.tile-row):hover img {
+  .tile:not(.tile-album):hover img {
     transform: scale(1.12);
     filter: drop-shadow(0 14px 22px rgb(0 0 0 / 0.5));
   }
@@ -2685,14 +2702,14 @@ html.is-card-banding * {
     transition: none;
   }
 
-  .tile:not(.tile-album):not(.tile-row):hover > .tile-art,
-  .tile:not(.tile-album):not(.tile-row):focus-visible > .tile-art {
+  .tile:not(.tile-album):not(.tile-row):not(.tile-skel):hover > .tile-art:has(> img),
+  .tile:not(.tile-album):not(.tile-row):not(.tile-skel):focus-visible > .tile-art:has(> img) {
     transform: none;
     filter: none;
   }
 
-  .tile:not(.tile-album):not(.tile-row):hover img,
-  .tile:not(.tile-album):not(.tile-row):focus-visible img {
+  .tile:not(.tile-album):hover img,
+  .tile:not(.tile-album):focus-visible img {
     transform: none;
     filter: none;
   }
