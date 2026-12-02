@@ -83,7 +83,7 @@ def prepare_runtime(args: argparse.Namespace, env: dict, path_entries: list) -> 
 
 
 def ort_runtime_dir(env: dict) -> str:
-    """Where the private onnxruntime-rocm build lives; /tmp does not survive a reboot."""
+    """The onnxruntime-rocm build directory; /tmp does not survive a reboot."""
     return env.get(ORT_ENV_VAR) or ORT
 
 
@@ -489,7 +489,8 @@ def main() -> None:
                 elapsed = time.time() - started
                 rate = index / elapsed if elapsed else 0
                 print(
-                    f"{args.device} {index}/{len(todo)} ok={ok} junk={junk} fail={fail} "
+                    f"{args.device} {index}/{len(todo)} "
+                    f"ok={ok} junk={junk} fail={fail} "
                     f"{rate:.2f}/s last={record.get('s')}s "
                     f"eta={(len(todo)-index)/rate/60 if rate else 0:.1f}m",
                     flush=True,
