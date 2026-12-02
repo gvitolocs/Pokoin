@@ -586,12 +586,14 @@ fn a_price_that_moves_and_stays_counts_from_the_third_day_at_it() {
             cheap
                 .iter()
                 .enumerate()
-                .filter_map(|(row, listing)| (day < row as i32 + 4).then(|| listing.clone())),
+                .filter(|(row, _)| day < (*row as i32) + 4)
+                .map(|(_, listing)| listing.clone()),
         );
         all.extend(
             dear.iter()
                 .enumerate()
-                .filter_map(|(row, listing)| (day < row as i32 + 6).then(|| listing.clone())),
+                .filter(|(row, _)| day < (*row as i32) + 6)
+                .map(|(_, listing)| listing.clone()),
         );
         b.night(day, &all);
     }
