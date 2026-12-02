@@ -206,3 +206,39 @@ test('PH-C051: a single-card grid tile becomes a stock quote (ask / bid / trend)
   assert.match(landing, /\.landing-rail \.tile-quote \.quote-trend\.is-up \{ color: #3dcf74; \}/);
 });
 
+test('PH-C051: tile identity survives for search engines and no-script readers', () => {
+  // (B) Tiles — quote tiles included — are only ever rendered by client scripts.
+  // There is no server render in the repo, and the landing rail is mounted by the
+  // island's `render`, so the first HTML a no-JS crawler receives carries no tile.
+  assert.doesNotMatch(tile, /renderToString|@solidjs\/server/);
+  const island = read('../landing/island.jsx');
+  assert.match(island, /import \{ render \} from '@solidjs\/web'/);
+  assert.doesNotMatch(island, /renderToString/);
+  const landingHtml = read('../../../index.html');
+  assert.match(landingHtml, /data-landing-rail="bestSellers"/);
+  assert.doesNotMatch(landingHtml, /tile-quote|tile-art|tile-link|CardTile/);
+
+  // The shared identity strings the tile and every image alt are built from keep
+  // name + number + set — exactly what the quote redesign dropped from the visible
+  // footer — so they survive for JS crawlers, screen readers and the DOM.
+  const identityModule = read('../../../market/src/identity.js');
+  assert.match(identityModule, /tileLine: \[rarity, number, set\]\.filter\(Boolean\)\.join\(' · '\)/);
+  const seo = read('../../../market/src/seo.js');
+  assert.match(seo, /\[displayName\(card\), identity\.set, identity\.number, label\]/);
+
+  // Inside the quote tile that identity is REAL text (visually hidden) on the link
+  // and in the alt of the card image.
+  const quoteRegion = tile.slice(tile.indexOf("'tile-quote'"), tile.indexOf("class={['quote-bar'"));
+  assert.match(tile, /const hiddenIdentity = \(\) => \{[\s\S]*?displayName\(card\(\)\), line[\s\S]*?join\(' · '\);/);
+  assert.match(quoteRegion, /<span class="sr-only">\{hiddenIdentity\(\)\}<\/span>/);
+  assert.match(quoteRegion, /aria-label=\{hiddenIdentity\(\)\}/);
+  assert.match(quoteRegion, /alt=\{cardImageAlt\(card\(\)\)\}/);
+
+  // The only crawler-first card HTML that exists is the OG page, and it keeps the
+  // identity as real heading text and image alt (name · set · number) too.
+  const cardOg = read('../../../workers/marketplace-card-og.js');
+  assert.match(cardOg, /imageCaption = \[payload\.name, payload\.setName, payload\.number, cardLabel\]/);
+  assert.match(cardOg, /<img src="\$\{image\}" alt="\$\{imageAlt\}" \/>/);
+  assert.match(cardOg, /<h1>\$\{h1\}<\/h1>/);
+});
+
