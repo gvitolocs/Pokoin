@@ -58,6 +58,16 @@ pub fn search_fallback(row:&Value,locale:&str,game:&str)->String{
  let base=if game=="pokemon"{format!("https://www.cardmarket.com/{locale}/Pokemon/Products/Singles")}else{format!("https://www.cardmarket.com/{locale}/{path}/Products/Search")};
  let mut serializer=url::form_urlencoded::Serializer::new(String::new());if game=="pokemon"{serializer.append_pair("searchMode","v2").append_pair("idCategory","51").append_pair("idExpansion","0");}serializer.append_pair("searchString",&search);if game=="pokemon"{serializer.append_pair("idRarity","0").append_pair("perSite","30");}format!("{base}?{}",serializer.finish())
 }
+/// The Cardmarket product page for a stored product id; empty when the game has no known Cardmarket path
+/// (`search_fallback`'s path table) or the id is not a real product.
+pub fn product_id_url(game:&str,locale:&str,product_id:i64)->String{match table()["games"][game].as_str(){Some(path) if product_id>0=>format!("https://www.cardmarket.com/{locale}/{path}/Products?idProduct={product_id}"),_=>String::new()}}
+/// The distinct positive ids in a row's `card_market_ids` jsonb, in their original order. Numbers or numeric
+/// strings; a missing/null/non-array value gives no ids.
+pub fn product_ids(row:&Value)->Vec<i64>{
+ let mut out:Vec<i64>=vec![];
+ for item in row.get("card_market_ids").and_then(Value::as_array).into_iter().flatten(){let id=item.as_i64().or_else(||item.as_f64().and_then(|f|i64::try_from(f.trunc()).ok())).or_else(||item.as_str().and_then(|s|s.trim().parse::<i64>().ok()));if let Some(id)=id.filter(|id|*id>0){if !out.contains(&id){out.push(id)}}}
+ out
+}
 async fn row_for(db:&DbPools,game:&str,id:&str)->ApiResult<Option<Value>> {
  let rows=match db.query(game,include_str!("fixtures/cardmarket/baseQuery.sql"),&[json!(id.parse::<i64>().unwrap_or(0))]).await {
   Err(e) if e.is_table_missing()=>db.query(game,include_str!("fixtures/cardmarket/fallbackQuery.sql"),&[json!(id.parse::<i64>().unwrap_or(0))]).await?,r=>r?};Ok(rows.into_iter().next())
@@ -104,6 +114,7 @@ async fn lookup(db:&DbPools,game:&str,id:&str,hint:&str)->ApiResult<(Value,Strin
  let stored_key=if leftover.is_empty(){id.to_owned()}else{leftover};Ok((row,active,public,stored_key))
 }
 fn generated(row:&Value,active:&str,locale:&str)->ApiResult<String>{
+ let ids=product_ids(row);if ids.len()==1{let url=product_id_url(active,locale,ids[0]);if !url.is_empty(){return Ok(url)}}
  let target=if active=="pokemon"&&can_generate_direct(row){candidate_urls(row,locale).into_iter().next().unwrap_or_default()}else{search_fallback(row,locale,active)};
  if target.is_empty(){return Err(ApiError::not_found("No Cardmarket URL candidate found."))}Ok(target)
 }
@@ -146,5 +157,32 @@ pub async fn matches(db:&DbPools,game:&str,id:&str,hint:&str,locale:&str)->ApiRe
   assert_eq!(match_label(&format!("{SHARPEDO_V2}?language=1")),"XY Black Star Promos · M Sharpedo EX V2 XYPRXY200a");
   assert_eq!(match_label("https://www.cardmarket.com/en/Pokemon/Products/Singles/Lotad"),"Lotad");
   assert_eq!(match_label("https://www.cardmarket.com/"),"Cardmarket");
+ }
+ #[test]fn the_product_id_url_uses_the_search_game_path(){
+  assert_eq!(product_id_url("pokemon","en",918850),"https://www.cardmarket.com/en/Pokemon/Products?idProduct=918850");
+  assert_eq!(product_id_url("one_piece","it",446701),"https://www.cardmarket.com/it/OnePiece/Products?idProduct=446701");
+  assert_eq!(product_id_url("pokedex","en",42),"");
+  assert_eq!(product_id_url("pokemon","en",0),"");
+  assert_eq!(product_id_url("pokemon","en",-3),"");
+ }
+ #[test]fn product_ids_are_the_distinct_positive_entries(){
+  assert_eq!(product_ids(&json!({"card_market_ids":[918850]})),vec![918850]);
+  assert_eq!(product_ids(&json!({"card_market_ids":["918850"]})),vec![918850]);
+  assert_eq!(product_ids(&json!({"card_market_ids":[1,1,2]})),vec![1,2]);
+  assert_eq!(product_ids(&json!({"card_market_ids":null})),vec![]);
+  assert_eq!(product_ids(&json!({"card_market_ids":"x"})),vec![]);
+  assert_eq!(product_ids(&json!({"card_market_ids":{"a":1}})),vec![]);
+  assert_eq!(product_ids(&json!({"card_market_ids":[0,-3]})),vec![]);
+  assert_eq!(product_ids(&json!({"name":"Rotom"})),vec![]);
+ }
+ #[test]fn one_product_id_opens_the_product_page_not_a_search(){
+  let row=json!({"card_id":"836960","name":"Rotom","expansion_name":"Delta Reign","expansion_number":"034","card_market_ids":[918850]});
+  assert_eq!(generated(&row,"pokemon","en").unwrap(),"https://www.cardmarket.com/en/Pokemon/Products?idProduct=918850");
+ }
+ #[test]fn no_or_several_product_ids_keep_the_generated_search(){
+  let row=json!({"card_id":"836960","name":"Rotom","expansion_name":"Delta Reign","expansion_number":"034"});
+  assert_eq!(generated(&row,"pokemon","en").unwrap(),search_fallback(&row,"en","pokemon"));
+  let many=json!({"card_id":"836960","name":"Rotom","expansion_name":"Delta Reign","expansion_number":"034","card_market_ids":[918850,918851]});
+  assert_eq!(generated(&many,"pokemon","en").unwrap(),search_fallback(&many,"en","pokemon"));
  }
 }
