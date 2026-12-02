@@ -178,9 +178,7 @@ pub fn parse(argv: Vec<String>) -> Result<Command, String> {
                         mode = Some(match needed(word, words.next())? {
                             "full" => Mode::Full,
                             "footer" => Mode::Footer,
-                            other => {
-                                return Err(format!("--mode is full or footer, got {other}"))
-                            }
+                            other => return Err(format!("--mode is full or footer, got {other}")),
                         })
                     }
                     other => return Err(format!("unknown flag for worklist {kind}: {other}")),
@@ -318,7 +316,10 @@ mod tests {
                 ..
             } => {
                 assert_eq!(mode, Mode::Full);
-                assert_eq!(*sets, vec!["Sun & Moon".to_string(), "Paldean Wonders".to_string()]);
+                assert_eq!(
+                    *sets,
+                    vec!["Sun & Moon".to_string(), "Paldean Wonders".to_string()]
+                );
                 assert_eq!(limit, Some(50));
                 assert!(apply);
                 assert!(parsed.writes());
@@ -330,7 +331,12 @@ mod tests {
     #[test]
     fn a_limit_of_zero_is_no_cut() {
         let parsed = parse(words(&[
-            "worklist", "layout", "--out", "layout.txt", "--limit", "0",
+            "worklist",
+            "layout",
+            "--out",
+            "layout.txt",
+            "--limit",
+            "0",
         ]))
         .unwrap();
         match parsed {
@@ -342,7 +348,10 @@ mod tests {
     #[test]
     fn ocr_demands_a_mode() {
         let error = parse(words(&["worklist", "ocr", "--out", "x.csv"])).unwrap_err();
-        assert!(error.contains("--mode is full or footer") || error.contains("needs --mode"), "{error}");
+        assert!(
+            error.contains("--mode is full or footer") || error.contains("needs --mode"),
+            "{error}"
+        );
     }
 
     #[test]
@@ -384,7 +393,10 @@ mod tests {
         .unwrap()
         {
             Command::Artists { jsonl, sets, .. } => {
-                assert_eq!(jsonl, vec![PathBuf::from("a.jsonl"), PathBuf::from("b.jsonl")]);
+                assert_eq!(
+                    jsonl,
+                    vec![PathBuf::from("a.jsonl"), PathBuf::from("b.jsonl")]
+                );
                 assert_eq!(sets, vec!["X".to_string()]);
             }
             other => panic!("{other:?}"),
@@ -422,7 +434,10 @@ mod tests {
             words(&["artists", "--ocr-jsonl", "postgres://u:p@h/db"]),
         ] {
             let error = parse(argv).unwrap_err();
-            assert!(error.contains("does not belong on the command line"), "{error}");
+            assert!(
+                error.contains("does not belong on the command line"),
+                "{error}"
+            );
         }
     }
 

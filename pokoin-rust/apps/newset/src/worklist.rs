@@ -6,9 +6,9 @@ use std::path::Path;
 
 use sqlx::Row;
 
+use crate::args::Mode;
 use crate::csvout;
 use crate::db::Db;
-use crate::args::Mode;
 
 /// One candidate single, with what the CSV and the note decision need.
 #[derive(Debug, Clone)]
@@ -95,7 +95,12 @@ pub struct Worklist {
     pub printed: usize,
 }
 
-pub async fn ocr(db: &mut Db, mode: Mode, sets: &[String], limit: Option<i64>) -> Result<Worklist, String> {
+pub async fn ocr(
+    db: &mut Db,
+    mode: Mode,
+    sets: &[String],
+    limit: Option<i64>,
+) -> Result<Worklist, String> {
     let with_notes = db.notes_exist;
     let sql = candidate_sql(db, mode, sets.len(), with_notes);
     let mut query = sqlx::query(&sql);

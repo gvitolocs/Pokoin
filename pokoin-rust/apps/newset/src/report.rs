@@ -135,11 +135,7 @@ pub fn report_sql(db: &Db) -> String {
 }
 
 /// One set's counts.
-pub async fn run(
-    db: &mut Db,
-    sets: &[String],
-    since: NaiveDate,
-) -> Result<Vec<SetRow>, String> {
+pub async fn run(db: &mut Db, sets: &[String], since: NaiveDate) -> Result<Vec<SetRow>, String> {
     let sql = report_sql(db);
     let by_date = sets.is_empty();
     let query = sqlx::query(&sql)
@@ -287,7 +283,11 @@ mod tests {
         assert_eq!(blocking_total(&[row(3), row(0), row(2)]), 5);
         assert_eq!(exit_code(blocking_total(&[row(3), row(0)])), 1);
         assert_eq!(exit_code(blocking_total(&[row(0)])), 0);
-        assert_eq!(blocking_total(&[]), 0, "nothing reported is nothing blocked");
+        assert_eq!(
+            blocking_total(&[]),
+            0,
+            "nothing reported is nothing blocked"
+        );
     }
 
     #[test]
@@ -298,15 +298,25 @@ mod tests {
         assert_eq!(table(&[western.clone()]).lines().count(), 2);
         let mut japanese = row(0);
         japanese.nationality = "japanese".into();
-        let line = table(&[japanese]).lines().last().unwrap_or_default().to_string();
-        assert!(line.contains(" - "), "a non-western set shows no OCR column: {line}");
+        let line = table(&[japanese])
+            .lines()
+            .last()
+            .unwrap_or_default()
+            .to_string();
+        assert!(
+            line.contains(" - "),
+            "a non-western set shows no OCR column: {line}"
+        );
         assert!(!line.contains(" 4 "), "{line}");
         let west = table(&[western.clone()])
             .lines()
             .last()
             .unwrap_or_default()
             .to_string();
-        assert!(west.contains(" 4 "), "a western set counts its missing OCR rows: {west}");
+        assert!(
+            west.contains(" 4 "),
+            "a western set counts its missing OCR rows: {west}"
+        );
         assert!(western.is_western());
         let mut american = row(0);
         american.nationality = "american".into();

@@ -11,9 +11,7 @@ pub fn field(value: &str) -> String {
     if value.is_empty() {
         return String::new();
     }
-    let needs_quotes = value
-        .chars()
-        .any(|c| matches!(c, ',' | '"' | '\n' | '\r'));
+    let needs_quotes = value.chars().any(|c| matches!(c, ',' | '"' | '\n' | '\r'));
     if !needs_quotes {
         return value.to_string();
     }
@@ -70,7 +68,17 @@ mod tests {
     #[test]
     fn a_comma_in_a_card_name_is_quoted() {
         // Mr. Rime's real printing is titled with a comma in some languages.
-        let line = row(&["7", "Set", "CODE", "american", "2", "1", "Staryu, Slowpoke", "1/1", "a.jpg"]);
+        let line = row(&[
+            "7",
+            "Set",
+            "CODE",
+            "american",
+            "2",
+            "1",
+            "Staryu, Slowpoke",
+            "1/1",
+            "a.jpg",
+        ]);
         assert!(
             line.contains("\"Staryu, Slowpoke\""),
             "the name must survive as one field: {line}"
@@ -80,7 +88,17 @@ mod tests {
 
     #[test]
     fn a_quote_in_a_name_doubles_and_the_field_is_quoted() {
-        let line = row(&["7", "Set", "CODE", "american", "2", "1", "Bulbasaur \"Venus\"", "1/1", "a.jpg"]);
+        let line = row(&[
+            "7",
+            "Set",
+            "CODE",
+            "american",
+            "2",
+            "1",
+            "Bulbasaur \"Venus\"",
+            "1/1",
+            "a.jpg",
+        ]);
         assert!(
             line.contains("\"Bulbasaur \"\"Venus\"\"\""),
             "csv doubles the inner quote: {line}"
@@ -98,7 +116,17 @@ mod tests {
     fn a_newline_inside_ocr_text_would_break_the_row_so_it_never_arrives_here() {
         // Card names come from the catalog, not from OCR, so they hold no line
         // breaks; if one did, the field is quoted and stays one row.
-        let line = row(&["0", "S", "C", "western", "2", "1", "Two\nLines", "1/1", "a.jpg"]);
+        let line = row(&[
+            "0",
+            "S",
+            "C",
+            "western",
+            "2",
+            "1",
+            "Two\nLines",
+            "1/1",
+            "a.jpg",
+        ]);
         assert!(line.contains("\"Two\nLines\""), "{line}");
     }
 

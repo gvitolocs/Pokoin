@@ -55,9 +55,7 @@ fn tail_punct_re() -> &'static Regex {
 
 fn collector_tail_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| {
-        Regex::new(r"(?i)\d+[a-z]?/\d+.*$").expect("collector tail regex compiles")
-    })
+    RE.get_or_init(|| Regex::new(r"(?i)\d+[a-z]?/\d+.*$").expect("collector tail regex compiles"))
 }
 
 fn bare_number_re() -> &'static Regex {
@@ -67,9 +65,7 @@ fn bare_number_re() -> &'static Regex {
 
 fn your_turn_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| {
-        Regex::new(r"(?i)\s+(?:your\s+)?turn$").expect("your turn regex compiles")
-    })
+    RE.get_or_init(|| Regex::new(r"(?i)\s+(?:your\s+)?turn$").expect("your turn regex compiles"))
 }
 
 fn code_tail_re() -> &'static Regex {
@@ -117,7 +113,10 @@ fn studio_fix(name: &str) -> Option<&'static str> {
     static FIXES: OnceLock<Vec<(Regex, &'static str)>> = OnceLock::new();
     let fixes = FIXES.get_or_init(|| {
         [
-            (r"(?i)^sban graphics(?:\s+(?:pok|vrule|v rule))?$", "5ban Graphics"),
+            (
+                r"(?i)^sban graphics(?:\s+(?:pok|vrule|v rule))?$",
+                "5ban Graphics",
+            ),
             (
                 r"(?i)^5ban graphics(?:\s+(?:pok|vrule|v rule))?$",
                 "5ban Graphics",
@@ -125,12 +124,7 @@ fn studio_fix(name: &str) -> Option<&'static str> {
             (r"(?i)^planeta(?:\s+vrule)?$", "PLANETA"),
         ]
         .into_iter()
-        .map(|(pattern, fixed)| {
-            (
-                Regex::new(pattern).expect("studio fix compiles"),
-                fixed,
-            )
-        })
+        .map(|(pattern, fixed)| (Regex::new(pattern).expect("studio fix compiles"), fixed))
         .collect()
     });
     fixes
@@ -151,9 +145,7 @@ fn planeta_strip_re() -> &'static Regex {
 
 fn credits_split_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| {
-        Regex::new(r"(?i)\s*(?:/|&|,|\band\b)\s*").expect("credits split compiles")
-    })
+    RE.get_or_init(|| Regex::new(r"(?i)\s*(?:/|&|,|\band\b)\s*").expect("credits split compiles"))
 }
 
 /// `cutIllusTail`: collapse whitespace, keep what is before the first rules-text
@@ -283,10 +275,9 @@ mod tests {
 
     #[test]
     fn a_text_without_a_credit_is_empty() {
-        assert!(extracted(
-            "Pikachu 60\nThunder Shock 30\nweakness 2\nresistance\nretreat 1"
-        )
-        .is_empty());
+        assert!(
+            extracted("Pikachu 60\nThunder Shock 30\nweakness 2\nresistance\nretreat 1").is_empty()
+        );
         assert!(extracted("Illus.").is_empty());
         assert!(extracted("").is_empty());
     }
@@ -330,7 +321,9 @@ mod tests {
         let long = format!("Illus. {}weakness", "Ab ".repeat(60));
         assert_eq!(
             extracted(&long),
-            names(&["Ab Ab Ab Ab Ab Ab Ab Ab Ab Ab Ab Ab Ab Ab Ab Ab Ab Ab Ab Ab Ab Ab Ab Ab Ab Ab Ab"])
+            names(&[
+                "Ab Ab Ab Ab Ab Ab Ab Ab Ab Ab Ab Ab Ab Ab Ab Ab Ab Ab Ab Ab Ab Ab Ab Ab Ab Ab Ab"
+            ])
         );
     }
 
@@ -342,16 +335,28 @@ mod tests {
         );
         // The four keys are the `normalized_artist` expression of
         // fill-missing-artists-from-ocr-io.js, run under node on the same names.
-        assert_eq!(normalized_artist_key("Éléonore  Guillaume"), "eleonore guillaume");
+        assert_eq!(
+            normalized_artist_key("Éléonore  Guillaume"),
+            "eleonore guillaume"
+        );
         assert_eq!(normalized_artist_key("Kouki Saitou"), "kouki saitou");
         assert_eq!(normalized_artist_key(" 5ban Graphics "), "5ban graphics");
-        assert_eq!(normalized_artist_key("Jean-Marc Delvaux"), "jean-marc delvaux");
+        assert_eq!(
+            normalized_artist_key("Jean-Marc Delvaux"),
+            "jean-marc delvaux"
+        );
     }
 
     #[test]
     fn studios_collapse_and_planeta_keeps_its_capitals() {
-        assert_eq!(extracted("attack 60\nIllus. sban graphics\nweakness 2"), names(&["5ban Graphics"]));
-        assert_eq!(extracted("attack 60\nIllus. planeta vrule\nweakness 2"), names(&["PLANETA"]));
+        assert_eq!(
+            extracted("attack 60\nIllus. sban graphics\nweakness 2"),
+            names(&["5ban Graphics"])
+        );
+        assert_eq!(
+            extracted("attack 60\nIllus. planeta vrule\nweakness 2"),
+            names(&["PLANETA"])
+        );
         assert_eq!(
             extracted("attack 60\nIllus. PLANETA Kōji"),
             names(&["PLANETA Kōji"])
@@ -378,13 +383,18 @@ mod tests {
             names(&["Mitsuhiro Arita", "182"])
         );
         assert_eq!(extracted("Illus. 028/182"), names(&["028", "182"]));
-        assert_eq!(extracted("attack 60\nIllus. K. Saitou\nweakness"), names(&["K. Saitou"]));
+        assert_eq!(
+            extracted("attack 60\nIllus. K. Saitou\nweakness"),
+            names(&["K. Saitou"])
+        );
         assert_eq!(
             extracted("attack 60\nIllus. Natsuko Shoji ete\n112/185"),
             names(&["Natsuko Shoji ete", "185"])
         );
         assert_eq!(
-            extracted("HP 120\nattack\nIllus. Atsuko Nishida\nweakness 2\nresistance\nretreat 2\n112/185"),
+            extracted(
+                "HP 120\nattack\nIllus. Atsuko Nishida\nweakness 2\nresistance\nretreat 2\n112/185"
+            ),
             names(&["Atsuko Nishida", "185"])
         );
     }

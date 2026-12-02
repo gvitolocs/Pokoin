@@ -119,9 +119,9 @@ impl Db {
     pub async fn open() -> Result<Self, String> {
         let (url, source) = resolve_url()?;
         let schema = schema_ident()?;
-        let options: PgConnectOptions = url.parse().map_err(|error| {
-            redact(&format!("cannot parse the database URL: {error}"), &url)
-        })?;
+        let options: PgConnectOptions = url
+            .parse()
+            .map_err(|error| redact(&format!("cannot parse the database URL: {error}"), &url))?;
         let mut conn = PgConnection::connect_with(&options)
             .await
             .map_err(|error| {
@@ -167,7 +167,10 @@ impl Db {
             .fetch_one(&mut self.conn)
             .await
             .map_err(|error| {
-                redact(&format!("cannot read current_database(): {error}"), &self.url)
+                redact(
+                    &format!("cannot read current_database(): {error}"),
+                    &self.url,
+                )
             })?;
         if database == PRODUCTION_DATABASE || self.source == UrlSource::TestEnv {
             return Ok(());
@@ -203,10 +206,7 @@ pub async fn has_table(
 }
 
 /// `(text, bigint)` rows, for the small aggregate reads.
-pub async fn pairs(
-    conn: &mut PgConnection,
-    sql: &str,
-) -> Result<Vec<(String, i64)>, String> {
+pub async fn pairs(conn: &mut PgConnection, sql: &str) -> Result<Vec<(String, i64)>, String> {
     let rows = sqlx::query(sql)
         .fetch_all(conn)
         .await

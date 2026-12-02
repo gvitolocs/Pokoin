@@ -98,7 +98,8 @@ pub fn merge(map: &mut HashMap<i64, OcrText>, ct_id: i64, record: OcrText) {
         }
         Some(prev) => {
             let better = (record.ok && !prev.ok)
-                || (record.ok == prev.ok && record.text.chars().count() >= prev.text.chars().count());
+                || (record.ok == prev.ok
+                    && record.text.chars().count() >= prev.text.chars().count());
             if better {
                 map.insert(ct_id, record);
             }
@@ -111,7 +112,10 @@ pub fn merge(map: &mut HashMap<i64, OcrText>, ct_id: i64, record: OcrText) {
 pub enum Outcome {
     /// The credit, cleaned: write this artist.
     Accept(String),
-    Note { reason: &'static str, detail: String },
+    Note {
+        reason: &'static str,
+        detail: String,
+    },
 }
 
 /// The decision for one card, as a pure function of its OCR text, whether a
@@ -120,11 +124,7 @@ pub enum Outcome {
 /// Text wins over the picture: a card that has usable OCR but no stored picture
 /// now still gets its artist, and `no_picture` is left for the cards that can
 /// never be read at all.
-pub fn decide(
-    record: Option<&OcrText>,
-    has_picture: bool,
-    accepted: &HashSet<String>,
-) -> Outcome {
+pub fn decide(record: Option<&OcrText>, has_picture: bool, accepted: &HashSet<String>) -> Outcome {
     let text = record.map(|record| record.text.trim()).unwrap_or("");
     if !text.is_empty() {
         let names = illus::parse_ocr_artists(text);
@@ -427,7 +427,10 @@ on conflict (blueprint_id) do nothing"#
             .await
             .map_err(|error| db.why("commit failed", error))?;
         inserted += mine;
-        println!("newset artists: inserted {inserted}/{}", plan.accepted.len());
+        println!(
+            "newset artists: inserted {inserted}/{}",
+            plan.accepted.len()
+        );
     }
     let noted = notes::write(db, &notes_table, &plan.notes).await?;
     let cleared = notes::clear_stale_artist(db, &notes_table, &artists).await?;
@@ -440,7 +443,10 @@ mod tests {
     use super::*;
 
     fn accepted(names: &[&str]) -> HashSet<String> {
-        names.iter().map(|n| illus::normalized_artist_key(n)).collect()
+        names
+            .iter()
+            .map(|n| illus::normalized_artist_key(n))
+            .collect()
     }
 
     fn record(text: &str) -> OcrText {
@@ -466,7 +472,9 @@ mod tests {
         // The table stores `normalized_artist`; the OCR credit has the accents.
         let known = accepted(&["eleonore guillaume"]);
         let got = decide(
-            Some(&record("attack 60\nIllus. Éléonore Guillaume\nweakness 2\n112/185")),
+            Some(&record(
+                "attack 60\nIllus. Éléonore Guillaume\nweakness 2\n112/185",
+            )),
             true,
             &known,
         );
@@ -505,7 +513,9 @@ mod tests {
     fn text_without_a_credit_line_is_a_different_answer() {
         let known = accepted(&["Kouki Saitou"]);
         let got = decide(
-            Some(&record("Pikachu 60\nThunder Shock 30\nweakness 2\nretreat 1")),
+            Some(&record(
+                "Pikachu 60\nThunder Shock 30\nweakness 2\nretreat 1",
+            )),
             true,
             &known,
         );
@@ -518,7 +528,11 @@ mod tests {
         );
         // The three OCR-noise spellings are in this bucket too: the JS script
         // finds no token, so there is no name to review.
-        for noise in ["lllus. Kouki Saitou", "Illus: Kouki Saitou", "IIlus. Kouki Saitou"] {
+        for noise in [
+            "lllus. Kouki Saitou",
+            "Illus: Kouki Saitou",
+            "IIlus. Kouki Saitou",
+        ] {
             let got = decide(Some(&record(noise)), true, &known);
             assert!(
                 matches!(&got, Outcome::Note { reason, .. } if *reason == notes::REASON_NO_ILLUS_LINE),
@@ -560,8 +574,18 @@ mod tests {
     fn merge_prefers_a_good_run_then_the_richer_text_then_the_newer() {
         let mut map = HashMap::new();
         merge(&mut map, 5, record("short"));
-        merge(&mut map, 5, OcrText { text: "longer text".into(), ok: false });
-        assert_eq!(map[&5].text, "short", "an ok record is not replaced by a failed one");
+        merge(
+            &mut map,
+            5,
+            OcrText {
+                text: "longer text".into(),
+                ok: false,
+            },
+        );
+        assert_eq!(
+            map[&5].text, "short",
+            "an ok record is not replaced by a failed one"
+        );
         merge(&mut map, 5, record("even longer text here"));
         assert_eq!(map[&5].text, "even longer text here");
         merge(
@@ -576,7 +600,10 @@ mod tests {
         assert_eq!(map[&5].text, "even longer text here");
         assert!(map[&5].ok, "ok is not downgraded by a failed run");
         merge(&mut map, 6, record("footer strip"));
-        assert_eq!(map[&6].text, "footer strip", "a footer record is valid input");
+        assert_eq!(
+            map[&6].text, "footer strip",
+            "a footer record is valid input"
+        );
     }
 
     #[test]
@@ -625,7 +652,10 @@ mod tests {
         ] {
             assert!(sql.contains(column), "missing column {column}");
         }
-        assert!(sql.contains("on conflict (blueprint_id) do nothing"), "{sql}");
+        assert!(
+            sql.contains("on conflict (blueprint_id) do nothing"),
+            "{sql}"
+        );
         assert!(!sql.contains("update set"), "the tool never updates a row");
         assert_eq!(SOURCE, "ocr_illus");
     }
@@ -646,7 +676,10 @@ mod tests {
         *plan.by_reason.entry(notes::REASON_NO_OCR).or_insert(0) += 1;
         plan.stale_notes = 3;
         let line = plan.summary(false);
-        assert!(line.starts_with("candidates=10 accepted=1 noted=1 stale_notes=3"), "{line}");
+        assert!(
+            line.starts_with("candidates=10 accepted=1 noted=1 stale_notes=3"),
+            "{line}"
+        );
         assert!(line.contains("note_no_ocr=1"), "{line}");
         assert!(line.ends_with("apply=false"), "{line}");
         assert!(plan.summary(true).ends_with("apply=true"));

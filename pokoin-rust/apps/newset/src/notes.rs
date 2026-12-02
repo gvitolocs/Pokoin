@@ -84,7 +84,11 @@ pub fn stale_artist_sql(notes_table: &str, artists_table: &str) -> String {
     )
 }
 
-pub async fn count_stale_artist(db: &mut Db, notes_table: &str, artists_table: &str) -> Result<i64, String> {
+pub async fn count_stale_artist(
+    db: &mut Db,
+    notes_table: &str,
+    artists_table: &str,
+) -> Result<i64, String> {
     let sql = format!(
         r#"select count(*) from {notes_table} n
           where n.facet = 'artist'
@@ -100,7 +104,11 @@ pub async fn count_stale_artist(db: &mut Db, notes_table: &str, artists_table: &
 
 /// Drop them. Runs after the inserts, so a card accepted by this very run is
 /// clean by the end of it.
-pub async fn clear_stale_artist(db: &mut Db, notes_table: &str, artists_table: &str) -> Result<u64, String> {
+pub async fn clear_stale_artist(
+    db: &mut Db,
+    notes_table: &str,
+    artists_table: &str,
+) -> Result<u64, String> {
     let result = sqlx::query(&stale_artist_sql(notes_table, artists_table))
         .execute(&mut db.conn)
         .await
@@ -129,9 +137,14 @@ mod tests {
             sql.contains("\"tst\".marketplace_card_pipeline_notes"),
             "the table is schema-qualified, not left to the search path: {sql}"
         );
-        assert!(sql.contains("on conflict (blueprint_id, facet) do update"), "{sql}");
         assert!(
-            sql.contains("where not exists (select 1 from \"tst\".marketplace_card_pipeline_notes old"),
+            sql.contains("on conflict (blueprint_id, facet) do update"),
+            "{sql}"
+        );
+        assert!(
+            sql.contains(
+                "where not exists (select 1 from \"tst\".marketplace_card_pipeline_notes old"
+            ),
             "an unchanged note must match zero source rows: {sql}"
         );
         assert!(sql.contains("and old.reason = $3"), "{sql}");
@@ -141,9 +154,18 @@ mod tests {
 
     #[test]
     fn a_note_is_removed_when_the_card_gained_an_artist() {
-        let sql = stale_artist_sql("\"public\".marketplace_card_pipeline_notes", "\"public\".marketplace_blueprint_artists");
-        assert!(sql.contains("delete from \"public\".marketplace_card_pipeline_notes"), "{sql}");
+        let sql = stale_artist_sql(
+            "\"public\".marketplace_card_pipeline_notes",
+            "\"public\".marketplace_blueprint_artists",
+        );
+        assert!(
+            sql.contains("delete from \"public\".marketplace_card_pipeline_notes"),
+            "{sql}"
+        );
         assert!(sql.contains("facet = 'artist'"), "{sql}");
-        assert!(sql.contains("exists (select 1 from \"public\".marketplace_blueprint_artists"), "{sql}");
+        assert!(
+            sql.contains("exists (select 1 from \"public\".marketplace_blueprint_artists"),
+            "{sql}"
+        );
     }
 }
