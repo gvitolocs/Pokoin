@@ -168,7 +168,9 @@ fn level_recovers(day: Day, price: f64, seller: u32, pending: &[Pending]) -> boo
         .chain([seller])
         .filter(|known| *known != EMPTY)
         .collect();
-    !sellers.is_empty() && sellers.len() >= OUTLIER_MEDIAN_SAMPLES
+    // A confirming set with no seller known at all measures nothing, so the day
+    // count alone decides it.
+    sellers.is_empty() || sellers.len() >= OUTLIER_MEDIAN_SAMPLES
 }
 
 /// One sale the roll may count, with everything the row needs.
