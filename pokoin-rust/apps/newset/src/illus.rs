@@ -7,8 +7,9 @@
 //!
 //! The matching half of the JS file (`matchOcrArtist` and the pokemontcg.io
 //! name pool behind it) is deliberately NOT ported: this tool decides with the
-//! `>= 3 printings` rule in `artists.rs` instead, so no catalog of known names
-//! is needed here.
+//! known-name token-prefix rule of `artists.rs` instead, whose only book is
+//! `marketplace_blueprint_artists` — so no catalog of known names is needed here.
+//! [`fold_artist_key`] is the one piece of that half this tool does need.
 
 use std::sync::OnceLock;
 
