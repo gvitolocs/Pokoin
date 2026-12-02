@@ -1,5 +1,5 @@
 -- Written with the migration (PH-C051, 2026-12-02); never run on production, at most on a throwaway copy.
--- reverts: scripts/sql/148_marketplace_tile_quote.sql
+-- reverts: scripts/sql/150_marketplace_tile_quote.sql
 -- db: writer
 -- destructive: drops the marketplace_tile_quote view and its two partial indexes;
 -- no table, column or row is removed, so no data is lost.
