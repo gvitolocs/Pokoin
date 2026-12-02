@@ -8,7 +8,7 @@ use sqlx::Row;
 
 use crate::args::Mode;
 use crate::csvout;
-use crate::db::{Db, NOTES_TABLE, Schema, WESTERN};
+use crate::db::{Db, Schema, NOTES_TABLE, WESTERN};
 
 /// One candidate single, with what the CSV and the note decision need.
 #[derive(Debug, Clone)]
@@ -276,11 +276,15 @@ mod tests {
         assert!(full.contains(in_list), "{full}");
         assert!(footer.contains(in_list), "{footer}");
         assert!(
-            full.contains(&format!("and lower(coalesce(e.nationality, '')) in {in_list}")),
+            full.contains(&format!(
+                "and lower(coalesce(e.nationality, '')) in {in_list}"
+            )),
             "{full}"
         );
         assert!(
-            footer.contains(&format!("and not (lower(coalesce(e.nationality, '')) in {in_list})")),
+            footer.contains(&format!(
+                "and not (lower(coalesce(e.nationality, '')) in {in_list})"
+            )),
             "{footer}"
         );
         for nation in ["japanese", "korean", "indonesian", "thai", "vietnamese"] {
@@ -318,10 +322,7 @@ mod tests {
     #[test]
     fn both_lists_read_only_singles_in_the_schema_in_force() {
         let full = sql(Mode::Full);
-        assert!(
-            full.contains("\"public\".marketplace_cards c"),
-            "{full}"
-        );
+        assert!(full.contains("\"public\".marketplace_cards c"), "{full}");
         assert!(
             full.contains("coalesce(nullif(c.item_kind, ''), 'single') = 'single'"),
             "{full}"

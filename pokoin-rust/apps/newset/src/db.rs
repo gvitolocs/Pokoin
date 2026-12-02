@@ -264,9 +264,13 @@ mod tests {
     #[test]
     fn a_connection_string_never_leaves_in_an_error() {
         let url = "postgres://writer:sup3rs3cret@15t.internal:5432/pokoin_marketplace";
-        let text = redact(&format!("cannot connect to the marketplace writer: {url}"), url);
+        let text = redact(
+            &format!("cannot connect to the marketplace writer: {url}"),
+            url,
+        );
         assert!(!text.contains("sup3rs3cret"), "{text}");
-        assert!(!text.contains("writer:"), "{text}");
+        assert!(!text.contains("writer:sup3rs3cret"), "{text}");
+        assert!(text.contains("postgres://***@"), "{text}");
         assert!(text.starts_with("cannot connect to the marketplace writer: "));
         // A message that does not quote the URL at all comes back unchanged.
         let plain = redact("relation does not exist", url);
@@ -293,10 +297,7 @@ mod tests {
         assert_eq!(WESTERN, ["western", "american", "french"]);
         assert_eq!(PRODUCTION_DATABASE, "pokoin_marketplace");
         assert_eq!(NOTES_TABLE, "marketplace_card_pipeline_notes");
-        assert_eq!(
-            NOTES_SQL_FILE,
-            "scripts/sql/149_newset_pipeline_notes.sql"
-        );
+        assert_eq!(NOTES_SQL_FILE, "scripts/sql/149_newset_pipeline_notes.sql");
     }
 
     #[test]

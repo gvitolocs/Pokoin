@@ -783,10 +783,16 @@ async fn the_new_set_flow_lists_writes_notes_and_reports() {
         nowriter,
         &["artists", "--from-table", "--set", WESTERN, "--apply"],
     );
-    assert_eq!(code, 1, "NEWSET_SCHEMA=public with a test URL must refuse: {out}");
+    assert_eq!(
+        code, 1,
+        "NEWSET_SCHEMA=public with a test URL must refuse: {out}"
+    );
     assert!(out.contains("NEWSET_SCHEMA is not set"), "{out}");
     assert!(out.contains("refusing to write"), "{out}");
-    assert!(!out.contains(&url), "the refusal never echoes the URL: {out}");
+    assert!(
+        !out.contains(&url),
+        "the refusal never echoes the URL: {out}"
+    );
     assert_eq!(
         fix.texts(&format!(
             "select count(*)::text from \"{schema}\".marketplace_blueprint_artists"
@@ -978,7 +984,8 @@ async fn the_new_set_flow_lists_writes_notes_and_reports() {
     assert_eq!(
         wrote,
         vec![
-            "Kouki Saitou:{\"ocr_credit\": \"Kouki Saitou G PARD\", \"tokens_used\": 2}".to_string()
+            "Kouki Saitou:{\"ocr_credit\": \"Kouki Saitou G PARD\", \"tokens_used\": 2}"
+                .to_string()
         ],
         "the set code on the credit line is cut, the book's spelling is written"
     );

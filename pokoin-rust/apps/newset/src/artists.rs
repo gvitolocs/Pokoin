@@ -576,7 +576,10 @@ pub async fn apply(db: &mut Db, plan: &Plan) -> Result<usize, String> {
             .await
             .map_err(|error| db.why("commit failed", error))?;
         inserted += mine;
-        println!("newset artists: inserted {inserted}/{}", plan.accepted.len());
+        println!(
+            "newset artists: inserted {inserted}/{}",
+            plan.accepted.len()
+        );
     }
     let noted = notes::write(db, &notes_table, &plan.notes).await?;
     let cleared = notes::clear_stale_artist(db, &notes_table, &artists).await?;
@@ -761,11 +764,7 @@ mod tests {
         book.record("Kouki  Saitou", 1);
         assert_eq!(book.len(), 1);
         assert_eq!(book.votes("Kouki Saitou"), Some(3));
-        let got = decide(
-            Some(&record("Illus. Kouki Saitou G PARD\n")),
-            true,
-            &book,
-        );
+        let got = decide(Some(&record("Illus. Kouki Saitou G PARD\n")), true, &book);
         assert_eq!(got, hit("Kouki Saitou", "Kouki Saitou G PARD", 2));
         // Two votes is not a name yet, and a bare number never becomes one.
         let mut weak = Known::new();
@@ -773,7 +772,11 @@ mod tests {
         weak.record("028/182", 30);
         assert_eq!(weak.votes("Kouki  Saitou"), Some(2));
         assert_eq!(weak.votes("028/182"), None);
-        assert_eq!(weak.len(), 1, "the number folds to nothing and is not stored");
+        assert_eq!(
+            weak.len(),
+            1,
+            "the number folds to nothing and is not stored"
+        );
         assert!(match_credit("Kouki Saitou G PARD", &weak).is_none());
     }
 

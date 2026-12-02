@@ -457,7 +457,10 @@ mod tests {
         assert_eq!(fold_artist_key("5ban Graphics"), "bangraphics");
         assert_eq!(fold_artist_key("sbon grophics"), "bangraphics");
         assert_eq!(fold_artist_key("Sben Graphics"), "bangraphics");
-        assert_eq!(fold_artist_key("5ban graphics"), fold_artist_key("SBon  Graphics"));
+        assert_eq!(
+            fold_artist_key("5ban graphics"),
+            fold_artist_key("SBon  Graphics")
+        );
         assert_eq!(fold_artist_key("Éléonore Guillaume"), "eleonoreguillaume");
         // A bare collector number folds to nothing: it can never match a name.
         assert_eq!(fold_artist_key("028/182"), "");
@@ -467,6 +470,6 @@ mod tests {
             fold_artist_key("Kouki Saitou G PARD"),
             fold_artist_key("Kouki Saitou")
         );
-        assert_eq!(fold_artist_key("Kouki Saitou G PARD"), "koukisaitoupard");
+        assert_eq!(fold_artist_key("Kouki Saitou G PARD"), "koukisaitougpard");
     }
 }

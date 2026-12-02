@@ -170,7 +170,10 @@ async fn run_artists(
     } else {
         plan.print_would_write();
     }
-    println!("newset artists: {} refresh={refreshed}", plan.summary(apply));
+    println!(
+        "newset artists: {} refresh={refreshed}",
+        plan.summary(apply)
+    );
     Ok(0)
 }
 

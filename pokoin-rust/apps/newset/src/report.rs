@@ -9,7 +9,7 @@ use chrono::NaiveDate;
 use serde_json::json;
 use sqlx::Row;
 
-use crate::db::{WESTERN, Db};
+use crate::db::{Db, WESTERN};
 
 /// A row of the report: one set, one day.
 #[derive(Clone, Debug, Default)]
