@@ -1008,4 +1008,60 @@ mod tests {
         assert_eq!(current_game(&headers, &q), "magic");
         assert_eq!(current_game(&HeaderMap::new(), &http::Query::parse("cardId=1")), "pokemon");
     }
+
+    /// A view row for one day and price, as `pool_rows` returns it (`INT8` as a
+    /// string, `INT4` as a number, `DATE` as the ISO midnight string).
+    fn view_row(day: &str, market: Option<&str>) -> Value {
+        json!({
+            "product_id": "589965", "category_id": 1, "group_id": 7,
+            "observed_on": format!("{day}T00:00:00.000Z"), "subtype": "Holofoil",
+            "market_price": market.map(|v| json!(v)).unwrap_or(Value::Null),
+            "low_price": Value::Null, "mid_price": Value::Null, "high_price": Value::Null,
+            "direct_low_price": Value::Null, "snapshot_timestamp": Value::Null,
+        })
+    }
+
+    /// Parity (PK-C054): the expansion of a `tcg_graph_series` row and the view
+    /// rows it stands for are interchangeable — the same `tcgplayer_source` and
+    /// the same `tcgplayer_graph` answer, byte for byte.
+    #[test]
+    fn expanded_series_answers_exactly_like_view_rows() {
+        let series = json!({
+            "product_id": "589965", "category_id": 1, "group_id": 7, "subtype": "Holofoil",
+            "first_day": "2026-08-10T00:00:00.000Z", "market_cents": [85, 150, null, -1, 1200],
+        });
+        let day = |text: &str| chrono::NaiveDate::parse_from_str(text, "%Y-%m-%d").expect("day");
+        let expanded = tcgcsv::expand_series_row(&series, day("2026-08-10"), day("2026-08-14"));
+        let view = vec![
+            view_row("2026-08-10", Some("0.8500")),
+            view_row("2026-08-11", Some("1.5000")),
+            view_row("2026-08-13", None),
+            view_row("2026-08-14", Some("12")),
+        ];
+        assert_eq!(expanded.len(), 4);
+        let rates = history_sources::FxRates::from_rows(&[
+            json!({ "day": "2026-08-10", "rate": 1.1 }),
+            json!({ "day": "2026-08-14", "rate": 1.2 }),
+        ]);
+        let from_expanded = tcgplayer_source(&expanded, &rates, None);
+        let from_view = tcgplayer_source(&view, &rates, None);
+        assert_eq!(
+            serde_json::to_string(&from_expanded).expect("json"),
+            serde_json::to_string(&from_view).expect("json"),
+            "tcgplayer_source"
+        );
+        let graph_expanded = history_sources::tcgplayer_graph(&from_expanded, false, false, &rates);
+        let graph_view = history_sources::tcgplayer_graph(&from_view, false, false, &rates);
+        assert_eq!(
+            serde_json::to_string(&graph_expanded).expect("json"),
+            serde_json::to_string(&graph_view).expect("json"),
+            "tcgplayer_graph"
+        );
+        assert!(
+            serde_json::to_string(&graph_expanded)
+                .unwrap()
+                .contains("2026-08-14"),
+            "the graph day of the last price survives"
+        );
+    }
 }

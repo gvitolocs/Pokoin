@@ -383,3 +383,177 @@ pub async fn read_tcgplayer_graph_history(
     Ok(history_payload(game, card_id, from, to, observations))
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn day(text: &str) -> NaiveDate {
+        NaiveDate::parse_from_str(text, "%Y-%m-%d").expect("day")
+    }
+
+    /// One `tcg_graph_series` row as `pool_rows` returns it: `INT8` as a string,
+    /// `INT4` and `INT4[]` elements as numbers, `DATE` as the ISO midnight
+    /// string.
+    fn series_row(first_day: &str, cents: Value) -> Value {
+        json!({
+            "product_id": "589965", "category_id": 1, "group_id": 7, "subtype": "Holofoil",
+            "first_day": format!("{first_day}T00:00:00.000Z"), "market_cents": cents,
+        })
+    }
+
+    #[test]
+    fn expands_a_series_array() {
+        let row = series_row("2024-02-08", json!([85, null, -1, 0, 150]));
+        let rows = expand_series_row(&row, day("2024-02-08"), day("2024-02-14"));
+        assert_eq!(rows.len(), 4, "the null element is the day with no row");
+        assert_eq!(rows[0]["observed_on"], json!("2024-02-08T00:00:00.000Z"));
+        assert_eq!(rows[0]["market_price"], json!("0.8500"));
+        assert_eq!(rows[1]["observed_on"], json!("2024-02-10T00:00:00.000Z"));
+        assert_eq!(
+            rows[1]["market_price"],
+            Value::Null,
+            "-1 is a row with a null price"
+        );
+        assert_eq!(rows[2]["market_price"], json!("0"), "0 stays 0");
+        assert_eq!(rows[3]["market_price"], json!("1.5000"));
+        assert_eq!(rows[0]["product_id"], json!("589965"));
+        assert_eq!(rows[0]["category_id"], json!(1));
+        assert_eq!(rows[0]["group_id"], json!(7));
+        assert_eq!(rows[0]["subtype"], json!("Holofoil"));
+        for key in [
+            "low_price",
+            "mid_price",
+            "high_price",
+            "direct_low_price",
+            "snapshot_timestamp",
+        ] {
+            assert_eq!(rows[0][key], Value::Null, "{key}");
+        }
+    }
+
+    #[test]
+    fn clips_the_array_at_the_asked_days() {
+        let row = series_row("2024-02-08", json!([85, 95, 105, -1, 150]));
+        let at_from = expand_series_row(&row, day("2024-02-10"), day("2024-02-12"));
+        assert_eq!(
+            at_from
+                .iter()
+                .map(|r| r["observed_on"].as_str().unwrap()[..10].to_owned())
+                .collect::<Vec<_>>(),
+            ["2024-02-10", "2024-02-11", "2024-02-12"],
+            "days before `from` (and the null-priced day inside the range) stay whole"
+        );
+        let at_to = expand_series_row(&row, day("2024-02-08"), day("2024-02-09"));
+        assert_eq!(at_to.len(), 2, "days after `to` — or after `built_through`, which the caller passes as `to` — drop off");
+        let after_from = expand_series_row(&row, day("2024-02-01"), day("2024-02-14"));
+        assert_eq!(
+            after_from[0]["observed_on"],
+            json!("2024-02-08T00:00:00.000Z"),
+            "a first_day after `from` starts at first_day"
+        );
+        assert!(
+            expand_series_row(
+                &series_row("2024-02-08", json!([])),
+                day("2024-02-01"),
+                day("2024-02-14")
+            )
+            .is_empty(),
+            "an empty array expands to nothing"
+        );
+    }
+
+    /// The `market_price` a view row carries for `round(price * 100)` cents is
+    /// the `BigDecimal` string `pg::pool_rows` renders a `NUMERIC` from: sqlx
+    /// builds that `BigDecimal` from the wire digit groups, which for a
+    /// two-decimal price is `new(cents * 100, 4)` when the cents are nonzero and
+    /// `new(cents / 100, 0)` when they are (an empty digit array is `0`).
+    #[test]
+    fn cents_render_as_the_numeric_string_the_view_gives() {
+        for cents in [0i64, 5, 85, 100, 150, 1_200, 1_234, 12_345, 123_456] {
+            let numeric = if cents % 100 == 0 {
+                sqlx::types::BigDecimal::new((cents / 100).into(), 0)
+            } else {
+                sqlx::types::BigDecimal::new((cents * 100).into(), 4)
+            };
+            assert_eq!(cents_price(cents), numeric.to_string(), "{cents} cents");
+        }
+    }
+
+    #[test]
+    fn splits_the_range_at_built_through() {
+        let built = day("2026-11-16");
+        assert_eq!(
+            split_graph_days("2026-01-01", "2026-11-16", Some(built)),
+            (Some((day("2026-01-01"), day("2026-11-16"))), None),
+            "to == built_through asks no tail"
+        );
+        assert_eq!(
+            split_graph_days("2026-01-01", "2026-11-10", Some(built)),
+            (Some((day("2026-01-01"), day("2026-11-10"))), None),
+            "to < built_through asks no tail and clips the series at to"
+        );
+        assert_eq!(
+            split_graph_days("2026-11-17", "2026-11-30", Some(built)),
+            (None, Some((day("2026-11-17"), day("2026-11-30")))),
+            "from > built_through asks only the tail"
+        );
+        assert_eq!(
+            split_graph_days("2026-11-16", "2026-11-17", Some(built)),
+            (
+                Some((day("2026-11-16"), day("2026-11-16"))),
+                Some((day("2026-11-17"), day("2026-11-17")))
+            ),
+            "built_through belongs to the series part, built_through + 1 to the tail"
+        );
+        assert_eq!(
+            split_graph_days("2026-11-01", "2026-11-30", None),
+            (None, Some((day("2026-11-01"), day("2026-11-30")))),
+            "without a built day the whole range stays with the view"
+        );
+        assert_eq!(
+            split_graph_days("2026-13-01", "2026-11-30", Some(built)),
+            (None, None),
+            "an unparsable day asks neither half"
+        );
+    }
+
+    fn observation(observed_on: &str, category_id: i64, product_id: &str, subtype: &str) -> Value {
+        json!({
+            "observed_on": format!("{observed_on}T00:00:00.000Z"), "category_id": category_id,
+            "product_id": product_id, "subtype": subtype, "market_price": Value::Null,
+        })
+    }
+
+    #[test]
+    fn merges_into_the_view_order() {
+        let merged = merge_graph_observations(vec![
+            observation("2026-01-02", 3, "900001", "normal"),
+            observation("2026-01-01", 1, "589966", "normal"),
+            observation("2026-01-01", 85, "589965", "normal"),
+            observation("2026-01-01", 1, "589965", "reverse_holo"),
+            observation("2026-01-01", 1, "589965", "normal"),
+        ]);
+        let keys: Vec<String> = merged
+            .iter()
+            .map(|row| {
+                format!(
+                    "{}|{}|{}|{}",
+                    &row["observed_on"].as_str().unwrap()[..10],
+                    row["category_id"],
+                    row["product_id"].as_str().unwrap(),
+                    row["subtype"].as_str().unwrap()
+                )
+            })
+            .collect();
+        assert_eq!(
+            keys,
+            [
+                "2026-01-01|1|589965|normal",
+                "2026-01-01|1|589965|reverse_holo",
+                "2026-01-01|1|589966|normal",
+                "2026-01-01|85|589965|normal",
+                "2026-01-02|3|900001|normal",
+            ]
+        );
+    }
+}
