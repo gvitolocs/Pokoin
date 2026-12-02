@@ -766,6 +766,29 @@ order by c.version, c.ct_id
     return groups
 
 
+def select_groups_by_ct_ids(
+    groups: dict[str, list[dict]], ct_ids: set[int]
+) -> dict[str, list[dict]]:
+    """Version groups holding at least one of ct_ids; an empty id set keeps every group."""
+    if not ct_ids:
+        return groups
+    return {
+        version: members
+        for version, members in groups.items()
+        if any(int(member["ct_id"]) in ct_ids for member in members)
+    }
+
+
+def parse_ct_ids(tokens: list[str]) -> set[int]:
+    """Blueprint ids from comma/space separated tokens and file lines."""
+    ids: set[int] = set()
+    for token in tokens:
+        for part in re.split(r"[,\s]+", str(token)):
+            if part:
+                ids.add(int(part))
+    return ids
+
+
 def apply_rows(version_rows: list[tuple[str, str, str]], leftover_rows: list[tuple[int, str, str, str]]) -> None:
     handle = tempfile.NamedTemporaryFile("w", suffix=".csv", delete=False, encoding="utf-8")
     path = Path(handle.name)
@@ -1264,6 +1287,20 @@ def main() -> int:
     parser.add_argument("--apply", action="store_true")
     parser.add_argument("--limit", type=int, default=0)
     parser.add_argument("--version", action="append", default=[])
+    parser.add_argument(
+        "--ct-ids",
+        action="append",
+        default=[],
+        metavar="IDS",
+        help="Comma separated CardTrader blueprint ids; classify only the version groups that hold one.",
+    )
+    parser.add_argument(
+        "--ct-id-file",
+        type=Path,
+        default=None,
+        metavar="PATH",
+        help="Blueprint ids, one per line; union with --ct-ids.",
+    )
     parser.add_argument("--workers", type=int, default=os.cpu_count() or 8)
     parser.add_argument("--batch", type=int, default=128)
     parser.add_argument("--gpu", action="store_true", default=True)
@@ -1279,6 +1316,19 @@ def main() -> int:
         help="Copy leftover JPEGs the NVMe tree lacks from 15T mybook. Prefer scripts/sync-nvme-leftovers-from-15t.sh once.",
     )
     args = parser.parse_args()
+    if args.repair_no_chrome and (args.ct_ids or args.ct_id_file is not None):
+        parser.error(
+            "--ct-ids/--ct-id-file cannot be combined with --repair-no-chrome"
+        )
+    id_tokens = list(args.ct_ids)
+    if args.ct_id_file is not None:
+        if not args.ct_id_file.is_file():
+            parser.error(f"--ct-id-file not found: {args.ct_id_file}")
+        id_tokens += args.ct_id_file.read_text(encoding="utf-8").splitlines()
+    try:
+        wanted_ct_ids = parse_ct_ids(id_tokens)
+    except ValueError as exc:
+        parser.error(f"--ct-ids/--ct-id-file: not a blueprint id ({exc})")
     roots = args.objects or list(NVME_OBJECT_ROOTS)
     global _LEFTOVER_BY_CT, _OCR_BY_CT
     _OCR_BY_CT = load_ocr_rows()
@@ -1287,6 +1337,14 @@ def main() -> int:
         groups = load_no_chrome_groups()
     else:
         groups = load_groups(limit=0, versions=args.version or None)
+    if wanted_ct_ids:
+        loaded = {int(m["ct_id"]) for members in groups.values() for m in members}
+        ungrouped = sorted(wanted_ct_ids - loaded)
+        if ungrouped:
+            shown = ", ".join(str(ct) for ct in ungrouped[:20])
+            more = f" (+{len(ungrouped) - 20} more)" if len(ungrouped) > 20 else ""
+            print(f"no version group for ct_ids: {shown}{more}", flush=True)
+        groups = select_groups_by_ct_ids(groups, wanted_ct_ids)
     if args.limit:
         items = list(groups.items())[: args.limit]
         groups = dict(items)
