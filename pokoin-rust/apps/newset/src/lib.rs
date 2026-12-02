@@ -63,7 +63,7 @@ pub async fn run(command: &Command) -> Result<i32, String> {
         Command::WorklistLayout { out, sets, limit } => {
             let mut db = Db::open().await?;
             let ids = worklist::layout(&mut db, sets, *limit).await?;
-            let lines: Vec<String> = ids.iter().map(|id| id.to_string()).collect();
+            let lines: Vec<String> = ids.iter().map(|id| format!("{id}\n")).collect();
             worklist::write_out(out, &lines)?;
             println!(
                 "newset worklist-layout: cards={} mode=layout out={} apply=false",
