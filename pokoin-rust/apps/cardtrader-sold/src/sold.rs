@@ -1,5 +1,7 @@
 //! `refresh_cardtrader_sold_daily`: observations → one row per blueprint, day
-//! and slice (condition × language × reverse/foil × 1st edition × graded).
+//! and slice (condition × language × reverse/foil × 1st edition × graded). An
+//! inferred sale is priced at the cheapest listing of its facet still on sale the
+//! day it disappeared — see [`price_against_reference`].
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
@@ -29,6 +31,10 @@ pub struct SoldRow {
     pub sold_qty: i64,
     pub listings: i64,
     pub sample_count: i64,
+    /// The stored lowest ask this day was capped by, when the run had no live copies
+    /// for it (`--lowest-ask` of a deep replay). `None` when the replay's own book
+    /// capped it or nothing measured the facet.
+    pub ask_fallback: Option<f64>,
     pub graded_comments: Vec<String>,
 }
 
@@ -51,6 +57,12 @@ const OUTLIER_MEDIAN_SAMPLES: usize = 2;
 /// within [`OUTLIER_FACTOR`], so a pending observation outside this band neither
 /// confirms nor blocks the candidate — see [`level_recovers`].
 const LEVEL_BAND: f64 = 2.0;
+
+/// Which listings of a facet form its reference set — the cheapest live copy an
+/// inferred sale is capped to and the facet's ask median. `false` is every listing
+/// of the facet; `true` is only the Zero (hub-eligible) ones, the sellers CardTrader
+/// can move stock through, which is what `cardtrader_facet_prices` prices a set from.
+pub const REFERENCE_ZERO_ONLY: bool = false;
 
 /// The group a live ask is measured over: `pro_floor_all_sql`'s `group by`, plus
 /// the `graded` column this roll already splits rows on, so a slab is never
@@ -75,6 +87,80 @@ impl FacetKey {
             first_edition: listing.first_edition,
             graded: listing.graded,
         }
+    }
+}
+
+/// One stored lowest ask of a sold-graph facet: a row of `cardtrader_facet_prices`,
+/// whose `card_id / 2` is the blueprint and whose `refreshed_at` is the night the price
+/// cache measured it. Graded slabs are not in that table, so no sale of one is capped
+/// this way.
+pub struct LowestAskRow {
+    pub blueprint: i64,
+    pub day: Day,
+    pub condition: String,
+    pub language: String,
+    pub reverse: bool,
+    pub first_edition: bool,
+    pub pkn: f64,
+}
+
+/// The sold-graph facet a stored ask belongs to, day included: the columns
+/// `cardtrader_sold_daily` is keyed on, which is how a replayed sale finds its cap.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct AskKey {
+    blueprint: i64,
+    day: Day,
+    condition: Box<str>,
+    language: Box<str>,
+    reverse: bool,
+    first_edition: bool,
+}
+
+/// Each facet's stored lowest ask by day, for the nights a replay has no listing book
+/// for: such a day is capped by its stored ask the way a night the book covers is
+/// capped by its cheapest live copy. The table holds one row per facet, so a day the
+/// price cache did not measure has no stored ask and keeps the merged guard.
+#[derive(Default)]
+pub struct LowestAsks {
+    asks: FxMap<AskKey, f64>,
+}
+
+impl LowestAsks {
+    pub fn new(rows: impl IntoIterator<Item = LowestAskRow>) -> Self {
+        Self {
+            asks: rows
+                .into_iter()
+                .filter(|row| row.pkn > 0.0)
+                .map(|row| {
+                    let key = AskKey {
+                        blueprint: row.blueprint,
+                        day: row.day,
+                        condition: row.condition.into_boxed_str(),
+                        language: row.language.into_boxed_str(),
+                        reverse: row.reverse,
+                        first_edition: row.first_edition,
+                    };
+                    (key, row.pkn)
+                })
+                .collect(),
+        }
+    }
+
+    /// The stored ask of a sale's facet and day, if the price cache measured that one.
+    fn lowest_on(&self, key: &SoldKey) -> Option<f64> {
+        if key.graded {
+            return None;
+        }
+        self.asks
+            .get(&AskKey {
+                blueprint: key.blueprint,
+                day: key.day,
+                condition: key.condition.clone().into_boxed_str(),
+                language: key.language.clone().into_boxed_str(),
+                reverse: key.reverse,
+                first_edition: key.first_edition,
+            })
+            .copied()
     }
 }
 
@@ -107,38 +193,149 @@ pub fn ask_median(asks: &[f64]) -> Option<f64> {
     (asks.len() >= OUTLIER_MEDIAN_SAMPLES).then(|| median(asks.to_vec()))
 }
 
-/// Each facet's live asks, read the way `pro_floor_all_sql` reads the book: copies
-/// left, seen by a recent dump, priced above zero, and not a seller on vacation.
-/// The in-memory listing carries no seller type and no signed or altered flag, so
-/// those three SQL filters are not applied here.
-fn ask_medians(engine: &Engine, as_of: Day) -> FxMap<FacetKey, f64> {
-    let mut asks: FxMap<FacetKey, Vec<f64>> = FxMap::default();
+/// Whether a listing of a facet belongs to the reference set that caps an inferred
+/// sale: every copy, or only the Zero (hub-eligible) ones under `zero_only`. The roll
+/// passes [`REFERENCE_ZERO_ONLY`]; a test passes its own choice.
+pub fn is_reference(listing: &Listing, zero_only: bool) -> bool {
+    !zero_only || listing.zero
+}
+
+/// One live copy of a facet, with the days its book covered. A copy seen by the dump
+/// imported on D was on sale on D-1, so it is on sale on `day` exactly when
+/// `first_seen <= day + 1 <= last_seen`. A listing pulled on `day` has
+/// `last_seen == day`, so pulls never cap each other.
+struct LiveCopy {
+    first_seen: Day,
+    last_seen: Day,
+    listing: u64,
+    price: f64,
+}
+
+/// A facet's live listings over the whole replay: the cheapest copy on sale the day
+/// an inferred sale vanished caps it, and the median of the copies a dump saw within
+/// [`OUTLIER_ASK_DAYS`] of `to` is the guard's ask reference. Both read the same set.
+pub struct Reference {
+    copies: Vec<LiveCopy>,
+}
+
+impl Reference {
+    /// The cheapest copy on sale on `day`, `except` being the listing under judgment:
+    /// a pulled copy is not its own reference.
+    pub fn cheapest_on(&self, day: Day, except: u64) -> Option<f64> {
+        self.copies
+            .iter()
+            .filter(|copy| {
+                copy.first_seen <= day + 1 && day < copy.last_seen && copy.listing != except
+            })
+            .map(|copy| copy.price)
+            .min_by(f64::total_cmp)
+    }
+
+    /// The same facet's median ask as of `as_of`, one ask being a price and not a
+    /// median, exactly as the merged guard measured it.
+    pub fn ask_median(&self, as_of: Day) -> Option<f64> {
+        let prices: Vec<f64> = self
+            .copies
+            .iter()
+            .filter(|copy| copy.last_seen >= as_of - OUTLIER_ASK_DAYS)
+            .map(|copy| copy.price)
+            .collect();
+        ask_median(&prices)
+    }
+}
+
+/// Each facet's reference set, read the way `pro_floor_all_sql` reads the book: copies
+/// left, not a seller on vacation, priced above zero, and (since it is a book of live
+/// listings) seen by a dump. The in-memory listing carries no seller type and no signed
+/// or altered flag, so those three SQL filters are not applied here.
+fn reference_sets(engine: &Engine) -> FxMap<FacetKey, Reference> {
+    let mut sets: FxMap<FacetKey, Vec<LiveCopy>> = FxMap::default();
     for book in engine.books.values() {
         for snap in book.values() {
             let listing = &snap.listing;
             if listing.quantity <= 0
                 || listing.on_vacation
                 || engine.seller_on_vacation(listing.seller)
-                || snap.last_seen < as_of - OUTLIER_ASK_DAYS
+                || !is_reference(listing, REFERENCE_ZERO_ONLY)
             {
                 continue;
             }
             let Some(price) = listing.price_pkn.filter(|price| *price > 0.0) else {
                 continue;
             };
-            asks.entry(FacetKey::of(listing)).or_default().push(price);
+            sets.entry(FacetKey::of(listing))
+                .or_default()
+                .push(LiveCopy {
+                    first_seen: snap.first_seen,
+                    last_seen: snap.last_seen,
+                    listing: listing.id,
+                    price,
+                });
         }
     }
-    asks.into_iter()
-        .filter_map(|(facet, prices)| ask_median(&prices).map(|ask| (facet, ask)))
+    sets.into_iter()
+        .map(|(facet, copies)| (facet, Reference { copies }))
         .collect()
+}
+
+/// The owner's rule (2026-12-02), which replaces the guard wherever the facet has a
+/// live listing: an inferred sale is recorded at `min(its own price, the cheapest copy
+/// of the same facet that was still on sale the day it disappeared)`, and it counts.
+/// A pulled listing above the cheapest copy can never set a price above that copy; a
+/// pulled listing that WAS the cheapest keeps its own price. With no other live copy
+/// nothing measures the facet, so the merged behaviour stands: the 10x guard against
+/// the facet's references and the pending observation a repeated level recovers.
+///
+/// `cheapest` is [`Reference::cheapest_on`] (or the stored ask of a day whose book is
+/// gone) and `ask_median` [`Reference::ask_median`], both `None` for a facet the replay
+/// has no live copy of. A quantity drop is not priced this way: the book still holds
+/// that stack, so its own ask is not a copy of it.
+#[allow(clippy::too_many_arguments)] // one argument per input the rule reads
+pub(crate) fn price_against_reference(
+    inferred: bool,
+    price: f64,
+    cheapest: Option<f64>,
+    ask_median: Option<f64>,
+    sold_median: Option<f64>,
+    day: Day,
+    pending: &[Pending],
+    seller: u32,
+) -> SalePrice {
+    if !inferred {
+        return SalePrice::Own(price);
+    }
+    if let Some(cheapest) = cheapest {
+        // A pulled listing that WAS the cheapest keeps its own price: the cap never
+        // raises a sale to the ask, and only a lowered number is capped provenance.
+        return if cheapest < price {
+            SalePrice::Capped(cheapest)
+        } else {
+            SalePrice::Own(price)
+        };
+    }
+    if counts_as_sale(price, ask_median, sold_median) || level_recovers(day, price, seller, pending)
+    {
+        return SalePrice::Own(price);
+    }
+    SalePrice::Skipped
+}
+
+/// What [`price_against_reference`] decided about one provisional sale.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum SalePrice {
+    /// The sale at its own price: it was the cheapest copy, or nothing else was live.
+    Own(f64),
+    /// The sale at the facet's cheapest live copy, which is below its own price.
+    Capped(f64),
+    /// The guard rejected it and no repeated level recovered it.
+    Skipped,
 }
 
 /// A sale the guard rejected, kept for the rest of the run as its facet's own
 /// pending observation. Nothing is stored: the next night's replay starts from the
 /// book again, and a level that is real shows up in the book every time.
 #[derive(Clone, Copy, Debug)]
-struct Pending {
+pub(crate) struct Pending {
     day: Day,
     price: f64,
     seller: u32,
@@ -177,9 +374,16 @@ fn level_recovers(day: Day, price: f64, seller: u32, pending: &[Pending]) -> boo
 struct Sale {
     facet: FacetKey,
     key: SoldKey,
+    listing: u64,
     price: f64,
     quantity: i64,
     seller: u32,
+    /// A vanished stack, priced against the facet's live copies. A quantity drop is
+    /// a sale the book still holds a part of, so its own ask is not a copy of itself.
+    inferred: bool,
+    /// The stored ask of this sale's facet and day, when the price cache measured one
+    /// and this replay has no book for that night.
+    ask: Option<f64>,
     comment: Option<Box<str>>,
 }
 
@@ -190,6 +394,7 @@ fn sale_of(
     episode: &Episode,
     sale_days: &FxMap<u64, BTreeSet<Day>>,
     live: &FxSet<u64>,
+    fallback: Option<&LowestAsks>,
 ) -> Option<Sale> {
     if !episode.observed
         || episode.status != Status::Provisional
@@ -207,13 +412,20 @@ fn sale_of(
             return None;
         }
     }
+    let facet = FacetKey::of(&episode.listing);
     let key = sold_key(strings, &episode.listing, episode.removed_day)?;
+    // A night whose book the replay does not have is capped by the ask the price
+    // cache stored for its facet.
+    let ask = fallback.and_then(|asks| asks.lowest_on(&key));
     Some(Sale {
-        facet: FacetKey::of(&episode.listing),
+        facet,
         key,
+        listing: episode.listing.id,
         price,
         quantity: i64::from(episode.listing.quantity),
         seller: episode.listing.seller,
+        inferred: episode.reason == Reason::InferredSale,
+        ask,
         comment: episode.listing.comment.clone(),
     })
 }
@@ -259,7 +471,7 @@ fn median_before(counted: &VecDeque<(Day, f64)>, day: Day) -> Option<f64> {
 }
 
 /// Rows for removed days in `[from, to]`, from the engine's final state (the
-/// last night's full rebuild).
+/// last night's full rebuild). Every night is priced from the replay's own book.
 pub fn sold_rows(engine: &Engine, strings: &Strings, from: Day, to: Day) -> Vec<SoldRow> {
     sold_rows_guarded(engine, strings, from, to).0
 }
@@ -272,6 +484,24 @@ pub fn sold_rows_guarded(
     strings: &Strings,
     from: Day,
     to: Day,
+) -> (Vec<SoldRow>, BTreeMap<Day, usize>) {
+    sold_rows_capped(engine, strings, from, to, None)
+}
+
+/// What one facet's row accumulates: its priced sales, the units they moved, the
+/// graded comments it collected and the stored ask that capped a night the replay
+/// has no book for.
+type Group = (Vec<f64>, i64, BTreeSet<String>, Option<f64>);
+
+/// The roll of a replay that reaches nights whose listing books are gone: `asks` caps
+/// such a night by the ask the price cache stored for its facet, the way the book caps
+/// a night it covers by its cheapest live copy.
+pub fn sold_rows_capped(
+    engine: &Engine,
+    strings: &Strings,
+    from: Day,
+    to: Day,
+    asks: Option<&LowestAsks>,
 ) -> (Vec<SoldRow>, BTreeMap<Day, usize>) {
     // once_sold: a vanished listing counts on exactly one day.
     let mut sale_days: FxMap<u64, BTreeSet<Day>> = FxMap::default();
@@ -286,17 +516,17 @@ pub fn sold_rows_guarded(
             .insert(episode.removed_day);
     }
     let live = engine.live_listing_ids();
-    let asks = ask_medians(engine, to);
+    let references = reference_sets(engine);
     // Every sale of the replay, by facet and then by day, so each day is measured
     // against the sales the nights before it already counted.
     let mut sales: Vec<Sale> = engine
         .episodes
         .iter()
-        .filter_map(|episode| sale_of(strings, episode, &sale_days, &live))
+        .filter_map(|episode| sale_of(strings, episode, &sale_days, &live, asks))
         .collect();
     sales.sort_unstable_by_key(|sale| (sale.facet, sale.key.day));
 
-    let mut groups: BTreeMap<SoldKey, (Vec<f64>, i64, BTreeSet<String>)> = BTreeMap::new();
+    let mut groups: BTreeMap<SoldKey, Group> = BTreeMap::new();
     let mut skipped: BTreeMap<Day, usize> = BTreeMap::new();
     let mut counted: VecDeque<(Day, f64)> = VecDeque::new();
     let mut pending: Vec<Pending> = Vec::new();
@@ -317,26 +547,44 @@ pub fn sold_rows_guarded(
             counted.pop_front();
         }
         pending.retain(|seen| seen.day >= sale.key.day - OUTLIER_MEDIAN_DAYS);
-        let ask = asks.get(&sale.facet).copied();
-        if !counts_as_sale(sale.price, ask, median_before(&counted, sale.key.day))
-            && !level_recovers(sale.key.day, sale.price, sale.seller, &pending)
-        {
-            pending.push(Pending {
-                day: sale.key.day,
-                price: sale.price,
-                seller: sale.seller,
-            });
-            if in_window {
-                *skipped.entry(sale.key.day).or_default() += 1;
+        let book = references.get(&sale.facet);
+        // The replay's own cheapest copy caps the sale; a night whose book is gone takes
+        // the ask the price cache stored, which caps but is no median to guard against.
+        let cheapest = book
+            .and_then(|set| set.cheapest_on(sale.key.day, sale.listing))
+            .or(sale.ask);
+        let price = match price_against_reference(
+            sale.inferred,
+            sale.price,
+            cheapest,
+            book.and_then(|set| set.ask_median(sale.key.day)),
+            median_before(&counted, sale.key.day),
+            sale.key.day,
+            &pending,
+            sale.seller,
+        ) {
+            SalePrice::Skipped => {
+                pending.push(Pending {
+                    day: sale.key.day,
+                    price: sale.price,
+                    seller: sale.seller,
+                });
+                if in_window {
+                    *skipped.entry(sale.key.day).or_default() += 1;
+                }
+                continue;
             }
-            continue;
-        }
-        counted.push_back((sale.key.day, sale.price));
+            SalePrice::Own(price) => price,
+            SalePrice::Capped(price) => price,
+        };
+        counted.push_back((sale.key.day, price));
         if !in_window {
             continue;
         }
-        let entry = groups.entry(sale.key.clone()).or_default();
-        entry.0.push(sale.price);
+        let entry = groups
+            .entry(sale.key.clone())
+            .or_insert_with(|| (Vec::new(), 0, BTreeSet::new(), sale.ask));
+        entry.0.push(price);
         entry.1 += sale.quantity;
         if sale.key.graded {
             if let Some(comment) = &sale.comment {
@@ -346,7 +594,7 @@ pub fn sold_rows_guarded(
     }
     let rows = groups
         .into_iter()
-        .map(|(key, (mut prices, quantity, comments))| {
+        .map(|(key, (mut prices, quantity, comments, ask))| {
             prices.sort_by(f64::total_cmp);
             let count = prices.len() as i64;
             SoldRow {
@@ -355,6 +603,7 @@ pub fn sold_rows_guarded(
                 } else {
                     Vec::new()
                 },
+                ask_fallback: ask,
                 key,
                 median_pkn: percentile_cont(&prices, 0.5),
                 min_pkn: prices[0],
@@ -550,5 +799,127 @@ mod tests {
             },
         ];
         assert!(level_recovers(4, 2_900.0, 7, &three));
+    }
+
+    fn key(blueprint: i64, day: Day, condition: &str, reverse: bool, graded: bool) -> SoldKey {
+        SoldKey {
+            blueprint,
+            day,
+            condition: condition.to_string(),
+            language: "EN".to_string(),
+            reverse,
+            first_edition: false,
+            graded,
+        }
+    }
+
+    #[test]
+    fn an_inferred_sale_is_capped_by_the_cheapest_live_copy() {
+        use SalePrice::{Capped, Own, Skipped};
+        // Where a copy of the facet stayed on sale, the removal is recorded at
+        // min(its own price, that copy) and counts: neither the 10x reference nor a
+        // pending level is consulted, even though 1 500 PKN is far above both medians.
+        assert_eq!(
+            price_against_reference(
+                true,
+                1_500.0,
+                Some(100.0),
+                Some(900.0),
+                Some(950.0),
+                6,
+                &[],
+                7
+            ),
+            Capped(100.0)
+        );
+        // The pull that was itself the cheapest copy keeps its own price: the cap never
+        // raises a sale to the ask.
+        assert_eq!(
+            price_against_reference(true, 100.0, Some(500.0), Some(20.0), None, 6, &[], 7),
+            Own(100.0)
+        );
+        // With no live copy nothing measures the facet, so the merged rule stands: the
+        // guard for a price far above its references, and the count for one inside them.
+        assert_eq!(
+            price_against_reference(true, 1_800.0, None, Some(40.0), Some(45.0), 6, &[], 7),
+            Skipped
+        );
+        assert_eq!(
+            price_against_reference(true, 400.0, None, Some(62.0), Some(20.0), 6, &[], 7),
+            Own(400.0)
+        );
+        // A quantity drop is a sale the book still holds a part of: never capped.
+        assert_eq!(
+            price_against_reference(false, 1_500.0, Some(100.0), Some(20.0), None, 6, &[], 7),
+            Own(1_500.0)
+        );
+    }
+
+    #[test]
+    fn a_copy_caps_only_the_nights_its_book_covered() {
+        let set = Reference {
+            copies: vec![
+                // Live for the whole replay.
+                LiveCopy {
+                    first_seen: 11,
+                    last_seen: 30,
+                    listing: 700,
+                    price: 100.0,
+                },
+                // Last seen in the dump of day 15: on sale through day 14.
+                LiveCopy {
+                    first_seen: 11,
+                    last_seen: 15,
+                    listing: 701,
+                    price: 1.0,
+                },
+                // Arrived with the dump of day 20: on sale from day 19.
+                LiveCopy {
+                    first_seen: 20,
+                    last_seen: 30,
+                    listing: 702,
+                    price: 50.0,
+                },
+            ],
+        };
+        assert_eq!(set.cheapest_on(14, 10), Some(1.0));
+        assert_eq!(set.cheapest_on(15, 10), Some(100.0));
+        assert_eq!(set.cheapest_on(19, 10), Some(50.0));
+        // `except` is the listing under judgment: a copy is never its own reference.
+        assert_eq!(set.cheapest_on(15, 700), None);
+        // The guard's median keeps the copies a dump saw within OUTLIER_ASK_DAYS.
+        assert_eq!(set.ask_median(15), Some(50.0));
+        assert_eq!(set.ask_median(20), Some(75.0));
+    }
+
+    #[test]
+    fn a_stored_ask_caps_only_its_own_facet_and_day() {
+        let row =
+            |blueprint: i64, day: Day, condition: &str, reverse: bool, pkn: f64| LowestAskRow {
+                blueprint,
+                day,
+                condition: condition.to_string(),
+                language: "EN".to_string(),
+                reverse,
+                first_edition: false,
+                pkn,
+            };
+        let asks = LowestAsks::new([
+            row(7, 100, "NM", false, 120.0),
+            row(7, 100, "NM", true, 900.0),
+            // A facet that sold out has no ask: it measures nothing.
+            row(8, 100, "NM", false, 0.0),
+        ]);
+        assert_eq!(
+            asks.lowest_on(&key(7, 100, "NM", false, false)),
+            Some(120.0)
+        );
+        assert_eq!(asks.lowest_on(&key(7, 100, "NM", true, false)), Some(900.0));
+        // Another day, another blueprint, a sold-out facet or a slab: a stored ask
+        // speaks for exactly the row it was measured for.
+        assert_eq!(asks.lowest_on(&key(7, 101, "NM", false, false)), None);
+        assert_eq!(asks.lowest_on(&key(7, 100, "SP", false, false)), None);
+        assert_eq!(asks.lowest_on(&key(7, 100, "NM", false, true)), None);
+        assert_eq!(asks.lowest_on(&key(8, 100, "NM", false, false)), None);
     }
 }

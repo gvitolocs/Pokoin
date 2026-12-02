@@ -4,7 +4,7 @@ use std::collections::HashMap;
 
 use cardtrader_sold::engine::{Engine, Night, Reason, Status};
 use cardtrader_sold::listing::{Listing, Shaper};
-use cardtrader_sold::sold::sold_rows;
+use cardtrader_sold::sold::{sold_rows, sold_rows_capped};
 use serde_json::json;
 
 const D0: i32 = 740_000;
@@ -91,7 +91,9 @@ fn a_vanished_stack_counts_after_three_complete_absences() {
     assert_eq!(rows[0].key.condition, "NM");
     assert_eq!(rows[0].key.language, "EN");
     assert_eq!(rows[0].sold_qty, 2);
-    assert_eq!(rows[0].median_pkn, 2000.0);
+    // The keeper is the same facet still on sale at 1 000 PKN, so it caps the
+    // 2 000 PKN ask the vanished stack had.
+    assert_eq!(rows[0].median_pkn, 1000.0);
 }
 
 #[test]
@@ -264,12 +266,14 @@ fn reverse(id: u64, seller: u64, cents: i64) -> serde_json::Value {
 }
 
 #[test]
-fn a_removed_listing_far_above_the_facet_live_ask_is_not_a_sale() {
+fn a_removed_listing_far_above_the_facet_live_ask_sells_at_the_cheapest_ask() {
     // Victini, Temporal Forces 030/162 IT: one seller pulls six listings of one
     // stack on one night, five priced 0.11-0.24 EUR and one 3.10 EUR, while the
-    // printing's live asks are 0.11, 0.19, 0.20, 0.20 and 0.24 EUR. Their median is
-    // 0.20 EUR (40 PKN) and the 3.10 EUR removal is 620 PKN, so 15.5x the ask: not
-    // a copy changing hands, and it never enters the median.
+    // printing's live asks are 0.11, 0.19, 0.20, 0.20 and 0.24 EUR. The owner's rule
+    // of 2026-12-02 prices an inferred sale at the cheapest copy of its facet that was
+    // still on sale, so all six enter the day at 22 PKN: the 3.10 EUR removal can no
+    // longer set a price above the copies that stayed. The reverse facet has no live
+    // copy at all, so nothing measures it and the 3.10 EUR removal keeps its price.
     let mut b = Book::new();
     let mut six: Vec<serde_json::Value> = [11, 11, 20, 22, 24, 310]
         .iter()
@@ -293,7 +297,7 @@ fn a_removed_listing_far_above_the_facet_live_ask_is_not_a_sale() {
     played["properties_hash"]["condition"] = json!("Played");
     let mut played2 = product(81, 1, 25, 1, 60);
     played2["properties_hash"]["condition"] = json!("Played");
-    // A 2 EUR removal against a 1 EUR live ask is 2x: a market day like any other.
+    // A 2 EUR removal against a 1 EUR live ask: it sells at the ask.
     let mid = product(40, 4, 21, 1, 100);
     let mid_ask = product(41, 4, 22, 1, 50);
     for day in 0..4 {
@@ -326,21 +330,21 @@ fn a_removed_listing_far_above_the_facet_live_ask_is_not_a_sale() {
     assert_eq!(
         facets,
         vec![
-            (1, false, 5, 22.0, 40.0, 48.0),
+            (1, false, 6, 22.0, 22.0, 22.0),
             (1, true, 1, 620.0, 620.0, 620.0),
-            (4, false, 1, 200.0, 200.0, 200.0),
+            (4, false, 1, 100.0, 100.0, 100.0),
         ]
     );
-    assert_eq!(rows[0].listings, 5);
-    assert_eq!(rows[0].sold_qty, 5);
+    assert_eq!(rows[0].listings, 6);
+    assert_eq!(rows[0].sold_qty, 6);
 }
 
 #[test]
-fn a_facets_single_live_ask_is_no_reference_at_all() {
-    // One seller asking 0.01 EUR (2 PKN) on a printing that genuinely sells at
-    // 0.25 EUR (50 PKN). Measuring the facet against that lone ask calls every real
-    // sale 25x the market; one ask is a price, not a median, so nothing measures
-    // this facet and the sale counts.
+fn a_facets_single_live_ask_caps_an_inferred_sale() {
+    // One seller asking 0.01 EUR (2 PKN) on a printing that a seller pulls at
+    // 0.25 EUR (50 PKN). One ask is still a price and not a median, so it measures
+    // nothing for the guard — but it is a copy that stayed on sale, so the removal is
+    // recorded at 2 PKN. The keeper's 1 EUR copy is dearer and cannot raise it.
     let mut b = Book::new();
     let sold = product(10, 1, 7, 1, 25);
     let ask = product(700, 1, 8, 1, 1);
@@ -354,15 +358,15 @@ fn a_facets_single_live_ask_is_no_reference_at_all() {
     assert_eq!(rows.len(), 1);
     assert_eq!(
         (rows[0].sample_count, rows[0].min_pkn, rows[0].median_pkn),
-        (1, 50.0, 50.0)
+        (1, 2.0, 2.0)
     );
 }
 
 #[test]
-fn a_cheap_ask_among_real_asks_does_not_suppress_the_facet() {
-    // The printing is asked at 0.01, 1.50, 1.60 and 1.70 EUR: the median is 310 PKN
-    // and a 0.01 EUR copy is no evidence about what 1.50 EUR copies sell for. The
-    // troll ask stays in the book; the three removals enter the day.
+fn a_cheap_ask_among_real_asks_caps_the_facets_sales() {
+    // The printing is asked at 0.01, 1.50, 1.60 and 1.70 EUR. The 0.01 EUR copy does
+    // not pull the median down any more than it did — but it is a listing that stayed
+    // on sale, so each of the three 1.50 EUR removals is recorded at 2 PKN.
     let mut b = Book::new();
     let sold: Vec<serde_json::Value> = [10, 11, 12]
         .iter()
@@ -393,7 +397,7 @@ fn a_cheap_ask_among_real_asks_does_not_suppress_the_facet() {
             rows[0].median_pkn,
             rows[0].max_pkn
         ),
-        (3, 300.0, 300.0, 300.0)
+        (3, 2.0, 2.0, 2.0)
     );
 }
 
@@ -467,11 +471,11 @@ fn a_facet_with_no_live_ask_falls_back_to_its_own_median() {
 
 #[test]
 fn eight_days_of_real_sales_under_a_two_pkn_ask_floor_still_sell() {
-    // Two sellers ask 0.01 EUR (2 PKN) on a printing that genuinely sells at 1.50
-    // EUR (300 PKN) every day. The ask median is the only reference, so it calls
-    // every one of those sales 150x the market and the facet sells nothing at all.
-    // A level eight sellers keep leaving is real: its first two days wait as
-    // pending observations, and from the third day the facet sells again.
+    // Two sellers ask 0.01 EUR (2 PKN) on a printing that sells at 1.50 EUR (300 PKN)
+    // every day for eight days. The guard used to spend the first two of them as
+    // pending observations against that 2 PKN median; the copies that stayed on sale
+    // now price the removals instead, so all eight days count — each at the 2 PKN that
+    // was the cheapest copy still listed.
     use cardtrader_sold::sold::sold_rows_guarded;
     let mut b = Book::new();
     let sales: Vec<serde_json::Value> = (0..8)
@@ -499,29 +503,31 @@ fn eight_days_of_real_sales_under_a_two_pkn_ask_floor_still_sell() {
     assert_eq!(
         days,
         vec![
-            (6, 1, 300.0),
-            (7, 1, 300.0),
-            (8, 1, 300.0),
-            (9, 1, 300.0),
-            (10, 1, 300.0),
-            (11, 1, 300.0),
+            (4, 1, 2.0),
+            (5, 1, 2.0),
+            (6, 1, 2.0),
+            (7, 1, 2.0),
+            (8, 1, 2.0),
+            (9, 1, 2.0),
+            (10, 1, 2.0),
+            (11, 1, 2.0),
         ],
-        "the first two days wait, the third onward counts"
+        "every day counts, at the cheapest copy that stayed"
     );
     let skips: Vec<(i32, usize)> = skipped
         .iter()
         .map(|(day, count)| (*day - D0, *count))
         .collect();
-    assert_eq!(skips, vec![(4, 1), (5, 1)]);
+    assert_eq!(skips, Vec::new());
 }
 
 #[test]
-fn a_pulled_stack_counts_as_a_level_only_with_a_second_seller() {
+fn a_pulled_stack_with_a_live_copy_counts_at_that_copy() {
     // One seller pulls a 1.50 EUR stack, relists it and pulls it again, on three
-    // separate days, against the same two 0.01 EUR asks. That is one shop leaving
-    // and coming back, not a market: all three days stay out of the series. When
-    // the third removal belongs to another seller, two sellers stand at 1.50 EUR
-    // and the level counts.
+    // separate days, against the same two 0.01 EUR asks. The level rule used to keep
+    // all three days out until a second seller stood at 1.50 EUR; a copy that stayed
+    // on sale now prices the removals, so each of the three days counts at 2 PKN and
+    // the seller count changes nothing.
     use cardtrader_sold::sold::sold_rows_guarded;
     let replay = |third: u64| {
         let mut b = Book::new();
@@ -558,21 +564,22 @@ fn a_pulled_stack_counts_as_a_level_only_with_a_second_seller() {
                 .collect::<Vec<_>>(),
         )
     };
-    assert_eq!(replay(7).0, Vec::new(), "one seller confirms nothing");
-    assert_eq!(replay(7).1, vec![(4, 1), (18, 1), (32, 1)]);
-    assert_eq!(replay(6).1, vec![(4, 1), (18, 1)]);
-    assert_eq!(replay(6).0, vec![(32, 300.0)], "two sellers make a level");
+    let counted = vec![(4, 2.0), (18, 2.0), (32, 2.0)];
+    assert_eq!(replay(7).0, counted.clone(), "one seller sells at the ask");
+    assert_eq!(replay(7).1, Vec::new());
+    assert_eq!(replay(6).1, Vec::new());
+    assert_eq!(replay(6).0, counted, "as with a second seller");
 }
 
 #[test]
-fn a_price_that_moves_and_stays_counts_from_the_third_day_at_it() {
-    // The printing sells at 100 PKN on two days, then the market moves and three
-    // days sell at 1500 PKN. The kept series still measures the jump against its
-    // own 100 PKN median, so the first two 1500 PKN days wait; the third repeats a
-    // level two sellers already left at, and the facet follows the new price.
+fn a_moving_price_counts_at_the_copy_that_stays() {
+    // The printing sells at 100 PKN on two days, then the market moves and three days
+    // sell at 1500 PKN. The guard measured the jump against the kept series and made
+    // the first two 1500 PKN days wait as pending observations; the 100 PKN copy that
+    // never left prices them now, so all five days count at that copy.
     use cardtrader_sold::sold::sold_rows_guarded;
     let mut b = Book::new();
-    // One copy that never leaves: a facet's lone ask is no reference at all.
+    // One copy that never leaves: it is the facet's reference.
     let anchor = product(500, 5, 60, 1, 50);
     let cheap: Vec<serde_json::Value> = (0..2)
         .map(|row| product(10 + row, 5, 7 + row, 1, 50))
@@ -602,20 +609,23 @@ fn a_price_that_moves_and_stays_counts_from_the_third_day_at_it() {
         .iter()
         .map(|row| (row.key.day - D0, row.median_pkn))
         .collect();
-    assert_eq!(days, vec![(4, 100.0), (5, 100.0), (8, 1_500.0)]);
+    assert_eq!(
+        days,
+        vec![(4, 100.0), (5, 100.0), (6, 100.0), (7, 100.0), (8, 100.0)]
+    );
     let skips: Vec<(i32, usize)> = skipped
         .iter()
         .map(|(day, count)| (*day - D0, *count))
         .collect();
-    assert_eq!(skips, vec![(6, 1), (7, 1)]);
+    assert_eq!(skips, Vec::new());
 }
 
 #[test]
-fn a_pull_at_two_hundred_times_the_book_is_not_a_repeated_level() {
-    // Two 100 PKN asks hold the reference, so the cap is 1 000 PKN. Three sellers
-    // pull 1 500, 3 000 and then 20 000 PKN stacks on three days: two pulls at two
-    // prices are two events, and the third is a hundred times the book. The mean of
-    // the first two was the reference until round four, so 20 000 PKN counted.
+fn a_pull_at_two_hundred_times_the_book_sells_at_the_book() {
+    // Two 100 PKN asks hold the book. Three sellers pull 1 500, 3 000 and then
+    // 20 000 PKN stacks on three days: the guard used to spend two days building a
+    // reference and then call the third a hundred times the book, keeping nothing.
+    // Each pull is now recorded at the 100 PKN that was still listed under it.
     use cardtrader_sold::sold::sold_rows_guarded;
     let mut b = Book::new();
     let asks: Vec<serde_json::Value> = (0..2)
@@ -643,20 +653,20 @@ fn a_pull_at_two_hundred_times_the_book_is_not_a_repeated_level() {
         .iter()
         .map(|row| (row.key.day - D0, row.median_pkn))
         .collect();
-    assert_eq!(days, Vec::new(), "three pulls are not a level");
+    assert_eq!(days, vec![(4, 100.0), (5, 100.0), (6, 100.0)]);
     let skips: Vec<(i32, usize)> = skipped
         .iter()
         .map(|(day, count)| (*day - D0, *count))
         .collect();
-    assert_eq!(skips, vec![(4, 1), (5, 1), (6, 1)]);
+    assert_eq!(skips, Vec::new());
 }
 
 #[test]
-fn a_level_the_book_keeps_returning_to_counts_and_a_far_one_waits() {
-    // One facet returns to about 1 550 PKN on three days, so its third day sells.
-    // Another pulls 1 500, 3 000, 3 100: 1 500 PKN is not the 3 100 PKN the facet is
-    // at now, so one in-band day confirms nothing and 3 100 waits. Two 100 PKN asks
-    // per facet hold the 1 000 PKN cap.
+fn a_level_the_book_keeps_returning_to_sells_at_the_book() {
+    // One facet pulls 1 500, 1 600 and 1 550 PKN on three days; another pulls
+    // 1 500, 3 000, 3 100 and 2 900 PKN on four. Two 100 PKN asks per facet stay in
+    // the book the whole time, so every one of those seven removals is recorded at
+    // the ask that outlived it.
     use cardtrader_sold::sold::sold_rows_guarded;
     let mut b = Book::new();
     let asks: Vec<serde_json::Value> = (0..2)
@@ -693,10 +703,250 @@ fn a_level_the_book_keeps_returning_to_counts_and_a_far_one_waits() {
         .iter()
         .map(|row| (row.key.blueprint, row.key.day - D0, row.median_pkn))
         .collect();
-    assert_eq!(days, vec![(3, 6, 1_550.0), (4, 7, 2_900.0)]);
+    assert_eq!(
+        days,
+        vec![
+            (3, 4, 100.0),
+            (3, 5, 100.0),
+            (3, 6, 100.0),
+            (4, 4, 100.0),
+            (4, 5, 100.0),
+            (4, 6, 100.0),
+            (4, 7, 100.0),
+        ]
+    );
     let skips: Vec<(i32, usize)> = skipped
         .iter()
         .map(|(day, count)| (*day - D0, *count))
         .collect();
-    assert_eq!(skips, vec![(4, 2), (5, 2), (6, 1)]);
+    assert_eq!(skips, Vec::new());
+}
+
+#[test]
+fn a_pull_at_fifteen_times_the_cheapest_live_copy_sells_at_that_copy() {
+    // The printing is asked at 0.50 and 2.50 EUR (100 and 500 PKN) while one seller
+    // asks 7.50 EUR (1 500 PKN) for a stack of three copies and pulls it on night four.
+    // 1 500 PKN is fifteen times the copy that stayed, so the day is written at 100 PKN
+    // — the median, the minimum and the maximum alike — with the three copies still
+    // counted as sold.
+    let mut b = Book::new();
+    let pull = product(1, 2, 7, 3, 750);
+    let dear = product(2, 2, 20, 1, 250);
+    let cheap = product(3, 2, 21, 1, 50);
+    for day in 0..4 {
+        b.night(day, &[pull.clone(), dear.clone(), cheap.clone()]);
+    }
+    for day in 4..7 {
+        b.night(day, &[dear.clone(), cheap.clone()]);
+    }
+    let rows = sold_rows(&b.engine, &b.shaper.strings, D0, D0 + 7);
+    assert_eq!(rows.len(), 1);
+    let row = &rows[0];
+    assert_eq!(
+        (
+            row.key.blueprint,
+            row.key.day - D0,
+            row.sample_count,
+            row.min_pkn,
+            row.median_pkn,
+            row.max_pkn,
+            row.sold_qty,
+            row.listings
+        ),
+        (2, 4, 1, 100.0, 100.0, 100.0, 3, 1)
+    );
+    // The replay's own book priced this night, not a stored ask.
+    assert_eq!(row.ask_fallback, None);
+}
+
+#[test]
+fn the_cheapest_copy_pulls_at_its_own_price() {
+    // The pulled listing IS the facet's cheapest copy: the cap is min(its own price,
+    // the cheapest copy that stayed), so nothing raises it to the 500 PKN ask and the
+    // 100 PKN sale is written as it stood.
+    let mut b = Book::new();
+    let pull = product(1, 2, 7, 1, 50);
+    let dear = product(2, 2, 20, 1, 250);
+    for day in 0..4 {
+        b.night(day, &[pull.clone(), dear.clone()]);
+    }
+    for day in 4..7 {
+        b.night(day, std::slice::from_ref(&dear));
+    }
+    let rows = sold_rows(&b.engine, &b.shaper.strings, D0, D0 + 7);
+    assert_eq!(rows.len(), 1);
+    assert_eq!(
+        (
+            rows[0].min_pkn,
+            rows[0].median_pkn,
+            rows[0].max_pkn,
+            rows[0].sold_qty
+        ),
+        (100.0, 100.0, 100.0, 1)
+    );
+}
+
+#[test]
+fn two_pulls_on_one_day_are_capped_by_the_cheapest_remaining_copy() {
+    // Two sellers pull 1 500 and 3 000 PKN stacks on the same night. Blueprint 2 keeps
+    // only a 5 000 PKN copy, so neither pull is capped by the other — one night's two
+    // removals are not each other's still-listed copy — and the day is written between
+    // them. Blueprint 3 keeps that same dear copy plus a 100 PKN one, so there both
+    // removals are recorded at 100 PKN.
+    let mut b = Book::new();
+    let pull_a = product(1, 2, 7, 1, 750);
+    let pull_b = product(2, 2, 8, 1, 1_500);
+    let dear2 = product(3, 2, 20, 1, 2_500);
+    let pull_c = product(4, 3, 9, 1, 750);
+    let pull_d = product(5, 3, 10, 1, 1_500);
+    let dear3 = product(6, 3, 21, 1, 2_500);
+    let cheap3 = product(7, 3, 22, 1, 50);
+    for day in 0..4 {
+        b.night(
+            day,
+            &[
+                pull_a.clone(),
+                pull_b.clone(),
+                dear2.clone(),
+                pull_c.clone(),
+                pull_d.clone(),
+                dear3.clone(),
+                cheap3.clone(),
+            ],
+        );
+    }
+    for day in 4..7 {
+        b.night(day, &[dear2.clone(), dear3.clone(), cheap3.clone()]);
+    }
+    let rows = sold_rows(&b.engine, &b.shaper.strings, D0, D0 + 7);
+    let facets: Vec<(i64, i64, f64, f64, f64, i64)> = rows
+        .iter()
+        .map(|row| {
+            (
+                row.key.blueprint,
+                row.sample_count,
+                row.min_pkn,
+                row.median_pkn,
+                row.max_pkn,
+                row.sold_qty,
+            )
+        })
+        .collect();
+    assert_eq!(
+        facets,
+        vec![
+            (2, 2, 1_500.0, 2_250.0, 3_000.0, 2),
+            (3, 2, 100.0, 100.0, 100.0, 2),
+        ]
+    );
+}
+
+#[test]
+fn the_zero_switch_picks_which_copies_measure_the_facet() {
+    // CardTrader marks the sellers that can move stock through its hub on the listing's
+    // `user` object (`can_sell_via_hub`, with `can_sell_sealed_with_ct_zero` beside it),
+    // which is what `cardtrader_facet_prices` prices a set from. The shaper reads both
+    // onto `Listing::zero` and one constant decides the reference set: the run keeps
+    // every copy of the facet, the switch keeps only the hub ones.
+    use cardtrader_sold::listing::ZERO_FLAGS;
+    use cardtrader_sold::sold::{is_reference, REFERENCE_ZERO_ONLY};
+    assert_eq!(
+        ZERO_FLAGS,
+        ["can_sell_via_hub", "can_sell_sealed_with_ct_zero"]
+    );
+    const { assert!(!REFERENCE_ZERO_ONLY, "the run measures every copy") };
+    let mut hub = product(2, 2, 20, 1, 250);
+    hub["user"]["can_sell_via_hub"] = json!(true);
+    let mut sealed = product(4, 2, 22, 1, 250);
+    sealed["can_sell_sealed_with_ct_zero"] = json!(true);
+    let plain = product(3, 2, 21, 1, 50);
+    let mut shaper = Shaper::new(0.005, HashMap::new());
+    let hub_listing = shaper.listing(&hub, None).unwrap();
+    let sealed_listing = shaper.listing(&sealed, None).unwrap();
+    let plain_listing = shaper.listing(&plain, None).unwrap();
+    assert!(hub_listing.zero && sealed_listing.zero && !plain_listing.zero);
+    assert!(is_reference(&hub_listing, true) && is_reference(&sealed_listing, true));
+    assert!(!is_reference(&plain_listing, true) && is_reference(&plain_listing, false));
+    // The book the run reads caps the pull by the cheapest copy of its facet, hub or not.
+    let mut b = Book::new();
+    let pull = product(1, 2, 7, 1, 750);
+    for day in 0..4 {
+        b.night(day, &[pull.clone(), hub.clone(), plain.clone()]);
+    }
+    for day in 4..7 {
+        b.night(day, &[hub.clone(), plain.clone()]);
+    }
+    let rows = sold_rows(&b.engine, &b.shaper.strings, D0, D0 + 7);
+    assert_eq!(rows[0].median_pkn, 100.0);
+}
+
+#[test]
+fn a_night_without_a_book_is_capped_by_the_stored_ask_of_its_facet() {
+    // A deep replay reaches nights whose listing books are gone, so no live copy of the
+    // facet stands in the engine: `--lowest-ask` hands it the ask the price cache stored
+    // for that facet and day instead. Nothing stored leaves the merged guard exactly as
+    // it was, and a sold-out facet (ask 0) is no ask at all.
+    use cardtrader_sold::sold::{LowestAskRow, LowestAsks};
+    let replay = |asks: Option<&LowestAsks>| {
+        let mut b = Book::new();
+        let pull = product(1, 2, 7, 1, 750);
+        let mut other_condition = product(2, 2, 20, 1, 50);
+        other_condition["properties_hash"]["condition"] = json!("Played");
+        for day in 0..4 {
+            b.night(day, &[pull.clone(), other_condition.clone()]);
+        }
+        for day in 4..7 {
+            b.night(day, &[other_condition.clone()]);
+        }
+        let rows = sold_rows_capped(&b.engine, &b.shaper.strings, D0, D0 + 7, asks).0;
+        (
+            rows[0].median_pkn,
+            rows[0].sample_count,
+            rows[0].ask_fallback,
+        )
+    };
+    // Nothing measured: the 1 500 PKN removal stands as it did before the rule.
+    assert_eq!(replay(None), (1_500.0, 1, None));
+    let asks = LowestAsks::new([LowestAskRow {
+        blueprint: 2,
+        day: D0 + 4,
+        condition: "NM".to_string(),
+        language: "EN".to_string(),
+        reverse: false,
+        first_edition: false,
+        pkn: 100.0,
+    }]);
+    assert_eq!(replay(Some(&asks)), (100.0, 1, Some(100.0)));
+    // The ask belongs to one facet and one day: another condition, another blueprint
+    // and a sold-out facet all leave the removal alone.
+    let elsewhere = LowestAsks::new([
+        LowestAskRow {
+            blueprint: 2,
+            day: D0 + 5,
+            condition: "NM".to_string(),
+            language: "EN".to_string(),
+            reverse: false,
+            first_edition: false,
+            pkn: 20.0,
+        },
+        LowestAskRow {
+            blueprint: 3,
+            day: D0 + 4,
+            condition: "NM".to_string(),
+            language: "EN".to_string(),
+            reverse: false,
+            first_edition: false,
+            pkn: 20.0,
+        },
+        LowestAskRow {
+            blueprint: 2,
+            day: D0 + 4,
+            condition: "MP".to_string(),
+            language: "EN".to_string(),
+            reverse: false,
+            first_edition: false,
+            pkn: 0.0,
+        },
+    ]);
+    assert_eq!(replay(Some(&elsewhere)), (1_500.0, 1, None));
 }
