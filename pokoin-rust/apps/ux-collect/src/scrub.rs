@@ -158,7 +158,9 @@ fn scrub_jsonl(path: &Path, salt: &Salt) -> Result<Option<FileReport>, String> {
     }))
 }
 
-/// One table file: dropped columns leave, identity columns become keys.
+/// One table file: the columns `columns.rs` drops leave, and every column that stays is
+/// written by the same rules the collector uses, so a scrub of an old export and a fresh
+/// collect of the same rows cannot differ.
 fn scrub_csv(path: &Path, salt: &Salt) -> Result<Option<FileReport>, String> {
     let name = file_name(path)?;
     let gzip = out::Sink::is_gzip(&name);
@@ -179,19 +181,16 @@ fn scrub_csv(path: &Path, salt: &Salt) -> Result<Option<FileReport>, String> {
             .ok_or_else(|| format!("{}.{} is not classified", spec.name, column))?;
         plans.push((column.to_string(), policy));
     }
-    if plans
-        .iter()
-        .all(|(_, policy)| matches!(policy, Policy::Keep))
-    {
-        return Ok(None);
-    }
-    let mut target = out::create_partial(path.parent().unwrap_or(Path::new(".")), &name)?;
-    let mut encoder = out::Sink::new(target.borrow(), gzip);
     let kept = plans
         .iter()
         .filter(|(_, policy)| !matches!(policy, Policy::Drop))
         .map(|(column, _)| Some(column.clone()))
         .collect::<Vec<_>>();
+    // A file whose header and every value already has the form the archive writes is left
+    // exactly as it is, so a rerun of `scrub` cannot disturb a finished day.
+    let mut changed = header != kept;
+    let mut target = out::create_partial(path.parent().unwrap_or(Path::new(".")), &name)?;
+    let mut encoder = out::Sink::new(target.borrow(), gzip);
     encoder
         .write_all(csv::encode_record(&kept).as_bytes())
         .map_err(|error| format!("{name}: {error}"))?;
@@ -200,9 +199,13 @@ fn scrub_csv(path: &Path, salt: &Salt) -> Result<Option<FileReport>, String> {
         csv::read_record(&mut source).map_err(|error| format!("{name}: {error}"))?
     {
         read += 1;
-        if record.len() < plans.len() {
+        // A row of the wrong width is a broken export: the extra fields of a long row
+        // would be dropped and read back as columns the header does not name.
+        if record.len() != plans.len() {
             return Err(format!(
-                "{name}: row {read} has fewer columns than the header"
+                "{name}: row {read} has {} fields, the header has {}",
+                record.len(),
+                plans.len()
             ));
         }
         let mut row = Vec::with_capacity(kept.len());
@@ -214,21 +217,29 @@ fn scrub_csv(path: &Path, salt: &Salt) -> Result<Option<FileReport>, String> {
                 }
                 continue;
             };
-            match policy {
-                Policy::Drop => {}
-                Policy::Keep => row.push(Some(value)),
-                Policy::Replace => row.push(Some(if value.starts_with(keys::USER_PREFIX) {
-                    value
-                } else {
-                    keys::user_key(salt, &value)
-                })),
+            let next = match policy {
+                Policy::Drop => None,
+                // Only a key this tool wrote counts as keyed: a raw value that happens to
+                // start `u_` goes through the rules like any other text.
+                Policy::Replace if keys::is_keyed(&value) => Some(value.clone()),
+                other => crate::redact::cell(salt, *other, Some(value.clone())),
+            };
+            if matches!(policy, Policy::Drop) {
+                continue;
             }
+            if next.as_deref() != Some(value.as_str()) {
+                changed = true;
+            }
+            row.push(next);
         }
         csv::write_record(&mut encoder, &row).map_err(|error| format!("{name}: {error}"))?;
         written += 1;
     }
     if read != written {
         return Err(format!("{name}: read {read} rows, wrote {written}"));
+    }
+    if !changed {
+        return Ok(None);
     }
     encoder
         .close()
@@ -552,6 +563,157 @@ mod tests {
             records[1][1].as_deref(),
             Some(keys::user_key(&salt(10), UID).as_str())
         );
+    }
+
+    #[test]
+    fn a_scrub_applies_the_same_column_classes_the_collector_writes() {
+        let scratch = Scratch::new("scrub-classes");
+        let dir = scratch.path();
+        let name = "flutter_debug_logs.csv.gz";
+        let rows = [
+            vec!["id", "route_path", "category", "received_at"],
+            vec![
+                "1",
+                "/messages/madeupshop",
+                "pikachu@example.com",
+                "2026-11-30 00:00:00+00",
+            ],
+        ];
+        let raw = rows
+            .iter()
+            .map(|row| {
+                csv::encode_record(
+                    &row.iter()
+                        .map(|field| Some(field.to_string()))
+                        .collect::<Vec<_>>(),
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("");
+        write_gz(dir, name, &raw);
+
+        let report = run(dir, &salt(13));
+        assert!(report.errors.is_empty(), "{:?}", report.errors);
+        let text = read_gz(dir, name);
+        let records = csv::read_all(BufReader::new(text.as_bytes())).expect("readable");
+        assert_eq!(
+            records[1][1].as_deref(),
+            Some(format!("/messages/{}", keys::user_key(&salt(13), "madeupshop")).as_str()),
+            "a path column was not read as a url:\n{text}"
+        );
+        assert_eq!(
+            records[1][2].as_deref(),
+            Some(crate::redact::REDACTED),
+            "a kept text column was written raw:\n{text}"
+        );
+        assert_eq!(records[1][3].as_deref(), Some("2026-11-30 00:00:00+00"));
+        assert!(
+            !text.contains("madeupshop") && !text.contains("pikachu@"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn a_scrub_writes_nothing_of_a_metadata_object_it_cannot_classify() {
+        let scratch = Scratch::new("scrub-metadata");
+        let dir = scratch.path();
+        let name = "marketplace_card_events.csv.gz";
+        let rows = [
+            vec!["id", "user_uid", "metadata", "occurred_at"],
+            vec![
+                "e1",
+                SELLER,
+                r#"{"query":"mario@example.com","name":"pikachu"}"#,
+                "2026-11-30 00:00:00+00",
+            ],
+            vec![
+                "e2",
+                SELLER,
+                r#"{"ctId":"A1b2C3d4E5f6G7h8I9j0K1l2M3n4","trainerName":"madeupshop"}"#,
+                "2026-11-30 00:00:01+00",
+            ],
+        ];
+        let raw = rows
+            .iter()
+            .map(|row| {
+                csv::encode_record(
+                    &row.iter()
+                        .map(|field| Some(field.to_string()))
+                        .collect::<Vec<_>>(),
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("");
+        write_gz(dir, name, &raw);
+
+        let report = run(dir, &salt(14));
+        assert!(report.errors.is_empty(), "{:?}", report.errors);
+        let text = read_gz(dir, name);
+        let records = csv::read_all(BufReader::new(text.as_bytes())).expect("readable");
+        assert_eq!(
+            records[1][2].as_deref(),
+            Some(r#"{"name":"pikachu","query":"redacted"}"#),
+            "{text}"
+        );
+        assert_eq!(
+            records[2][2], None,
+            "an object of nothing keepable was written as text"
+        );
+        assert!(
+            !text.contains("mario@") && !text.contains(SELLER) && !text.contains("madeupshop"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn only_a_key_this_tool_wrote_counts_as_already_keyed() {
+        let scratch = Scratch::new("scrub-impostor");
+        let dir = scratch.path();
+        let name = "marketplace_user_recents.csv.gz";
+        write_gz(
+            dir,
+            name,
+            "user_uid,game,updated_at\nu_notahexkey,pokemon,2026-11-30\n",
+        );
+        let report = run(dir, &salt(15));
+        assert!(report.errors.is_empty(), "{:?}", report.errors);
+        let text = read_gz(dir, name);
+        assert!(
+            !text.contains("u_notahexkey"),
+            "a raw value wearing the prefix passed for a key:\n{text}"
+        );
+        assert_eq!(
+            text,
+            format!(
+                "user_uid,game,updated_at\n{},pokemon,2026-11-30\n",
+                keys::user_key(&salt(15), "u_notahexkey")
+            )
+        );
+    }
+
+    #[test]
+    fn a_row_of_a_different_width_refuses_the_file_rather_than_losing_fields() {
+        for (label, row) in [("longer", "pokemon,a,b,extra\n"), ("shorter", "pokemon\n")] {
+            let scratch = Scratch::new(&format!("scrub-width-{label}"));
+            let dir = scratch.path();
+            let name = "marketplace_user_recents.csv.gz";
+            let raw = format!("game,card_ids,updated_at\n{row}");
+            write_gz(dir, name, &raw);
+            let report = run(dir, &salt(16));
+            assert_eq!(report.rewritten.len(), 0, "{label}");
+            assert_eq!(report.errors.len(), 1, "{label}: {:?}", report.errors);
+            assert!(
+                report.errors[0].contains("fields, the header has 3"),
+                "{}",
+                report.errors[0]
+            );
+            assert_eq!(read_gz(dir, name), raw, "{label}: the raw file changed");
+            assert_eq!(
+                std::fs::read_dir(dir).expect("readable").flatten().count(),
+                1,
+                "{label}: a partial was left behind"
+            );
+        }
     }
 
     #[test]
