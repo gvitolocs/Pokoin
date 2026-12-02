@@ -132,13 +132,19 @@ pub fn taken(kind: ClaimKind, stock: i64, claims: BoxClaims, quantity: i64) -> b
 /// line is tied to a copy are the same sale, and so are their picks. Two
 /// different `{itemId}@{...}` keys stay two lines: an item the webhook spread
 /// over several copies has one line per copy, and each of them picks a box.
-/// A key of another item is never this line, bare or tied: item ids carry no
-/// `@` (the pick request's `invalid_item` / `invalid_line` validation).
+/// A key of another item is never this line, bare or tied: the tie is cut at a
+/// real `@` after the whole item id, so `12@N1` is not item `11`'s line and
+/// `112@N1` is not either. Item ids carry no `@` (the pick request's
+/// `invalid_item` / `invalid_line` validation).
 pub fn same_line(a: &str, b: &str, item_id: &str) -> bool {
+    if item_id.is_empty() {
+        // No id to cut at: only the identical key is the same line.
+        return a == b;
+    }
     let of_item = |key: &str| {
         key == item_id
             || key
-                .get(item_id.len()..)
+                .strip_prefix(item_id)
                 .is_some_and(|rest| rest.starts_with('@'))
     };
     of_item(a) && of_item(b) && (a == b || a == item_id || b == item_id)
@@ -338,6 +344,7 @@ mod tests {
             ("11@N1", "12@N1"),
             ("11", "12"),
             ("11", "12@N1"),
+            ("11", "112@N1"),
             ("1@N", "11@N"),
         ] {
             assert!(!same_line(a, b, "11"), "{a} is not the line {b}");
