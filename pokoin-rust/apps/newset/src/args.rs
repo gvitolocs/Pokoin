@@ -155,8 +155,8 @@ pub fn parse(argv: Vec<String>) -> Result<Command, String> {
         return Err(USAGE.to_string());
     };
     match verb.as_str() {
-        "--help" | "-h" | "help" => return Ok(Command::Help),
-        "--version" | "version" => return Ok(Command::Version),
+        "--help" | "-h" | "help" => Ok(Command::Help),
+        "--version" | "version" => Ok(Command::Version),
         "worklist" => {
             let Some(kind) = words.next() else {
                 return Err("worklist needs ocr or layout".to_string());
