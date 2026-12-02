@@ -100,9 +100,21 @@ echo "dump start" >>"$log"
 sleep "\${DUMP_SLEEP:-0.2}"
 exit 137
 STUB
-for stage in cards prices sold; do
+for stage in cards prices; do
   printf '#!/usr/bin/env bash\necho "%s stage" >>"%s"\nexit 0\n' "$stage" "$log" >"$tmp/bin/say-$stage"
 done
+# The sold binary serves two stages, so its stub logs which one it was called for: --game magic
+# is the magic stage and any other game list is the first one. SOLD_STAGE_EXIT makes only the
+# first of the two fail, to show the other still runs.
+cat >"$tmp/bin/say-sold" <<STUB
+#!/usr/bin/env bash
+if [[ "\$*" == "--game magic" ]]; then
+  echo "sold-magic stage" >>"$log"
+  exit "\${MAGIC_STAGE_EXIT:-0}"
+fi
+echo "sold stage" >>"$log"
+exit "\${SOLD_STAGE_EXIT:-0}"
+STUB
 chmod +x "$tmp/bin/systemd-run" "$tmp/bin/systemctl" "$tmp/bin/ai-python" \
   "$tmp/bin/dump-killed" "$tmp/bin/say-cards" "$tmp/bin/say-prices" "$tmp/bin/say-sold"
 printf '#!/usr/bin/env bash\nexit 0\n' >"$tmp/bin/no-exec-price"
@@ -139,6 +151,12 @@ stubs=(POKOIN_AI_PYTHON="$tmp/bin/ai-python" POKOIN_CT_DUMP_BIN="$tmp/bin/ok"
   POKOIN_CT_SOLD_BIN="$tmp/bin/say-sold")
 scoped=(POKOIN_DAILY_SCOPES=on "${stubs[@]}")
 runner="$tmp/repo/scripts/run-all-cardtrader-daily.sh"
+# The games the sold stage replays in its own scope, in one argument, exactly as the script
+# defaults them; magic is not in the list because it is the stage after it.
+sold_games_first=palworld,union_arena,cyberpunk,sorcery,vanguard,gundam,star_wars,digimon,dragon_ball_super,flesh_and_blood,lorcana,riftbound,one_piece,yugioh
+# The measured MemoryMax of each stage, as of 2026-12-02 (peak + 25%).
+stage_caps=("preflight 512M" "catalog 1G" "dump 5G" "pictures 512M" "picture-sync 256M"
+  "artwork 4800M" "cards 6G" "prices 1800M" "sold 8G" "sold-magic 12G")
 
 # 3. Every stage is started through the helper, in its own capped scope, with the command
 #    line (binaries, arguments, environment) it had before: one systemd-run line per stage.
@@ -149,7 +167,7 @@ rm -rf "$tmp/run"
 code=0
 env "${scoped[@]}" bash "$runner" >"$tmp/out" 2>"$tmp/err" || code=$?
 scope_lines="$(grep -c -- '--unit=pokoin-daily-' "$log" || true)"
-[[ "$scope_lines" == 9 ]] || fail "scoped run: want 9 scoped stages, got $scope_lines"
+[[ "$scope_lines" == 10 ]] || fail "scoped run: want 10 scoped stages, got $scope_lines"
 cap_re='-p MemoryMax=[0-9]+[MG] -p MemorySwapMax=0 --'
 for pair in \
   "preflight|bash scripts/cardtrader-daily-preflight.sh" \
@@ -160,7 +178,8 @@ for pair in \
   "artwork|$tmp/bin/ai-python scripts/match-refreshed-pokemon-artwork.py" \
   "cards|env DAILY=$tmp/run $tmp/bin/say-cards" \
   "prices|$tmp/bin/say-prices" \
-  "sold|$tmp/bin/say-sold"; do
+  "sold|$tmp/bin/say-sold --game $sold_games_first" \
+  "sold-magic|$tmp/bin/say-sold --game magic"; do
   stage="${pair%%|*}" want="${pair#*|}"
   line="$(grep -- "--unit=pokoin-daily-$stage-[0-9]\{8\}T[0-9]\{6\}Z " "$log" || true)"
   [[ "$(printf '%s\n' "$line" | grep -c .)" == 1 ]] || fail "scoped run: $stage started $line, want one scope"
@@ -177,16 +196,31 @@ for pair in \
   payload="${line#* -- bash -c }" payload="${payload#* _ }" payload="${payload#* }"
   [[ "$payload" == "$want" ]] || fail "scoped run: $stage command line changed: $line"
 done
-# Each of the nine stage commands ran exactly once in the whole run: no mode and no failure is
+# Each of the ten stage commands ran exactly once in the whole run: no mode and no failure is
 # allowed to start a stage a second time.
 for once in "preflight ran" "node scripts/refresh-all-cardtrader-catalogues.cjs --apply" \
   "ok" "ai-python scripts/refresh-all-cardtrader-pictures.py" \
   "python3 scripts/sync-catalog-pictures.py" \
   "ai-python scripts/match-refreshed-pokemon-artwork.py" \
-  "cards stage" "prices stage" "sold stage"; do
+  "cards stage" "prices stage" "sold stage" "sold-magic stage"; do
   once_count="$(grep -Fxc "$once" "$log" || true)"
   [[ "$once_count" == 1 ]] || fail "scoped run: '$once' ran $once_count times, want exactly once"
 done
+# Every scope carries the measured MemoryMax of its own stage.
+for pair in "${stage_caps[@]}"; do
+  stage="${pair% *}" cap="${pair#* }"
+  grep -q -- "--unit=pokoin-daily-$stage-[0-9]\{8\}T[0-9]\{6\}Z -p MemoryMax=$cap -p MemorySwapMax=0 -- " "$log" \
+    || fail "caps: $stage not scoped with $cap: $(grep -- "--unit=pokoin-daily-$stage-" "$log")"
+done
+# The sold stages are the last two, in this order: the games replay, then magic alone.
+prices_at="$(grep -n -- '--unit=pokoin-daily-prices-[0-9]' "$log" | head -1 | cut -d: -f1 || true)"
+sold_at="$(grep -n -- '--unit=pokoin-daily-sold-[0-9]' "$log" | head -1 | cut -d: -f1 || true)"
+magic_at="$(grep -n -- '--unit=pokoin-daily-sold-magic-[0-9]' "$log" | head -1 | cut -d: -f1 || true)"
+[[ -n "$prices_at" && -n "$sold_at" && -n "$magic_at" \
+  && "$prices_at" -lt "$sold_at" && "$sold_at" -lt "$magic_at" ]] \
+  || fail "sold split: want prices, sold, sold-magic in that order (prices=$prices_at sold=$sold_at sold-magic=$magic_at)"
+[[ "$(grep -c -- '--unit=pokoin-daily-sold-magic-' "$log")" == 1 ]] \
+  || fail "sold split: the magic scope was started more than once"
 [[ "$code" == 0 ]] || fail "scoped run: every stage passed but the runner exited $code"
 grep -q 'cardtrader-daily-notify.py' "$log" || fail "scoped run: no summary"
 grep -q -- '--exit-code' "$log" || fail "scoped run: summary without an exit code"
@@ -200,10 +234,17 @@ probe_line="$(grep -- '--unit=pokoin-scope-probe-' "$log" || true)"
 
 # 4. Caps and slice come from the environment, and the gpu branch leases the same command.
 : >"$log"
-env "${scoped[@]}" POKOIN_DAILY_MEM_SOLD=1G POKOIN_DAILY_SLICE=pokoin-odd.slice \
+env "${scoped[@]}" POKOIN_DAILY_MEM_SOLD=1G POKOIN_DAILY_MEM_SOLD_MAGIC=2G \
+  POKOIN_CT_SOLD_GAMES_FIRST=gundam,one_piece POKOIN_DAILY_SLICE=pokoin-odd.slice \
   POKOIN_ARTWORK_DEVICE=gpu bash "$runner" >/dev/null 2>&1 || true
 grep -q -- '--slice=pokoin-odd.slice --unit=pokoin-daily-sold-.*-p MemoryMax=1G ' "$log" \
   || fail "override: sold not capped from POKOIN_DAILY_MEM_SOLD: $(grep -- '--unit=pokoin-daily-sold-' "$log")"
+grep -q -- '--unit=pokoin-daily-sold-magic-[0-9]\{8\}T[0-9]\{6\}Z -p MemoryMax=2G ' "$log" \
+  || fail "override: sold-magic not capped from POKOIN_DAILY_MEM_SOLD_MAGIC: $(grep -- '--unit=pokoin-daily-sold-magic-' "$log")"
+grep -q -- '--unit=pokoin-daily-sold-[0-9]\{8\}.*--game gundam,one_piece$' "$log" \
+  || fail "override: sold not replaying the games from POKOIN_CT_SOLD_GAMES_FIRST: $(grep -- '--unit=pokoin-daily-sold-' "$log")"
+grep -q -- '--unit=pokoin-daily-sold-magic-[0-9]\{8\}.*--game magic$' "$log" \
+  || fail "override: magic is still its own call: $(grep -- '--unit=pokoin-daily-sold-magic-' "$log")"
 grep -q -- '--unit=pokoin-daily-artwork-.*--name catalog-artwork -- '"$tmp"'/bin/ai-python scripts/match-refreshed-pokemon-artwork.py' "$log" \
   || fail "gpu artwork: leased command not scoped as before: $(grep -- '--unit=pokoin-daily-artwork-' "$log")"
 
@@ -216,7 +257,7 @@ notify_line="$(grep 'cardtrader-daily-notify.py' "$log")"
 [[ "$notify_line" == *"artwork=137"* && "$notify_line" == *"--exit-code 1"* ]] \
   || fail "artwork 137: summary $notify_line"
 [[ "$notify_line" == *"dump=0"* ]] || fail "artwork 137: the dump was not waited on: $notify_line"
-for want in "cards stage" "prices stage" "sold stage"; do
+for want in "cards stage" "prices stage" "sold stage" "sold-magic stage"; do
   grep -q "^$want$" "$log" || fail "artwork 137: stage after it never ran ($want)"
 done
 
@@ -228,12 +269,13 @@ env DUMP_SLEEP=0.2 "${scoped[@]}" POKOIN_CT_DUMP_BIN="$tmp/bin/dump-killed" \
 (( code != 0 )) || fail "dump 137: runner exited 0"
 notify_line="$(grep 'cardtrader-daily-notify.py' "$log")"
 [[ "$notify_line" == *"dump=137"* ]] || fail "dump 137: summary $notify_line"
-for want in "cards stage" "prices stage" "sold stage"; do
+for want in "cards stage" "prices stage" "sold stage" "sold-magic stage"; do
   grep -q "^$want$" "$log" || fail "dump 137: stage after the wait never ran ($want)"
 done
 
-# 7. A missing or non-executable prices/sold binary fails its stage with 127; the
-#    POKOIN_CT_SOLD=off switch still skips sold with 0.
+# 7. A missing or non-executable prices/sold binary fails its stage with 127; an unusable
+#    SOLD_BIN fails both sold stages with it; the POKOIN_CT_SOLD=off switch still skips both
+#    with 0.
 for pair in "prices:POKOIN_CT_PRICE_BIN" "sold:POKOIN_CT_SOLD_BIN"; do
   stage="${pair%%:*}" var="${pair#*:}"
   : >"$log"
@@ -243,6 +285,8 @@ for pair in "prices:POKOIN_CT_PRICE_BIN" "sold:POKOIN_CT_SOLD_BIN"; do
     (( code != 0 )) || fail "$stage $missing: runner exited 0"
     notify_line="$(grep 'cardtrader-daily-notify.py' "$log")"
     [[ "$notify_line" == *"$stage=127"* ]] || fail "$stage $missing: summary $notify_line"
+    [[ "$var" != POKOIN_CT_SOLD_BIN || "$notify_line" == *"sold-magic=127"* ]] \
+      || fail "sold $missing: the magic half was not refused with 127 as well: $notify_line"
     grep -q "not executable: $missing" "$tmp/err" || fail "$stage $missing: nothing named the path"
     : >"$log"
   done
@@ -250,7 +294,8 @@ done
 : >"$log"
 env "${scoped[@]}" POKOIN_CT_SOLD_BIN="$tmp/bin/nope" POKOIN_CT_SOLD=off bash "$runner" >/dev/null 2>&1 || true
 notify_line="$(grep 'cardtrader-daily-notify.py' "$log")"
-[[ "$notify_line" == *"sold=0"* ]] || fail "POKOIN_CT_SOLD=off: summary $notify_line"
+[[ "$notify_line" == *"sold=0"* && "$notify_line" == *"sold-magic=0"* ]] \
+  || fail "POKOIN_CT_SOLD=off: summary $notify_line"
 grep -q -- '--unit=pokoin-daily-sold-' "$log" && fail "POKOIN_CT_SOLD=off: sold was started anyway"
 
 # 8. An empty cap is a programming error: the stage is refused with 2 and named, and the
@@ -263,7 +308,7 @@ notify_line="$(grep 'cardtrader-daily-notify.py' "$log")"
 [[ "$notify_line" == *"cards=2"* ]] || fail "empty cap: summary $notify_line"
 grep -q 'stage cards has no memory cap' "$tmp/err" || fail "empty cap: cards not named on stderr"
 grep -q -- '--unit=pokoin-daily-cards-' "$log" && fail "empty cap: cards was started uncapped"
-for want in "prices stage" "sold stage"; do
+for want in "prices stage" "sold stage" "sold-magic stage"; do
   grep -q "^$want$" "$log" || fail "empty cap: stage after cards never ran ($want)"
 done
 
@@ -272,7 +317,7 @@ done
 env -u POKOIN_DAILY_SCOPES PATH="$tmp/bin-nosr" "${stubs[@]}" bash "$runner" >/dev/null 2>"$tmp/err" || true
 [[ "$(grep -c 'stages run without their own scope' "$tmp/err")" == 1 ]] \
   || fail "fallback: want one line on stderr, got $(grep -c 'stages run without their own scope' "$tmp/err")"
-for want in "node scripts/refresh-all-cardtrader-catalogues.cjs --apply" "cards stage" "prices stage" "sold stage"; do
+for want in "node scripts/refresh-all-cardtrader-catalogues.cjs --apply" "cards stage" "prices stage" "sold stage" "sold-magic stage"; do
   grep -qF "$want" "$log" || fail "fallback: stage never ran ($want)"
 done
 grep -q -- '--unit=' "$log" && fail "fallback: a scope was started without systemd-run"
@@ -326,7 +371,7 @@ grep -q '^run-all-cardtrader-daily: preflight: no start marker (systemd-run stat
 [[ "$(grep -c '^preflight ran$' "$log")" == 0 ]] \
   || fail "scope refused: the stage was started a second time, directly"
 for want in "node scripts/refresh-all-cardtrader-catalogues.cjs --apply" "ok" \
-  "cards stage" "prices stage" "sold stage"; do
+  "cards stage" "prices stage" "sold stage" "sold-magic stage"; do
   [[ "$(grep -cxF "$want" "$log")" == 1 ]] || fail "scope refused: a later stage did not run exactly once ($want)"
 done
 [[ "$notify_line" == *"sold=0"* ]] || fail "scope refused: later stages not reported: $notify_line"
@@ -427,7 +472,8 @@ grep -q '^systemctl --user stop --no-block pokoin-daily-pictures-[0-9]\{8\}T[0-9
   || fail "dump interrupted: the running stage scope was not stopped: $(grep '^systemctl' "$log")"
 
 # 14. A directory is not an executable stage binary: prices and sold fail with 127 and name
-#     the path (the -x test alone is true for a directory).
+#     the path (the -x test alone is true for a directory), and a directory SOLD_BIN fails the
+#     sold stage and the sold-magic stage alike.
 for pair in "prices:POKOIN_CT_PRICE_BIN" "sold:POKOIN_CT_SOLD_BIN"; do
   stage="${pair%%:*}" var="${pair#*:}"
   : >"$log"
@@ -436,6 +482,8 @@ for pair in "prices:POKOIN_CT_PRICE_BIN" "sold:POKOIN_CT_SOLD_BIN"; do
   (( code != 0 )) || fail "$stage directory: runner exited 0"
   notify_line="$(grep 'cardtrader-daily-notify.py' "$log")"
   [[ "$notify_line" == *"$stage=127"* ]] || fail "$stage directory: summary $notify_line"
+  [[ "$var" != POKOIN_CT_SOLD_BIN || "$notify_line" == *"sold-magic=127"* ]] \
+    || fail "sold directory: the magic half was not refused with 127 as well: $notify_line"
   grep -q "not executable: $tmp/bin" "$tmp/err" || fail "$stage directory: nothing named the path: $(cat "$tmp/err")"
   grep -q -- "--unit=pokoin-daily-$stage-" "$log" && fail "$stage directory: a scope was started for it"
 done
@@ -499,7 +547,7 @@ for once in "preflight ran" "node scripts/refresh-all-cardtrader-catalogues.cjs 
   "ok" "ai-python scripts/refresh-all-cardtrader-pictures.py" \
   "python3 scripts/sync-catalog-pictures.py" \
   "ai-python scripts/match-refreshed-pokemon-artwork.py" \
-  "cards stage" "prices stage" "sold stage"; do
+  "cards stage" "prices stage" "sold stage" "sold-magic stage"; do
   once_count="$(grep -Fxc "$once" "$log" || true)"
   [[ "$once_count" == 1 ]] || fail "no marker: '$once' ran $once_count times, want exactly once"
 done
@@ -630,7 +678,7 @@ for once in "preflight ran" "node scripts/refresh-all-cardtrader-catalogues.cjs 
   "ok" "ai-python scripts/refresh-all-cardtrader-pictures.py" \
   "python3 scripts/sync-catalog-pictures.py" \
   "ai-python scripts/match-refreshed-pokemon-artwork.py" \
-  "cards stage" "prices stage" "sold stage"; do
+  "cards stage" "prices stage" "sold stage" "sold-magic stage"; do
   once_count="$(grep -Fxc "$once" "$log" || true)"
   [[ "$once_count" == 1 ]] || fail "no marker dir: '$once' ran $once_count times, want exactly once"
 done
@@ -658,5 +706,43 @@ sfile="$(find "$tmp/run20b" -maxdepth 1 -name '.stopping.*' 2>/dev/null | head -
 notify_line="$(grep 'cardtrader-daily-notify.py' "$log" || true)"
 [[ -n "$notify_line" && "$notify_line" == *"--exit-code 143"* && "$notify_line" == *"interrupted=143"* ]] \
   || fail "no marker dir, stop: summary $notify_line"
+
+# 21. The games replay killed by its cap: the line names the stage and the MemoryMax it died
+#     against, the magic replay still runs in its own scope, the run is not a success and the
+#     summary carries both stages. Magic killed the other way round leaves the games result
+#     alone. Without a scope of its own the same line names no cap, because the stage had none.
+: >"$log"
+code=0
+env SOLD_STAGE_EXIT=137 "${scoped[@]}" bash "$runner" >/dev/null 2>"$tmp/err" || code=$?
+(( code != 0 )) || fail "sold 137: runner exited 0"
+grep -q '^run-all-cardtrader-daily: sold: killed (status 137; MemoryMax 8G)$' "$tmp/err" \
+  || fail "sold 137: the kill does not name the stage and its cap: $(cat "$tmp/err")"
+grep -q '^sold-magic stage$' "$log" || fail "sold 137: the magic replay never ran: $(cat "$log")"
+[[ "$(grep -cxF "sold stage" "$log")" == 1 ]] || fail "sold 137: the games replay ran more than once"
+grep -q -- '--unit=pokoin-daily-sold-magic-[0-9]\{8\}T[0-9]\{6\}Z -p MemoryMax=12G ' "$log" \
+  || fail "sold 137: the magic replay ran without its own scope: $(grep -- '--unit=pokoin-daily-sold-magic-' "$log")"
+notify_line="$(grep 'cardtrader-daily-notify.py' "$log")"
+[[ "$notify_line" == *"sold=137"* && "$notify_line" == *"sold-magic=0"* && "$notify_line" == *"--exit-code 1"* ]] \
+  || fail "sold 137: summary $notify_line"
+: >"$log"
+code=0
+env MAGIC_STAGE_EXIT=137 "${scoped[@]}" bash "$runner" >/dev/null 2>"$tmp/err" || code=$?
+(( code != 0 )) || fail "sold-magic 137: runner exited 0"
+grep -q '^run-all-cardtrader-daily: sold-magic: killed (status 137; MemoryMax 12G)$' "$tmp/err" \
+  || fail "sold-magic 137: the kill does not name the stage and its cap: $(cat "$tmp/err")"
+grep -q '^sold stage$' "$log" || fail "sold-magic 137: the games replay never ran"
+notify_line="$(grep 'cardtrader-daily-notify.py' "$log")"
+[[ "$notify_line" == *"sold=0"* && "$notify_line" == *"sold-magic=137"* ]] \
+  || fail "sold-magic 137: summary $notify_line"
+: >"$log"
+code=0
+env "${stubs[@]}" POKOIN_DAILY_SCOPES=off SOLD_STAGE_EXIT=137 bash "$runner" >/dev/null 2>"$tmp/err" || code=$?
+(( code != 0 )) || fail "sold 137 direct: runner exited 0"
+grep -q '^run-all-cardtrader-daily: sold: killed (status 137)$' "$tmp/err" \
+  || fail "sold 137 direct: the line does not name the stage without a cap: $(cat "$tmp/err")"
+grep -q 'MemoryMax' "$tmp/err" && fail "sold 137 direct: a cap was named for a stage that had none"
+notify_line="$(grep 'cardtrader-daily-notify.py' "$log")"
+[[ "$notify_line" == *"sold=137"* && "$notify_line" == *"sold-magic=0"* ]] \
+  || fail "sold 137 direct: summary $notify_line"
 
 echo "run-all-cardtrader-daily: ok"
