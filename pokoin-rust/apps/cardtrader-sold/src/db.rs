@@ -307,6 +307,6 @@ mod tests {
         );
         assert!(guard.contains("(target_day - date '2000-01-01')::int"));
         assert!(LOCK_DAY.contains("($2::date - date '2000-01-01')::int"));
-        assert!(LOCK_DAY.contains(&format!("pg_advisory_xact_lock($1::int")));
+        assert!(LOCK_DAY.contains("pg_advisory_xact_lock($1::int"));
     }
 }

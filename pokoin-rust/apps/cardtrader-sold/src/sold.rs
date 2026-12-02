@@ -366,7 +366,6 @@ fn level_recovers(day: Day, price: f64, seller: u32, pending: &[Pending]) -> boo
 struct Sale {
     facet: FacetKey,
     key: SoldKey,
-    listing: u64,
     price: f64,
     quantity: i64,
     seller: u32,
@@ -405,7 +404,6 @@ fn sale_of(
     Some(Sale {
         facet,
         key,
-        listing: episode.listing.id,
         price,
         quantity: i64::from(episode.listing.quantity),
         seller: episode.listing.seller,

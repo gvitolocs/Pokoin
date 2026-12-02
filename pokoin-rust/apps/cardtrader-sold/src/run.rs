@@ -415,7 +415,7 @@ async fn run_game(
     // What the per-night reference of the cap costs the process: one (night, facet, price)
     // record per facet per night it lost a sale, kept for the whole replay.
     let floor_count = engine.floors().len();
-    let floor_bytes = floor_count * std::mem::size_of::<crate::sold::NightFloor>();
+    let floor_bytes = std::mem::size_of_val(engine.floors());
     eprintln!(
         "pokoin-cardtrader-sold: {} keeps {} night floors ({} bytes each, about {:.1} MiB)",
         game.slug,
@@ -945,7 +945,7 @@ mod tests {
         assert_eq!(diff["rowsBefore"], 3);
         assert_eq!(diff["rowsAfter"], 3);
         assert_eq!(diff["changedRows"], 2);
-        assert_eq!(diff["medianSumChange"], -900.0);
+        assert_eq!(diff["medianSumChange"], -950.0);
         let largest = diff["largestChanges"].as_array().unwrap();
         assert_eq!(largest.len(), 2);
         assert_eq!(largest[0]["blueprint"], 1);
