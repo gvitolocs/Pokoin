@@ -197,6 +197,13 @@ function soldGraphMedian(values) {
 const SOLD_GRAPH_SHORT_LINE_DAYS = 2;
 
 /**
+ * How many points the rest of the plot has to hold to judge such a line at all.
+ * One day against one day, or one day against two, cannot say which side is the
+ * lone listing: below this the plot judges nothing and every point sizes the axis.
+ */
+const SOLD_GRAPH_PLOT_JUDGE_POINTS = 3;
+
+/**
  * The value the sold axis is sized to, over every plotted point of one graph. A
  * point is a number or `{ value, sampleCount, line }`, where `line` names the
  * series it is drawn on; a point quoting no line (today's Pokoin offer) is a
@@ -210,8 +217,11 @@ const SOLD_GRAPH_SHORT_LINE_DAYS = 2;
  *   `SOLD_GRAPH_OUTLIER_FACTOR` times that median is ignored for the extent, and
  *   one within it is not. Its sample count plays no part in that — a source that
  *   answered on a single day is the one listing that is not a market, whether it
- *   counts the sale or quotes a live price. A short line the plot has nothing else
- *   to compare with keeps its points.
+ *   counts the sale or quotes a live price. The rest of the plot has to hold
+ *   `SOLD_GRAPH_PLOT_JUDGE_POINTS` points to be that measure: a short line judged
+ *   by one or two days of somewhere else only says which of two lone days is
+ *   higher, so with fewer both of them size the axis. A short line the plot has
+ *   nothing else to compare with keeps its points for the same reason.
  *
  * An ignored point sizes no axis and is still drawn: `soldGraphY` pins it to the
  * axis top and `soldGraphOffScale` says which points those are, so the marker and
@@ -233,25 +243,25 @@ export function soldGraphAxisExtent(points) {
     group.push(index);
     lines.set(key, group);
   });
-  // What the rest of the plot says a line's price is like: null when nothing else
-  // is drawn, which is the case that keeps the line's own points.
-  const restMedian = new Map();
+  // What the rest of the plot says a line's price is like, and how many points said
+  // it: fewer than a judge's share and the plot measures a short line not at all.
+  const restPoints = new Map();
   lines.forEach((group, key) => {
     const rest = [];
     keys.forEach((other, index) => {
       if (other !== key) rest.push(values[index]);
     });
-    restMedian.set(key, rest.length ? soldGraphMedian(rest) : null);
+    restPoints.set(key, rest);
   });
   const overFactor = (value, median) => median > 0 && value > median * SOLD_GRAPH_OUTLIER_FACTOR;
   const ignored = (index) => {
     const key = keys[index];
     const group = lines.get(key) || [];
-    const rest = restMedian.get(key);
-    if (group.length <= SOLD_GRAPH_SHORT_LINE_DAYS && rest !== null) {
-      // The plot is the only judge a line this short has; with no other line to
-      // judge it by it keeps the comparison it always had.
-      return overFactor(values[index], rest);
+    const rest = restPoints.get(key) || [];
+    if (group.length <= SOLD_GRAPH_SHORT_LINE_DAYS
+      && rest.length >= SOLD_GRAPH_PLOT_JUDGE_POINTS) {
+      // The plot is the only judge a line this short has, and it is used whole.
+      return overFactor(values[index], soldGraphMedian(rest));
     }
     if (Number(list[index]?.sampleCount) !== 1) {
       return false;

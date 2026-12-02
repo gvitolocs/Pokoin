@@ -388,12 +388,11 @@ test('a day with one sale never sets the sold axis on its own', () => {
   ]), 200);
   // A line with nothing to compare against keeps its point.
   assert.equal(soldGraphAxisExtent([{ value: 620, sampleCount: 1, line: 'alone' }]), 620);
-  // A live-source day quotes no sample count, so it is no longer the axis for free:
-  // one day of a source at 900, with the rest of the plot at 20, does not size it.
+  // A live-source day quotes no sample count and always sets the ceiling.
   assert.equal(soldGraphAxisExtent([
     { value: 900, line: 'tcgplayer' },
     { value: 20, sampleCount: 5, line: 'sold' },
-  ]), 20);
+  ]), 900);
   // Series share one axis: an ignored day of one line cannot stretch it for the
   // other, and neither can the one cardmarket day this range has of it.
   assert.equal(soldGraphAxisExtent([...line, { value: 300, sampleCount: 6, line: 'cardmarket' }]), 48);
@@ -416,6 +415,31 @@ test('a line the range plots once is measured against the rest of the plot', () 
   // It is drawn against that axis and says so, and the tooltip quotes its own price.
   const flags = soldGraphOffScale(list.map((point) => point.value), scale.max);
   assert.deepEqual(flags.filter((flag) => flag.offScale), [{ value: 489_235, offScale: true }]);
+});
+
+test('a short line is not judged by one or two days of the rest', () => {
+  // One day against one day only says which lone day is higher, not which of them
+  // is a listing that left the market: the Pokoin day keeps the axis it sized
+  // before the plot could judge a short line at all.
+  assert.equal(soldGraphAxisExtent([
+    { value: 489_235, line: 'pokoin' },
+    { value: 30_000, line: 'tcgplayer' },
+  ]), 489_235);
+  // Two days to judge by are still not a market: their median would cut the
+  // Pokoin day out of the extent, and nothing here says which side is the outlier.
+  const two = [28_000, 32_000].map((value) => ({ value, line: 'tcgplayer' }));
+  assert.equal(soldGraphAxisExtent([{ value: 489_235, line: 'pokoin' }, ...two]), 489_235);
+});
+
+test('three days of the rest of the plot are enough to judge a short line', () => {
+  // The same Pokoin day over a source that answered on three days: now the plot
+  // holds a median, and a lone 489,235 against 28,000-45,000 is the listing that
+  // does not size the axis.
+  const three = [28_000, 32_000, 45_000].map((value) => ({ value, line: 'tcgplayer' }));
+  const list = [{ value: 489_235, line: 'pokoin' }, ...three];
+  assert.equal(soldGraphAxisExtent(list), 45_000);
+  assert.deepEqual(soldGraphOffScale(list.map((point) => point.value), 50_000)
+    .filter((flag) => flag.offScale), [{ value: 489_235, offScale: true }]);
 });
 
 test('two plotted days are still not a market of their own', () => {
@@ -465,6 +489,18 @@ test('a short line with nothing else on the plot keeps its points', () => {
     { value: 489_235, sampleCount: 1, line: 'pokoin' },
     { value: 30_000, sampleCount: 2, line: 'pokoin' },
   ]), 30_000);
+});
+
+test('a line that reached the plot with no days leaves nothing to judge by', () => {
+  // The Pokoin source answered on no day inside this range — the graph builds its
+  // points from what survives the range and the client-side drop — so the line
+  // contributes nothing to compare with, and the one TCGplayer day stands alone.
+  // Today's offer is a point with no line of its own: one against one.
+  assert.equal(soldGraphAxisExtent([
+    { value: 900, line: 'tcgplayer' },
+    { value: 20 },
+  ]), 900);
+  assert.equal(soldGraphAxisExtent([{ value: 900, line: 'tcgplayer' }]), 900);
 });
 
 test('a line with three points keeps the comparison it has', () => {
