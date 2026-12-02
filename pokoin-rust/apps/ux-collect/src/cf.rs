@@ -1,8 +1,8 @@
 //! The Cloudflare half: the GraphQL Analytics API, and the two files it feeds.
 //!
-//! An event row loses `clientIP` on its way to disk and gains `visitorKey`, so
-//! the archive can follow one visitor across the week without holding their
-//! address anywhere.
+//! An event row loses `clientIP` on its way to disk and gains `visitorKey`, so the
+//! archive can follow one visitor across the week without holding their address
+//! anywhere; `redact` strips the account references the url fields carry the same way.
 
 use std::future::Future;
 use std::io::Write;
@@ -16,6 +16,7 @@ use serde_json::{json, Value};
 use crate::day::{Day, Window};
 use crate::keys;
 use crate::out;
+use crate::redact;
 use crate::salt::Salt;
 use crate::windows::{self, LIMIT};
 
@@ -75,13 +76,14 @@ pub fn events_body(zone: &str, window: &Window, limit: u64) -> String {
     )
 }
 
-/// The POST body of one daily cut: `host` plus at most one other dimension.
+/// The POST body of one daily cut: `host` plus at most one other dimension. The
+/// dimensions are a selection under `dimensions`, not an argument of the group —
+/// as an argument the API refuses the query with `Expected :, found }`.
 pub fn daily_body(zone: &str, window: &Window, dimensions: &[&str]) -> String {
-    let dims = dimensions.join("\n          ");
-    let filter = dimensions.join(" ");
+    let dims = dimensions.join(" ");
     query(
         format!(
-            "query ListRequests($zoneTag: string, $filter: HttpRequestsAdaptiveFilter_InputObject) {{\n  viewer {{\n    zones(filter: {{ zoneTag: $zoneTag }}) {{\n      httpRequestsAdaptiveGroups(limit: 10000, filter: $filter, dimension: {{ {filter} }}) {{\n        count\n        dimensions {{\n          {dims}\n        }}\n      }}\n    }}\n  }}\n}}"
+            "query ListRequests($zoneTag: string, $filter: HttpRequestsAdaptiveFilter_InputObject) {{\n  viewer {{\n    zones(filter: {{ zoneTag: $zoneTag }}) {{\n      httpRequestsAdaptiveGroups(limit: 10000, filter: $filter, orderBy: [count_DESC]) {{\n        count\n        dimensions {{\n          {dims}\n        }}\n      }}\n    }}\n  }}\n}}"
         ),
         zone,
         window,
@@ -195,19 +197,20 @@ pub fn parse_groups(body: &str) -> Result<Vec<Value>, String> {
         .collect())
 }
 
-/// `clientIP` out, `visitorKey` in. A row without an IP is returned unchanged.
+/// `clientIP` out, `visitorKey` in, and the two url fields stripped of the account
+/// references they carry. A row without an IP keeps its own fields but is still
+/// stripped: no real account reference reaches the disk either way.
 pub fn visitor_row(salt: &Salt, row: &Value) -> Value {
-    let Some(ip) = row[IP_FIELD].as_str().map(str::to_string) else {
-        return row.clone();
-    };
     let mut out = serde_json::Map::new();
     for (key, value) in row.as_object().into_iter().flatten() {
         if key == IP_FIELD {
-            out.insert(VISITOR_FIELD.into(), json!(keys::visitor_key(salt, &ip)));
+            let ip = value.as_str().unwrap_or_default();
+            out.insert(VISITOR_FIELD.into(), json!(keys::visitor_key(salt, ip)));
         } else {
             out.insert(key.clone(), value.clone());
         }
     }
+    redact::row(salt, &mut out);
     Value::Object(out)
 }
 
@@ -519,12 +522,31 @@ mod tests {
             &window,
             &["clientRequestHTTPHost", "edgeResponseStatus"],
         );
-        assert!(body.contains("httpRequestsAdaptiveGroups(limit: 10000, filter: $filter"));
-        assert!(body.contains("dimension: { clientRequestHTTPHost edgeResponseStatus }"));
-        assert!(body.contains("count"));
-        assert!(body.contains("dimensions {"));
+        // The exact line the API answers: dimensions are a selection, never an
+        // argument, and the groups come back ordered by count.
+        assert!(
+            body.contains(
+                "httpRequestsAdaptiveGroups(limit: 10000, filter: $filter, orderBy: [count_DESC]) {"
+            ),
+            "{body}"
+        );
+        assert!(body.contains("count\ndimensions {\n          clientRequestHTTPHost edgeResponseStatus\n        }"), "{body}");
+        assert!(
+            !body.contains("dimension:"),
+            "the argument shape is what the API refused: {body}"
+        );
         assert!(body.contains("\"datetime_lt\":\"2026-12-01T00:00:00Z\""));
         assert_eq!(DAILY_DIMENSIONS.len(), 4);
+    }
+
+    #[test]
+    fn the_host_alone_cut_selects_only_the_host() {
+        let body = daily_body("z", &day().bounds(), &["clientRequestHTTPHost"]);
+        assert!(
+            body.contains("dimensions {\n          clientRequestHTTPHost\n        }"),
+            "{body}"
+        );
+        assert_eq!(body.matches("clientRequestHTTPHost").count(), 1);
     }
 
     #[test]
@@ -745,6 +767,42 @@ mod tests {
             1,
             "a partial file was left behind"
         );
+    }
+
+    #[tokio::test]
+    async fn the_written_events_hold_no_account_that_a_url_carried() {
+        let scratch = Scratch::new("cf-events-urls");
+        let dir = scratch.path();
+        let uid = "A1b2C3d4E5f6G7h8I9j0K1l2M3n4";
+        let mut row = event("rayZ", IP);
+        row["clientRequestPath"] = json!("/marketplace/en/users/madeupshop");
+        row["clientRequestQuery"] =
+            json!(format!("sellerUid={uid}&key={}&limit=20", "k".repeat(40)));
+        let graph = Fake::new(vec![events_page(&[row])]);
+        collect_events(&graph, "zone", &day(), &salt(), dir)
+            .await
+            .expect("a collected day");
+        let mut gz = Vec::new();
+        std::fs::File::open(dir.join(EVENTS_FILE))
+            .expect("written")
+            .read_to_end(&mut gz)
+            .expect("readable");
+        let mut text = String::new();
+        GzDecoder::new(gz.as_slice())
+            .read_to_string(&mut text)
+            .expect("gunzip");
+        for secret in [uid, "madeupshop", &"k".repeat(40)] {
+            assert!(
+                !text.contains(secret),
+                "a real reference reached disk:\n{text}"
+            );
+        }
+        assert!(
+            text.contains(&keys::user_key(&salt(), uid)),
+            "the uid was dropped, not keyed:\n{text}"
+        );
+        assert!(text.contains("key=redacted"), "{text}");
+        assert!(text.contains("limit=20"), "{text}");
     }
 
     #[tokio::test]

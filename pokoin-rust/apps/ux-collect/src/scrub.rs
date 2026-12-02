@@ -98,7 +98,8 @@ fn open_read(path: &Path) -> Result<Box<dyn BufRead + '_>, String> {
     })
 }
 
-/// One event file: every `clientIP` becomes a keyed `visitorKey`.
+/// One event file: every `clientIP` becomes a keyed `visitorKey` and every url
+/// loses the account references it carries.
 fn scrub_jsonl(path: &Path, salt: &Salt) -> Result<Option<FileReport>, String> {
     let name = file_name(path)?;
     let gzip = out::Sink::is_gzip(&name);
@@ -123,9 +124,12 @@ fn scrub_jsonl(path: &Path, salt: &Salt) -> Result<Option<FileReport>, String> {
         }
         let value: Value = serde_json::from_str(line)
             .map_err(|error| format!("{name} line {read} is not JSON: {error}"))?;
-        let keyed = if value.get(cf::IP_FIELD).is_some() {
-            changed = true;
-            cf::visitor_row(salt, &value)
+        let keyed = if value.is_object() {
+            let keyed = cf::visitor_row(salt, &value);
+            if keyed != value {
+                changed = true;
+            }
+            keyed
         } else {
             value
         };
@@ -257,6 +261,8 @@ mod tests {
 
     const IP: &str = "203.0.113.9";
     const UID: &str = "9f3c1b7e-0000-4000-8000-a1b2c3d4e5f6";
+    /// A made-up id of the shape a firebase uid has: 28 url-safe characters.
+    const SELLER: &str = "A1b2C3d4E5f6G7h8I9j0K1l2M3n4";
 
     fn salt(byte: u8) -> Salt {
         Salt([byte; 32])
@@ -464,6 +470,39 @@ mod tests {
             .rewritten
             .iter()
             .any(|file| file.name == cf::EVENTS_FILE));
+    }
+
+    #[test]
+    fn a_url_that_carries_an_account_is_scrubbed_even_with_no_address_in_the_row() {
+        let scratch = Scratch::new("scrub-url");
+        let dir = scratch.path().join("2026-11-30");
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let name = "cf-events.jsonl";
+        let raw = format!(
+            "{{\"datetime\":\"2026-11-30T00:00:00Z\",\"clientRequestPath\":\"/marketplace/en/users/madeupshop\",\"clientRequestQuery\":\"sellerUid={SELLER}&key={}&limit=20\"}}\n",
+            "k".repeat(40)
+        );
+        std::fs::write(dir.join(name), &raw).expect("writable");
+
+        let report = run(&dir, &salt(11));
+        assert!(report.errors.is_empty(), "{:?}", report.errors);
+        assert_eq!(report.rewritten.len(), 1, "{:?}", report.rewritten);
+        assert_eq!(report.rewritten[0].rows, 1);
+
+        let text = std::fs::read_to_string(dir.join(name)).expect("readable");
+        assert!(
+            !text.contains(SELLER) && !text.contains("madeupshop"),
+            "{text}"
+        );
+        assert!(!text.contains(&"k".repeat(40)), "{text}");
+        assert_eq!(
+            text,
+            format!(
+                "{{\"datetime\":\"2026-11-30T00:00:00Z\",\"clientRequestPath\":\"/marketplace/en/users/{}\",\"clientRequestQuery\":\"sellerUid={}&key=redacted&limit=20\"}}\n",
+                keys::user_key(&salt(11), "madeupshop"),
+                keys::user_key(&salt(11), SELLER),
+            )
+        );
     }
 
     #[test]

@@ -14,6 +14,7 @@ pub mod day;
 pub mod dbexport;
 pub mod keys;
 pub mod out;
+pub mod redact;
 pub mod run;
 pub mod salt;
 pub mod scrub;
