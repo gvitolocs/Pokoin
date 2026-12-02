@@ -68,16 +68,20 @@ pub fn product_ids(row:&Value)->Vec<i64>{
  for item in row.get("card_market_ids").and_then(Value::as_array).into_iter().flatten(){let id=item.as_i64().or_else(||item.as_f64().filter(|f|f.is_finite()&&f.fract()==0.0&&*f>=1.0&&*f<=9_007_199_254_740_992.0).map(|f|f as i64)).or_else(||item.as_str().and_then(|s|s.trim().parse::<i64>().ok()));if let Some(id)=id.filter(|id|*id>0){if !out.contains(&id){out.push(id)}}}
  out
 }
+/// The blueprint id the catalog confirmed: a digit string that is a positive number. A public card id is
+/// twice the blueprint id, and neither the request id nor a caller hint is one, so nothing else is trusted.
+fn confirmed_blueprint_id(ct_id:&str)->Option<String>{let ct_id=ct_id.trim();if ct_id.is_empty()||!ct_id.chars().all(|c|c.is_ascii_digit()){return None}if ct_id.parse::<i64>().unwrap_or(0)>0{Some(ct_id.to_owned())}else{None}}
 /// The blueprint table holding `card_market_ids` for a game. The name comes only from a `[a-z_]+` game id,
 /// never request text; the Cardmarket-sourced games have a `cardmarket_products` table instead and miss at runtime.
 fn blueprint_table(active_game:&str)->Option<String>{if active_game=="pokemon"{return Some("public.pokoin_pokemon_blueprints".into())}if rx(r"^[a-z_]+$").is_match(active_game){Some(format!("marketplace_{active_game}.cardtrader_blueprints"))}else{None}}
-/// The blueprint's `card_market_ids` jsonb: `Value::Null` when the game has no blueprint table, the query
-/// misses it, or the blueprint row is absent — never an error.
-async fn blueprint_product_ids(db:&DbPools,active_game:&str,blueprint_id:&str)->ApiResult<Value>{
- let Some(source)=blueprint_table(active_game) else {return Ok(Value::Null)};
+/// The blueprint's `card_market_ids` jsonb, or `Value::Null` for "no ids": unknown game, absent blueprint
+/// table or row, and any query failure (missing relation, timeout, permissions, pool). An optional read must
+/// never cost a redirect the address it used to give.
+async fn blueprint_product_ids(db:&DbPools,active_game:&str,blueprint_id:&str)->Value{
+ let Some(source)=blueprint_table(active_game) else {return Value::Null};
  let sql=format!("select card_market_ids from {source} where id = $1");
- let rows=match db.query(active_game,&sql,&[json!(blueprint_id.parse::<i64>().unwrap_or(0))]).await {Err(e) if e.is_table_missing()=>vec![],r=>r?};
- Ok(rows.into_iter().next().and_then(|row|row.get("card_market_ids").cloned()).unwrap_or_default())
+ let rows=db.query(active_game,&sql,&[json!(blueprint_id.parse::<i64>().unwrap_or(0))]).await.unwrap_or_default();
+ rows.into_iter().next().and_then(|row|row.get("card_market_ids").cloned()).unwrap_or_default()
 }
 async fn row_for(db:&DbPools,game:&str,id:&str)->ApiResult<Option<Value>> {
  let rows=match db.query(game,include_str!("fixtures/cardmarket/baseQuery.sql"),&[json!(id.parse::<i64>().unwrap_or(0))]).await {
@@ -113,8 +117,9 @@ async fn stored_urls(db:&DbPools,game:&str,public_id:&str,leftover:&str,locale:&
  Ok(merge_matches(&printing,&rows,locale))
 }
 async fn stored_url(db:&DbPools,game:&str,public_id:&str,leftover:&str,locale:&str)->ApiResult<String>{Ok(stored_urls(db,game,public_id,leftover,locale).await?.into_iter().next().map(|m|m.url).unwrap_or_default())}
-/// The card row and the keys its stored links hang off (`active` game, public id, stored-link key).
-async fn lookup(db:&DbPools,game:&str,id:&str,hint:&str)->ApiResult<(Value,String,String,String)>{
+/// The card row, the keys its stored links hang off (`active` game, public id, stored-link key) and the
+/// blueprint id the catalog confirmed — the only key the `card_market_ids` read may use.
+async fn lookup(db:&DbPools,game:&str,id:&str,hint:&str)->ApiResult<(Value,String,String,String,Option<String>)>{
  let key=if id.is_empty(){hint}else{id};let hit=crate::redirects::catalog_ids_for_any_game(db,game,key).await?;let active=hit.as_ref().map(|(g,_)|g.as_str()).unwrap_or(game).to_owned();
  let leftover=if !hint.is_empty()&&hint!=id{hint.to_owned()}else{hit.as_ref().map(|(_,h)|h.ct_id.clone()).unwrap_or_default()};let public=hit.as_ref().map(|(_,h)|h.card_id.clone()).filter(|s|!s.is_empty()).unwrap_or_else(||id.to_owned());
  let mut row=if !public.is_empty(){match row_for(db,&active,&public).await{Err(e) if e.is_table_missing()=>None,r=>r?}}else{None};
@@ -122,7 +127,7 @@ async fn lookup(db:&DbPools,game:&str,id:&str,hint:&str)->ApiResult<(Value,Strin
  if let Some((_,hit))=&hit {if row.is_none()&&!hit.name.is_empty(){row=Some(json!({"card_id":if leftover.is_empty(){&public}else{&leftover},"name":hit.name,"expansion_name":hit.set_name,"expansion_number":hit.card_number}))}else if let Some(row)=row.as_mut(){if text(row,"expansion_number").is_empty()&&!hit.card_number.is_empty(){row["expansion_number"]=json!(hit.card_number)}}}
  let row=row.ok_or_else(||ApiError::not_found("Blueprint not found."))?;
  if is_misprint(&row){return Err(ApiError::new(409,"Cardmarket does not have a dedicated Pokémon Misprints singles section. Please search Cardmarket manually or list the misprint directly on Pokoin.").with_code("CARDMARKET_MISPRINT_UNSUPPORTED"))}
- let stored_key=if leftover.is_empty(){id.to_owned()}else{leftover};Ok((row,active,public,stored_key))
+ let stored_key=if leftover.is_empty(){id.to_owned()}else{leftover};let blueprint=hit.as_ref().and_then(|(_,h)|confirmed_blueprint_id(&h.ct_id));Ok((row,active,public,stored_key,blueprint))
 }
 fn generated(row:&Value,active:&str,locale:&str)->ApiResult<String>{
  let ids=product_ids(row);if ids.len()==1{let url=product_id_url(active,locale,ids[0]);if !url.is_empty(){return Ok(url)}}
@@ -130,16 +135,17 @@ fn generated(row:&Value,active:&str,locale:&str)->ApiResult<String>{
  if target.is_empty(){return Err(ApiError::not_found("No Cardmarket URL candidate found."))}Ok(target)
 }
 pub async fn resolve(db:&DbPools,game:&str,id:&str,hint:&str,locale:&str)->ApiResult<String>{
- let (mut row,active,public,stored_key)=lookup(db,game,id,hint).await?;
+ let (mut row,active,public,stored_key,blueprint)=lookup(db,game,id,hint).await?;
  let stored=stored_url(db,&active,&public,&stored_key,locale).await?;if !stored.is_empty(){return Ok(stored)}
- row["card_market_ids"]=blueprint_product_ids(db,&active,&stored_key).await?;generated(&row,&active,locale)
+ if let Some(blueprint)=blueprint{row["card_market_ids"]=blueprint_product_ids(db,&active,&blueprint).await}
+ generated(&row,&active,locale)
 }
 /// What `resolve` opens (`primary`) plus every stored verified match behind it; `matches` is empty when the
 /// button falls back to a generated product or search URL.
 pub async fn matches(db:&DbPools,game:&str,id:&str,hint:&str,locale:&str)->ApiResult<(String,Vec<Match>)>{
- let (mut row,active,public,stored_key)=lookup(db,game,id,hint).await?;
+ let (mut row,active,public,stored_key,blueprint)=lookup(db,game,id,hint).await?;
  let all=stored_urls(db,&active,&public,&stored_key,locale).await?;
- if all.is_empty(){row["card_market_ids"]=blueprint_product_ids(db,&active,&stored_key).await?}
+ if all.is_empty(){if let Some(blueprint)=blueprint{row["card_market_ids"]=blueprint_product_ids(db,&active,&blueprint).await}}
  let primary=match all.first(){Some(m)=>m.url.clone(),None=>generated(&row,&active,locale)?};Ok((primary,all))
 }
 #[cfg(test)]mod tests{use super::*;
@@ -190,6 +196,18 @@ pub async fn matches(db:&DbPools,game:&str,id:&str,hint:&str,locale:&str)->ApiRe
   assert!(product_ids(&json!({"card_market_ids":{"a":1}})).is_empty());
   assert!(product_ids(&json!({"card_market_ids":[0,-3]})).is_empty());
   assert!(product_ids(&json!({"name":"Rotom"})).is_empty());
+ }
+ #[test]fn only_the_catalog_digit_id_is_a_blueprint_id(){
+  assert_eq!(confirmed_blueprint_id("418480").as_deref(),Some("418480"));
+  assert_eq!(confirmed_blueprint_id(" 418480 ").as_deref(),Some("418480"));
+  assert_eq!(confirmed_blueprint_id("").as_deref(),None);
+  assert_eq!(confirmed_blueprint_id("  ").as_deref(),None);
+  assert_eq!(confirmed_blueprint_id("abc").as_deref(),None);
+  assert_eq!(confirmed_blueprint_id("418480x").as_deref(),None);
+  assert_eq!(confirmed_blueprint_id("x418480").as_deref(),None);
+  assert_eq!(confirmed_blueprint_id("0").as_deref(),None);
+  assert_eq!(confirmed_blueprint_id("000").as_deref(),None);
+  assert_eq!(confirmed_blueprint_id("9223372036854775808").as_deref(),None);
  }
  #[test]fn one_product_id_opens_the_product_page_not_a_search(){
   let row=json!({"card_id":"836960","name":"Rotom","expansion_name":"Delta Reign","expansion_number":"034","card_market_ids":[918850]});
