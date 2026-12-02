@@ -496,3 +496,12 @@ money = false
 entry = ["solid/src/pages/EmailPreferences.jsx"]
 proof = ["pokoin-rust/crates/accounts/src/email.rs", "pokoin-rust/crates/commerce/src/email.rs", "pokoin-rust/crates/commerce/tests/firestore_flow.rs::seller_sale_notifications_claim_the_real_firestore_marker"]
 status = "partial"
+
+# PH-C051: a single-card grid/rail tile is the picture plus an Ask/Bid quote bar and a trend chip.
+[[flow]]
+id = "card-tile-quote"
+name = "Card tile shows a stock quote: ask, bid and trend over the art"
+money = true
+entry = ["solid/src/components/CardTile.jsx", "market/src/price-unit.js", "market/src/identity.js", "home/home.css"]
+proof = ["market/src/stock-quote.test.js", "solid/src/components/tiles.test.js::PH-C051: a single-card grid tile becomes a stock quote (ask / bid / trend)", "pokoin-rust/crates/catalog/src/card.rs::quote_tile_bid_and_trend_pass_through_only_when_present"]
+status = "partial"
