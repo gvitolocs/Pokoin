@@ -12,6 +12,7 @@ import { marketUrl } from '@market/punchouts.js';
 import { normalizeSearchTab, searchFetchOptions, uniqueSellers } from '@market/search-kind.js';
 import { cardsForPrint, loadSearchPrintPage } from '@market/search-print.js';
 import { Action, track } from '@market/track.js';
+import { searchJourney, trackJourney } from '@market/ux-journey.js';
 import CardSelectGrid from '../components/CardSelectGrid.jsx';
 import CardTile from '../components/CardTile.jsx';
 import { SkeletonTile } from '../components/Carousel.jsx';
@@ -310,7 +311,9 @@ export default function Search() {
       putTotal(snap.total);
       setError('');
       setLoading(false);
-      if (req.tab !== 'users' && snap.cards[0]) {
+      // A restored snapshot is a paint, not a search: with no term there was
+      // never a query to have submitted.
+      if (req.tab !== 'users' && snap.cards[0] && req.query.trim()) {
         track(Action.searchSubmit, snap.cards[0], { query: req.query, resultCount: snap.cards.length });
       }
       stopRestore = restoreScroll(current);
@@ -376,7 +379,10 @@ export default function Search() {
       } else if (Number.isFinite(Number(data?.total))) {
         putTotal(Number(data.total) || 0);
       }
-      if (next[0]) {
+      // The journey records the search that was answered, including the one
+      // that answered nothing; the card event keeps needing a row to point at.
+      searchJourney(req.query, next.length, { tab: req.tab });
+      if (next[0] && req.query.trim()) {
         track(Action.searchSubmit, next[0], { query: req.query, resultCount: next.length });
       }
       setLoading(false);
@@ -411,6 +417,10 @@ export default function Search() {
 
     const fail = (err) => {
       if (state.cancelled) return;
+      trackJourney('error_shown', {
+        type: 'search',
+        code: String(err?.code || (err?.status ? `http_${err.status}` : 'search_failed')),
+      });
       setError(err?.message || 'Search failed.');
       setLoading(false);
     };
