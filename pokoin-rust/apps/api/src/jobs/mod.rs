@@ -1,4 +1,5 @@
 //! Native one-shot Pi timer jobs. Never invoke the retired Node backend.
+mod account_dates;
 mod cardtrader;
 mod eur;
 mod facet_prices;
@@ -63,6 +64,7 @@ impl Options {
 pub async fn run(name: &str) -> Result<()> {
     let options = Options::parse(std::env::args().skip(1));
     match name {
+        "account-dates" => account_dates::run(&options).await,
         "eur-orders-sweep" => eur::run(&options).await,
         "referral-reconcile" => referral::run(&options).await,
         "cardtrader-seller-reconcile" => cardtrader::run(&options).await,
