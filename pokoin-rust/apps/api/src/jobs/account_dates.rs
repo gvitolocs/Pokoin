@@ -371,9 +371,9 @@ mod tests {
             NOW,
             move || async move { Ok(listing(rows)) },
             |_bound| {
-                Box::pin(
-                    async { Err::<u64, _>(anyhow::anyhow!("the database refused the insert")) },
-                )
+                Box::pin(async {
+                    Err::<u64, _>(anyhow::anyhow!("the database refused the insert"))
+                })
             },
         )
         .await
