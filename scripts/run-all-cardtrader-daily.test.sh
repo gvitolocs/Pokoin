@@ -42,6 +42,8 @@ export PATH="$tmp/bin:$PATH"
 export POKOIN_GPU_LEASE="$tmp/bin/gpu-lease" POKOIN_AI_PYTHON="$tmp/bin/ok" POKOIN_CT_PRICE_BIN="$tmp/bin/ok" POKOIN_CT_SOLD_BIN="$tmp/bin/ok"
 export POKOIN_CARD_REFRESH_BIN="$tmp/bin/ok"
 export POKOIN_CATALOG_RUN_ROOT="$tmp/run"
+# Cases 1 and 2 exercise the fallback: the stages run directly, without their own scope.
+export POKOIN_DAILY_SCOPES=off
 
 # 1. A full run whose dump fails reports every stage and exits 1.
 POKOIN_CT_DUMP_BIN="$tmp/bin/dump-fails" bash "$tmp/repo/scripts/run-all-cardtrader-daily.sh" && fail "dump failure must exit 1"
