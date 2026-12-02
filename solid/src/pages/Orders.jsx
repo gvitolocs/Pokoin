@@ -23,9 +23,11 @@ import {
   filterOrdersByArchive,
   fulfillmentLabel,
   holdMinutesLeft,
+  isSoldOrder,
   orderStatus,
   visibleOrders,
 } from '@market/order-status.js';
+import { trackJourney } from '@market/ux-journey.js';
 import { Alert, DeskPanel, EmptyDesk } from '../components/Desk.jsx';
 import RequireSignIn from '../components/RequireSignIn.jsx';
 import RowThumb from '../components/inventory/RowThumb.jsx';
@@ -109,6 +111,25 @@ function OrdersDesk(props) {
           toCountry: order.shippingAddressCountryCode,
         }),
       }));
+    },
+  );
+
+  // Stripe's return only means the tab came back: the journey records the
+  // checkout as completed when the webhook has actually paid the order. The
+  // once-per-tab key is the order id, so reopening /orders?eur_session=… on the
+  // same paid order stays quiet — and a remount of this component, which forgets
+  // the local guard below, stays quiet too.
+  let stripeTracked = '';
+  createEffect(
+    () => {
+      const id = props.focusOrder;
+      const order = id ? (bought() || []).find((row) => row.id === id) : null;
+      return order && isSoldOrder(order) ? order.id : '';
+    },
+    (orderId) => {
+      if (!orderId || stripeTracked === orderId) return;
+      stripeTracked = orderId;
+      trackJourney('checkout_completed', { type: 'stripe' }, { reportKey: `stripe:${orderId}` });
     },
   );
 

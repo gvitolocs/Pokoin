@@ -2,6 +2,11 @@
 """Artwork layout: leftover OCR + pixels, not CLIP inherit or Secret Rare."""
 from __future__ import annotations
 
+import contextlib
+import io
+import os
+import sys
+import tempfile
 import unittest
 from pathlib import Path
 
@@ -720,6 +725,152 @@ class LeftoverScans(unittest.TestCase):
                 self.skipTest(f"leftover {ct} missing")
             hit = MOD.classify_scan(path, name, number)
             self.assertEqual(hit["layout"], "bleed", msg=f"{name} {hit}")
+
+
+class CtIdSelection(unittest.TestCase):
+    def groups(self) -> dict[str, list[dict]]:
+        return {
+            "v1": [{"ct_id": 10}, {"ct_id": 11}],
+            "v2": [{"ct_id": "20"}],
+            "v3": [{"ct_id": 30, "card_id": 60}],
+        }
+
+    def test_empty_id_set_selects_nothing(self):
+        self.assertEqual(MOD.select_groups_by_ct_ids(self.groups(), set()), {})
+
+    def test_no_id_option_runs_every_group(self):
+        self.assertEqual(MOD.ct_id_action(False, set()), "all")
+        self.assertEqual(MOD.ct_id_action(False, {10}), "all")
+
+    def test_id_option_without_ids_classifies_nothing(self):
+        self.assertEqual(MOD.ct_id_action(True, set()), "none")
+        self.assertEqual(MOD.ct_id_action(True, {10}), "select")
+
+    def test_ids_in_two_groups_select_only_those_groups(self):
+        picked = MOD.select_groups_by_ct_ids(self.groups(), {11, 20})
+        self.assertEqual(set(picked), {"v1", "v2"})
+        self.assertEqual(picked["v1"], [{"ct_id": 10}, {"ct_id": 11}])
+
+    def test_id_in_no_group_selects_nothing(self):
+        self.assertEqual(MOD.select_groups_by_ct_ids(self.groups(), {999}), {})
+
+    def test_command_line_tokens_stay_strict(self):
+        self.assertEqual(MOD.parse_ct_ids(["10, 11", "20"]), {10, 11, 20})
+        self.assertEqual(MOD.parse_ct_ids(["12,,13"]), {12, 13})
+        self.assertEqual(MOD.parse_ct_ids([]), set())
+        with self.assertRaises(ValueError):
+            MOD.parse_ct_ids(["12,x"])
+
+    def test_id_file_skips_blank_lines_and_comments(self):
+        text = "# nightly 2026-12-02\n\n12 # note\n  13  \n"
+        self.assertEqual(MOD.parse_ct_ids(MOD.parse_ct_id_lines(text)), {12, 13})
+        self.assertEqual(MOD.parse_ct_id_lines("# only a comment\n\n"), [])
+
+
+class CtIdMainWiring(unittest.TestCase):
+    GROUPS = {
+        "v1": [{"ct_id": 10, "version": "v1"}],
+        "v2": [{"ct_id": 11, "version": "v2"}],
+    }
+
+    def run_main(self, argv: list[str], groups: dict[str, list[dict]] | None = None):
+        """Run main() with the database and the classifier patched out, in a scratch cwd
+        so the dry-run proposals file cannot land in the checkout."""
+        loaded: list[dict] = []
+        classified: list[list[str]] = []
+
+        def fake_load_groups(**kwargs):
+            loaded.append(kwargs)
+            source = groups if groups is not None else self.GROUPS
+            return {key: [dict(m) for m in members] for key, members in source.items()}
+
+        def fake_classify(selected, *args, **kwargs):
+            classified.append(sorted(selected))
+            return [], []
+
+        stdout = io.StringIO()
+        cwd = os.getcwd()
+        patched = {
+            "load_ocr_rows": lambda *a, **k: {},
+            "load_groups": fake_load_groups,
+            "index_leftovers": lambda *a, **k: {},
+            "classify_groups": fake_classify,
+        }
+        originals = {name: getattr(MOD, name) for name in patched}
+        with tempfile.TemporaryDirectory() as tmp:
+            os.chdir(tmp)
+            sys.argv = ["artwork-layout.py"] + argv
+            for name, value in patched.items():
+                setattr(MOD, name, value)
+            try:
+                with contextlib.redirect_stdout(stdout):
+                    code = MOD.main()
+            finally:
+                for name, value in originals.items():
+                    setattr(MOD, name, value)
+                sys.argv = ["artwork-layout.test.py"]
+                os.chdir(cwd)
+        return code, stdout.getvalue(), loaded, classified
+
+    def assert_classifies_nothing(self, argv: list[str]) -> None:
+        code, text, loaded, classified = self.run_main(argv)
+        self.assertEqual(code, 0, text)
+        self.assertIn("no ct ids given: nothing to classify", text)
+        self.assertEqual(loaded, [])
+        self.assertEqual(classified, [])
+        self.assertFalse(Path("scripts/out/artwork-repair-proposals.csv").exists())
+
+    def test_empty_ct_ids_option_classifies_no_group(self):
+        self.assert_classifies_nothing(["--ct-ids", ""])
+
+    def test_blank_ct_ids_option_classifies_no_group(self):
+        self.assert_classifies_nothing(["--ct-ids", " , "])
+
+    def test_empty_ct_id_file_classifies_no_group(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "ct-ids.txt"
+            path.write_text("")
+            self.assert_classifies_nothing(["--ct-id-file", str(path)])
+
+    def test_comment_only_ct_id_file_classifies_no_group(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "ct-ids.txt"
+            path.write_text("# nightly 2026-12-02\n\n")
+            self.assert_classifies_nothing(["--ct-id-file", str(path)])
+
+    def test_ids_from_file_and_option_are_unioned(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "ct-ids.txt"
+            path.write_text("11 # from the file\n")
+            code, _text, _loaded, classified = self.run_main(
+                ["--ct-ids", "10", "--ct-id-file", str(path)]
+            )
+        self.assertEqual(code, 0)
+        self.assertEqual(classified, [["v1", "v2"]])
+
+    def test_selected_ids_are_classified_and_strays_are_reported(self):
+        code, text, _loaded, classified = self.run_main(["--ct-ids", "11,999"])
+        self.assertEqual(code, 0)
+        self.assertEqual(classified, [["v2"]])
+        self.assertIn("no version group for ct_ids: 999", text)
+        self.assertNotIn("after --version filter", text)
+
+    def test_stray_id_report_mentions_the_version_filter(self):
+        code, text, _loaded, classified = self.run_main(
+            ["--version", "v1", "--ct-ids", "11"], groups={"v1": [{"ct_id": 10}]}
+        )
+        self.assertEqual(code, 0)
+        self.assertEqual(classified, [[]])
+        self.assertIn(
+            "no version group (after --version filter) for ct_ids: 11", text
+        )
+
+    def test_no_id_option_classifies_every_group(self):
+        code, text, loaded, classified = self.run_main([])
+        self.assertEqual(code, 0)
+        self.assertEqual(classified, [["v1", "v2"]])
+        self.assertNotIn("no ct ids given", text)
+        self.assertEqual(loaded, [{"limit": 0, "versions": None}])
 
 
 if __name__ == "__main__":

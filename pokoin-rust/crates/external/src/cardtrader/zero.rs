@@ -2078,6 +2078,32 @@ pub fn group_pg_picks(rows: &[Value]) -> PgPicks {
     out
 }
 
+/// One order's live picks of one line, under either key form.
+///
+/// [`group_pg_picks`] keys the rows by the line key they were written with, and
+/// a line has two (`{itemId}@{listingId}`, or the bare `{itemId}` of a list that
+/// could not tie it to a copy). A line is one sale either way
+/// ([`zero_claims::same_line`], the rule the pick handler applies), so every
+/// group of it belongs to it, in the order the rows were written.
+fn pg_lines_of(
+    pg_order: Option<&HashMap<String, Vec<Value>>>,
+    item_id: &str,
+    line_key: &str,
+) -> Vec<Value> {
+    let Some(lines) = pg_order else {
+        return Vec::new();
+    };
+    let mut out: Vec<Value> = lines
+        .iter()
+        .filter(|(key, _)| crate::cardtrader::zero_claims::same_line(key, line_key, item_id))
+        .flat_map(|(_, picks)| picks.iter())
+        .filter(|pick| text(pick.get("itemId"), 40) == item_id)
+        .cloned()
+        .collect();
+    out.sort_by_key(|pick| i64_field(pick, &["id"]).unwrap_or(0));
+    out
+}
+
 /// [`apply_picks`] with Postgres picks: an order with any Postgres pick takes
 /// its picked counts from there (the line's `picks`); others keep the
 /// Firestore counts of orders picked before the inventory picks shipped.
@@ -2093,8 +2119,9 @@ pub fn apply_picks_with(list: &mut Value, picks: &HashMap<String, Value>, pg: &P
         for line in order.get_mut("items").and_then(Value::as_array_mut).into_iter().flatten() {
             let quantity = line.get("quantity").and_then(Value::as_i64).unwrap_or(0);
             let line_key = text(line.get("lineKey"), 200);
+            let item_id = text(line.get("itemId"), 40);
             let entry = doc.and_then(|data| data.get(pick_field_key(&line_key)));
-            let pg_rows = pg_order.and_then(|lines| lines.get(&line_key)).cloned().unwrap_or_default();
+            let pg_rows = pg_lines_of(pg_order, &item_id, &line_key);
             let picked = match pg_order {
                 Some(_) => pg_rows.iter().map(|row| row["quantity"].as_i64().unwrap_or(0)).sum::<i64>(),
                 None => entry.and_then(|e| e.get("picked")).and_then(Value::as_i64).unwrap_or(0),
@@ -2139,7 +2166,9 @@ pub fn apply_picks_with(list: &mut Value, picks: &HashMap<String, Value>, pg: &P
 /// copies taken. The response says `listingsUnavailable` and the pick handler
 /// stays the guard.
 pub fn annotate_claims(list: &mut Value, rows: Option<&[Value]>, pg: &PgPicks) {
-    use crate::cardtrader::zero_claims::{line_picked_elsewhere, taken, BoxClaims, ClaimKind};
+    use crate::cardtrader::zero_claims::{
+        line_picked_elsewhere, same_line, taken, BoxClaims, ClaimKind,
+    };
     let Some(rows) = rows else {
         return;
     };
@@ -2197,16 +2226,20 @@ pub fn annotate_claims(list: &mut Value, rows: Option<&[Value]>, pg: &PgPicks) {
             let quantity = line.get("quantity").and_then(Value::as_i64).unwrap_or(0);
             // One line, one box: a line that already picked a box has no other
             // box to pick, and the handler refuses it with `line_already_picked`.
+            // The rows of either key form of the line count, the pick does.
             let line_picked: Vec<(String, String, i64)> = order_picks
                 .iter()
-                .filter(|(key, pick)| *key == line_key && text(pick.get("itemId"), 40) == item_id)
+                .filter(|(key, pick)| {
+                    same_line(key, &line_key, &item_id) && text(pick.get("itemId"), 40) == item_id
+                })
                 .map(|(key, pick)| {
                     let quantity = pick.get("quantity").and_then(Value::as_i64).unwrap_or(0);
                     (key.clone(), text(pick.get("listingId"), 80), quantity)
                 })
                 .collect();
-            let settled_elsewhere =
-                |listing: &str| line_picked_elsewhere(&line_picked, &line_key, listing) > 0;
+            let settled_elsewhere = |listing: &str| {
+                line_picked_elsewhere(&line_picked, &item_id, &line_key, listing) > 0
+            };
             // As the handler: other lines' live picks on the box; the same item
             // on another line holding it is refused outright (one live pick per
             // item and copy).
@@ -2215,7 +2248,8 @@ pub fn annotate_claims(list: &mut Value, rows: Option<&[Value]>, pg: &PgPicks) {
                 let mut same_item = false;
                 for (key, pick) in &order_picks {
                     if text(pick.get("listingId"), 80) != listing
-                        || (*key == line_key && text(pick.get("itemId"), 40) == item_id)
+                        || (same_line(key, &line_key, &item_id)
+                            && text(pick.get("itemId"), 40) == item_id)
                     {
                         continue;
                     }
@@ -5249,6 +5283,46 @@ mod tests {
         let back = annotated(items(), &before, &before, &[], &HashMap::new());
         assert_eq!(candidate(&back[0], N2)["taken"], false);
         assert_eq!(candidate(&back[0], N3)["taken"], false);
+    }
+
+    #[test]
+    fn a_bare_key_pick_settles_the_items_tied_line() {
+        // The pick row was written from a list that names only the item (the
+        // copy was unknown); the reload ties the same line to its copy. One
+        // sale line either way, so the list shows it picked and offers it no
+        // other box, exactly where the handler answers `line_already_picked`.
+        let before = vec![
+            stocked(N1, 1, "active", "box1·1", "2026-09-01T00:00:00.000Z"),
+            stocked(N2, 1, "active", "box2·1", "2026-09-02T00:00:00.000Z"),
+            stocked(N3, 1, "active", "box3·1", "2026-09-03T00:00:00.000Z"),
+        ];
+        let items = || {
+            vec![
+                item("11", "101", 1, 10),
+                item("12", "101", 1, 10),
+                item("13", "101", 1, 10),
+            ]
+        };
+        // Line 11 took N3's only copy under the bare key "11"; N1 gained it.
+        let mut after = before.clone();
+        after[0]["quantity_available"] = json!(2);
+        after[2] = stocked(N3, 0, "sold_out", "", "2026-09-03T00:00:00.000Z");
+        let picks = [live_pick("11", "11", N3, N1, "swap", 1, "box3·1")];
+        let out = annotated(items(), &before, &after, &picks, &HashMap::new());
+        assert_eq!(out[0]["lineKey"], json!(format!("11@{N1}")));
+        assert_eq!(out[0]["picked"], 1, "the bare-key row is this line's pick");
+        assert_eq!(
+            out[0]["ownTaken"], false,
+            "its own pick never takes its box"
+        );
+        assert_eq!(candidate(&out[0], N2)["taken"], true, "one line, one box");
+        assert_eq!(
+            out[0]["pickedFrom"],
+            json!([{ "listingId": N3, "location": "box3·1", "quantity": 1 }])
+        );
+        // A bare key is one item's line, never another item's: 13 keeps N1.
+        assert_eq!(out[2]["picked"], 0);
+        assert_eq!(candidate(&out[2], N1)["taken"], false);
     }
 
     #[test]

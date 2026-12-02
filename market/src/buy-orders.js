@@ -6,6 +6,7 @@ import { getJson } from './api.js';
 import { CONDITIONS, LIST_LANGS } from './card-desk.js';
 import { fiatFromPkn, formatFiatFromPkn, formatPkn, listingPriceToPkn } from './pkn.js';
 import { priceInputFromPkn } from './seller-currency.js';
+import { trackJourney } from './ux-journey.js';
 
 export const BUY_ORDER_DAYS = [
   { value: 1, label: '1 day' },
@@ -126,16 +127,24 @@ export function fetchBuyOrdersForMyListings(token) {
   return getJson(`${BASE}/for-my-listings`, authed(token));
 }
 
-export function createBuyOrder(body, token) {
-  return getJson(BASE, authed(token, { method: 'POST', body: JSON.stringify(body) }));
+/**
+ * A buy order is an open offer: it waits for a seller to accept, so the journey
+ * step is the offer being placed, not a purchase completing.
+ */
+export async function createBuyOrder(body, token) {
+  const result = await getJson(BASE, authed(token, { method: 'POST', body: JSON.stringify(body) }));
+  trackJourney('buy_order_placed', { type: 'buy_offer' }, { cardId: Number(body?.cardId) });
+  return result;
 }
 
 export function updateBuyOrder(id, body, token) {
   return getJson(orderPath(id), authed(token, { method: 'PATCH', body: JSON.stringify(body) }));
 }
 
-export function cancelBuyOrder(id, token) {
-  return getJson(orderPath(id), authed(token, { method: 'DELETE' }));
+export async function cancelBuyOrder(id, token) {
+  const result = await getJson(orderPath(id), authed(token, { method: 'DELETE' }));
+  trackJourney('buy_order_cancelled', { type: 'buy_offer' });
+  return result;
 }
 
 /**

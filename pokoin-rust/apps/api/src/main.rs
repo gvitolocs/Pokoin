@@ -749,6 +749,7 @@ fn commerce_fallback_router() -> Router {
         "/api/marketplace-cart-sync",
         "/api/marketplace-recents",
         "/api/marketplace-event",
+        "/api/marketplace-ux-event",
         "/api/marketplace-seller-shop",
         "/api/marketplace-seller-settings",
         "/api/seller-api-grants",
@@ -1099,6 +1100,33 @@ mod tests {
             "the bound is allowed"
         );
         assert_eq!(bounded_gate(16, 2, 0), (2, 0), "and so is no wait at all");
+    }
+
+    /// A journey step is sent by every visitor, including one whose commerce
+    /// domain is disabled — the fallback table is what that request gets. Without
+    /// its entry the path fell through to the API's own fallback instead of the
+    /// answer every other commerce route gives in that state.
+    #[tokio::test]
+    async fn a_disabled_commerce_domain_answers_the_journey_route_like_its_neighbours() {
+        use axum::body::Body;
+        use axum::extract::Request;
+        use tower::ServiceExt;
+        let app = commerce_fallback_router();
+        for path in ["/api/marketplace-event", "/api/marketplace-ux-event"] {
+            let response = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method(axum::http::Method::POST)
+                        .uri(path)
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE, "{path}");
+            assert_eq!(response.headers()["cache-control"], "no-store", "{path}");
+        }
     }
 
     #[tokio::test]

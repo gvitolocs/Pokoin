@@ -1,0 +1,17 @@
+[Unit]
+Description=Pokoin native job account-dates (Firebase Auth sign-up dates, dates only)
+After=network-online.target docker.service
+
+[Service]
+Type=oneshot
+User=nes
+Group=nes
+EnvironmentFile=-/srv/pokoin/rust/pokoin-api.env
+Environment=RUST_LOG=info
+# The job writes only with --apply; the lock path is the template's, so a
+# hand-run of the same job and this timer never overlap.
+ExecStart=/usr/bin/flock -n /run/lock/pokoin-rust-job-account-dates.lock /srv/pokoin/rust/current job account-dates --apply
+Nice=10
+TimeoutStartSec=20min
+MemoryMax=300M
+NoNewPrivileges=true

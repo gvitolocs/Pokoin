@@ -159,6 +159,12 @@ then Best Deal.
    eight units). Y-axis is 0–50 by tens, then 0–500, 0–2500, 0–5000, 0–50k,
    then 0–125k by 25k (2.5–5–10) — labels stay put
    while the line stretches to the panel. Not Collectr ungraded/graded SVG.
+   The **Pokoin** line beside the sold median is Pokoin's own listings for the
+   selected condition, language and **Reverse**: the history read carries
+   `pkCondition`, `pkLanguage` and `reverse`, and an answer that names another
+   facet is not drawn. Its last point is the **Best Deal** headline — the
+   cheapest live listing of that same pick — and a pick with no live listing has
+   no last point. A listing deleted on Pokoin is left out of the filtered line.
    **Inline List your card** form (Price, Currency PKN/EUR/USD/DKK, Qty, Condition, Language, Foil, chips
    1st Ed. / Sealed / Graded / Shipping, seller comment). **List card**
    POSTs `POST /api/marketplace-listings` with the Firebase ID token when the

@@ -202,7 +202,9 @@ fn stored(error: sqlx::Error) -> Box<ApiError> {
 /// [`plan_pick`] with the other lines of the order (one copy, one line; see
 /// `pokoin_external::cardtrader::zero_claims`). `live_pick` is the live row of
 /// this (order, item, copy), read after the listing locks: the same line
-/// replays, another line of the item holding that copy is refused.
+/// replays, another line of the item holding that copy is refused. Lines are
+/// compared with [`claims::same_line`], so the row of the bare item id and the
+/// request tied to a copy (or the reverse) are one line replaying itself.
 /// `box_claims` are the other lines' live picks on the picked copy, read
 /// after its row lock; `picked` is the locked row, so its stock is already
 /// net of sales and of live swaps. `line_picked` is what this line already
@@ -217,7 +219,11 @@ pub fn plan_claimed_pick(
     line_picked: i64,
 ) -> Claimed<Plan> {
     if let Some(row) = live_pick {
-        return if live::field(row, "line_key", 120) == request.line_key {
+        return if claims::same_line(
+            &live::field(row, "line_key", 120),
+            &request.line_key,
+            &request.item_id,
+        ) {
             Ok(Plan::Replay)
         } else {
             Err(Box::new(copy_taken()))
@@ -276,13 +282,15 @@ fn live_pick_sql() -> String {
 }
 
 /// The other lines' live picks on one copy of this order: another line is
-/// another (item, line key). A plain read after that copy's row lock: every
-/// claim on it is written under the same lock, so the ones committed before
-/// are seen and the next waits for this commit. No row lock here: an undo
-/// locks its pick row after the listings, never before.
-const CLAIMS_SQL: &str = "select kind, quantity::bigint from public.cardtrader_zero_picks \
-     where seller_uid = $1 and order_id = $2 and listing_id = $3 and state = 'picked' \
-       and not (item_id = $4 and line_key = $5)";
+/// another line key of the item, with [`claims::same_line`] deciding which keys
+/// are one line (the bare item id and every `{itemId}@{listingId}` key of it
+/// are one line, two different tied keys are two). A plain read after that
+/// copy's row lock: every claim on it is written under the same lock, so the
+/// ones committed before are seen and the next waits for this commit. No row
+/// lock here: an undo locks its pick row after the listings, never before.
+const CLAIMS_SQL: &str = "select item_id, line_key, kind, quantity::bigint \
+     from public.cardtrader_zero_picks \
+     where seller_uid = $1 and order_id = $2 and listing_id = $3 and state = 'picked'";
 
 /// The line's live picks, on every copy of the item (not only the one asked
 /// for, which [`live_pick_sql`] reads): a line takes one box, so a second tab
@@ -313,17 +321,20 @@ async fn read_claims(
     seller: &str,
     request: &InventoryPick,
 ) -> Claimed<BoxClaims> {
-    let rows: Vec<(String, i64)> = sqlx::query_as(CLAIMS_SQL)
+    let rows: Vec<(String, String, String, i64)> = sqlx::query_as(CLAIMS_SQL)
         .bind(seller)
         .bind(&request.order_id)
         .bind(request.listing_id)
-        .bind(&request.item_id)
-        .bind(&request.line_key)
         .fetch_all(&mut **tx)
         .await
         .map_err(stored)?;
     let mut out = BoxClaims::default();
-    for (kind, quantity) in rows {
+    for (item_id, line_key, kind, quantity) in rows {
+        if item_id == request.item_id
+            && claims::same_line(&line_key, &request.line_key, &request.item_id)
+        {
+            continue;
+        }
         out.add(&kind, quantity);
     }
     Ok(out)
@@ -353,6 +364,23 @@ async fn read_live(
 
 /// The first statement of every pick transaction (see `run_inventory_pick`).
 pub const ISOLATION_SQL: &str = "set transaction isolation level read committed";
+
+/// The per-line lock a pick or an undo takes before it reads or locks any row.
+/// The listing rows are not enough to serialize a line: two tabs of one line
+/// name different copies (a reload ties the line to another box), so they lock
+/// different rows and both pass the "one line, one box" and "one copy, one
+/// line" reads before either writes. The key is the line group
+/// [`claims::same_line`] compares (the seller, the order and the item) so a
+/// `{itemId}@{listingId}` request and a bare `{itemId}` one of the same line
+/// hash to it together, and two lines of one item (`{itemId}@{copy}` each, an
+/// allocation spread over boxes) are two groups. `jsonb_build_array` quotes
+/// every part, so no two (seller, order, item) triples that differ encode the
+/// same text. Pad 0, as the other keys of this repository
+/// (`cardtrader::sync::import_lock_key`); no other path takes it, and it is
+/// taken before any row lock of the transaction, so nothing inverts against
+/// the listing locks it then takes (the pick section of docs/CARDTRADER_ZERO.md).
+pub const LINE_LOCK_SQL: &str =
+    "select pg_advisory_xact_lock(hashtextextended(jsonb_build_array('zero-pick', $1::text, $2::text, $3::text)::text, 0))";
 
 fn insert_sql() -> String {
     format!(
@@ -447,6 +475,16 @@ async fn run_inventory_pick(
     // see each claim committed under those locks. A REPEATABLE READ or
     // SERIALIZABLE snapshot would be taken at the first read, before the locks.
     sqlx::query(ISOLATION_SQL).execute(&mut *tx).await?;
+    // One line group at a time, before any read or row lock (see
+    // `LINE_LOCK_SQL`): two tabs of one line, under either key form, are
+    // serialized here and nowhere else. A pick and an undo both take it, so an
+    // undo cannot slip between a line's two racing picks.
+    sqlx::query(LINE_LOCK_SQL)
+        .bind(seller)
+        .bind(&request.order_id)
+        .bind(&request.item_id)
+        .execute(&mut *tx)
+        .await?;
     let mut changed = Changed { rows: Vec::new() };
     let stored_allocated = |row: Option<&Value>| {
         row.and_then(|row| {
@@ -493,6 +531,7 @@ async fn run_inventory_pick(
                 .map_err(|e| *e)?;
             let line_picked = claims::line_picked_elsewhere(
                 &line_rows,
+                &request.item_id,
                 &request.line_key,
                 &request.listing_id.to_string(),
             );
@@ -543,10 +582,13 @@ async fn run_inventory_pick(
                         .bind(request.listing_id)
                         .fetch_optional(state.write_db())
                         .await?;
-                if existing
-                    .as_ref()
-                    .is_some_and(|row| live::field(row, "line_key", 120) != request.line_key)
-                {
+                if existing.as_ref().is_some_and(|row| {
+                    !claims::same_line(
+                        &live::field(row, "line_key", 120),
+                        &request.line_key,
+                        &request.item_id,
+                    )
+                }) {
                     return Err(copy_taken());
                 }
                 return Ok((existing.unwrap_or(Value::Null), Vec::new(), "unchanged"));
@@ -1236,5 +1278,99 @@ mod tests {
             );
         }
         assert!(body.find("begin()").unwrap() < isolation);
+    }
+
+    #[test]
+    fn the_line_group_lock_is_taken_before_any_read_or_row_lock() {
+        assert_eq!(
+            LINE_LOCK_SQL,
+            "select pg_advisory_xact_lock(hashtextextended(jsonb_build_array('zero-pick', \
+             $1::text, $2::text, $3::text)::text, 0))"
+        );
+        let source = include_str!("zero_picks.rs");
+        let body = &source[source.find("async fn run_inventory_pick(").unwrap()..];
+        let isolation = body
+            .find("sqlx::query(ISOLATION_SQL)")
+            .expect("isolation set");
+        let lock = body.find("sqlx::query(LINE_LOCK_SQL)").expect("line lock");
+        assert!(body.find("begin()").unwrap() < isolation, "begin first");
+        assert!(isolation < lock, "the lock follows the isolation level");
+        // One line group: the seller, the order and the item, in that bind order.
+        let binds = &body[lock..];
+        let seller = binds.find(".bind(seller)").expect("seller bound");
+        let order = binds.find(".bind(&request.order_id)").expect("order bound");
+        let item = binds.find(".bind(&request.item_id)").expect("item bound");
+        assert!(seller < order && order < item, "seller, order, item");
+        for read in [
+            "read_live(",
+            "lock_pair(",
+            "read_claims(",
+            "read_line_picks(",
+            "insert_sql(",
+        ] {
+            assert!(
+                lock < body.find(read).unwrap(),
+                "{read} before the line lock"
+            );
+        }
+    }
+
+    fn bare_request(action: &str, allocated: Option<&str>, quantity: i64) -> InventoryPick {
+        let mut body = json!({ "action": action, "orderId": "9001", "itemId": "502", "lineKey": "502", "listingId": A, "quantity": quantity });
+        if let Some(id) = allocated {
+            body["allocatedListingId"] = json!(id);
+        }
+        match parse_pick_body(&body).unwrap() {
+            PickBody::Inventory(request) => request,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_line_replays_its_own_row_under_the_other_key_form() {
+        let sold = listing(0, "sold_out", "box·1");
+        // A degraded list sends the bare item id for a line the healthy list had
+        // already picked under its tied key: one sale line, so that row replays.
+        let tied = json!({ "id": 1, "kind": "finalize", "quantity": 1, "line_key": "502@a" });
+        assert_eq!(
+            plan_claimed_pick(
+                &bare_request("pick", Some(A), 1),
+                &sold,
+                None,
+                Some(&tied),
+                claims_of(&[]),
+                0
+            )
+            .unwrap(),
+            Plan::Replay
+        );
+        // The same line the other way round: a healthy key over a bare row.
+        let bare = json!({ "id": 2, "kind": "finalize", "quantity": 1, "line_key": "502" });
+        assert_eq!(
+            plan_claimed_pick(
+                &request("pick", Some(A), 1),
+                &sold,
+                None,
+                Some(&bare),
+                claims_of(&[]),
+                0
+            )
+            .unwrap(),
+            Plan::Replay
+        );
+        // A second tied key of the same item is another line of a split item, so
+        // it never replays this row: the copy is taken, the seller must reload.
+        let split = json!({ "id": 3, "kind": "swap", "quantity": 1, "line_key": "502@b" });
+        assert_eq!(
+            code(plan_claimed_pick(
+                &request("pick", Some(A), 1),
+                &sold,
+                None,
+                Some(&split),
+                claims_of(&[]),
+                0
+            )),
+            "copy_already_picked"
+        );
     }
 }

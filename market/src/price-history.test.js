@@ -6,12 +6,19 @@ import {
   cmOfferFacet,
   fetchCardPriceHistory,
   graphGapDays,
+  pkOfferFacet,
   priceHistoryRange,
   priceSourceSeries,
   POKOIN_SOURCE,
   PRICE_SOURCES,
   PRICE_SOURCE_RANGES,
+  warmCardPriceHistory,
 } from './price-history.js';
+import {
+  peekCardPriceHistory,
+  resetCardPriceHistoryCacheForTests,
+  saveCardPriceHistory,
+} from './price-history-cache.js';
 import { soldGraphGapSegments, soldGraphHoverRows, soldGraphTailBridge } from './sold-graph.js';
 
 test('a range button is its own window ending today', () => {
@@ -409,6 +416,173 @@ test('the graph asks the floor and the language it plots', async () => {
     assert.match(urls[2], /[?&]cmLanguage=EN(&|$)/);
   } finally {
     globalThis.fetch = original;
+  }
+});
+
+/**
+ * The Pokoin leg of one window, of the facet the desk holds. `NM` · `EN` is the
+ * desk's headline listing (112.8 DKK), `SP` · `EN` the one beside it — the numbers
+ * the yellow line is drawn from, and the words the answer says it was read for.
+ */
+const POKOIN_DAYS = {
+  source: 'pokoin_listings',
+  currency: 'PKN',
+  metric: 'lowestAsk',
+  status: 'available',
+  condition: 'NM',
+  language: 'EN',
+  reverse: false,
+  days: [
+    { day: '2026-11-16', lowestAskPkn: 112.8, listingCount: 2 },
+    { day: '2026-11-15', lowestAskPkn: 118, listingCount: 3 },
+  ],
+};
+
+const historyOf = (pokoin) => ({ cardtrader: HISTORY.cardtrader, pokoin });
+
+test('the Pokoin line follows the selected condition, language and reverse', () => {
+  const asked = { pkCondition: 'NM', pkLanguage: 'EN' };
+  const rows = priceSourceSeries(historyOf(POKOIN_DAYS), asked);
+  const pokoin = rows.find((row) => row.key === 'pokoin');
+  assert.ok(pokoin, 'the answer of the picked facet is the line');
+  assert.deepEqual(pokoin.days, [{ day: '2026-11-15', pkn: 118 }, { day: '2026-11-16', pkn: 112.8 }]);
+  // A released chip: the same days are another selection's answer, so no line.
+  assert.deepEqual(
+    priceSourceSeries(historyOf(POKOIN_DAYS), { pkCondition: 'SP', pkLanguage: 'EN' })
+      .map((row) => row.key),
+    ['cardtrader_ask'],
+    'a cached window of another grade draws no Pokoin line',
+  );
+  assert.deepEqual(
+    priceSourceSeries(historyOf(POKOIN_DAYS), { pkCondition: 'NM', pkLanguage: 'DE' })
+      .map((row) => row.key),
+    ['cardtrader_ask'],
+    'nor does one of another language',
+  );
+  // The desk's Reverse chip is part of the selection too.
+  assert.deepEqual(
+    priceSourceSeries(historyOf(POKOIN_DAYS), { ...asked, reverse: true }).map((row) => row.key),
+    ['cardtrader_ask'],
+    'the normal-facet answer is not the reverse line',
+  );
+  assert.ok(priceSourceSeries(historyOf({ ...POKOIN_DAYS, reverse: true }), { ...asked, reverse: true })
+    .some((row) => row.key === 'pokoin'), 'and the reverse answer is');
+  // The spelling is the desk's, not the key's: `Poor` and `POOR` are one pick.
+  assert.ok(priceSourceSeries(historyOf({ ...POKOIN_DAYS, condition: 'POOR' }), { pkCondition: 'Poor', pkLanguage: 'EN' })
+    .some((row) => row.key === 'pokoin'), 'the desk grade and the answer word are one grade');
+  // An older server answers the whole window with no facet named: the line reads
+  // as it did before, for every selection, rather than vanishing from the desk.
+  const unfaceted = { ...POKOIN_DAYS, condition: null, language: null, reverse: null };
+  for (const facet of [asked, { pkCondition: 'SP', pkLanguage: '' }, { pkCondition: '', pkLanguage: '' }]) {
+    assert.ok(priceSourceSeries(historyOf(unfaceted), facet).some((row) => row.key === 'pokoin'),
+      `${JSON.stringify(facet)} is not contradicted by an answer that names nothing`);
+  }
+  // An answer naming the selection the desk released (any grade, any language).
+  assert.ok(priceSourceSeries(historyOf({ ...POKOIN_DAYS, condition: null, language: null }),
+    { pkCondition: '', pkLanguage: '' }).some((row) => row.key === 'pokoin'));
+});
+
+test('the Pokoin line is still called Pokoin', () => {
+  // The chips above the plot already say which grade and language is plotted: the
+  // legend, the key and the hover row keep the one word, facet-free.
+  const pokoin = (facet) => priceSourceSeries(historyOf(POKOIN_DAYS), facet).find((row) => row.key === 'pokoin');
+  assert.equal(pokoin({ pkCondition: 'NM', pkLanguage: 'EN' }).label, 'Pokoin');
+  assert.equal(priceSourceSeries(historyOf({ ...POKOIN_DAYS, condition: 'SP', language: 'JP', reverse: true }),
+    { pkCondition: 'SP', pkLanguage: 'JP', reverse: true })
+    .find((row) => row.key === 'pokoin').label, 'Pokoin');
+  assert.equal(POKOIN_SOURCE.label, 'Pokoin');
+  assert.ok(!/[·—-]/.test(POKOIN_SOURCE.label), 'no facet joined to the word');
+  const row = soldGraphHoverRows(
+    [{ ...pokoin({ pkCondition: 'NM', pkLanguage: 'EN' }), kind: 'source', days: [{ day: '2026-11-16', value: 112.8 }] }],
+    '2026-11-16',
+    { formatValue: (value) => `${value} PKN` },
+  ).rows[0];
+  assert.deepEqual({ label: row.label, text: row.text }, { label: 'Pokoin', text: '112.8 PKN' });
+});
+
+test('the Pokoin facet is the desk chip, in the Pokoin leg’s own words', () => {
+  // The desk holds `Poor`; the request carries `POOR`, and an absent word is the
+  // default selection rather than nobody having picked anything.
+  assert.deepEqual(pkOfferFacet('NM', 'EN'), { condition: 'NM', language: 'EN' });
+  assert.deepEqual(pkOfferFacet('poor', 'jp'), { condition: 'POOR', language: 'JP' });
+  assert.deepEqual(pkOfferFacet(undefined, undefined), { condition: 'NM', language: 'EN' });
+  // A released chip is the unfaceted ask, which is what the server answers for
+  // a window nobody narrowed.
+  assert.deepEqual(pkOfferFacet('', ''), { condition: '', language: '' });
+  assert.deepEqual(pkOfferFacet('', 'EN'), { condition: '', language: 'EN' });
+  assert.deepEqual(pkOfferFacet('NM', ''), { condition: 'NM', language: '' });
+  // A grade or a language the desk never lists asks nothing rather than a word
+  // the endpoint would refuse for the whole window.
+  assert.deepEqual(pkOfferFacet('EX', 'MINT'), { condition: '', language: '' });
+  // The languages the Pokoin desk lists that Cardmarket is never collected in.
+  assert.deepEqual(pkOfferFacet('NM', 'ID'), { condition: 'NM', language: 'ID' });
+});
+
+test('the graph asks the Pokoin line for the desk selection', async () => {
+  const original = globalThis.fetch;
+  const urls = [];
+  globalThis.fetch = async (url) => {
+    urls.push(String(url));
+    return new Response(JSON.stringify({ cardId: '612376', bucket: 'day' }), { status: 200 });
+  };
+  try {
+    // The desk's own first selection, which is what the arrow warmer asks too.
+    await fetchCardPriceHistory('612376', { from: '2026-08-18', to: '2026-11-16' });
+    assert.match(urls[0], /[?&]pkCondition=NM(&|$)/);
+    assert.match(urls[0], /[?&]pkLanguage=EN(&|$)/);
+    // The chips the visitor pressed, always sent like the Cardmarket pair.
+    await fetchCardPriceHistory('612376', {
+      from: '2026-08-18', to: '2026-11-16', reverse: true, pkCondition: 'sp', pkLanguage: 'JP',
+    });
+    assert.match(urls[1], /[?&]pkCondition=SP(&|$)/);
+    assert.match(urls[1], /[?&]pkLanguage=JP(&|$)/);
+    assert.match(urls[1], /[?&]reverse=1(&|$)/);
+    assert.match(urls[1], /[?&]cmCondition=NM(&|$)/, 'the Cardmarket facet is asked as before');
+    // A released chip sends no word for it, and the other one still goes.
+    await fetchCardPriceHistory('612376', { from: '2026-08-18', to: '2026-11-16', pkCondition: '', pkLanguage: 'EN' });
+    assert.ok(!/pkCondition=/.test(urls[2]), 'any condition is asked as no condition');
+    assert.match(urls[2], /[?&]pkLanguage=EN(&|$)/);
+    await fetchCardPriceHistory('612376', { from: '2026-08-18', to: '2026-11-16', pkCondition: '', pkLanguage: '' });
+    assert.ok(!/pk(Condition|Language)=/.test(urls[3]), 'any grade in any language asks for neither');
+  } finally {
+    globalThis.fetch = original;
+  }
+});
+
+test('the arrow warmer leaves the window the desk first reads', async () => {
+  const items = new Map();
+  const storage = {
+    get length() { return items.size; },
+    key: (index) => [...items.keys()][index] ?? null,
+    getItem: (key) => (items.has(key) ? items.get(key) : null),
+    setItem: (key, value) => items.set(key, String(value)),
+    removeItem: (key) => items.delete(key),
+  };
+  const originalFetch = globalThis.fetch;
+  const originalStore = globalThis.localStorage;
+  const urls = [];
+  globalThis.localStorage = storage;
+  globalThis.fetch = async (url) => {
+    urls.push(String(url));
+    return new Response(JSON.stringify({ cardId: '612376', bucket: 'day', pokoin: POKOIN_DAYS }), { status: 200 });
+  };
+  resetCardPriceHistoryCacheForTests();
+  try {
+    const entry = await warmCardPriceHistory('612376');
+    assert.match(urls[0], /[?&]pkCondition=NM(&|$)/, 'the warm asks the default selection');
+    assert.match(urls[0], /[?&]pkLanguage=EN(&|$)/);
+    // The desk's first read of this card: the default selection, the default range.
+    assert.deepEqual(peekCardPriceHistory('612376', '3m', { condition: 'NM', language: 'EN' }), entry);
+    assert.deepEqual(peekCardPriceHistory('612376', '3m'), entry, 'the same window with nothing said');
+    // Another selection is another key, so it cannot paint itself this answer.
+    assert.equal(peekCardPriceHistory('612376', '3m', { condition: 'SP', language: 'EN' }), null);
+    assert.equal(peekCardPriceHistory('612376', '3m', { condition: '', language: '' }), null);
+    assert.equal([...items.keys()].filter((key) => key.includes('ANY')).length, 0,
+      'the warm does not write a released-chip key');
+  } finally {
+    globalThis.fetch = originalFetch;
+    globalThis.localStorage = originalStore;
+    resetCardPriceHistoryCacheForTests();
   }
 });
 
