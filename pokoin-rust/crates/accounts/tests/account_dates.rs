@@ -184,6 +184,128 @@ async fn a_page_that_fails_ends_the_listing_without_partial_rows() {
 }
 
 #[tokio::test]
+async fn a_page_that_reports_an_error_in_its_body_ends_the_listing() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let transport = ScriptedTransport::new();
+    transport.on_method("GET", BATCH, move |request| {
+        if calls.fetch_add(1, Ordering::SeqCst) == 0 {
+            return HttpResponse::json(
+                200,
+                json!({
+                    "users": [account("u1", "one@pokoin-mail.test", "1764581400123", None)],
+                    "nextPageToken": "cursor-2"
+                }),
+            );
+        }
+        assert!(request.url.contains("nextPageToken=cursor-2"));
+        // Status 200, so the transport hands the body over: reading it as an empty
+        // last page would stop the walk at page 1 and let `--apply` write a prefix
+        // of the book over the whole table.
+        HttpResponse::json(
+            200,
+            json!({ "error": { "message": "INTERNAL_ERROR", "status": "INTERNAL" } }),
+        )
+    });
+
+    let error = identity(&transport)
+        .list_account_dates()
+        .await
+        .expect_err("an error body is not an empty page");
+    assert!(error.message.contains("error body"), "{error}");
+    assert_eq!(transport.requests_to(BATCH).len(), 2);
+}
+
+#[tokio::test]
+async fn a_page_with_neither_accounts_nor_an_end_is_a_failure() {
+    // A token promises a next page, so a body that carries no accounts is a page
+    // that lost its content, not a clean end.
+    let transport = ScriptedTransport::new();
+    transport.on_json(BATCH, 200, json!({ "nextPageToken": "cursor-2" }));
+    let error = identity(&transport)
+        .list_account_dates()
+        .await
+        .expect_err("a body that is neither accounts nor an end is not a page");
+    assert!(
+        error.message.contains("neither accounts nor an end"),
+        "{error}"
+    );
+    assert_eq!(transport.requests_to(BATCH).len(), 1);
+
+    // An object that names no accounts and no next page is the clean end, and a
+    // body that is not an object at all is not.
+    let transport = ScriptedTransport::new();
+    transport.on_json(BATCH, 200, json!({}));
+    let listing = identity(&transport)
+        .list_account_dates()
+        .await
+        .expect("an empty project ends the walk");
+    assert!(listing.accounts.is_empty() && listing.skipped == 0);
+
+    let transport = ScriptedTransport::new();
+    transport.on_json(BATCH, 200, json!([]));
+    let error = identity(&transport)
+        .list_account_dates()
+        .await
+        .expect_err("a list is not a batchGet page");
+    assert!(error.message.contains("not an object"), "{error}");
+}
+
+#[tokio::test]
+async fn a_token_that_comes_back_around_ends_the_listing() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let transport = ScriptedTransport::new();
+    transport.on_method("GET", BATCH, move |_| {
+        // A, B, A: the repeat is not the previous token, so comparing with the
+        // last one alone walks this until the HTTP timeout.
+        let token = match calls.fetch_add(1, Ordering::SeqCst) {
+            0 => "a",
+            1 => "b",
+            _ => "a",
+        };
+        HttpResponse::json(200, json!({ "users": [], "nextPageToken": token }))
+    });
+
+    let error = identity(&transport)
+        .list_account_dates()
+        .await
+        .expect_err("a cycle is not a listing");
+    assert!(
+        error.message.contains("repeated a nextPageToken"),
+        "{error}"
+    );
+    assert_eq!(
+        transport.requests_to(BATCH).len(),
+        3,
+        "the walk stops on the token it already saw"
+    );
+}
+
+#[tokio::test]
+async fn a_walk_that_never_ends_stops_at_the_page_cap() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let transport = ScriptedTransport::new();
+    transport.on_method("GET", BATCH, move |_| {
+        // A token never seen before, so only the cap can end this walk.
+        let seen = calls.fetch_add(1, Ordering::SeqCst);
+        HttpResponse::json(
+            200,
+            json!({ "users": [], "nextPageToken": format!("cursor-{seen}") }),
+        )
+    });
+
+    let error = identity(&transport)
+        .list_account_dates()
+        .await
+        .expect_err("2000 pages of nothing is not a book");
+    assert!(error.message.contains("pages"), "{error}");
+    assert_eq!(
+        transport.requests_to(BATCH).len(),
+        2_000,
+        "the cap is the walk's own bound, not a timeout"
+    );
+}
+
+#[tokio::test]
 async fn an_expired_token_is_refreshed_and_the_page_retried_once() {
     let calls = Arc::new(AtomicUsize::new(0));
     let transport = ScriptedTransport::new();
@@ -215,10 +337,15 @@ async fn an_expired_token_is_refreshed_and_the_page_retried_once() {
 
 #[test]
 fn a_canned_account_with_a_number_for_created_at_still_parses() {
-    let dates = AccountDates::from_json(&json!({
-        "createdAt": 1764581400123_i64,
-        "providerUserInfo": [{ "providerId": "password" }]
-    }))
+    // 2025-12-02T00:00:00Z, the instant the stamps below are bounded against.
+    let now_ms = 1_764_633_600_000_i64;
+    let dates = AccountDates::from_json(
+        &json!({
+            "createdAt": 1764581400123_i64,
+            "providerUserInfo": [{ "providerId": "password" }]
+        }),
+        now_ms,
+    )
     .expect("parsed");
     assert_eq!(dates.created_at_ms, 1_764_581_400_123);
     assert_eq!(dates.provider_ids, ["password".to_string()]);

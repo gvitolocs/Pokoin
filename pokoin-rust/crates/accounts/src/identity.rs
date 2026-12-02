@@ -9,7 +9,9 @@
 //! branched on (`auth/user-not-found`, `auth/email-already-exists`), because
 //! `register-email` and `verify-email-signup` depend on that distinction.
 
+use std::collections::HashSet;
 use std::sync::Arc;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value as Json};
@@ -175,7 +177,8 @@ pub struct AccountDates {
 }
 
 /// What one full listing produced: the accounts whose day is known, and a count
-/// of the ones whose `createdAt` was missing or unparsable.
+/// of the ones whose `createdAt` was missing, unparsable or out of the window
+/// [`AccountDates::from_json`] accepts.
 #[derive(Debug, Clone, Default)]
 pub struct AccountListing {
     pub accounts: Vec<AccountDates>,
@@ -192,11 +195,16 @@ struct AccountsPage {
 impl AccountDates {
     /// The projection of one account onto `createdAt` / `lastLoginAt` /
     /// `providerId` / `emailVerified` / `disabled`, and nothing else.
-    pub fn from_json(raw: &Json) -> Option<Self> {
-        let created_at_ms = epoch_millis(raw.get("createdAt"))?;
+    ///
+    /// `now_ms` is the instant the listing runs, and it bounds both stamps: a
+    /// `createdAt` outside [`ACCOUNTS_FIRST_DAY_MS`] ..= `now_ms` plus
+    /// [`ACCOUNTS_CLOCK_SLACK_MS`] is as malformed as an unparsable one, and an
+    /// out-of-bounds `lastLoginAt` becomes `None` without dropping the account.
+    pub fn from_json(raw: &Json, now_ms: i64) -> Option<Self> {
+        let created_at_ms = bounded_millis(raw.get("createdAt"), now_ms)?;
         Some(Self {
             created_at_ms,
-            last_sign_in_ms: epoch_millis(raw.get("lastLoginAt")),
+            last_sign_in_ms: bounded_millis(raw.get("lastLoginAt"), now_ms),
             provider_ids: provider_ids(raw.get("providerUserInfo")),
             email_verified: flag(raw.get("emailVerified")),
             disabled: flag(raw.get("disabled")),
@@ -213,6 +221,25 @@ fn epoch_millis(value: Option<&Json>) -> Option<i64> {
         _ => return None,
     };
     raw.parse::<i64>().ok().filter(|ms| *ms > 0)
+}
+
+/// [`epoch_millis`] and nothing outside the window a real stamp can fall in. A
+/// too-large decimal string parses happily — `"99999999999999999"` is 3.1
+/// million years — and `iso_from_ms` of it names a day no account signed up on,
+/// so the value is bounded here instead of trusted because it parsed.
+fn bounded_millis(value: Option<&Json>, now_ms: i64) -> Option<i64> {
+    let ms = epoch_millis(value)?;
+    (ms >= ACCOUNTS_FIRST_DAY_MS && ms <= now_ms + ACCOUNTS_CLOCK_SLACK_MS).then_some(ms)
+}
+
+/// Wall clock, the `now` the stamps are bounded against. Zero on a system clock
+/// that cannot read the epoch, which bounds every account out and leaves the
+/// listing empty rather than guessing a window.
+fn wall_clock_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_millis() as i64)
+        .unwrap_or(0)
 }
 
 /// The `providerId` of each entry. The sibling keys of those objects
@@ -274,6 +301,19 @@ fn internal(message: impl Into<String>) -> IdentityError {
 
 /// `maxResults` of each `accounts:batchGet` page.
 const ACCOUNTS_PAGE_SIZE: u32 = 1000;
+
+/// How many pages one listing walks. At 1000 accounts a page this is far above
+/// the account count, so passing it means the service keeps handing out tokens:
+/// the walk stops with an error instead of running to the HTTP timeout.
+const ACCOUNTS_MAX_PAGES: usize = 2000;
+
+/// The oldest `createdAt` counted as a sign-up. Pokoin is years younger than
+/// this, so an earlier stamp is a malformed value, not an old account.
+const ACCOUNTS_FIRST_DAY_MS: i64 = 1_420_070_400_000; // 2015-01-01T00:00:00Z
+
+/// How far ahead of the run a stamp is still believed: a day of clock skew between
+/// this process and the service does not drop an account, a year ahead does.
+const ACCOUNTS_CLOCK_SLACK_MS: i64 = 86_400_000;
 
 #[derive(Debug, Deserialize)]
 struct ApiErrorBody {
@@ -380,17 +420,21 @@ impl FirebaseAuth {
     /// `downloadAccounts()`: every account of the project, one
     /// `accounts:batchGet` page at a time, reduced to [`AccountDates`] as it
     /// arrives. A page that fails ends the listing with that error — a partial
-    /// listing is never handed back as if it were the whole book.
+    /// listing is never handed back as if it were the whole book — and so does a
+    /// token that comes round again or a walk that outlasts [`ACCOUNTS_MAX_PAGES`],
+    /// because a listing that never ends is not a book either.
     pub async fn list_account_dates(&self) -> Result<AccountListing, IdentityError> {
         let mut listing = AccountListing::default();
         let mut token: Option<String> = None;
-        loop {
-            let page = match self.account_dates_page(token.as_deref()).await {
+        let mut seen_tokens: HashSet<String> = HashSet::new();
+        let now_ms = wall_clock_ms();
+        for _ in 0..ACCOUNTS_MAX_PAGES {
+            let page = match self.account_dates_page(token.as_deref(), now_ms).await {
                 Ok(page) => Ok(page),
                 // `send` already dropped the cached token on a 401, so one retry
                 // runs with a fresh one.
                 Err(error) if error.status == 401 => {
-                    self.account_dates_page(token.as_deref()).await
+                    self.account_dates_page(token.as_deref(), now_ms).await
                 }
                 Err(error) => Err(error),
             }?;
@@ -399,32 +443,36 @@ impl FirebaseAuth {
             let Some(next) = page.next_page_token else {
                 return Ok(listing);
             };
-            if Some(next.as_str()) == token.as_deref() {
+            // Every token the walk was handed, not just the previous one: a
+            // service that answers A, B, A is cycling, and comparing with `token`
+            // alone walks it until the HTTP timeout.
+            if !seen_tokens.insert(next.clone()) {
                 return Err(internal(
-                    "Firebase accounts:batchGet repeated its nextPageToken",
+                    "Firebase accounts:batchGet repeated a nextPageToken",
                 ));
             }
             token = Some(next);
         }
+        Err(internal(format!(
+            "Firebase accounts:batchGet passed {ACCOUNTS_MAX_PAGES} pages without ending"
+        )))
     }
 
     /// One `accounts:batchGet` page: its accounts, and the token of the next one
-    /// when the service says there is more.
-    async fn account_dates_page(&self, token: Option<&str>) -> Result<AccountsPage, IdentityError> {
+    /// when the service says there is more. A body that reports an error, or that
+    /// carries neither accounts nor an end, is a failed page rather than the last
+    /// one — `--apply` would otherwise write a truncated listing over the table.
+    async fn account_dates_page(
+        &self,
+        token: Option<&str>,
+        now_ms: i64,
+    ) -> Result<AccountsPage, IdentityError> {
         let request = HttpRequest::new("GET", self.accounts_page_url(token));
         let body = self.send(request).await?;
-        let mut accounts = Vec::new();
-        let mut skipped = 0usize;
-        for raw in body
-            .get("users")
-            .and_then(Json::as_array)
-            .into_iter()
-            .flatten()
-        {
-            match AccountDates::from_json(raw) {
-                Some(dates) => accounts.push(dates),
-                None => skipped += 1,
-            }
+        if !body.is_object() {
+            return Err(internal(
+                "Firebase accounts:batchGet answered a page that is not an object",
+            ));
         }
         let next_page_token = body
             .get("nextPageToken")
@@ -432,6 +480,33 @@ impl FirebaseAuth {
             .map(str::trim)
             .filter(|value| !value.is_empty())
             .map(str::to_string);
+        // Checked before the accounts: an error body that also carries a `users`
+        // prefix is still an error, and the status line already said 200.
+        if body.get("error").is_some_and(|error| !error.is_null()) {
+            return Err(internal(
+                "Firebase accounts:batchGet answered a page with an error body",
+            ));
+        }
+        let Some(items) = body.get("users").and_then(Json::as_array) else {
+            if next_page_token.is_some() {
+                return Err(internal(
+                    "Firebase accounts:batchGet answered a page with neither accounts nor an end",
+                ));
+            }
+            return Ok(AccountsPage {
+                accounts: Vec::new(),
+                skipped: 0,
+                next_page_token: None,
+            });
+        };
+        let mut accounts = Vec::new();
+        let mut skipped = 0usize;
+        for raw in items {
+            match AccountDates::from_json(raw, now_ms) {
+                Some(dates) => accounts.push(dates),
+                None => skipped += 1,
+            }
+        }
         Ok(AccountsPage {
             accounts,
             skipped,
@@ -699,9 +774,12 @@ mod tests {
         })
     }
 
+    /// 2025-12-02T00:00:00Z: the instant the parses below bound their stamps by.
+    const NOW: i64 = 1_764_633_600_000;
+
     #[test]
     fn account_dates_keeps_the_shape_and_drops_the_identity() {
-        let dates = AccountDates::from_json(&canned_account()).expect("createdAt is present");
+        let dates = AccountDates::from_json(&canned_account(), NOW).expect("createdAt is present");
         assert_eq!(dates.created_at_ms, 1_764_581_400_123);
         assert_eq!(dates.last_sign_in_ms, Some(1_764_600_000_000));
         assert_eq!(
@@ -714,7 +792,7 @@ mod tests {
 
     #[test]
     fn no_identity_of_a_canned_account_survives_the_parse() {
-        let dates = AccountDates::from_json(&canned_account()).expect("parsed");
+        let dates = AccountDates::from_json(&canned_account(), NOW).expect("parsed");
         let debug = format!("{dates:?}");
         for identity in [
             "uid-9f2c41",
@@ -771,7 +849,7 @@ mod tests {
             json!({ "createdAt": "2026-12-01T10:00:00Z" }),
         ] {
             assert_eq!(
-                AccountDates::from_json(&raw),
+                AccountDates::from_json(&raw, NOW),
                 None,
                 "{raw} has no epoch createdAt"
             );
@@ -779,9 +857,41 @@ mod tests {
     }
 
     #[test]
+    fn a_stamp_outside_the_counted_window_is_malformed_instead_of_a_day() {
+        let parse = |created: Json| AccountDates::from_json(&json!({ "createdAt": created }), NOW);
+        // A decimal string that parses as i64 and names no plausible day: left
+        // alone it becomes 1970, and the table gains sign-ups nobody made.
+        assert_eq!(parse(json!("99999999999999999")), None, "3.1 million years");
+        assert_eq!(
+            parse(json!("1420070399999")),
+            None,
+            "one ms before the window"
+        );
+        assert!(
+            parse(json!("1420070400000")).is_some(),
+            "the window opens here"
+        );
+        let skewed = (NOW + ACCOUNTS_CLOCK_SLACK_MS).to_string();
+        assert!(
+            parse(json!(skewed)).is_some(),
+            "a day of clock skew is still a real account"
+        );
+        let ahead = (NOW + ACCOUNTS_CLOCK_SLACK_MS + 1).to_string();
+        assert_eq!(parse(json!(ahead)), None, "one ms past the slack");
+        // The same window nulls the sign-in and keeps the account.
+        let dates = AccountDates::from_json(
+            &json!({ "createdAt": "1764581400123", "lastLoginAt": "99999999999999999" }),
+            NOW,
+        )
+        .expect("the sign-up is counted");
+        assert_eq!(dates.created_at_ms, 1_764_581_400_123);
+        assert_eq!(dates.last_sign_in_ms, None);
+    }
+
+    #[test]
     fn missing_login_and_provider_fields_are_empty_not_unknown() {
         let dates =
-            AccountDates::from_json(&json!({ "createdAt": "1764581400123" })).expect("parsed");
+            AccountDates::from_json(&json!({ "createdAt": "1764581400123" }), NOW).expect("parsed");
         assert_eq!(dates.last_sign_in_ms, None);
         assert_eq!(dates.provider_ids, Vec::<String>::new());
         assert!(!dates.email_verified);
@@ -791,7 +901,7 @@ mod tests {
     #[test]
     fn provider_ids_keep_provider_names_only() {
         let raw = json!({
-            "createdAt": "1",
+            "createdAt": "1764581400123",
             "providerUserInfo": [
                 { "providerId": "password", "email": "someone@pokoin-mail.test" },
                 { "providerId": "google.com" },
@@ -803,7 +913,7 @@ mod tests {
                 { "providerId": "a".repeat(70) }
             ]
         });
-        let dates = AccountDates::from_json(&raw).expect("parsed");
+        let dates = AccountDates::from_json(&raw, NOW).expect("parsed");
         assert_eq!(
             dates.provider_ids,
             ["password".to_string(), "google.com".to_string()]
