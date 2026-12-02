@@ -260,6 +260,43 @@ test('the default facet keeps the key of every window already stored', () => {
   }
 });
 
+test('the released chip is a selection of its own, never the default one', () => {
+  // The Pokoin line is read for the desk's grade and language (PK-C056), so a
+  // window of every grade is another answer than the one of Near Mint English —
+  // under another key, and not the first frame of the desk that released a chip.
+  const asked = (condition, language, pkn) => ({
+    ...entryOf(),
+    condition,
+    language,
+    history: { pokoin: { status: 'available', condition, language, days: [{ day: '2026-11-16', lowestAskPkn: pkn }] } },
+  });
+  const nmEn = saveCardPriceHistory('813622', '3m', asked('NM', 'EN', 112.8), { condition: 'NM', language: 'EN' });
+  const anyEn = saveCardPriceHistory('813622', '3m', asked('', 'EN', 2.7), { condition: '', language: 'EN' });
+  const nmAny = saveCardPriceHistory('813622', '3m', asked('NM', '', 96), { condition: 'NM', language: '' });
+  const anyAny = saveCardPriceHistory('813622', '3m', asked('', '', 2.7), { condition: '', language: '' });
+  assert.deepEqual([...store.keys()].sort(), [
+    `${PREFIX}813622.3m`,
+    `${PREFIX}813622.3m.ANY-ANY`,
+    `${PREFIX}813622.3m.ANY-EN`,
+    `${PREFIX}813622.3m.NM-ANY`,
+  ]);
+  assert.equal(peekCardPriceHistory('813622', '3m', { condition: 'NM', language: 'EN' }).history.pokoin.days[0].lowestAskPkn, 112.8);
+  assert.equal(peekCardPriceHistory('813622', '3m', { condition: '', language: 'EN' }).history.pokoin.days[0].lowestAskPkn, 2.7);
+  assert.equal(peekCardPriceHistory('813622', '3m', { condition: 'NM', language: '' }).history.pokoin.days[0].lowestAskPkn, 96);
+  assert.deepEqual(peekCardPriceHistory('813622', '3m', { condition: '', language: '' }), anyAny);
+  assert.deepEqual(anyEn, peekCardPriceHistory('813622', '3m', { condition: '', language: 'EN' }));
+  assert.deepEqual(nmAny, rememberStaleCardPriceHistory('813622', '3m', { condition: 'NM', language: '' }));
+  // Nothing said is the desk's default selection, which is the window the arrow
+  // warmer left behind — not any of the three released-chip reads.
+  assert.deepEqual(nmEn, peekCardPriceHistory('813622', '3m'));
+  assert.deepEqual(peekCardPriceHistory('813622', '3m', {}), nmEn);
+  // The foil facet and a released chip are still one key each of their own.
+  const reverseAny = saveCardPriceHistory('813622', '3m', asked('', 'EN', 2.7), { reverse: true, condition: '', language: 'EN' });
+  assert.ok(store.has(`${PREFIX}813622.3m.r.ANY-EN`), 'the reverse window of the released grade');
+  assert.deepEqual(peekCardPriceHistory('813622', '3m', { reverse: true, condition: '', language: 'EN' }), reverseAny);
+  assert.deepEqual(peekCardPriceHistory('813622', '3m', { condition: '', language: 'EN' }), anyEn);
+});
+
 test('an entry that names another facet than its key is read as absent', () => {
   const stored = { ...entryOf(), condition: 'PL', language: 'FR' };
   store.set(`${PREFIX}813622.3m.SP-EN`, JSON.stringify({ entry: stored, savedAt: Date.now() }));
