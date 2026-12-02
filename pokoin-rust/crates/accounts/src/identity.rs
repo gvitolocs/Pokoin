@@ -437,9 +437,9 @@ impl FirebaseAuth {
     }
 
     fn accounts_page_url(&self, token: Option<&str>) -> String {
-        let mut url = self.url(&format!(
-            "accounts:batchGet?maxResults={ACCOUNTS_PAGE_SIZE}"
-        ));
+        let mut url = self.url("accounts:batchGet");
+        url.push_str("?maxResults=");
+        url.push_str(&ACCOUNTS_PAGE_SIZE.to_string());
         if let Some(token) = token {
             url.push_str("&nextPageToken=");
             url.push_str(&query_escape(token));
