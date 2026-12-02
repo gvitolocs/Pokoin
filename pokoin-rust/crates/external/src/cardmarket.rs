@@ -61,11 +61,11 @@ pub fn search_fallback(row:&Value,locale:&str,game:&str)->String{
 /// The Cardmarket product page for a stored product id; empty when the game has no known Cardmarket path
 /// (`search_fallback`'s path table) or the id is not a real product.
 pub fn product_id_url(game:&str,locale:&str,product_id:i64)->String{match table()["games"][game].as_str(){Some(path) if product_id>0=>format!("https://www.cardmarket.com/{locale}/{path}/Products?idProduct={product_id}"),_=>String::new()}}
-/// The distinct positive ids in a row's `card_market_ids` jsonb, in their original order. Numbers or numeric
-/// strings; a missing/null/non-array value gives no ids.
+/// The distinct positive ids in a row's `card_market_ids` jsonb, in their original order: numbers (a float
+/// only when whole and within 2^53, where JSON doubles are exact) and numeric strings; anything else gives none.
 pub fn product_ids(row:&Value)->Vec<i64>{
  let mut out:Vec<i64>=vec![];
- for item in row.get("card_market_ids").and_then(Value::as_array).into_iter().flatten(){let id=item.as_i64().or_else(||item.as_f64().and_then(|f|i64::try_from(f.trunc()).ok())).or_else(||item.as_str().and_then(|s|s.trim().parse::<i64>().ok()));if let Some(id)=id.filter(|id|*id>0){if !out.contains(&id){out.push(id)}}}
+ for item in row.get("card_market_ids").and_then(Value::as_array).into_iter().flatten(){let id=item.as_i64().or_else(||item.as_f64().filter(|f|f.is_finite()&&f.fract()==0.0&&*f>=1.0&&*f<=9_007_199_254_740_992.0).map(|f|f as i64)).or_else(||item.as_str().and_then(|s|s.trim().parse::<i64>().ok()));if let Some(id)=id.filter(|id|*id>0){if !out.contains(&id){out.push(id)}}}
  out
 }
 /// The blueprint table holding `card_market_ids` for a game. The name comes only from a `[a-z_]+` game id,
@@ -182,6 +182,9 @@ pub async fn matches(db:&DbPools,game:&str,id:&str,hint:&str,locale:&str)->ApiRe
   assert_eq!(product_ids(&json!({"card_market_ids":[918850]})),vec![918850]);
   assert_eq!(product_ids(&json!({"card_market_ids":["918850"]})),vec![918850]);
   assert_eq!(product_ids(&json!({"card_market_ids":[1,1,2]})),vec![1,2]);
+  assert_eq!(product_ids(&json!({"card_market_ids":[918850.0]})),vec![918850]);
+  assert!(product_ids(&json!({"card_market_ids":[1.5]})).is_empty());
+  assert!(product_ids(&json!({"card_market_ids":[-2.0]})).is_empty());
   assert!(product_ids(&json!({"card_market_ids":null})).is_empty());
   assert!(product_ids(&json!({"card_market_ids":"x"})).is_empty());
   assert!(product_ids(&json!({"card_market_ids":{"a":1}})).is_empty());
