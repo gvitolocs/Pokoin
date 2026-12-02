@@ -84,6 +84,14 @@ STUB
 cat >"$tmp/bin/systemctl" <<STUB
 #!/usr/bin/env bash
 echo "systemctl \$*" >>"$log"
+# The runner asks whether the dump's scope is still active before the sold stages start (with
+# --user, like every other request). A scope is started with --collect, so once its command has
+# exited the unit is gone: the answer here is "inactive" (non-zero) unless
+# POKOIN_TEST_DUMP_ACTIVE says the dump scope is still there.
+if [[ " \$* " == *" is-active "* ]]; then
+  [[ "\${POKOIN_TEST_DUMP_ACTIVE:-}" == 1 && "\$*" == *pokoin-daily-dump-* ]] && exit 0
+  exit 1
+fi
 exit 0
 STUB
 # The pictures/artwork interpreter: ARTWORK_EXIT makes the artwork stage die with that status.
@@ -115,8 +123,20 @@ fi
 echo "sold stage" >>"$log"
 exit "\${SOLD_STAGE_EXIT:-0}"
 STUB
+# The listing dump of the case that checks the stage order: it logs that it started and that it
+# finished, and holds on for a moment in between. A runner that let the sold stages start without
+# waiting for this job would have them logged before "dump end", so the order is proved and not
+# timed.
+cat >"$tmp/bin/say-dump" <<STUB
+#!/usr/bin/env bash
+echo "dump start" >>"$log"
+sleep 0.4
+echo "dump end" >>"$log"
+exit 0
+STUB
 chmod +x "$tmp/bin/systemd-run" "$tmp/bin/systemctl" "$tmp/bin/ai-python" \
-  "$tmp/bin/dump-killed" "$tmp/bin/say-cards" "$tmp/bin/say-prices" "$tmp/bin/say-sold"
+  "$tmp/bin/dump-killed" "$tmp/bin/say-cards" "$tmp/bin/say-prices" "$tmp/bin/say-sold" \
+  "$tmp/bin/say-dump"
 printf '#!/usr/bin/env bash\nexit 0\n' >"$tmp/bin/no-exec-price"
 # The preflight stage runs scripts/cardtrader-daily-preflight.sh; a stub of it that logs lets a
 # case count how often that stage was started.
@@ -154,25 +174,29 @@ runner="$tmp/repo/scripts/run-all-cardtrader-daily.sh"
 # The games the sold stage replays in its own scope, in one argument, exactly as the script
 # defaults them; magic is not in the list because it is the stage after it.
 sold_games_first=palworld,union_arena,cyberpunk,sorcery,vanguard,gundam,star_wars,digimon,dragon_ball_super,flesh_and_blood,lorcana,riftbound,one_piece,yugioh
-# The measured MemoryMax of each stage, as of 2026-12-02 (peak + 25%).
+# The measured MemoryMax of each stage, as of 2026-12-02: peak + 25%, and magic at the 14G scope
+# its 11.9G measurement was taken in.
 stage_caps=("preflight 512M" "catalog 1G" "dump 5G" "pictures 512M" "picture-sync 256M"
-  "artwork 4800M" "cards 6G" "prices 1800M" "sold 8G" "sold-magic 12G")
+  "artwork 4800M" "cards 6G" "prices 1800M" "sold 8G" "sold-magic 14G")
 
 # 3. Every stage is started through the helper, in its own capped scope, with the command
 #    line (binaries, arguments, environment) it had before: one systemd-run line per stage.
+#    The dump is waited for, confirmed finished, and only then may the sold stages start.
 : >"$log"
 # The earlier cases end on a signal and keep their marker directory: start from a clean run
 # root so the assertion below is about this run.
 rm -rf "$tmp/run"
 code=0
-env "${scoped[@]}" bash "$runner" >"$tmp/out" 2>"$tmp/err" || code=$?
+# The dump of this case is the stub that logs its own end line, so the assertion below about the
+# sold stages coming after it can be read from the log rather than guessed from a duration.
+env "${scoped[@]}" POKOIN_CT_DUMP_BIN="$tmp/bin/say-dump" bash "$runner" >"$tmp/out" 2>"$tmp/err" || code=$?
 scope_lines="$(grep -c -- '--unit=pokoin-daily-' "$log" || true)"
 [[ "$scope_lines" == 10 ]] || fail "scoped run: want 10 scoped stages, got $scope_lines"
 cap_re='-p MemoryMax=[0-9]+[MG] -p MemorySwapMax=0 --'
 for pair in \
   "preflight|bash scripts/cardtrader-daily-preflight.sh" \
   "catalog|node scripts/refresh-all-cardtrader-catalogues.cjs --apply" \
-  "dump|$tmp/bin/ok" \
+  "dump|$tmp/bin/say-dump" \
   "pictures|$tmp/bin/gpu-lease run --mb 4000 --wait 14400 --name catalog-pictures -- $tmp/bin/ai-python scripts/refresh-all-cardtrader-pictures.py" \
   "picture-sync|python3 scripts/sync-catalog-pictures.py" \
   "artwork|$tmp/bin/ai-python scripts/match-refreshed-pokemon-artwork.py" \
@@ -199,7 +223,7 @@ done
 # Each of the ten stage commands ran exactly once in the whole run: no mode and no failure is
 # allowed to start a stage a second time.
 for once in "preflight ran" "node scripts/refresh-all-cardtrader-catalogues.cjs --apply" \
-  "ok" "ai-python scripts/refresh-all-cardtrader-pictures.py" \
+  "dump start" "dump end" "ai-python scripts/refresh-all-cardtrader-pictures.py" \
   "python3 scripts/sync-catalog-pictures.py" \
   "ai-python scripts/match-refreshed-pokemon-artwork.py" \
   "cards stage" "prices stage" "sold stage" "sold-magic stage"; do
@@ -221,6 +245,19 @@ magic_at="$(grep -n -- '--unit=pokoin-daily-sold-magic-[0-9]' "$log" | head -1 |
   || fail "sold split: want prices, sold, sold-magic in that order (prices=$prices_at sold=$sold_at sold-magic=$magic_at)"
 [[ "$(grep -c -- '--unit=pokoin-daily-sold-magic-' "$log")" == 1 ]] \
   || fail "sold split: the magic scope was started more than once"
+# The dump is finished before the sold stages start, by the wait and not by a sleep: the stub's own
+# end line comes before the first sold scope is started and before the first sold command runs, and
+# the runner asked systemd about the dump's unit exactly once and took the answer.
+dump_end_at="$(grep -nxF 'dump end' "$log" | head -1 | cut -d: -f1 || true)"
+sold_gate_at="$(grep -n -- '--unit=pokoin-daily-sold-[0-9]' "$log" | head -1 | cut -d: -f1 || true)"
+sold_ran_at="$(grep -nxF 'sold stage' "$log" | head -1 | cut -d: -f1 || true)"
+[[ -n "$dump_end_at" && -n "$sold_gate_at" && -n "$sold_ran_at" \
+  && "$dump_end_at" -lt "$sold_gate_at" && "$dump_end_at" -lt "$sold_ran_at" ]] \
+  || fail "sold gate: want the dump finished before the first sold stage (dump end=$dump_end_at scope=$sold_gate_at ran=$sold_ran_at)"
+grep -q '^systemctl --user is-active --quiet pokoin-daily-dump-[0-9]\{8\}T[0-9]\{6\}Z$' "$log" \
+  || fail "sold gate: the dump's unit was never asked of systemd: $(grep '^systemctl' "$log")"
+[[ "$(grep -c '^systemctl --user is-active' "$log")" == 1 ]] \
+  || fail "sold gate: want one question about the dump's unit, got $(grep '^systemctl --user is-active' "$log")"
 [[ "$code" == 0 ]] || fail "scoped run: every stage passed but the runner exited $code"
 grep -q 'cardtrader-daily-notify.py' "$log" || fail "scoped run: no summary"
 grep -q -- '--exit-code' "$log" || fail "scoped run: summary without an exit code"
@@ -719,7 +756,7 @@ grep -q '^run-all-cardtrader-daily: sold: killed (status 137; MemoryMax 8G)$' "$
   || fail "sold 137: the kill does not name the stage and its cap: $(cat "$tmp/err")"
 grep -q '^sold-magic stage$' "$log" || fail "sold 137: the magic replay never ran: $(cat "$log")"
 [[ "$(grep -cxF "sold stage" "$log")" == 1 ]] || fail "sold 137: the games replay ran more than once"
-grep -q -- '--unit=pokoin-daily-sold-magic-[0-9]\{8\}T[0-9]\{6\}Z -p MemoryMax=12G ' "$log" \
+grep -q -- '--unit=pokoin-daily-sold-magic-[0-9]\{8\}T[0-9]\{6\}Z -p MemoryMax=14G ' "$log" \
   || fail "sold 137: the magic replay ran without its own scope: $(grep -- '--unit=pokoin-daily-sold-magic-' "$log")"
 notify_line="$(grep 'cardtrader-daily-notify.py' "$log")"
 [[ "$notify_line" == *"sold=137"* && "$notify_line" == *"sold-magic=0"* && "$notify_line" == *"--exit-code 1"* ]] \
@@ -728,7 +765,7 @@ notify_line="$(grep 'cardtrader-daily-notify.py' "$log")"
 code=0
 env MAGIC_STAGE_EXIT=137 "${scoped[@]}" bash "$runner" >/dev/null 2>"$tmp/err" || code=$?
 (( code != 0 )) || fail "sold-magic 137: runner exited 0"
-grep -q '^run-all-cardtrader-daily: sold-magic: killed (status 137; MemoryMax 12G)$' "$tmp/err" \
+grep -q '^run-all-cardtrader-daily: sold-magic: killed (status 137; MemoryMax 14G)$' "$tmp/err" \
   || fail "sold-magic 137: the kill does not name the stage and its cap: $(cat "$tmp/err")"
 grep -q '^sold stage$' "$log" || fail "sold-magic 137: the games replay never ran"
 notify_line="$(grep 'cardtrader-daily-notify.py' "$log")"
@@ -744,5 +781,45 @@ grep -q 'MemoryMax' "$tmp/err" && fail "sold 137 direct: a cap was named for a s
 notify_line="$(grep 'cardtrader-daily-notify.py' "$log")"
 [[ "$notify_line" == *"sold=137"* && "$notify_line" == *"sold-magic=0"* ]] \
   || fail "sold 137 direct: summary $notify_line"
+
+# 22. The dump still alive when the sold stages would start: systemd calls the dump's scope active,
+#     so neither sold command runs, both are refused with 125, the run says so once on stderr and
+#     ends failed. Everything before the gate is untouched and the notifier still reports the run.
+#     Without scopes there is no unit to ask about, so the sold stages start, and POKOIN_CT_SOLD=off
+#     still skips both with 0 instead of refusing them.
+: >"$log"
+code=0
+env POKOIN_TEST_DUMP_ACTIVE=1 "${scoped[@]}" bash "$runner" >/dev/null 2>"$tmp/err" || code=$?
+(( code != 0 )) || fail "dump active: runner exited 0 with the dump still running"
+[[ "$(grep -cxF 'run-all-cardtrader-daily: sold: the dump is still running; sold stages not started' "$tmp/err")" == 1 ]] \
+  || fail "dump active: the line is not printed exactly once: $(cat "$tmp/err")"
+notify_line="$(grep 'cardtrader-daily-notify.py' "$log")"
+[[ "$notify_line" == *"sold=125"* && "$notify_line" == *"sold-magic=125"* && "$notify_line" == *"--exit-code 1"* ]] \
+  || fail "dump active: summary $notify_line"
+[[ "$(grep -c -- '--unit=pokoin-daily-sold' "$log")" == 0 ]] \
+  || fail "dump active: a sold scope was started anyway: $(grep -- '--unit=pokoin-daily-sold' "$log")"
+for no in "sold stage" "sold-magic stage"; do
+  if grep -qxF "$no" "$log"; then fail "dump active: $no ran while the dump was still writing"; fi
+done
+grep -qxF 'prices stage' "$log" || fail "dump active: a stage before the sold ones did not run"
+: >"$log"
+env "${stubs[@]}" POKOIN_DAILY_SCOPES=off POKOIN_TEST_DUMP_ACTIVE=1 bash "$runner" >/dev/null 2>"$tmp/err" || true
+if grep -q '^systemctl' "$log"; then
+  fail "dump active direct: systemd was asked about a unit this run never made: $(grep '^systemctl' "$log")"
+fi
+for want in "sold stage" "sold-magic stage"; do
+  grep -qxF "$want" "$log" || fail "dump active direct: $want never ran: $(cat "$log")"
+done
+if grep -q 'the dump is still running' "$tmp/err"; then
+  fail "dump active direct: the gate refused a run whose dump had no scope"
+fi
+: >"$log"
+env POKOIN_TEST_DUMP_ACTIVE=1 POKOIN_CT_SOLD=off "${scoped[@]}" bash "$runner" >/dev/null 2>"$tmp/err" || true
+notify_line="$(grep 'cardtrader-daily-notify.py' "$log")"
+[[ "$notify_line" == *"sold=0"* && "$notify_line" == *"sold-magic=0"* ]] \
+  || fail "dump active, sold off: the switch does not skip both stages: $notify_line"
+if grep -q 'the dump is still running' "$tmp/err"; then
+  fail "dump active, sold off: a skipped stage was refused as well: $(cat "$tmp/err")"
+fi
 
 echo "run-all-cardtrader-daily: ok"
