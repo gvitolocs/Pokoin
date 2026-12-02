@@ -18,7 +18,7 @@ use crate::db;
 use crate::engine::{Day, Engine, Night};
 use crate::listing::{Raw, Rules, Shaper};
 use crate::nights::{self, date_of, day_of, parse_date, Game, RunDir};
-use crate::sold::{sold_rows_guarded, SoldRow};
+use crate::sold::{sold_rows_capped, LowestAsks, SoldRow};
 
 pub const REPLAY_NIGHTS: Day = 16;
 pub const WARMUP_NIGHTS: Day = 4;
@@ -26,7 +26,7 @@ const DEFAULT_ROOT: &str = "/home/nez/data/pokoin-catalog-refresh/daily";
 
 const USAGE: &str =
     "usage: pokoin-cardtrader-sold [--root DIR] [--game SLUG,...] [--from YYYY-MM-DD] \
-[--to YYYY-MM-DD] [--write-from YYYY-MM-DD] [--dry-run] [--compare] [--sample BLUEPRINT_ID]";
+[--to YYYY-MM-DD] [--write-from YYYY-MM-DD] [--lowest-ask] [--dry-run] [--compare] [--sample BLUEPRINT_ID]";
 
 #[derive(Default)]
 struct Args {
@@ -35,6 +35,10 @@ struct Args {
     from: Option<Day>,
     to: Option<Day>,
     write_from: Option<Day>,
+    /// Cap the nights the replay has no book for by the facet ask the price cache
+    /// stored (`cardtrader_facet_prices` in `pokoin_marketplace`), so a deep `--from`
+    /// still prices a sale.
+    lowest_ask: bool,
     dry_run: bool,
     compare: bool,
     sample: Option<i64>,
@@ -59,6 +63,7 @@ impl Args {
             match name.as_str() {
                 "--dry-run" => args.dry_run = true,
                 "--compare" => args.compare = true,
+                "--lowest-ask" => args.lowest_ask = true,
                 "--root" => args.root = Some(PathBuf::from(value("--root")?)),
                 "--game" => args.games.extend(
                     value("--game")?
@@ -86,6 +91,17 @@ impl Args {
     }
 }
 
+/// The first removed day the roll may write: `WARMUP_NIGHTS` after the replay starts,
+/// because the nights before it only build the book. An explicit `--write-from` earlier
+/// than that is raised to it — rewriting a day the replay cannot see would delete it and
+/// write nothing back.
+fn write_window(replayed: Day, to: Day, requested: Option<Day>) -> Day {
+    requested
+        .unwrap_or(replayed + WARMUP_NIGHTS)
+        .max(replayed + WARMUP_NIGHTS)
+        .min(to)
+}
+
 pub async fn run() -> Result<i32, String> {
     let args = Args::parse()?;
     let root = args.root.clone().unwrap_or_else(default_root);
@@ -101,7 +117,10 @@ pub async fn run() -> Result<i32, String> {
     let Some(latest) = runs.last() else {
         return Err("no run folders in range".into());
     };
-    let write_from = args.write_from.unwrap_or(from + WARMUP_NIGHTS).min(to);
+    // The replay reaches the nights on disk, which a deep --from may not cover: the
+    // written window follows them so a pass never deletes days it could not measure.
+    let replayed = runs[0].day;
+    let write_from = write_window(replayed, to, args.write_from);
     let mut games = nights::load_targets(&latest.path)?;
     if args.games.is_empty() {
         // Pokémon keeps the Oracle SQL pipeline (pokoin-cardtrader-daily-market-refresh).
@@ -125,7 +144,10 @@ pub async fn run() -> Result<i32, String> {
         .ok()
         .and_then(|v| v.parse::<f64>().ok())
         .unwrap_or(0.005);
-    let needs_db = !args.dry_run || args.compare || games.iter().any(|game| game.game_id == 5);
+    let needs_db = !args.dry_run
+        || args.compare
+        || args.lowest_ask
+        || games.iter().any(|game| game.game_id == 5);
     let login = if needs_db {
         Some((credentials()?, pg_port()?))
     } else {
@@ -282,7 +304,37 @@ async fn run_game(
             night_started.elapsed().as_secs_f64()
         );
     }
-    let (rows, skipped) = sold_rows_guarded(&engine, &shaper.strings, write_from, to);
+    // --lowest-ask: the stored facet ask caps the nights this replay has no book for.
+    // A failed read stops the game rather than writing an uncapped pass.
+    let asks = match (args.lowest_ask, login) {
+        (false, _) => None,
+        (true, None) => {
+            report["error"] = json!("--lowest-ask needs the database login");
+            return report;
+        }
+        (true, Some(((user, password), port))) => {
+            // The facet store is one table for all games in pokoin_marketplace, not a
+            // table in each game database.
+            match db::connect(db::FACET_STORE_DATABASE, user, password, *port, true).await {
+                Ok(pool) => match db::lowest_asks(&pool, &game.slug, write_from, to).await {
+                    Ok(rows) => {
+                        let count = rows.len();
+                        report["lowestAskRows"] = json!(count);
+                        Some(LowestAsks::new(rows))
+                    }
+                    Err(error) => {
+                        report["error"] = json!(db::redact(&error, password));
+                        return report;
+                    }
+                },
+                Err(error) => {
+                    report["error"] = json!(db::redact(&error, password));
+                    return report;
+                }
+            }
+        }
+    };
+    let (rows, skipped) = sold_rows_capped(&engine, &shaper.strings, write_from, to, asks.as_ref());
     let mut per_day: BTreeMap<String, (u64, i64)> = BTreeMap::new();
     for row in &rows {
         let entry = per_day.entry(date_of(row.key.day).to_string()).or_default();
@@ -303,6 +355,8 @@ async fn run_game(
     report["liveListings"] = json!(engine.books.values().map(|book| book.len()).sum::<usize>());
     report["episodes"] = json!(engine.episodes.len());
     report["soldRows"] = json!(rows.len());
+    // How many capped days rested on the stored ask rather than that night's book.
+    report["askCapped"] = json!(rows.iter().filter(|row| row.ask_fallback.is_some()).count());
     report["outlierSkipped"] = json!(skipped.values().sum::<usize>());
     report["soldBlueprints"] = json!(rows
         .iter()
@@ -619,4 +673,33 @@ fn now_iso() -> String {
 
 fn round(seconds: f64) -> f64 {
     (seconds * 10.0).round() / 10.0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{write_window, WARMUP_NIGHTS};
+
+    const FIRST: i32 = 740_000;
+    const LAST: i32 = FIRST + 15;
+
+    #[test]
+    fn a_deeper_from_writes_only_the_days_the_replay_saw() {
+        // The default: four nights after the replay starts, through the last night.
+        assert_eq!(write_window(FIRST, LAST, None), FIRST + WARMUP_NIGHTS);
+        // A --from that reaches past the retained books does not move the written
+        // window: days the run never replayed are left exactly as they are stored.
+        assert_eq!(
+            write_window(FIRST, LAST, Some(FIRST - 400)),
+            FIRST + WARMUP_NIGHTS
+        );
+        // An earlier --write-from is raised to the same floor for the same reason.
+        assert_eq!(
+            write_window(FIRST, LAST, Some(FIRST)),
+            FIRST + WARMUP_NIGHTS
+        );
+        // A later one stands, and a range shorter than the warm-up still writes its
+        // last night.
+        assert_eq!(write_window(FIRST, LAST, Some(FIRST + 9)), FIRST + 9);
+        assert_eq!(write_window(FIRST, FIRST + 1, None), FIRST + 1);
+    }
 }

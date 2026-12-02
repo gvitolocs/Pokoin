@@ -9,10 +9,15 @@ use serde_json::{json, Value};
 use sqlx::postgres::{PgConnectOptions, PgPoolOptions, PgSslMode};
 use sqlx::{PgPool, Row};
 
-use crate::nights::date_of;
-use crate::sold::SoldRow;
+use crate::nights::{date_of, day_of, parse_date};
+use crate::sold::{LowestAskRow, SoldRow};
 
 pub const BATCH: usize = 5_000;
+
+/// The database holding `cardtrader_facet_prices`: one table for every game,
+/// discriminated by its `game` column (migration `132_cardtrader_facet_prices.sql`
+/// is applied to `pokoin_marketplace` only).
+pub const FACET_STORE_DATABASE: &str = "pokoin_marketplace";
 
 pub const CREATE_TABLE: &str = "
 create table if not exists public.cardtrader_sold_daily (
@@ -195,6 +200,54 @@ pub async fn read_rows(pool: &PgPool, from: i32, to: i32) -> Result<Vec<Value>, 
             "qty": row.try_get::<i64, _>("qty")?,
             "listings": row.try_get::<i64, _>("listings")?,
         }));
+    }
+    Ok(out)
+}
+
+/// `--lowest-ask`: the cap of a night whose listing book is gone, the lowest ask of each
+/// facet the price cache measured within `[from, to]`. The table keeps one row per facet
+/// stamped `refreshed_at`, so the days it returns are the ones it measured; its `card_id`
+/// is the public Pokoin id (blueprint × 2) and its `condition` and `language` are the
+/// same codes the sold graph writes (`sold_condition`, `sold_language`, `condition_key`).
+/// For every game but Pokémon the store holds the cheapest CardTrader Zero ask (`basis`
+/// 'zero'), so this fallback is Zero-scoped by itself.
+pub async fn lowest_asks(
+    pool: &PgPool,
+    game: &str,
+    from: i32,
+    to: i32,
+) -> Result<Vec<LowestAskRow>, String> {
+    let rows = sqlx::query(
+        "select card_id / 2 as blueprint_id, min_pkn::float8 as pkn, condition, language,
+                foil as reverse, first_edition,
+                ((refreshed_at at time zone 'UTC')::date)::text as observed_day
+         from public.cardtrader_facet_prices
+         where game = $1 and min_pkn > 0
+           and (refreshed_at at time zone 'UTC')::date between $2::date and $3::date",
+    )
+    .bind(game)
+    .bind(date_of(from).to_string())
+    .bind(date_of(to).to_string())
+    .fetch_all(pool)
+    .await
+    .map_err(|error| error.to_string())?;
+    let mut out = Vec::with_capacity(rows.len());
+    for row in rows {
+        let text = |name: &'static str| row.try_get::<String, _>(name).map_err(|e| e.to_string());
+        let flag = |name: &'static str| row.try_get::<bool, _>(name).map_err(|e| e.to_string());
+        let number = |name: &'static str| row.try_get::<f64, _>(name).map_err(|e| e.to_string());
+        let day = text("observed_day")?;
+        out.push(LowestAskRow {
+            blueprint: row
+                .try_get::<i64, _>("blueprint_id")
+                .map_err(|e| e.to_string())?,
+            day: day_of(parse_date(&day)?),
+            condition: text("condition")?,
+            language: text("language")?,
+            reverse: flag("reverse")?,
+            first_edition: flag("first_edition")?,
+            pkn: number("pkn")?,
+        });
     }
     Ok(out)
 }
