@@ -334,17 +334,6 @@ class GpuOcrDeviceAndThreads(unittest.TestCase):
         self.assertIn("POKOIN_ORT_ROCM_DIR", text)
         self.assertIn("1..64", text)
 
-    def test_help_describes_device_threads_and_the_rocm_directory(self):
-        out = io.StringIO()
-        with contextlib.redirect_stdout(out):
-            with self.assertRaises(SystemExit):
-                GPU.parse_args(["--help"])
-        text = " ".join(out.getvalue().split())
-        self.assertIn("--device", text)
-        self.assertIn("--threads", text)
-        self.assertIn("POKOIN_ORT_ROCM_DIR", text)
-        self.assertIn("1..64", text)
-
 
 class GpuEnvironmentPreparation(unittest.TestCase):
     def test_prepare_gpu_env_adds_the_rocm_setup(self):
