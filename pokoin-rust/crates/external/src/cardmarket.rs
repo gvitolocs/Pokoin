@@ -68,6 +68,17 @@ pub fn product_ids(row:&Value)->Vec<i64>{
  for item in row.get("card_market_ids").and_then(Value::as_array).into_iter().flatten(){let id=item.as_i64().or_else(||item.as_f64().and_then(|f|i64::try_from(f.trunc()).ok())).or_else(||item.as_str().and_then(|s|s.trim().parse::<i64>().ok()));if let Some(id)=id.filter(|id|*id>0){if !out.contains(&id){out.push(id)}}}
  out
 }
+/// The blueprint table holding `card_market_ids` for a game. The name comes only from a `[a-z_]+` game id,
+/// never request text; the Cardmarket-sourced games have a `cardmarket_products` table instead and miss at runtime.
+fn blueprint_table(active_game:&str)->Option<String>{if active_game=="pokemon"{return Some("public.pokoin_pokemon_blueprints".into())}if rx(r"^[a-z_]+$").is_match(active_game){Some(format!("marketplace_{active_game}.cardtrader_blueprints"))}else{None}}
+/// The blueprint's `card_market_ids` jsonb: `Value::Null` when the game has no blueprint table, the query
+/// misses it, or the blueprint row is absent — never an error.
+async fn blueprint_product_ids(db:&DbPools,active_game:&str,blueprint_id:&str)->ApiResult<Value>{
+ let Some(source)=blueprint_table(active_game) else {return Ok(Value::Null)};
+ let sql=format!("select card_market_ids from {source} where id = $1");
+ let rows=match db.query(active_game,&sql,&[json!(blueprint_id.parse::<i64>().unwrap_or(0))]).await {Err(e) if e.is_table_missing()=>vec![],r=>r?};
+ Ok(rows.into_iter().next().and_then(|row|row.get("card_market_ids").cloned()).unwrap_or_default())
+}
 async fn row_for(db:&DbPools,game:&str,id:&str)->ApiResult<Option<Value>> {
  let rows=match db.query(game,include_str!("fixtures/cardmarket/baseQuery.sql"),&[json!(id.parse::<i64>().unwrap_or(0))]).await {
   Err(e) if e.is_table_missing()=>db.query(game,include_str!("fixtures/cardmarket/fallbackQuery.sql"),&[json!(id.parse::<i64>().unwrap_or(0))]).await?,r=>r?};Ok(rows.into_iter().next())
@@ -119,14 +130,16 @@ fn generated(row:&Value,active:&str,locale:&str)->ApiResult<String>{
  if target.is_empty(){return Err(ApiError::not_found("No Cardmarket URL candidate found."))}Ok(target)
 }
 pub async fn resolve(db:&DbPools,game:&str,id:&str,hint:&str,locale:&str)->ApiResult<String>{
- let (row,active,public,stored_key)=lookup(db,game,id,hint).await?;
- let stored=stored_url(db,&active,&public,&stored_key,locale).await?;if !stored.is_empty(){return Ok(stored)}generated(&row,&active,locale)
+ let (mut row,active,public,stored_key)=lookup(db,game,id,hint).await?;
+ let stored=stored_url(db,&active,&public,&stored_key,locale).await?;if !stored.is_empty(){return Ok(stored)}
+ row["card_market_ids"]=blueprint_product_ids(db,&active,&stored_key).await?;generated(&row,&active,locale)
 }
 /// What `resolve` opens (`primary`) plus every stored verified match behind it; `matches` is empty when the
 /// button falls back to a generated product or search URL.
 pub async fn matches(db:&DbPools,game:&str,id:&str,hint:&str,locale:&str)->ApiResult<(String,Vec<Match>)>{
- let (row,active,public,stored_key)=lookup(db,game,id,hint).await?;
+ let (mut row,active,public,stored_key)=lookup(db,game,id,hint).await?;
  let all=stored_urls(db,&active,&public,&stored_key,locale).await?;
+ if all.is_empty(){row["card_market_ids"]=blueprint_product_ids(db,&active,&stored_key).await?}
  let primary=match all.first(){Some(m)=>m.url.clone(),None=>generated(&row,&active,locale)?};Ok((primary,all))
 }
 #[cfg(test)]mod tests{use super::*;
