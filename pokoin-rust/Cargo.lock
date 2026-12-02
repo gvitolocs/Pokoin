@@ -4689,6 +4689,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "ux-collect"
+version = "0.1.0"
+dependencies = [
+ "chrono",
+ "flate2",
+ "futures-util",
+ "hex",
+ "hmac",
+ "reqwest 0.12.28",
+ "serde",
+ "serde_json",
+ "sha2",
+ "sqlx",
+ "tokio",
+]
+
+[[package]]
 name = "valuable"
 version = "0.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"

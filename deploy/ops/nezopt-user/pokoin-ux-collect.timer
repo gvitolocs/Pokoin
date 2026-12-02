@@ -1,0 +1,12 @@
+[Unit]
+Description=Daily archive of the previous UTC day of visitor data
+
+[Timer]
+# 00:20 UTC: the day is closed and Cloudflare has settled its hour buckets, while the
+# 03:30 pg_dump and the 23:00 catalogue refresh are both still away from this disk.
+OnCalendar=*-*-* 00:20:00 UTC
+Persistent=true
+Unit=pokoin-ux-collect.service
+
+[Install]
+WantedBy=timers.target
