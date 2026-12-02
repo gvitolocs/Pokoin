@@ -134,11 +134,8 @@ def sample_singles(singles):
     return [singles[index] for index in indices]
 
 
-CARDMARKET_SEARCH_PATHS = ('/Products/Singles', '/Products/Search', '/Products')
-
-
 def is_cardmarket_product(url):
-    """True for a Cardmarket product page; search result addresses are not product pages."""
+    """True only for a product page: /Products/Singles/<set>/<product>, or /Products?idProduct=<id>."""
     parsed = urllib.parse.urlsplit(url or '')
     host = (parsed.hostname or '').lower()
     if host != 'cardmarket.com' and not host.endswith('.cardmarket.com'):
@@ -146,10 +143,14 @@ def is_cardmarket_product(url):
     params = urllib.parse.parse_qs(parsed.query)
     if 'searchString' in params:
         return False
-    path = parsed.path.rstrip('/')
-    if path.endswith('/Products') and 'idProduct' in params:
-        return True
-    return not path.endswith(CARDMARKET_SEARCH_PATHS)
+    segments = [segment for segment in parsed.path.split('/') if segment]
+    for index in range(len(segments) - 1):
+        if segments[index:index + 2] == ['Products', 'Singles']:
+            return len(segments) - index >= 4
+    if segments and segments[-1] == 'Products':
+        id_product = params.get('idProduct', [''])[0]
+        return bool(re.fullmatch(r'[0-9]+', id_product)) and int(id_product) > 0
+    return False
 
 
 def cdn_url(path):

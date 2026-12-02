@@ -219,6 +219,17 @@ class CheckNewSetTests(unittest.TestCase):
         self.assertFalse(product(''))
         self.assertFalse(product(None))
 
+    def test_cardmarket_product_url_rule_rejects_every_other_page(self):
+        product = check.is_cardmarket_product
+        self.assertFalse(product('https://www.cardmarket.com/en/Pokemon'))
+        self.assertFalse(product('https://www.cardmarket.com/'))
+        self.assertFalse(product('https://www.cardmarket.com/en/Pokemon/Products/Singles/Delta-Reign'))
+        self.assertTrue(product('https://www.cardmarket.com/en/Pokemon/Products/Singles/Fossil/Hypno-V1-FO8'))
+        self.assertTrue(product('https://www.cardmarket.com/en/Pokemon/Products?idProduct=918850'))
+        self.assertFalse(product('https://www.cardmarket.com/en/Pokemon/Products?idProduct=abc'))
+        self.assertFalse(product('https://www.cardmarket.com/en/Pokemon/Products?idProduct=0'))
+        self.assertFalse(product('https://www.cardmarket.com/en/Pokemon/Products/Singles/Delta-Reign/Hypno?searchString=Hypno'))
+
     def test_sample_singles_picks_first_middle_and_last_without_repeats(self):
         for count, ids in ((0, []), (1, ['1']), (2, ['1', '2']), (3, ['1', '2', '3']), (10, ['1', '5', '10'])):
             picked = check.sample_singles(singles(count))
