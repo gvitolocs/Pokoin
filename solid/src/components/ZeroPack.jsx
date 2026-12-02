@@ -84,6 +84,7 @@ const PICK_ERRORS = {
   allocated_copy_gone: 'The sold copy is no longer in your inventory, so this pick cannot be undone.',
   copy_already_picked: "That box's copy was already picked for another line; choose another box",
   line_already_picked: 'This line was already picked from another box; undo it first',
+  pick_changed: 'That pick changed meanwhile; reload and try again.',
 };
 
 function pickErrorMessage(err) {
@@ -330,6 +331,8 @@ export function ShipmentPanel(props) {
       setError(key, `Not saved: ${pickErrorMessage(err)}`);
       // A box taken meanwhile, or an undo that reversed only some copies: reload the server's state.
       if (err?.body?.code === 'copy_already_picked' || sent > 0) props.onChanged?.();
+      // A pick of another key form (the same line reloaded as a bare item id): the same reload.
+      if (err?.body?.code === 'pick_changed') props.onChanged?.();
     } finally {
       pickFlight.delete(key);
       setBusyKeys((keys) => keys.filter((other) => other !== key));
