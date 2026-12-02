@@ -22,8 +22,15 @@ import {
   signInWithRedirect,
 } from '@market/firebase-signin.js';
 import { isStaticSitePath } from '@market/punchouts.js';
+import { trackJourney } from '@market/ux-journey.js';
 import { Alert, PageHead } from '../components/Desk.jsx';
 import { loadAuth } from '../stores/auth.js';
+
+/** The journey names the error code the message was already chosen from; the
+ * sentence itself is for the visitor and the journal, not for the event. */
+function trackAuthError(where, err, fallback) {
+  trackJourney('error_shown', { type: where, code: String(err?.code || fallback) });
+}
 
 function requestVerificationEmail(payload) {
   return getJson('/api/register-email', {
@@ -104,10 +111,16 @@ export default function Auth() {
     if (!signupToken && !verifiedReturn) {
       getRedirectResult(firebaseAuth)
         .then((result) => {
-          if (!cancelled && result?.user) leave(safeFrom);
+          if (!cancelled && result?.user) {
+            trackJourney('signin_completed', { type: 'google_redirect' });
+            leave(safeFrom);
+          }
         })
         .catch((err) => {
-          if (!cancelled) setError(authErrorMessage(err, 'Google sign-in failed.'));
+          if (!cancelled) {
+            trackAuthError('google_redirect', err, 'auth_failed');
+            setError(authErrorMessage(err, 'Google sign-in failed.'));
+          }
         });
       stop = firebaseAuth.onAuthStateChanged((user) => {
         if (!cancelled && user) leave(safeFrom);
@@ -148,9 +161,14 @@ export default function Auth() {
       // The account is ACTIVE on the server at this point; mint the session
       // from the custom token so the user lands inside the app signed in.
       await signInWithCustomToken(firebaseAuth, result.customToken);
+      // The verification link is the moment the account exists: this is the
+      // signup finishing, and the session arrives with it. One row per tab —
+      // remounting /auth with the same ?token= must not create the account twice.
+      trackJourney('signup_completed', { type: 'email_verify' }, { reportKey: 'signup' });
       leave(result.redirectPath || safeFrom);
     } catch (err) {
       const classified = classifyVerifyError(err);
+      trackAuthError('email_verify', err, 'verify_failed');
       setMode(classified.kind === 'expired' ? 'signup' : 'login');
       if (classified.kind === 'expired') {
         setNotice('This verification link expired. Create the account again to get a fresh link.');
@@ -167,6 +185,7 @@ export default function Auth() {
     setError('');
     try {
       if (signup) {
+        trackJourney('signup_started', { type: 'email' });
         // The Pokoin account stays pending until the emailed link is opened;
         // no Firebase identity exists until the backend verifies the token.
         await requestVerificationEmail({
@@ -204,8 +223,10 @@ export default function Auth() {
         }
         throw err;
       }
+      trackJourney('signin_completed', { type: 'password' });
       leave(safeFrom);
     } catch (err) {
+      trackAuthError(signup ? 'signup' : 'signin', err, 'auth_failed');
       setError(authErrorMessage(err, signup ? 'Registration failed.' : 'Sign in failed.'));
     } finally {
       setBusy(false);
@@ -249,12 +270,14 @@ export default function Auth() {
         return;
       }
       await signInWithPopup(firebaseAuth, new GoogleAuthProvider());
+      trackJourney('signin_completed', { type: 'google' });
       leave(safeFrom);
     } catch (err) {
       if (googleAuthPopupFailed(err)) {
         await signInWithRedirect(firebaseAuth, new GoogleAuthProvider());
         return;
       }
+      trackAuthError('google', err, 'auth_failed');
       setError(authErrorMessage(err, 'Google sign-in failed.'));
     } finally {
       setBusy(false);

@@ -35,6 +35,11 @@ function stopSoldPointer(event) {
   event.stopPropagation();
 }
 
+/** The arrow a clamped point is drawn with: its tip points at the axis edge. */
+function soldGraphOffMark(x, y) {
+  return `M ${x - 4} ${y + 8.5} L ${x} ${y + 1.5} L ${x + 4} ${y + 8.5} Z`;
+}
+
 /** Where this browser remembers which source keys are turned off. */
 const SOURCE_STATE_KEY = 'pokoin.graph.sources';
 
@@ -177,8 +182,8 @@ export default function SoldPriceGraph(props) {
   // props.sources = [{ key, label, short, color, dashed, gapDays, carry, days,
   // lastObservedDay, lastListing }]: one line per other price source, Pokoin's own
   // listings among them.
-  // props.nowPoint is the cheapest live Pokoin listing today, props.range the
-  // window the history was read for, and props.onRange(key) asks for another one.
+  // props.nowPoint is the cheapest live Pokoin listing of the pick today, props.range
+  // the window the history was read for, and props.onRange(key) asks for another one.
   // Without them the chart is the one that has always been here: the sold median
   // and its overlays.
   const bounds = createMemo(() => soldGraphRangeBounds(props.range));
@@ -346,9 +351,9 @@ export default function SoldPriceGraph(props) {
     const atDay = others.reduce((map, row) => {
       const marksOfRow = new Map();
       row.days.forEach((day) => {
-        const [x, y] = place(day);
+        const [x, y, off] = place(day);
         const list = marksOfRow.get(String(day.day)) || [];
-        list.push({ day: String(day.day), x, y, color: row.color || '', dashed: Boolean(row.dashed), isSource: Boolean(row.isSource) });
+        list.push({ day: String(day.day), x, y, off, color: row.color || '', dashed: Boolean(row.dashed), isSource: Boolean(row.isSource) });
         marksOfRow.set(String(day.day), list);
       });
       marksOfRow.forEach((list, day) => map.set(day, (map.get(day) || []).concat(list)));
@@ -754,7 +759,24 @@ export default function SoldPriceGraph(props) {
                       <Show when={row.lead}><polyline points={row.lead} class="sold-graph-carry" /></Show>
                       <polyline points={row.line} />
                       <Show when={row.tail}><polyline points={row.tail} class="sold-graph-carry" /></Show>
-                      <Show when={row.solo}><circle cx={row.solo[0]} cy={row.solo[1]} r="3" class="sold-graph-under-dot" /></Show>
+                      {/* A series this range plots once is a dot, and when the axis
+                          ignores its only day that dot sits on the top edge: the
+                          arrow is what says the price is above it, not at it. */}
+                      <Show when={row.solo}>
+                        <Show
+                          when={!row.solo[2]}
+                          fallback={(
+                            <path
+                              d={soldGraphOffMark(row.solo[0], row.solo[1])}
+                              class="sold-graph-off"
+                              stroke="none"
+                              style={{ '--sold-line': row.color }}
+                            />
+                          )}
+                        >
+                          <circle cx={row.solo[0]} cy={row.solo[1]} r="3" class="sold-graph-under-dot" />
+                        </Show>
+                      </Show>
                     </Show>
                   </g>
                 )}
@@ -775,10 +797,19 @@ export default function SoldPriceGraph(props) {
                   class="sold-graph-guide"
                 />
               </Show>
-              {/* Where the guide stands, every other visible line gets a dot for that day. */}
+              {/* Where the guide stands, every other visible line gets a dot for that
+                  day. A day the axis ignores sits on its top edge, so it gets the
+                  arrow instead: a dot there would read as that ceiling price. */}
               <For each={hoverDots()}>
                 {(dot) => (
-                  <circle cx={dot.x} cy={dot.y} r="2.6" class="sold-graph-hover-dot" style={{ '--dot-fill': dot.color }} />
+                  <Show
+                    when={!dot.off}
+                    fallback={(
+                      <path d={soldGraphOffMark(dot.x, dot.y)} class="sold-graph-off" style={{ '--sold-line': dot.color }} />
+                    )}
+                  >
+                    <circle cx={dot.x} cy={dot.y} r="2.6" class="sold-graph-hover-dot" style={{ '--dot-fill': dot.color }} />
+                  </Show>
                 )}
               </For>
               <For each={geo().points} keyed={false}>
@@ -797,7 +828,7 @@ export default function SoldPriceGraph(props) {
                     {/* Over the axis top: an arrow pinned to that edge, so a clamped
                         day never reads as a day that sold for the ceiling. */}
                     <path
-                      d={`M ${point()[0] - 4} ${point()[1] + 8.5} L ${point()[0]} ${point()[1] + 1.5} L ${point()[0] + 4} ${point()[1] + 8.5} Z`}
+                      d={soldGraphOffMark(point()[0], point()[1])}
                       class={index === hoverIndex() ? 'sold-graph-off is-active' : 'sold-graph-off'}
                     />
                   </Show>

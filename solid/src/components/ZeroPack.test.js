@@ -250,6 +250,8 @@ test('a taken box stays visible but disabled, and a taken default disables Pick 
   assert.match(dialogs, /disabled=\{props\.busy \|\| copy\.taken\}/);
   assert.match(pack, /copy_already_picked: /);
   assert.match(pack, /That box's copy was already picked for another line; choose another box/);
+  assert.match(pack, /pick_changed: /);
+  assert.match(pack, /That pick changed meanwhile; reload and try again\./);
 });
 
 test('read-only tiles and single boxes have no chooser', () => {

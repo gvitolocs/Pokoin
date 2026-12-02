@@ -1,12 +1,13 @@
 import { getJson } from './api.js';
-import { CONDITIONS } from './card-desk.js';
+import { CONDITIONS, LIST_LANGS } from './card-desk.js';
 import { saveCardPriceHistory } from './price-history-cache.js';
 
 /**
  * The price sources the card-desk graph plots beside the CardTrader sold median.
  * The browser never converts a currency: a source is plotted only when the API
  * already answered in PKN, so a response without those fields simply has one
- * line less. Pokoin is one of them: its own cheapest live listing, per day.
+ * line less. Pokoin is one of them: its own cheapest live listing of the desk's
+ * picked grade and language, per day.
  */
 
 const DAY_MS = 86_400_000;
@@ -34,8 +35,10 @@ export const PRICE_HISTORY_DEFAULT_RANGE = '3m';
  * or `none` — a day it did not quote has no price and the hover says so.
  */
 /**
- * Pokoin's own listings: the cheapest live one at the end of every day, and the
- * desk's `nowPoint` as the line's last point. Solid yellow, the desk's colour.
+ * Pokoin's own listings: the cheapest live one of the desk's selection at the end
+ * of every day, and the desk's `nowPoint` as the line's last point. Solid yellow,
+ * the desk's colour. The legend word is `Pokoin`, whatever grade and language is
+ * picked: the chips above the plot already say that.
  */
 export const POKOIN_SOURCE = {
   key: 'pokoin',
@@ -96,6 +99,41 @@ export const CM_OFFER_LANGUAGES = ['EN', 'FR', 'DE', 'ES', 'IT', 'PT', 'NL', 'PL
 /** What the server answers when asked for no facet at all. */
 export const CM_OFFER_DEFAULT_CONDITION = 'NM';
 export const CM_OFFER_DEFAULT_LANGUAGE = 'EN';
+
+/**
+ * The selection the Pokoin line follows, before a chip has been pressed: the desk
+ * shows Near Mint English, and that is the window the arrow warmer leaves behind.
+ */
+export const PK_DEFAULT_CONDITION = 'NM';
+export const PK_DEFAULT_LANGUAGE = 'EN';
+
+/** The words the desk's own chips hold, in the one spelling a request carries. */
+const PK_CONDITIONS = CONDITIONS.map((row) => String(row.value || '').trim().toUpperCase()).filter(Boolean);
+const PK_LANGUAGES = LIST_LANGS.map((code) => String(code).trim().toUpperCase());
+
+/**
+ * The facet a Pokoin read carries: the desk's selected grade and language as its
+ * chips hold them, uppercased — `POOR`, not the `Poor` the Cardmarket table
+ * writes. A released chip (the empty `CONDITIONS` row, `pickedLang()` with no
+ * language picked) says "any", which is the answer of a request that names no
+ * facet, so nothing is sent for it rather than a word the endpoint reads as a
+ * grade. A word the desk does not list is nobody's pick: the request goes
+ * unfaceted, which cannot price a day the visitor did not ask for.
+ *
+ * `undefined` is not the empty pick: it is nothing said at all, and the desk's
+ * own first selection is the default one.
+ */
+export function pkOfferFacet(condition, language) {
+  const word = (value, listed, fallback) => {
+    if (value === undefined || value === null) return fallback;
+    const said = String(value).trim().toUpperCase();
+    return listed.includes(said) ? said : '';
+  };
+  return {
+    condition: word(condition, PK_CONDITIONS, PK_DEFAULT_CONDITION),
+    language: word(language, PK_LANGUAGES, PK_DEFAULT_LANGUAGE),
+  };
+}
 
 /**
  * The facet a request carries: the floor of a picked grade and the picked
@@ -165,15 +203,22 @@ export function priceHistoryRange(rangeKey, todayIso) {
  * the words the offers leg answers in: always sent, so the window the arrow
  * warmer keeps is the same read the plain-facet desk makes and not two variants
  * of it. A server that does not know them ignores them.
+ *
+ * `pkCondition`/`pkLanguage` are the same selection in the Pokoin leg's own
+ * words, so its line is the desk's headline listing rather than the cheapest
+ * listing of any grade and language. A released chip names no facet, and nothing
+ * is sent for it: that answer is the unfaceted one, exactly what the desk plots.
+ * An older server ignores both and answers any grade in any language.
  */
 export async function fetchCardPriceHistory(cardId, {
-  from, to, reverse, cmCondition, cmLanguage, signal,
+  from, to, reverse, cmCondition, cmLanguage, pkCondition, pkLanguage, signal,
 } = {}) {
   const id = String(cardId || '').trim();
   if (!/^\d+$/.test(id)) {
     return null;
   }
   const facet = cmOfferFacet(cmCondition, cmLanguage);
+  const mine = pkOfferFacet(pkCondition, pkLanguage);
   const params = new URLSearchParams({ cardId: id });
   if (isIsoDay(from)) {
     params.set('from', from);
@@ -184,6 +229,12 @@ export async function fetchCardPriceHistory(cardId, {
   params.set('fields', PRICE_HISTORY_GRAPH_FIELDS);
   params.set('cmCondition', facet.condition);
   params.set('cmLanguage', facet.language);
+  if (mine.condition) {
+    params.set('pkCondition', mine.condition);
+  }
+  if (mine.language) {
+    params.set('pkLanguage', mine.language);
+  }
   if (reverse === true) {
     params.set('reverse', '1');
   }
@@ -198,9 +249,10 @@ export async function fetchCardPriceHistory(cardId, {
 /**
  * A neighbour's graph window, asked ahead by the arrow warmer (PH-R034 P5) so the
  * plot is already on this device when the click lands. It asks exactly what the
- * neighbour desk asks first — the default window of the plain facet — and stores
- * it under the key its `peekCardPriceHistory` reads, so nothing is asked twice.
- * No `_=`: that read is the one the edge is allowed to answer from its cache.
+ * neighbour desk asks first — the default window of the plain facet and of the
+ * desk's default Near Mint English selection — and stores it under the key its
+ * `peekCardPriceHistory` reads, so nothing is asked twice. No `_=`: that read is
+ * the one the edge is allowed to answer from its cache.
  *
  * `silver` is the gate, and it lives here rather than at each call site because
  * the history is a Silver feature: an account that is not Silver asks nothing and
@@ -288,6 +340,24 @@ function pokoinAskDays(pokoin) {
 }
 
 /**
+ * Whether the `pokoin` block is the answer of this selection. It names the grade,
+ * the language and the foil it was read for; a part it does not name is not
+ * contradicted, since an older server names none. A part it does name has to be
+ * the one asked, so a window cached under another selection — or an answer that
+ * was on its way when the chip moved — draws no Pokoin line.
+ */
+function pokoinFacetMatches(pokoin, facet, reverse) {
+  const named = (value, want) => {
+    if (value === undefined || value === null || value === '') return true;
+    return String(value).trim().toUpperCase() === want;
+  };
+  return named(pokoin?.condition, facet.condition)
+    && named(pokoin?.language, facet.language)
+    && (pokoin?.reverse === undefined || pokoin?.reverse === null
+      || Boolean(pokoin.reverse) === (reverse === true));
+}
+
+/**
  * The offered day of one floor: `cardmarketOffers.series[*]` holds a series per
  * floor the window has days for, best grade first. A `fields=graph` answer holds
  * only the floor that was asked, so a full answer and a graph answer of the same
@@ -322,19 +392,26 @@ function cardmarketOffersLine(facet) {
  * the Cardmarket offers line and pick its floor out of the series. They come
  * from what was asked, not from what the chips say now, so the lines that are
  * already drawn keep the words that go with them while a new facet loads.
+ *
+ * `pkCondition`/`pkLanguage` are that same selection in the Pokoin leg's words,
+ * and the Pokoin line is drawn only when the answer agrees with them: a window of
+ * another grade or language keeps the other lines it has and is no Pokoin line.
+ * The label is `Pokoin` either way — the chips above the plot already say which
+ * grade and language is picked.
  */
 export function priceSourceSeries(history, {
-  reverse, cmCondition, cmLanguage,
+  reverse, cmCondition, cmLanguage, pkCondition, pkLanguage,
 } = {}) {
   const foil = reverse === true;
   const bucket = history?.bucket === 'week' ? 'week' : 'day';
   const facet = cmOfferFacet(cmCondition, cmLanguage);
+  const mine = pkOfferFacet(pkCondition, pkLanguage);
   const tcgplayer = tcgplayerSeries(history?.tcgplayer, foil);
   const daysByKey = {
     tcgplayer: tcgplayer.days,
     cardmarket: cardmarketDays(history?.cardmarket, foil),
     cardtrader_ask: cardtraderAskDays(history?.cardtrader),
-    pokoin: pokoinAskDays(history?.pokoin),
+    pokoin: pokoinFacetMatches(history?.pokoin, mine, foil) ? pokoinAskDays(history?.pokoin) : [],
     cardmarket_offers: cardmarketOffersDays(history?.cardmarketOffers, facet.condition),
   };
   const tailByKey = { tcgplayer: { lastObservedDay: tcgplayer.lastObservedDay, lastListing: tcgplayer.lastListing } };

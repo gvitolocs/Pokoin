@@ -178,12 +178,22 @@ claim (`copy_already_picked`), then identity (`not_identical`), then this line r
 capacity (`insufficient_quantity`). A pick that only adds copies to the box the line
 already picked from is not refused here — the box and capacity rules cover it.
 
+A line is its sale, not its key: the list names it `{itemId}@{listingId}` when it ties it
+to a copy and the bare `{itemId}` when it cannot ("One line per box"), so one line reaches
+the server under either form, and `zero_claims::same_line` calls those one line — while two
+different `@` keys of one item stay two lines, which is how an item the webhook spread over
+several copies still picks each of them. The handler's replay, its line rule and the list's
+`taken` flags all compare with that one function, so the page and the server agree.
+
 The list mirrors it: a line with a live pick on another copy has every box that is not
 already carrying that line marked `taken`, so its chooser offers nothing free, and the
 page keeps the line's own box labelled with what it picked. `line_already_picked` is also
 what a page left open since the pick answered. Known limit: the line's live quantity comes
 from Postgres rows, so a line ticked only in Firestore (before the deploy) does not hold
-this rule.
+this rule. Out of scope: a hand-built request that invents several different
+`{itemId}@{uuid}` keys for one sale is, to the server, several lines of that item, and only
+the per-copy rules ("One copy, one line", the unique index) keep one copy from being picked
+twice.
 
 ### The finish is part of the copy
 
@@ -395,7 +405,11 @@ listing.changed outbox event in the same transaction; a location clear queues
 
 Every pick also runs the "One copy, one line" check (a finalize included) and the "One
 line, one box" check. The
-transaction sets READ COMMITTED explicitly, locks the listing rows, then reads the live
+transaction sets READ COMMITTED explicitly, takes the advisory lock of its sale-line group
+(`pg_advisory_xact_lock(hashtextextended(jsonb_build_array('zero-pick', seller, order,
+item)::text, 0))`, the first statement after the isolation level and before any read or row
+lock, so one item of one order is picked by one transaction at a time whichever key form its
+tabs send), locks the listing rows, then reads the live
 pick of its copy, the other lines' claims and the line's own live picks with plain reads:
 every claim on a copy is written under that copy's row lock, so a claim committed first is
 seen and the next one waits. Undo reads its row unlocked to learn which copies to lock,
@@ -404,9 +418,9 @@ lock cycle); a row
 undone and picked again from another sold copy in between answers `409 pick_changed`.
 
 Idempotent: a live pick is unique per (seller, order, item, copy) (partial unique index
-on `state = 'picked'`). A replay or a double click of the same line (same `lineKey`)
-answers the existing row and changes nothing; concurrent clicks collapse on the listing
-lock and the index. Undo marks the row `undone`; undoing
+on `state = 'picked'`). A replay or a double click of the same line (same `lineKey`, or the
+other key form of it) answers the existing row and changes nothing; concurrent clicks
+collapse on the line lock, the listing lock and the index. Undo marks the row `undone`; undoing
 an undone row is a no-op. Undo finds the row by (seller, order, item, picked copy) and
 always restores the allocated copy stored on it; an `allocatedListingId` the client
 sends with an undo is ignored. An issue report never touches stock.

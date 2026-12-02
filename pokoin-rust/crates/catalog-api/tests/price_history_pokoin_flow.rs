@@ -4,6 +4,10 @@
 //! whose database has no `marketplace_user_listing_events` answers `empty`
 //! without querying for it.
 //!
+//! PK-C056 is measured on the same request: the leg joins `marketplace_user_listings`
+//! for the grade, the language and the finish the desk picks its headline price from,
+//! so `pkCondition`/`pkLanguage` move that line and an ask that says neither does not.
+//!
 //! ```text
 //! docker run -d --rm --name pokoin-ph06-test-pg -e POSTGRES_PASSWORD=test \
 //!   -p 127.0.0.1:55493:5432 --tmpfs /var/lib/postgresql/data \
@@ -48,12 +52,14 @@ create table public.marketplace_search_candidates (
   expansion_name text not null default '', card_number text not null default '');
 "#;
 
-/// The two price tables of the marketplace database and the events table of
-/// PH-06, the last with the index of `scripts/sql/listing-pipeline.sql` so that
-/// the plan measured here is the plan production gets. Autovacuum is switched off
-/// on the events table only, so the scan counter below reports the readers and
-/// nothing else. The Cardmarket guide tables are created in neither database, so
-/// that leg is guarded on the Pokémon side too.
+/// The two price tables of the marketplace database, the events table of PH-06 and
+/// the listings table `POKOIN_EVENTS_SQL` joins for the facet, the last with only
+/// the columns that read — `crates/commerce/tests/sql/flow_listings.sql` is the
+/// full shape. The events table carries the index of
+/// `scripts/sql/listing-pipeline.sql` so that the plan measured here is the plan
+/// production gets. Autovacuum is switched off on the events table only, so the scan
+/// counter below reports the readers and nothing else. The Cardmarket guide tables
+/// are created in neither database, so that leg is guarded on the Pokémon side too.
 const PRICE_TABLES: &str = r#"
 create table public.cardtrader_blueprint_daily_analytics (
   blueprint_id bigint not null, observed_day date not null,
@@ -63,6 +69,9 @@ create table public.cardtrader_blueprint_daily_analytics (
 create table public.fx_rates_daily (
   day date not null, base text not null, quote text not null, rate numeric not null,
   primary key (day, base, quote));
+create table public.marketplace_user_listings (
+  id uuid primary key, condition text not null default 'NM',
+  language text not null default 'EN', reverse boolean not null default false);
 create table public.marketplace_user_listing_events (
   id bigserial primary key, listing_id uuid, card_id text not null,
   seller_uid text not null default '', event_type text not null,
@@ -125,6 +134,33 @@ insert into public.marketplace_user_listing_events
   (900006, 'cccccccc-cccc-cccc-cccc-cccccccccccc', '239998', 'updated', 1, 'active',   200, '2026-10-04 12:00:00+00'),
   (900007, 'dddddddd-dddd-dddd-dddd-dddddddddddd', '239998', 'listed',  1, 'active',   180, '2026-10-03 12:00:00+00'),
   (900008, 'dddddddd-dddd-dddd-dddd-dddddddddddd', '239998', 'updated', 1, 'active',   300, '2026-10-03 12:00:00+00');
+"#;
+
+/// The card of the reported bug (PK-C056): four listings live on one day, of which
+/// the desk prices only the ones its chips select. `eeee` is a cheap moderately
+/// played Indonesian copy, `ffff` the dear near-mint English copy the headline
+/// shows — stored as the word `Near Mint`, which is what a listing row carries — and
+/// `abab` is that same grade and language as a reverse copy. `9999` is the cheapest
+/// ask of the day and has no row in `marketplace_user_listings` at all: its facet is
+/// unknown, so the un-faceted line counts it and a faceted one leaves it out.
+///
+/// Printing `239997` is its own card so that none of the assertions above, which are
+/// about the un-faceted line, move when the seed is added.
+const FACET_SEED: &str = r#"
+insert into public.marketplace_search_candidates (card_id, ct_id, name, expansion_name, card_number)
+  values (239997, null, 'Dragonair', '151', '150/165');
+insert into public.marketplace_user_listings (id, condition, language, reverse)
+  values
+  ('eeeeeeee-eeee-eeee-eeee-eeeeeeeeeeee', 'MP',        'IT', false),
+  ('ffffffff-ffff-ffff-ffff-ffffffffffff', 'Near Mint', 'EN', false),
+  ('abababab-abab-abab-abab-abababababab', 'NM',        'EN', true);
+insert into public.marketplace_user_listing_events
+  (listing_id, card_id, event_type, quantity_after, status_after, price_pkn, occurred_at)
+  values
+  ('eeeeeeee-eeee-eeee-eeee-eeeeeeeeeeee', '239997', 'listed', 1, 'active',   2.7, '2026-10-04 09:00:00+00'),
+  ('ffffffff-ffff-ffff-ffff-ffffffffffff', '239997', 'listed', 1, 'active', 112.8, '2026-10-04 09:30:00+00'),
+  ('abababab-abab-abab-abab-abababababab', '239997', 'listed', 1, 'active',   250, '2026-10-04 10:00:00+00'),
+  ('99999999-9999-9999-9999-999999999999', '239997', 'listed', 1, 'active',   1.2, '2026-10-04 11:00:00+00');
 "#;
 
 /// Two CardTrader ask days of the asserted printing, so that its `cardtrader`
@@ -447,6 +483,7 @@ async fn price_history_folds_pokoin_listings_and_never_queries_an_absent_table()
     exec_all(&pokemon, ASK_SEED).await;
     exec_all(&pokemon, EVENT_SEED).await;
     exec_all(&pokemon, TIE_SEED).await;
+    exec_all(&pokemon, FACET_SEED).await;
     exec_all(&pokemon, BUSY_SEED).await;
     exec_all(&pokemon, FX_SEED).await;
     exec_all(&tcgcsv, TCGCSV_SCHEMA).await;
@@ -929,6 +966,140 @@ async fn price_history_folds_pokoin_listings_and_never_queries_an_absent_table()
             .to_vec(),
         "the September line carries into October untouched: 240 PKN of the one listing that \
          is still live"
+    );
+
+    // 7b. PK-C056: the same leg asked for the desk's chips, on a card whose cheap
+    //     listings are of another grade and language. Un-faceted it is the line of
+    //     today — 1.2 PKN of a listing whose row is gone and all — and faceted it is
+    //     the headline the desk prints, because a stored grade is read through
+    //     `moodCondition` and matched exactly (`market/src/card-desk.js:99`), the way
+    //     the desk's own `matchDeal` matches it.
+    let span = "cardId=239997&from=2026-10-04&to=2026-10-05";
+    let (status, plain, _) =
+        get(&app, &format!("/api/marketplace-card-price-history?{span}")).await;
+    assert_eq!(status, StatusCode::OK);
+    println!("239997 un-faceted pokoin block: {}", plain["pokoin"]);
+    assert_eq!(
+        line(&plain),
+        ["2026-10-04 1.2 4", "2026-10-05 1.2 4"]
+            .map(str::to_owned)
+            .to_vec(),
+        "an ask that names no chip is the answer the shells get: every listing of the card counts"
+    );
+    assert_eq!(plain["pokoin"]["condition"], Value::Null);
+    assert_eq!(plain["pokoin"]["language"], Value::Null);
+    assert_eq!(plain["pokoin"]["reverse"], Value::Null);
+
+    let (status, picked, _) = get(
+        &app,
+        &format!(
+            "/api/marketplace-card-price-history?{span}&fields=graph&pkCondition=NM&pkLanguage=EN"
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    println!("239997 NM · EN pokoin block: {}", picked["pokoin"]);
+    assert_eq!(
+        points(&picked, "pokoin", "lowestAskPkn", false),
+        ["2026-10-04 112.8", "2026-10-05 112.8"]
+            .map(str::to_owned)
+            .to_vec(),
+        "the faceted line quotes the desk's headline, not the cheap Indonesian copy nor the \
+         deleted listing's ask under it"
+    );
+    assert_eq!(picked["pokoin"]["condition"], json!("NM"));
+    assert_eq!(picked["pokoin"]["language"], json!("EN"));
+    assert_eq!(
+        picked["pokoin"]["reverse"],
+        Value::Null,
+        "the finish was not asked, so the block says nothing about it"
+    );
+
+    //    The reverse chip narrows that grade and language to the foil copy.
+    let (_, reversed, _) = get(
+        &app,
+        &format!(
+            "/api/marketplace-card-price-history?{span}&fields=graph&pkCondition=NM&pkLanguage=EN&reverse=1"
+        ),
+    )
+    .await;
+    assert_eq!(
+        points(&reversed, "pokoin", "lowestAskPkn", false),
+        ["2026-10-04 250", "2026-10-05 250"]
+            .map(str::to_owned)
+            .to_vec(),
+        "a reverse ask prices only the reverse listing"
+    );
+    assert_eq!(reversed["pokoin"]["reverse"], json!(true));
+
+    //    Each part filters on its own: an ask of the language alone still leaves the
+    //    Indonesian copy as its own line, and `Near Mint` on the row is NM on the chip.
+    let (_, italian, _) = get(
+        &app,
+        &format!("/api/marketplace-card-price-history?{span}&fields=graph&pkLanguage=IT"),
+    )
+    .await;
+    assert_eq!(
+        points(&italian, "pokoin", "lowestAskPkn", false),
+        ["2026-10-04 2.7", "2026-10-05 2.7"]
+            .map(str::to_owned)
+            .to_vec(),
+        "the language chip alone selects the language, whatever the grade"
+    );
+    assert_eq!(italian["pokoin"]["language"], json!("IT"));
+    assert_eq!(italian["pokoin"]["condition"], Value::Null);
+
+    //    `reverse=1` with no chip said is still the line of today: a cached window of
+    //    a shell that never heard of a Pokoin facet keeps the answer it had.
+    let (_, reverse_only, _) = get(
+        &app,
+        &format!("/api/marketplace-card-price-history?{span}&fields=graph&reverse=1"),
+    )
+    .await;
+    assert_eq!(
+        points(&reverse_only, "pokoin", "lowestAskPkn", false),
+        points(&plain, "pokoin", "lowestAskPkn", false),
+        "reverse is a TCGplayer choice until a chip is said beside it"
+    );
+    assert_eq!(reverse_only["pokoin"]["reverse"], Value::Null);
+
+    //    A word no chip holds is the 400 the other parameters get, with the
+    //    vocabulary the leg accepts, and a chip sent empty is a released chip rather
+    //    than a bad word.
+    let (bad_grade, grade_body, _) = get(
+        &app,
+        &format!("/api/marketplace-card-price-history?{span}&pkCondition=Mint"),
+    )
+    .await;
+    assert_eq!(bad_grade, StatusCode::BAD_REQUEST);
+    let message = grade_body["error"].as_str().unwrap_or_default().to_owned();
+    assert!(
+        message.starts_with("pkCondition must be one of NM, SP, MP, PL, Poor"),
+        "{message}"
+    );
+    let (bad_lang, lang_body, _) = get(
+        &app,
+        &format!("/api/marketplace-card-price-history?{span}&pkLanguage=xx"),
+    )
+    .await;
+    assert_eq!(bad_lang, StatusCode::BAD_REQUEST);
+    assert!(
+        lang_body["error"]
+            .as_str()
+            .unwrap_or_default()
+            .starts_with("pkLanguage must be one of EN, IT, FR"),
+        "{}",
+        lang_body["error"]
+    );
+    let (_, blank, _) = get(
+        &app,
+        &format!("/api/marketplace-card-price-history?{span}&pkCondition=&pkLanguage=%20"),
+    )
+    .await;
+    assert_eq!(
+        points(&blank, "pokoin", "lowestAskPkn", false),
+        points(&plain, "pokoin", "lowestAskPkn", false),
+        "an empty chip filters nothing and is not a parameter error"
     );
 
     // 8. Neither database aborted a statement across the requests. The pools this

@@ -663,6 +663,51 @@ fn cm_offer_facet(q: &http::Query) -> Result<(String, String), String> {
     Ok((language.to_owned(), condition.to_owned()))
 }
 
+/// A parameter that was actually said: an absent one and an empty one are both the
+/// desk releasing its chip, which names no facet rather than a bad one.
+fn asked_word(value: Option<&str>) -> Option<&str> {
+    value.map(str::trim).filter(|word| !word.is_empty())
+}
+
+/// The `pkCondition`/`pkLanguage` selection of the `pokoin` leg: the desk's own
+/// condition chip and language chip, in the words the chips hold. An unsaid part
+/// filters nothing, and anything else is the 400 this handler gives every other bad
+/// parameter, with the vocabulary it accepts.
+///
+/// `reverse` rides along only with a said part: an ask of neither chip is the
+/// answer of the shells and the cached windows that never heard of a Pokoin facet,
+/// and for them the leg stays the cheapest listing of the card in any grade.
+fn pokoin_facet(q: &http::Query, reverse: bool) -> Result<history_sources::PokoinFacet, String> {
+    let condition = asked_word(q.search_param("pkCondition"))
+        .map(|word| {
+            history_sources::pk_condition(word).ok_or_else(|| {
+                format!(
+                    "pkCondition must be one of {}.",
+                    history_sources::PK_CONDITIONS.join(", ")
+                )
+            })
+        })
+        .transpose()?
+        .map(str::to_owned);
+    let language = asked_word(q.search_param("pkLanguage"))
+        .map(|word| {
+            history_sources::pk_language(word).ok_or_else(|| {
+                format!(
+                    "pkLanguage must be one of {}.",
+                    history_sources::PK_LANGUAGES.join(", ")
+                )
+            })
+        })
+        .transpose()?
+        .map(str::to_owned);
+    let faceted = condition.is_some() || language.is_some();
+    Ok(history_sources::PokoinFacet {
+        condition,
+        language,
+        reverse: reverse && faceted,
+    })
+}
+
 fn day_of(v: &Value) -> String {
     js::string_or_empty(Some(v)).chars().take(10).collect()
 }
@@ -828,6 +873,17 @@ pub async fn card_price_history(State(state): State<RouteState>, method: Method,
             );
         }
     };
+    let selection = match pokoin_facet(&q, reverse) {
+        Ok(facet) => facet,
+        Err(message) => {
+            return with_headers(
+                StatusCode::BAD_REQUEST,
+                json!({ "error": message }),
+                &cors,
+                &[],
+            );
+        }
+    };
     let Some(pool) = state.api.game_pool(&game_id).await else {
         return with_headers(StatusCode::SERVICE_UNAVAILABLE, json!({ "error": "Card price history unavailable." }), &cors, &[]);
     };
@@ -863,7 +919,7 @@ pub async fn card_price_history(State(state): State<RouteState>, method: Method,
             &to,
             offers_printing,
         ),
-        history_sources::pokoin_history(&pool, &card_id, &from, &to),
+        history_sources::pokoin_history(&pool, &card_id, &selection, &from, &to),
         history_sources::read_fx_rates(fx_pool, &to),
     );
     let tcgplayer = match &tcg {
@@ -980,6 +1036,93 @@ mod tests {
         assert_eq!(asked("cardId=239324&fields=GRAPH&reverse=1"), (true, true));
         assert_eq!(asked("cardId=239324&fields=graph&reverse=0"), (true, false));
         assert_eq!(asked("cardId=239324&reverse=true"), (false, true));
+    }
+
+    /// The `pkCondition`/`pkLanguage` selection: the desk's own chips, each sent
+    /// only while it is picked, and a bad word is the 400 the other parameters get.
+    #[test]
+    fn pokoin_facet_reads_the_two_new_parameters() {
+        use history_sources::PokoinFacet;
+        let asked = |query| pokoin_facet(&http::Query::parse(query), false);
+        // No part said is the answer of today, whatever else the request carries.
+        assert_eq!(
+            asked("cardId=239324&fields=graph").unwrap(),
+            PokoinFacet::any()
+        );
+        // An empty or blank chip is a released chip, not a bad word.
+        assert_eq!(asked("cardId=1&pkCondition=").unwrap(), PokoinFacet::any());
+        assert_eq!(
+            asked("cardId=1&pkCondition=%20&pkLanguage=").unwrap(),
+            PokoinFacet::any()
+        );
+        // Both chips, in the desk's own words, case-insensitive and trimmed.
+        assert_eq!(
+            asked("cardId=1&pkCondition=NM&pkLanguage=EN").unwrap(),
+            PokoinFacet {
+                condition: Some("NM".into()),
+                language: Some("EN".into()),
+                reverse: false,
+            }
+        );
+        assert_eq!(
+            asked("cardId=1&pkCondition=%20nm%20&pkLanguage=en").unwrap(),
+            PokoinFacet {
+                condition: Some("NM".into()),
+                language: Some("EN".into()),
+                reverse: false,
+            }
+        );
+        // `Poor` is the one grade the desk spells out, and the only one whose case
+        // the answer has to keep.
+        assert_eq!(
+            asked("cardId=1&pkCondition=poor").unwrap().condition,
+            Some("Poor".into())
+        );
+        // Each part filters on its own: the other stays a released chip.
+        assert_eq!(
+            asked("cardId=1&pkCondition=MP").unwrap().condition,
+            Some("MP".into())
+        );
+        assert_eq!(asked("cardId=1&pkCondition=MP").unwrap().language, None);
+        assert_eq!(
+            asked("cardId=1&pkLanguage=IT").unwrap().language,
+            Some("IT".into())
+        );
+        assert_eq!(asked("cardId=1&pkLanguage=IT").unwrap().condition, None);
+        // A word no chip holds is refused with the vocabulary the leg accepts, the
+        // way `cmCondition` and `cmLanguage` are.
+        let badge = asked("cardId=1&pkCondition=Mint").unwrap_err();
+        assert!(badge.starts_with("pkCondition must be one of "), "{badge}");
+        assert!(badge.contains("NM, SP, MP, PL, Poor"), "{badge}");
+        let langbad = asked("cardId=1&pkLanguage=XX").unwrap_err();
+        assert!(
+            langbad.starts_with("pkLanguage must be one of "),
+            "{langbad}"
+        );
+        assert!(langbad.contains("ID, TH, VI"), "{langbad}");
+    }
+
+    /// `reverse` is the desk's chip, so it rides with a said part and not alone: a
+    /// reverse ask of neither chip is still the unfaceted line of the shells.
+    #[test]
+    fn pokoin_reverse_rides_only_with_a_said_chip() {
+        let asked = |query| pokoin_facet(&http::Query::parse(query), true);
+        assert_eq!(
+            asked("cardId=1").unwrap(),
+            history_sources::PokoinFacet::any(),
+            "reverse=1 with no pk part must not change the line of today"
+        );
+        assert_eq!(
+            asked("cardId=1&pkCondition=NM").unwrap(),
+            history_sources::PokoinFacet {
+                condition: Some("NM".into()),
+                language: None,
+                reverse: true,
+            }
+        );
+        assert!(asked("cardId=1&pkLanguage=EN").unwrap().reverse);
+        // The part said is still validated even when only `reverse` would filter.
+        assert!(asked("cardId=1&pkLanguage=yy").is_err());
     }
 
     #[test]

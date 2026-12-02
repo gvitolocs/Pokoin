@@ -52,7 +52,14 @@ def writer_dsn() -> str:
     ).strip()
 
 
+def is_footer_only(obj: dict) -> bool:
+    """A footer strip carries only the Illus. line, never the card's text."""
+    return str(obj.get("crop") or "") == "footer"
+
+
 def row_from_json(obj: dict) -> dict | None:
+    if is_footer_only(obj):
+        return None
     if not obj.get("ok"):
         return None
     text = str(obj.get("text") or "").strip()[:1500]
@@ -90,17 +97,21 @@ def main() -> int:
         return 1
 
     rows = []
+    footer_skipped = 0
     with args.jsonl.open(encoding="utf-8") as handle:
         for line in handle:
             if not line.strip():
                 continue
-            packed = row_from_json(json.loads(line))
+            obj = json.loads(line)
+            packed = row_from_json(obj)
             if packed:
                 rows.append(packed)
+            elif is_footer_only(obj):
+                footer_skipped += 1
             if args.limit and len(rows) >= args.limit:
                 break
 
-    print(f"rows_ready={len(rows)} from {args.jsonl}")
+    print(f"rows_ready={len(rows)} footer_skipped={footer_skipped} from {args.jsonl}")
     if not args.apply:
         print("dry-run only; pass --apply to write")
         return 0

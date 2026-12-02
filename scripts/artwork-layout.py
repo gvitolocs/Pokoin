@@ -766,6 +766,44 @@ order by c.version, c.ct_id
     return groups
 
 
+def select_groups_by_ct_ids(
+    groups: dict[str, list[dict]], ct_ids: set[int]
+) -> dict[str, list[dict]]:
+    """Version groups holding at least one of ct_ids; an empty id set selects nothing."""
+    return {
+        version: members
+        for version, members in groups.items()
+        if any(int(member["ct_id"]) in ct_ids for member in members)
+    }
+
+
+def ct_id_action(ids_given: bool, ct_ids: set[int]) -> str:
+    """all: no id option was passed. none: an option with no ids. select: filter."""
+    if not ids_given:
+        return "all"
+    return "select" if ct_ids else "none"
+
+
+def parse_ct_ids(tokens: list[str]) -> set[int]:
+    """Blueprint ids from comma/space separated tokens; a junk token raises."""
+    ids: set[int] = set()
+    for token in tokens:
+        for part in re.split(r"[,\s]+", str(token)):
+            if part:
+                ids.add(int(part))
+    return ids
+
+
+def parse_ct_id_lines(text: str) -> list[str]:
+    """Id-file content, blank lines and # comments (whole line or trailing) dropped."""
+    tokens: list[str] = []
+    for line in str(text).splitlines():
+        line = line.split("#", 1)[0].strip()
+        if line:
+            tokens.append(line)
+    return tokens
+
+
 def apply_rows(version_rows: list[tuple[str, str, str]], leftover_rows: list[tuple[int, str, str, str]]) -> None:
     handle = tempfile.NamedTemporaryFile("w", suffix=".csv", delete=False, encoding="utf-8")
     path = Path(handle.name)
@@ -1264,6 +1302,20 @@ def main() -> int:
     parser.add_argument("--apply", action="store_true")
     parser.add_argument("--limit", type=int, default=0)
     parser.add_argument("--version", action="append", default=[])
+    parser.add_argument(
+        "--ct-ids",
+        action="append",
+        default=[],
+        metavar="IDS",
+        help="Comma separated CardTrader blueprint ids; classify only the version groups that hold one.",
+    )
+    parser.add_argument(
+        "--ct-id-file",
+        type=Path,
+        default=None,
+        metavar="PATH",
+        help="Blueprint ids, one per line, blank lines and # comments ignored; union with --ct-ids.",
+    )
     parser.add_argument("--workers", type=int, default=os.cpu_count() or 8)
     parser.add_argument("--batch", type=int, default=128)
     parser.add_argument("--gpu", action="store_true", default=True)
@@ -1279,6 +1331,23 @@ def main() -> int:
         help="Copy leftover JPEGs the NVMe tree lacks from 15T mybook. Prefer scripts/sync-nvme-leftovers-from-15t.sh once.",
     )
     args = parser.parse_args()
+    ids_given = bool(args.ct_ids) or args.ct_id_file is not None
+    if args.repair_no_chrome and ids_given:
+        parser.error(
+            "--ct-ids/--ct-id-file cannot be combined with --repair-no-chrome"
+        )
+    id_tokens = list(args.ct_ids)
+    if args.ct_id_file is not None:
+        if not args.ct_id_file.is_file():
+            parser.error(f"--ct-id-file not found: {args.ct_id_file}")
+        id_tokens += parse_ct_id_lines(args.ct_id_file.read_text(encoding="utf-8"))
+    try:
+        wanted_ct_ids = parse_ct_ids(id_tokens)
+    except ValueError as exc:
+        parser.error(f"--ct-ids/--ct-id-file: not a blueprint id ({exc})")
+    if ct_id_action(ids_given, wanted_ct_ids) == "none":
+        print("no ct ids given: nothing to classify", flush=True)
+        return 0
     roots = args.objects or list(NVME_OBJECT_ROOTS)
     global _LEFTOVER_BY_CT, _OCR_BY_CT
     _OCR_BY_CT = load_ocr_rows()
@@ -1287,6 +1356,15 @@ def main() -> int:
         groups = load_no_chrome_groups()
     else:
         groups = load_groups(limit=0, versions=args.version or None)
+    if ids_given:
+        loaded = {int(m["ct_id"]) for members in groups.values() for m in members}
+        ungrouped = sorted(wanted_ct_ids - loaded)
+        if ungrouped:
+            shown = ", ".join(str(ct) for ct in ungrouped[:20])
+            more = f" (+{len(ungrouped) - 20} more)" if len(ungrouped) > 20 else ""
+            scope = " (after --version filter)" if args.version else ""
+            print(f"no version group{scope} for ct_ids: {shown}{more}", flush=True)
+        groups = select_groups_by_ct_ids(groups, wanted_ct_ids)
     if args.limit:
         items = list(groups.items())[: args.limit]
         groups = dict(items)

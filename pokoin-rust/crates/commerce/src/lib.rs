@@ -58,6 +58,7 @@ pub use error::{ApiError, ApiResult};
 pub use ports::{ChainClient, Clock, FixedClock, PriceOracle, StripeClient, SystemClock};
 pub use state::DomainState;
 
+use axum::extract::DefaultBodyLimit;
 use axum::routing::{get, post};
 use axum::Router;
 
@@ -136,6 +137,15 @@ pub fn router(state: DomainState) -> Router {
         .route(
             "/api/marketplace-event",
             post(handlers::cart::marketplace_event),
+        )
+        // site journey steps: keyed but never account-linked. The body cap is the
+        // extractor's own limit, so an oversized payload is refused while it is
+        // still being read rather than after it has been buffered.
+        .route(
+            "/api/marketplace-ux-event",
+            post(handlers::ux_events::ux_event_post).layer(DefaultBodyLimit::max(
+                handlers::ux_events::UX_EVENT_BODY_LIMIT_BYTES,
+            )),
         )
         // seller shop + settings
         .route(
