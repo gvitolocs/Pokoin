@@ -221,7 +221,10 @@ fn epoch_millis(value: Option<&Json>) -> Option<i64> {
 /// (`password`, `google.com`, `apple.com`), so no stray identity can ride in.
 fn provider_ids(value: Option<&Json>) -> Vec<String> {
     let mut ids: Vec<String> = Vec::new();
-    for entry in value.and_then(Json::as_array) {
+    let Some(entries) = value.and_then(Json::as_array) else {
+        return ids;
+    };
+    for entry in entries {
         let Some(id) = entry.get("providerId").and_then(Json::as_str) else {
             continue;
         };
@@ -780,7 +783,7 @@ mod tests {
         let dates =
             AccountDates::from_json(&json!({ "createdAt": "1764581400123" })).expect("parsed");
         assert_eq!(dates.last_sign_in_ms, None);
-        assert_eq!(dates.provider_ids, Vec::new());
+        assert_eq!(dates.provider_ids, Vec::<String>::new());
         assert!(!dates.email_verified);
         assert!(!dates.disabled);
     }
