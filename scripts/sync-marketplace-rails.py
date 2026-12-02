@@ -3,7 +3,7 @@
 """
 from __future__ import annotations
 
-from datetime import datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 import json
 import os
 from pathlib import Path
@@ -116,7 +116,36 @@ TILE_SQL = r"""
     coalesce(w.sold_7d, 0) AS "sold7d",
     coalesce(w.new_7d, 0) AS "new7d",
     coalesce(w.sold_value_eur_7d, 0) AS "soldGmvEur",
-    w.median_sold_eur AS "medianSoldEur"
+    w.median_sold_eur AS "medianSoldEur",
+    coalesce(cache.eligible_listing_count, 0) AS "cardtraderEligibleListingCount",
+    (
+      select round(max(b.price_pkn)::numeric, 2)
+      from public.marketplace_buy_orders b
+      where b.marketplace_game = 'pokemon'
+        and b.card_id = c.card_id::text
+        and b.status = 'open'
+        and (b.expires_at is null or b.expires_at > now())
+        and b.quantity - coalesce((
+          select sum(f.quantity)
+          from public.marketplace_buy_order_fills f
+          join public.marketplace_user_listings l on l.id = f.listing_id
+          where f.buy_order_id = b.id and l.status in ('active', 'sold_out')
+        ), 0) > 0
+    ) AS "bidPkn",
+    (
+      select count(*)::int
+      from public.marketplace_buy_orders b
+      where b.marketplace_game = 'pokemon'
+        and b.card_id = c.card_id::text
+        and b.status = 'open'
+        and (b.expires_at is null or b.expires_at > now())
+        and b.quantity - coalesce((
+          select sum(f.quantity)
+          from public.marketplace_buy_order_fills f
+          join public.marketplace_user_listings l on l.id = f.listing_id
+          where f.buy_order_id = b.id and l.status in ('active', 'sold_out')
+        ), 0) > 0
+    ) AS "bids"
 """
 
 
@@ -185,6 +214,7 @@ def now_iso() -> str:
 
 
 def tiles_from_cards(cards: list[dict]) -> list[dict]:
+    stamp_trend(cards)
     out = []
     seen = set()
     for card in cards or []:
@@ -197,6 +227,7 @@ def tiles_from_cards(cards: list[dict]) -> list[dict]:
 
 
 def rail(rail_id: str, cards: list, meta: dict | None = None) -> dict:
+    stamp_trend(cards)
     return {"id": rail_id, "cards": cards or [], "meta": meta or {}, "updated_at": now_iso()}
 
 
@@ -303,6 +334,159 @@ def has_tile_price(card: dict) -> bool:
     except (TypeError, ValueError):
         amount = 0
     return amount > 0
+
+
+TREND_WINDOW_DAYS = 7
+TREND_MIN_DAYS = 2
+
+
+def _median(values: list[float]) -> float:
+    ordered = sorted(values)
+    n = len(ordered)
+    if not n:
+        return 0.0
+    mid = n // 2
+    if n % 2:
+        return ordered[mid]
+    return (ordered[mid - 1] + ordered[mid]) / 2.0
+
+
+def _as_date(value) -> date | None:
+    if isinstance(value, datetime):
+        return value.date()
+    if isinstance(value, date):
+        return value
+    text = str(value or "").strip()[:10]
+    try:
+        return date.fromisoformat(text)
+    except ValueError:
+        return None
+
+
+def sold_trend_pct(recent, baseline):
+    """Percent change of the median sold price: the recent window vs the baseline.
+
+    None when either window is missing, thin (fewer than TREND_MIN_DAYS sale-day
+    medians) or has no positive baseline — so a card that barely traded draws no
+    chip instead of a fabricated move. A market that held flat is exactly 0.0.
+    """
+    def positives(values):
+        out = []
+        for raw in values or []:
+            try:
+                value = float(raw)
+            except (TypeError, ValueError):
+                continue
+            if value > 0:
+                out.append(value)
+        return out
+
+    recent_vals = positives(recent)
+    baseline_vals = positives(baseline)
+    if len(recent_vals) < TREND_MIN_DAYS or len(baseline_vals) < TREND_MIN_DAYS:
+        return None
+    was = _median(baseline_vals)
+    if was <= 0:
+        return None
+    return round((_median(recent_vals) / was - 1.0) * 100.0, 2)
+
+
+def sold_trend_map(rows, *, today=None):
+    """Bucket batched (card_id, day, median_pkn) rows into {card_id: pct}.
+
+    The recent window is the last TREND_WINDOW_DAYS calendar days ending `today`
+    (the latest observed sale day when not given, so a market that lags real
+    time still trends on its own data); the baseline is the equal window before
+    it. A card with too few sale-days in either window yields no entry.
+    """
+    parsed = []
+    latest = None
+    for row in rows or []:
+        cid = str(row.get("card_id") or "").strip()
+        day = _as_date(row.get("day"))
+        pkn = row.get("median_pkn")
+        if not cid or day is None or pkn is None:
+            continue
+        try:
+            value = float(pkn)
+        except (TypeError, ValueError):
+            continue
+        if value <= 0:
+            continue
+        parsed.append((cid, day, value))
+        if latest is None or day > latest:
+            latest = day
+    anchor = _as_date(today) if today is not None else latest
+    if anchor is None:
+        return {}
+    recent_from = anchor - timedelta(days=TREND_WINDOW_DAYS - 1)
+    baseline_to = recent_from - timedelta(days=1)
+    baseline_from = baseline_to - timedelta(days=TREND_WINDOW_DAYS - 1)
+    buckets: dict[str, dict[str, list[float]]] = {}
+    for cid, day, value in parsed:
+        if recent_from <= day <= anchor:
+            buckets.setdefault(cid, {"recent": [], "baseline": []})["recent"].append(value)
+        elif baseline_from <= day <= baseline_to:
+            buckets.setdefault(cid, {"recent": [], "baseline": []})["baseline"].append(value)
+    out: dict[str, float] = {}
+    for cid, bucket in buckets.items():
+        pct = sold_trend_pct(bucket["recent"], bucket["baseline"])
+        if pct is not None:
+            out[cid] = pct
+    return out
+
+
+def psql_sold_median_windows(days: int = 21) -> list[dict]:
+    """Per single card per sale day, the median sold PKN over the last `days`.
+
+    One scan of cardtrader_sold_daily joined to the candidate, keyed to the
+    public card_id so the stamp survives publish_card's ct_id strip. Anchored to
+    the latest observed day so a market that lags still trends on its own window.
+    """
+    sql = f"""
+{session_sql("40s")}
+SELECT row_to_json(t)
+FROM (
+  SELECT
+    c.card_id::text AS card_id,
+    d.observed_day::text AS day,
+    percentile_cont(0.5) WITHIN GROUP (ORDER BY d.median_pkn) AS median_pkn
+  FROM public.cardtrader_sold_daily d
+  JOIN public.marketplace_search_candidates c
+    ON c.ct_id = d.blueprint_id
+  WHERE c.item_kind = 'single'
+    AND c.product_type = 'card'
+    AND d.median_pkn > 0
+    AND d.observed_day >= (SELECT max(observed_day) FROM public.cardtrader_sold_daily) - ({int(days)} - 1)
+  GROUP BY c.card_id, d.observed_day
+) t;
+"""
+    return psql_json_lines(sql, timeout=60)
+
+
+_TREND_CACHE: dict = {}
+
+
+def tile_trend_map() -> dict:
+    if "map" not in _TREND_CACHE:
+        try:
+            _TREND_CACHE["map"] = sold_trend_map(psql_sold_median_windows())
+        except Exception as error:  # noqa: BLE001 - trend is a nicety, never fatal
+            print(f"tile trend skipped: {error}", file=sys.stderr)
+            _TREND_CACHE["map"] = {}
+    return _TREND_CACHE["map"]
+
+
+def stamp_trend(cards: list[dict]) -> list[dict]:
+    """Attach trendPct to each card dict from the batched window map (in place)."""
+    trend = tile_trend_map()
+    if not trend:
+        return cards
+    for card in cards or []:
+        pct = trend.get(str(card.get("card_id") or card.get("id") or ""))
+        if pct is not None:
+            card["trendPct"] = pct
+    return cards
 
 
 BASIC_ENERGY_RE = re.compile(

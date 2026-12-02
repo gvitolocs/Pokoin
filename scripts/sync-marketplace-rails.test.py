@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 import io
+import json
 import unittest
 from contextlib import redirect_stderr
 from datetime import datetime, timedelta, timezone
@@ -347,6 +348,94 @@ class NewCardsRaritySpacingTests(unittest.TestCase):
             sorted(c["id"] for c in out),
             sorted(c["id"] for c in pool),
         )
+
+
+class StockQuoteTilePayloadTests(unittest.TestCase):
+    # PH-C051: the tile payload carries ask count, bid (highest open buy offer +
+    # count) and a 7d-vs-prior-7d sold trend. The trend math and the stamp are
+    # pure; the SQL fields are asserted as text so no database is needed.
+
+    def test_sold_trend_pct_up(self):
+        self.assertEqual(rails.sold_trend_pct([20, 22], [16, 18]), 23.53)
+
+    def test_sold_trend_pct_down(self):
+        self.assertEqual(rails.sold_trend_pct([10, 10], [20, 20]), -50.0)
+
+    def test_sold_trend_pct_flat_is_zero(self):
+        self.assertEqual(rails.sold_trend_pct([15, 15], [15, 15]), 0.0)
+
+    def test_sold_trend_pct_thin_window_is_none(self):
+        self.assertIsNone(rails.sold_trend_pct([20], [10, 10]))
+        self.assertIsNone(rails.sold_trend_pct([20, 20], [10]))
+        self.assertIsNone(rails.sold_trend_pct([], []))
+
+    def test_sold_trend_pct_filters_nonpositive_and_junk(self):
+        # 0, negatives and non-numerics drop out before the window is counted.
+        self.assertEqual(rails.sold_trend_pct([0, "x", 20, 22], [-5, 16, 18]), 23.53)
+
+    def test_sold_trend_pct_no_positive_baseline_is_none(self):
+        self.assertIsNone(rails.sold_trend_pct([20, 22], [0, 0]))
+
+    def test_sold_trend_map_buckets_by_window(self):
+        today = datetime(2026, 1, 20, tzinfo=timezone.utc).date()
+        rows = [
+            # A: three sale-days in the recent window (18-20 Jan) at 20 PKN.
+            {"card_id": "A", "day": "2026-01-18", "median_pkn": 20},
+            {"card_id": "A", "day": "2026-01-19", "median_pkn": 20},
+            {"card_id": "A", "day": "2026-01-20", "median_pkn": 20},
+            # A: two sale-days in the baseline window (8-13 Jan) at 10 PKN.
+            {"card_id": "A", "day": "2026-01-08", "median_pkn": 10},
+            {"card_id": "A", "day": "2026-01-09", "median_pkn": 10},
+            # B: a single recent day -> too thin, no entry.
+            {"card_id": "B", "day": "2026-01-20", "median_pkn": 30},
+        ]
+        self.assertEqual(rails.sold_trend_map(rows, today=today), {"A": 100.0})
+
+    def test_sold_trend_map_anchors_on_latest_day_when_today_absent(self):
+        # No explicit today: the latest observed sale day anchors the windows.
+        rows = [
+            {"card_id": "A", "day": "2026-01-14", "median_pkn": 20},
+            {"card_id": "A", "day": "2026-01-15", "median_pkn": 20},
+            {"card_id": "A", "day": "2026-01-02", "median_pkn": 10},
+            {"card_id": "A", "day": "2026-01-03", "median_pkn": 10},
+        ]
+        self.assertEqual(rails.sold_trend_map(rows), {"A": 100.0})
+
+    def test_sold_trend_map_empty_is_empty(self):
+        self.assertEqual(rails.sold_trend_map([]), {})
+
+    def test_tile_sql_carries_offer_bid_and_trend_fields(self):
+        sql = rails.TILE_SQL
+        self.assertIn('AS "cardtraderEligibleListingCount"', sql)
+        self.assertIn('AS "bidPkn"', sql)
+        self.assertIn('AS "bids"', sql)
+        self.assertIn("public.marketplace_buy_orders", sql)
+        self.assertIn("public.marketplace_buy_order_fills", sql)
+        self.assertIn("('active', 'sold_out')", sql)
+
+    def _seed_cache(self, mapping):
+        rails._TREND_CACHE.clear()
+        rails._TREND_CACHE["map"] = dict(mapping)
+
+    def test_stamp_trend_keys_on_card_id(self):
+        self._seed_cache({"42": 5.0})
+        try:
+            cards = [{"card_id": "42", "id": "42"}, {"card_id": "9", "id": "9"}]
+            rails.stamp_trend(cards)
+            self.assertEqual(cards[0]["trendPct"], 5.0)
+            self.assertNotIn("trendPct", cards[1])
+        finally:
+            rails._TREND_CACHE.clear()
+
+    def test_tiles_from_cards_and_rail_carry_the_trend(self):
+        self._seed_cache({"7": -3.0})
+        try:
+            tiles = rails.tiles_from_cards([{"card_id": "7", "id": "7", "name": "Pikachu"}])
+            self.assertEqual(tiles[0]["payload"]["trendPct"], -3.0)
+            one_rail = rails.rail("spotlight", [{"card_id": "7", "id": "7"}])
+            self.assertEqual(one_rail["cards"][0]["trendPct"], -3.0)
+        finally:
+            rails._TREND_CACHE.clear()
 
 
 if __name__ == "__main__":

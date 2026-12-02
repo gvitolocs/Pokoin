@@ -100,6 +100,19 @@ pub fn react_record(row: &Value) -> Value {
     // when there is none, so rows without it keep their exact shape.
     let scans=text(row,&["langScans","lang_scans"]);
     if !scans.is_empty(){card["langScans"]=json!(scans);}
+    // PH-C051 stock-quote tile: ask count already rides (cardtraderEligibleListingCount);
+    // the bid + trend numbers pass through only when the prebuilt payload carried
+    // them. Presence is tested on the key, not the value, so a real trendPct 0.0
+    // (flat market) and bids 0 survive; related/list/search surfaces omit them.
+    for (target, keys) in [
+        ("trendPct", ["trendPct", "trend_pct"]),
+        ("bidPkn", ["bidPkn", "bid_pkn"]),
+        ("bids", ["bids"]),
+    ] {
+        if let Some(v) = keys.iter().find_map(|k| row.get(k)) {
+            card[target] = v.clone();
+        }
+    }
     card
 }
 #[cfg(test)]
@@ -125,6 +138,30 @@ mod tests {
   assert_eq!(card["langScans"],"de,it:swsh/swsh3/136");
   assert!(react_record(&json!({"card_id":20,"ct_id":10})).get("langScans").is_none());
  }
+    #[test]
+    fn quote_tile_bid_and_trend_pass_through_only_when_present() {
+        let card = react_record(
+            &json!({"card_id":20,"ct_id":10,"trendPct":-2.5,"bidPkn":2290.0,"bids":3,"cardtraderEligibleListingCount":12}),
+        );
+        assert_eq!(card["trendPct"], -2.5);
+        assert_eq!(card["bidPkn"], 2290.0);
+        assert_eq!(card["bids"], 3);
+        assert_eq!(card["cardtraderEligibleListingCount"], 12.0);
+        // A flat market (0.0) and a sold-out bid (0 count, null best) keep their value.
+        let flat = react_record(
+            &json!({"card_id":20,"ct_id":10,"trend_pct":0.0,"bid_pkn":Value::Null,"bids":0}),
+        );
+        assert_eq!(flat["trendPct"], 0.0);
+        assert!(flat["bidPkn"].is_null());
+        assert_eq!(flat["bids"], 0);
+        // Surfaces without the prebuilt quote payload omit all three keys entirely.
+        let bare = react_record(&json!({"card_id":20,"ct_id":10}));
+        assert!(
+            bare.get("trendPct").is_none()
+                && bare.get("bidPkn").is_none()
+                && bare.get("bids").is_none()
+        );
+    }
  #[test] fn multigame_ids_are_not_rewritten() {
   let card=react_record(&json!({"card_id":20,"ct_id":10,"cdn_image_url":"https://cdn.pokoin.com/magic/10_card.jpg"}));
   assert_eq!(card["imageUrl"],"/card-images/magic/10_card.jpg");
