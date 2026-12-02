@@ -913,12 +913,7 @@ mod tests {
                 ("2026-10-05", 1_500.0),
                 ("2026-10-06", 1_500.0),
             ]),
-            [
-                "2026-10-01",
-                "2026-10-02",
-                "2026-10-05",
-                "2026-10-06",
-            ]
+            ["2026-10-01", "2026-10-02", "2026-10-05", "2026-10-06",]
         );
         // One earlier pending day confirms nothing, and neither does a day far from
         // the level the facet keeps asking: a second pull is not a market.
