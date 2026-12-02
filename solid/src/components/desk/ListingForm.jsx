@@ -24,6 +24,8 @@ import {
   CUSTOM_PRICING,
   drawerChipSplit,
   editListingBody,
+  listingAskProblem,
+  listingCreateBody,
   listingFormEdited,
   listingFormState,
   listingSaveOutcome,
@@ -710,8 +712,9 @@ export default function ListingForm(props) {
   function editDraft() {
     const amount = amountPkn();
     const quantity = Number.parseInt(qty(), 10);
-    if (!Number.isFinite(amount) || amount <= 0 || !Number.isSafeInteger(quantity) || quantity < 1 || quantity > 99) {
-      setError('Enter a valid price and quantity.');
+    const problem = listingAskProblem(amount, quantity);
+    if (problem) {
+      setError(problem);
       return null;
     }
     const flags = chips();
@@ -808,8 +811,9 @@ export default function ListingForm(props) {
     if (editing && !edit) return;
     const amount = amountPkn();
     const quantity = Number.parseInt(qty(), 10);
-    if (!Number.isFinite(amount) || amount <= 0 || !Number.isSafeInteger(quantity) || quantity < 1 || quantity > 99) {
-      setError('Enter a valid price and quantity.');
+    const problem = listingAskProblem(amount, quantity);
+    if (problem) {
+      setError(problem);
       return;
     }
     const flags = chips();
@@ -847,45 +851,29 @@ export default function ListingForm(props) {
           graded: flags.graded,
         });
       }
-      const fields = {
-        condition: condition(),
-        language: language(),
-        pricePkn: amount,
-        quantityAvailable: quantity,
-        signed: false,
-        reverse: foil() === 'reverse',
-        firstEdition: flags.firstEd,
-        foilState: foil(),
-        sealed: flags.sealed,
-        graded: flags.graded,
-        gradingCompany: flags.graded ? company().trim() : null,
-        grade: flags.graded ? grade().trim() : null,
-        certificationId: flags.graded ? cert().trim() : null,
-        shippingAvailable: flags.shipping,
-        reserveAvailable: false,
-        nftAvailable: false,
-        sellerComment: comment().trim(),
-        ...(!editing || (stockReady() && ownLocation() !== null) ? { location: locationValue() } : {}),
-        source: 'pokoin_user_listing',
-        cardName: row.name,
-        cardImageUrl: row.heroImageUrl || row.imageUrl || '',
-        setName: props.identity.set,
-        collectorNumber: props.identity.number,
-      };
       const saved = editing
         ? await updateListing(id, edit, token)
-        : await createListing({
+        : await createListing(listingCreateBody({
           cardId: publicCardId(row),
           sellerName: sellerName(),
           sellerCountry: shipFromCountry(),
-          shipFromCountry: shipFromCountry(),
-          sellerReputationLabel: 'New',
-          targets: {
-            pokoin: targets?.pokoin !== false,
-            cardtrader: targets?.cardtrader === true,
-          },
-          ...fields,
-        }, token);
+          targets,
+          amount,
+          quantity,
+          condition: condition(),
+          language: language(),
+          foil: foil(),
+          flags,
+          comment: comment(),
+          company: company(),
+          grade: grade(),
+          cert: cert(),
+          location: locationValue(),
+          cardName: row.name,
+          cardImageUrl: row.heroImageUrl || row.imageUrl || '',
+          setName: props.identity.set,
+          collectorNumber: props.identity.number,
+        }), token);
       track(Action.sell, row);
       // One click, one order: the listing first, then the pricing it follows.
       const pricing = pricingPick();

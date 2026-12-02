@@ -5,7 +5,8 @@
 BuySell is a board of standing buy offers. A signed-in buyer says "I will pay X PKN for this card, in this
 condition and language, up to N copies, for D days", even when nobody lists the card. Anyone who owns the card
 can press **Sell**: that opens **Quick Sell**, which creates a normal listing by the seller at the offer price and
-tells the buyer, who buys it through the cart. In the UI the buyer's thing is an *offer*; the API noun is *buy order*.
+tells the buyer, who buys it through the cart; a price the seller types above that offer is a plain listing that no
+buyer is told about. In the UI the buyer's thing is an *offer*; the API noun is *buy order*.
 
 ## Rules
 
@@ -18,7 +19,7 @@ tells the buyer, who buys it through the cart. In the UI the buyer's thing is an
 - An offer at or above the cheapest listing shows "A listing at X is already available. You can buy it now."; it can still be posted.
 - **Selling never opens the Define offer popup.** The popup is the buyer's side of the trade (price, copies, condition,
   Open for); a Sell press opens Quick Sell on the exact offer that was pressed, with nothing to configure but the
-  copies and one optional note.
+  price, the copies and one optional note.
 - **A seller's note is private to the buyer.** It is sent with the notification and stored on the fill; it is never in
   the public book, the board, the listing, or any `sellerComment` field, and only the buyer who owns the order reads it
   back on `/buysell?tab=mine`. Pokoin's starting offer has no buyer to write to, so that note goes to Pokoin's mail
@@ -139,13 +140,20 @@ private line per fill, capped at the same 240 characters. It is written by the t
   link into it and a `Make offer` text button that opens the Define offer popup, so the desk never shows a blank box.
 - **Quick Sell** (`solid/src/components/buysell/QuickSellDialog.jsx`) is the whole sell path in one modal: a centred
   card up to 26rem, the same bottom sheet as the Define offer popup at 720px and below. It shows the card with one
-  facet line (`NM · EN`, plus `Reverse` / `1st Ed.`), the locked price of the target in the unit the visitor picked for
+  facet line (`NM · EN`, plus `Reverse` / `1st Ed.`), the price of the target in the unit the visitor picked for
   offers (`storedOfferUnit`, so the dialog and the popup never disagree), the buyer's handle where the caller knows one
   (the board does; the book names nobody, so the desk says `A buyer`), a copies stepper capped by that order's
   `best_remaining`, and the optional note with its live counter. `List at <price>` posts once and the button reads
   `Listing…`; the same dialog then replaces the form with `Listed at <price>. The buyer will be notified.` (Pokoin's
   starting offer: `Pokoin will be notified.`) and `See your listings`. Nothing there claims a sale, a payment or a
   delivered mail — a listing is a listing.
+  - **Your price** is the seller's one editable amount: the row prefills with the target's offer in that same unit, so
+    a seller who types nothing makes exactly the sale the offer describes. Above the offer the press is a normal listing
+    at the typed price (`listingCreateBody`, the sell form's own body and validity sentence), capped by the listing
+    limit rather than that order's `best_remaining`, with the note field gone — nobody receives it, the offer stands
+    unfilled and its buyer hears nothing. Under the offer, or not a price, the press is off and the error line says
+    `The offer is <price>. List at that price or higher.` A facet chip re-resolves the offer and keeps a typed price
+    that still reaches it, else the row goes back to the new offer.
   - It opens from exactly four places: the **Buy offers row** `Sell`, the empty cell's **starting-offer** `Sell`, the
     **"Have this card?" strip** on the desk, and the **`/buysell`** Wanted board and `?tab=sell` rows
     (`components/buysell/SellNowForm.jsx`, the trigger on a board row). None of them opens the Define offer popup.

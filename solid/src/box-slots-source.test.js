@@ -9,6 +9,7 @@ import test from 'node:test';
 const read = (path) => fs.readFileSync(new URL(path, import.meta.url), 'utf8');
 const form = read('./components/desk/ListingForm.jsx');
 const scan = read('./pages/ScanDesk.jsx');
+const bodyOwner = read('../../market/src/listing-row-edit.js');
 
 test('the listing form takes its box and slot from the server box slots', () => {
   assert.match(form, /fetchSellerBoxSlots\(owner, token, \{ stackSize: 80/);
@@ -22,7 +23,11 @@ test('the listing form takes its box and slot from the server box slots', () => 
 test('an edit keeps the stored location unless the server said where the listing is', () => {
   // Desk offers are public rows without a location; the form asks by id.
   assert.match(form, /fetchSellerBoxSlots\(owner, token, \{ stackSize: 80, \.\.\.\(id \? \{ id \} : \{\}\) \}\)/);
-  assert.match(form, /!editing \|\| \(stockReady\(\) && ownLocation\(\) !== null\) \? \{ location: locationValue\(\) \} : \{\}/);
+  // The guard is the PATCH's only: a new listing always carries its slot, because
+  // creating is never an edit. Both halves are asserted where they now live —
+  // `editListingBody` drops `location` unless the form says the server named it.
+  assert.match(form, /sendLocation: stockReady\(\) && ownLocation\(\) !== null,/);
+  assert.match(bodyOwner, /if \(form\.sendLocation\) body\.location = form\.location/);
 });
 
 test('the scan desk cursor and box stock come from the server box slots', () => {
