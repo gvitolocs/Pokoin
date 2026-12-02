@@ -117,35 +117,7 @@ TILE_SQL = r"""
     coalesce(w.new_7d, 0) AS "new7d",
     coalesce(w.sold_value_eur_7d, 0) AS "soldGmvEur",
     w.median_sold_eur AS "medianSoldEur",
-    coalesce(cache.eligible_listing_count, 0) AS "cardtraderEligibleListingCount",
-    (
-      select round(max(b.price_pkn)::numeric, 2)
-      from public.marketplace_buy_orders b
-      where b.marketplace_game = 'pokemon'
-        and b.card_id = c.card_id::text
-        and b.status = 'open'
-        and (b.expires_at is null or b.expires_at > now())
-        and b.quantity - coalesce((
-          select sum(f.quantity)
-          from public.marketplace_buy_order_fills f
-          join public.marketplace_user_listings l on l.id = f.listing_id
-          where f.buy_order_id = b.id and l.status in ('active', 'sold_out')
-        ), 0) > 0
-    ) AS "bidPkn",
-    (
-      select count(*)::int
-      from public.marketplace_buy_orders b
-      where b.marketplace_game = 'pokemon'
-        and b.card_id = c.card_id::text
-        and b.status = 'open'
-        and (b.expires_at is null or b.expires_at > now())
-        and b.quantity - coalesce((
-          select sum(f.quantity)
-          from public.marketplace_buy_order_fills f
-          join public.marketplace_user_listings l on l.id = f.listing_id
-          where f.buy_order_id = b.id and l.status in ('active', 'sold_out')
-        ), 0) > 0
-    ) AS "bids"
+    coalesce(cache.eligible_listing_count, 0) AS "cardtraderEligibleListingCount"
 """
 
 
@@ -215,6 +187,7 @@ def now_iso() -> str:
 
 def tiles_from_cards(cards: list[dict]) -> list[dict]:
     stamp_trend(cards)
+    stamp_quote(cards)
     out = []
     seen = set()
     for card in cards or []:
@@ -228,6 +201,7 @@ def tiles_from_cards(cards: list[dict]) -> list[dict]:
 
 def rail(rail_id: str, cards: list, meta: dict | None = None) -> dict:
     stamp_trend(cards)
+    stamp_quote(cards)
     return {"id": rail_id, "cards": cards or [], "meta": meta or {}, "updated_at": now_iso()}
 
 
@@ -487,6 +461,90 @@ def stamp_trend(cards: list[dict]) -> list[dict]:
         if pct is not None:
             card["trendPct"] = pct
     return cards
+
+
+# PH-C051: the Ask/Bid quote comes from the SAME view the Rust tile builders read
+# (public.marketplace_tile_quote), so "cheapest listing / best buy offer" is one
+# definition. One batched fetch per build, cached, degrades to {} if the view is
+# not applied yet.
+QUOTE_PAYLOAD_KEYS = (
+    "askListingId", "askPricePkn", "askCondition", "askLanguage", "offers",
+    "bidPkn", "bidCondition", "bidLanguage", "bids",
+)
+
+
+def _quote_number(value):
+    try:
+        amount = float(value)
+    except (TypeError, ValueError):
+        return None
+    return round(amount, 2) if amount > 0 else None
+
+
+def quote_row_to_payload(row: dict) -> dict:
+    """Map one marketplace_tile_quote row to the payload's camelCase keys (pure)."""
+    return {
+        "askListingId": str(row.get("ask_listing_id") or ""),
+        "askPricePkn": _quote_number(row.get("ask_price_pkn")),
+        "askCondition": str(row.get("ask_condition") or ""),
+        "askLanguage": str(row.get("ask_language") or ""),
+        "offers": int(row.get("offers") or 0),
+        "bidPkn": _quote_number(row.get("bid_pkn")),
+        "bidCondition": str(row.get("bid_condition") or ""),
+        "bidLanguage": str(row.get("bid_language") or ""),
+        "bids": int(row.get("bids") or 0),
+    }
+
+
+def apply_quote(card: dict, quote: dict | None) -> dict:
+    """Copy the quote fields onto a tile dict in place; no quote leaves it alone."""
+    if quote:
+        for key in QUOTE_PAYLOAD_KEYS:
+            card[key] = quote.get(key)
+    return card
+
+
+def psql_tile_quote_map() -> dict:
+    sql = f"""
+{session_sql("40s")}
+SELECT row_to_json(t)
+FROM (
+  SELECT card_id, ask_listing_id, ask_price_pkn, ask_condition, ask_language,
+         offers, bid_pkn, bid_condition, bid_language, bids
+  FROM public.marketplace_tile_quote
+) t;
+"""
+    rows = psql_json_lines(sql, timeout=60)
+    out: dict[str, dict] = {}
+    for row in rows or []:
+        cid = str(row.get("card_id") or "").strip()
+        if cid:
+            out[cid] = quote_row_to_payload(row)
+    return out
+
+
+_QUOTE_CACHE: dict = {}
+
+
+def tile_quote_map() -> dict:
+    if "map" not in _QUOTE_CACHE:
+        try:
+            _QUOTE_CACHE["map"] = psql_tile_quote_map()
+        except Exception as error:  # noqa: BLE001 - quote is a nicety, never fatal
+            print(f"tile quote skipped: {error}", file=sys.stderr)
+            _QUOTE_CACHE["map"] = {}
+    return _QUOTE_CACHE["map"]
+
+
+def stamp_quote(cards: list[dict]) -> list[dict]:
+    """Attach the Ask/Bid quote to each card dict from the batched view (in place)."""
+    quotes = tile_quote_map()
+    if not quotes:
+        return cards
+    for card in cards or []:
+        apply_quote(card, quotes.get(str(card.get("card_id") or card.get("id") or "")))
+    return cards
+
 
 
 BASIC_ENERGY_RE = re.compile(

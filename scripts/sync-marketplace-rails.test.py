@@ -404,14 +404,100 @@ class StockQuoteTilePayloadTests(unittest.TestCase):
     def test_sold_trend_map_empty_is_empty(self):
         self.assertEqual(rails.sold_trend_map([]), {})
 
-    def test_tile_sql_carries_offer_bid_and_trend_fields(self):
+    def test_tile_sql_carries_the_offer_count_and_median(self):
+        # The concrete ask/bid listing now comes from the shared view, not inline
+        # TILE_SQL subqueries; the tile query still carries the count + median.
         sql = rails.TILE_SQL
         self.assertIn('AS "cardtraderEligibleListingCount"', sql)
-        self.assertIn('AS "bidPkn"', sql)
-        self.assertIn('AS "bids"', sql)
-        self.assertIn("public.marketplace_buy_orders", sql)
-        self.assertIn("public.marketplace_buy_order_fills", sql)
+        self.assertIn('w.median_sold_eur AS "medianSoldEur"', sql)
+        self.assertNotIn('AS "bidPkn"', sql)
+        self.assertNotIn("marketplace_buy_orders", sql)
+
+    def test_tile_quote_view_sql_defines_the_shared_ask_bid(self):
+        sql = Path("scripts/sql/148_marketplace_tile_quote.sql").read_text(encoding="utf-8")
+        self.assertIn("create or replace view public.marketplace_tile_quote", sql)
+        # cheapest available listing over ALL facets (the D1 rule), with its facet,
+        # matching GET /api/marketplace-listings for a buyer exactly.
+        self.assertIn("status = 'active'", sql)
+        self.assertIn("not l.graded", sql)
+        self.assertIn("l.quantity_available > 0", sql)
+        self.assertIn("l.price_pkn > 0", sql)
+        self.assertIn("coalesce(nullif(l.marketplace_game, ''), 'pokemon') = 'pokemon'", sql)
+        self.assertIn("order by l.price_pkn asc, l.updated_at desc nulls last", sql)
+        self.assertIn("ask_listing_id", sql)
+        self.assertIn("ask_condition", sql)
+        # best open buy offer + its facet + count.
+        self.assertIn("marketplace_buy_orders", sql)
+        self.assertIn("marketplace_buy_order_fills", sql)
         self.assertIn("('active', 'sold_out')", sql)
+        self.assertIn("bid_condition", sql)
+        self.assertIn("as bids", sql)
+        self.assertIn("as offers", sql)
+        # scripts/check-migrations.sh rule (c): the header a new migration needs.
+        head = "\n".join(sql.splitlines()[:10])
+        self.assertIn("-- db: writer", head)
+        self.assertIn("-- phase: expand", head)
+        # Rule (g): a new numbered migration is undoable — the revert exists.
+        self.assertTrue(Path("scripts/sql-reverts/148_marketplace_tile_quote.revert.sql").exists())
+
+    def test_quote_row_to_payload_maps_snake_to_camel(self):
+        row = {
+            "card_id": "42",
+            "ask_listing_id": "L1",
+            "ask_price_pkn": "6.5000",
+            "ask_condition": "ex",
+            "ask_language": "de",
+            "offers": 12,
+            "bid_pkn": "9",
+            "bid_condition": "NM",
+            "bid_language": "EN",
+            "bids": 3,
+        }
+        payload = rails.quote_row_to_payload(row)
+        self.assertEqual(payload["askListingId"], "L1")
+        self.assertEqual(payload["askPricePkn"], 6.5)
+        self.assertEqual(payload["askCondition"], "ex")
+        self.assertEqual(payload["offers"], 12)
+        self.assertEqual(payload["bidPkn"], 9.0)
+        self.assertEqual(payload["bids"], 3)
+
+    def test_quote_number_drops_zero_negative_and_junk(self):
+        self.assertIsNone(rails._quote_number(0))
+        self.assertIsNone(rails._quote_number(-3))
+        self.assertIsNone(rails._quote_number(None))
+        self.assertIsNone(rails._quote_number("x"))
+        self.assertEqual(rails._quote_number("4.006"), 4.01)
+
+    def test_apply_quote_writes_every_key_or_leaves_card_alone(self):
+        card = {"card_id": "7"}
+        rails.apply_quote(card, {"askListingId": "a", "askPricePkn": 4, "offers": 2,
+                                 "bidPkn": 9, "bids": 1, "askCondition": "NM",
+                                 "askLanguage": "EN", "bidCondition": "", "bidLanguage": ""})
+        self.assertEqual(card["askListingId"], "a")
+        self.assertEqual(card["askPricePkn"], 4)
+        self.assertEqual(card["bids"], 1)
+        untouched = {"card_id": "8"}
+        self.assertEqual(rails.apply_quote(untouched, None), {"card_id": "8"})
+
+    def test_stamp_quote_keys_on_card_id_and_tiles_carry_it(self):
+        rails._QUOTE_CACHE.clear()
+        rails._QUOTE_CACHE["map"] = {"42": {
+            "askListingId": "L1", "askPricePkn": 6.5, "askCondition": "EX",
+            "askLanguage": "DE", "offers": 12, "bidPkn": 9.0,
+            "bidCondition": "NM", "bidLanguage": "EN", "bids": 3,
+        }}
+        try:
+            cards = [{"card_id": "42", "id": "42"}, {"card_id": "9", "id": "9"}]
+            rails.stamp_quote(cards)
+            self.assertEqual(cards[0]["askListingId"], "L1")
+            self.assertEqual(cards[0]["askCondition"], "EX")
+            self.assertNotIn("askListingId", cards[1])
+            tiles = rails.tiles_from_cards([{"card_id": "42", "id": "42", "name": "Pikachu"}])
+            self.assertEqual(tiles[0]["payload"]["askPricePkn"], 6.5)
+            one_rail = rails.rail("spotlight", [{"card_id": "42", "id": "42"}])
+            self.assertEqual(one_rail["cards"][0]["bidPkn"], 9.0)
+        finally:
+            rails._QUOTE_CACHE.clear()
 
     def _seed_cache(self, mapping):
         rails._TREND_CACHE.clear()
