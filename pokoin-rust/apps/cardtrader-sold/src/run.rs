@@ -424,7 +424,8 @@ fn sample(engine: &Engine, shaper: &Shaper, rows: &[SoldRow], blueprint: i64) ->
         .filter(|row| row.key.blueprint == blueprint)
         .map(|row| {
             json!({"day": date_of(row.key.day).to_string(), "condition": row.key.condition, "language": row.key.language,
-                "reverse": row.key.reverse, "medianPkn": row.median_pkn, "soldQty": row.sold_qty, "listings": row.listings})
+                "reverse": row.key.reverse, "medianPkn": row.median_pkn, "soldQty": row.sold_qty, "listings": row.listings,
+                "askFallback": row.ask_fallback})
         })
         .collect();
     json!({"blueprint": blueprint, "liveListings": live, "episodes": episodes, "soldRows": sold})
