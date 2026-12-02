@@ -30,12 +30,12 @@ pub struct Candidate {
 /// those come from `Schema::t`.
 fn candidate_sql(db: &Schema, mode: Mode, sets: usize, with_notes: bool) -> String {
     let (cards, expansions, blueprints, artists, ocr, note_table) = (
-        db.t("marketplace_cards"),
-        db.t("pokoin_pokemon_expansions"),
-        db.t("pokoin_pokemon_blueprints"),
-        db.t("marketplace_blueprint_artists"),
-        db.t("marketplace_card_ocr"),
-        db.t(crate::db::NOTES_TABLE),
+        db.table("marketplace_cards"),
+        db.table("pokoin_pokemon_expansions"),
+        db.table("pokoin_pokemon_blueprints"),
+        db.table("marketplace_blueprint_artists"),
+        db.table("marketplace_card_ocr"),
+        db.table(crate::db::NOTES_TABLE),
     );
     // `western`, `american` AND `french`: the nationalities the OCR program reads
     // (`fill-missing-artists-from-ocr-io.js:30`), from one list shared with the
