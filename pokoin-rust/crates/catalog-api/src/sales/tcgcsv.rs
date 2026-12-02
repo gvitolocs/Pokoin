@@ -70,10 +70,7 @@ async fn mapped_products_categories(
     let mut products: Vec<i64> = Vec::new();
     let mut categories: Vec<i64> = vec![3, 85];
     for row in &mapped {
-        if let Some(p) = crate::shared::js::js_string(&row["product_id"])
-            .parse::<i64>()
-            .ok()
-        {
+        if let Ok(p) = crate::shared::js::js_string(&row["product_id"]).parse::<i64>() {
             if !products.contains(&p) {
                 products.push(p);
             }
@@ -207,6 +204,9 @@ async fn cached_built_through(pool: &PgPool) -> Option<NaiveDate> {
     day
 }
 
+/// A closed day range `from ..= to`.
+type DayRange = (NaiveDate, NaiveDate);
+
 /// The two day ranges a graph ask splits into at `built_through`: the series
 /// part `from ..= min(to, built_through)` and the view tail
 /// `max(from, built_through + 1) ..= to`. Without a built day the whole range is
@@ -216,10 +216,7 @@ pub(crate) fn split_graph_days(
     from: &str,
     to: &str,
     built_through: Option<NaiveDate>,
-) -> (
-    Option<(NaiveDate, NaiveDate)>,
-    Option<(NaiveDate, NaiveDate)>,
-) {
+) -> (Option<DayRange>, Option<DayRange>) {
     let (Some(from), Some(to)) = (
         graph_day(&Value::String(from.to_owned())),
         graph_day(&Value::String(to.to_owned())),
