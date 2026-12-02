@@ -915,14 +915,25 @@ mod tests {
             ]),
             ["2026-10-01", "2026-10-02", "2026-10-05", "2026-10-06",]
         );
-        // One earlier pending day confirms nothing, and neither does a day far from
-        // the level the facet keeps asking: a second pull is not a market.
+        // One earlier pending day confirms nothing.
         assert_eq!(
             kept(&[
                 ("2026-10-01", 100.0),
                 ("2026-10-02", 100.0),
                 ("2026-10-03", 1_900.0),
                 ("2026-10-04", 40_000.0),
+            ]),
+            ["2026-10-01", "2026-10-02"]
+        );
+        // Two pending days do not admit any price either: 40 000 PKN is not within
+        // ten times the 1 900 PKN they repeat, so it waits as a third event.
+        assert_eq!(
+            kept(&[
+                ("2026-10-01", 100.0),
+                ("2026-10-02", 100.0),
+                ("2026-10-03", 1_900.0),
+                ("2026-10-04", 1_900.0),
+                ("2026-10-05", 40_000.0),
             ]),
             ["2026-10-01", "2026-10-02"]
         );
