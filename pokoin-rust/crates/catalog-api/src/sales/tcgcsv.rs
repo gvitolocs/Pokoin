@@ -303,15 +303,22 @@ pub(crate) fn expand_series_row(row: &Value, from: NaiveDate, to: NaiveDate) -> 
     out
 }
 
+/// The `subtype` sort key: text by bytes first, a null subtype last, which is
+/// how `ORDER BY ... subtype` sorts with the database's byte-order collation.
+/// A function rather than a closure: the returned `&str` borrows from the
+/// argument, and a closure cannot state that lifetime.
+fn subtype_key(row: &Value) -> (u8, &str) {
+    match row.get("subtype") {
+        Some(Value::String(text)) => (0u8, text.as_str()),
+        _ => (1, ""),
+    }
+}
+
 /// The order of the view query: `(observed_on, category_id, product_id,
 /// subtype)`, the day string first, the two ids numerically as the database
 /// compares them, the subtype by bytes as the C collation does, and a null
 /// subtype last as `ORDER BY` puts it (a source row can have no subtype).
 pub(crate) fn merge_graph_observations(mut rows: Vec<Value>) -> Vec<Value> {
-    let subtype_key = |row: &Value| match row.get("subtype") {
-        Some(Value::String(text)) => (0u8, text.as_str()),
-        _ => (1, ""),
-    };
     rows.sort_by(|a, b| {
         js::string_or_empty(a.get("observed_on"))
             .cmp(&js::string_or_empty(b.get("observed_on")))
