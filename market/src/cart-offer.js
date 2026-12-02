@@ -28,19 +28,43 @@ export function inStock(offer) {
   return Number(qty) > 0;
 }
 
+/**
+ * Can a buyer actually put THIS listing in the Pokoin cart from the card page?
+ * Checkout decrements a row of marketplace_user_listings by its uuid
+ * (crates/commerce/src/handlers/orders.rs), so a listing the cart cannot add by
+ * id — a CardTrader LIVE offer (source 'cardtrader_live' / 'cardtrader', merged
+ * only into the listings GET, id 'cardtrader:live:<id>') or a reserve listing —
+ * is not the Ask. CardTrader listings a seller imported into Pokoin keep a uuid
+ * source (e.g. 'cardtrader_seller_import') and stay addable. This is the client
+ * mirror of the server's marketplace_user_listings universe in the tile view.
+ */
+export function cartAddable(offer) {
+  const source = String(offer?.source || '').toLowerCase();
+  if (source === 'cardtrader_live' || source === 'cardtrader') return false;
+  if (offer?.reserveAvailable === true) return false;
+  return true;
+}
+
+/** In stock AND addable to the cart — the universe the Ask is chosen from. */
+export function availableForAsk(offer) {
+  return inStock(offer) && cartAddable(offer);
+}
+
 function cheapest(rows) {
   return rows.slice().sort((a, b) => price(a) - price(b))[0] || null;
 }
 
 /**
- * The quote tile's ask listing (PH-C051 D1): the single cheapest BUYABLE
- * listing over ALL conditions and languages — no English / Near Mint
- * preference. This mirrors the server's ask rule exactly (active, ungraded,
- * quantity > 0, price > 0), so the price on the tile is the price of the
- * listing the button adds. Returns null when nothing is buyable.
+ * The quote tile's ask listing: the single cheapest listing a buyer can actually
+ * add to the cart, over ALL games, conditions and languages — no English / Near
+ * Mint preference. This mirrors the server's ask rule exactly (a
+ * marketplace_user_listings row that is active, ungraded, quantity > 0, price > 0
+ * and not a redirect-only CardTrader-live / reserve offer), so the price on the
+ * tile is the price of the listing the button adds. Returns null when nothing
+ * cart-addable is in stock.
  */
 export function cheapestAvailableListing(offers) {
-  return cheapest((offers || []).filter(inStock));
+  return cheapest((offers || []).filter(availableForAsk));
 }
 
 /**
@@ -62,7 +86,7 @@ export function resolveAskListing(ask, listings) {
   const shownRaw = Number(ask?.askPricePkn);
   const shownPkn = Number.isFinite(shownRaw) ? Math.round(shownRaw) : null;
   const target = shownId
-    ? rows.find((row) => String(row?.id) === shownId && inStock(row))
+    ? rows.find((row) => String(row?.id) === shownId && availableForAsk(row))
     : cheapestNow;
   if (!target) {
     return { status: 'changed', listing: cheapestNow, pkn: Number(cheapestNow.pricePkn) };
@@ -79,7 +103,7 @@ function bestThenCheapest(rows) {
 
 /** English Near Mint, then other English conditions, then Near Mint in another language, then the rest. */
 export function pickCartOffer(offers) {
-  const rows = (offers || []).filter(inStock);
+  const rows = (offers || []).filter(availableForAsk);
   const home = rows.filter(english);
   const other = rows.filter((row) => !english(row));
   return cheapest(home.filter(nearMint))

@@ -10,11 +10,25 @@
 -- computed in exactly one place for every surface. Trend is not here: it needs
 -- the sold-daily window the rails script precomputes per build into the payload.
 --
--- The ask listing is the cheapest BUYABLE Pokoin listing over ALL conditions and
--- languages (active, ungraded, quantity > 0, price > 0) — NOT a facet-preferred
--- pick — matching GET /api/marketplace-listings for a buyer, so the price the
--- tile shows is the price of the listing its Ask button adds. Each figure
--- carries the concrete listing's condition + language.
+-- The ask listing is the cheapest BUYABLE Pokoin-cart listing over ALL games,
+-- conditions and languages. "Buyable" is exactly what the cart can add: a row of
+-- public.marketplace_user_listings with a uuid id that GET /api/marketplace-listings
+-- returns for a buyer (active, ungraded, quantity > 0, price > 0) and that
+-- checkout/orders can decrement by that uuid (crates/commerce/src/handlers/
+-- orders.rs). That table holds both native Pokoin listings and the CardTrader
+-- listings a seller imported into Pokoin (source 'cardtrader_seller_import'), so
+-- both providers the cart buys are covered; a game-scoped card read is already
+-- cross-game (read_sql applies its game clause only when neither id nor cardId is
+-- given), so this view must not add one. It is NOT a facet-preferred pick — the
+-- price the tile shows is the price of the listing its Ask button adds. Each
+-- figure carries the concrete listing's condition + language.
+--
+-- CardTrader LIVE offers are deliberately absent: they are merged only into the
+-- listings GET at read time (crates/commerce/src/handlers/listings.rs), carry a
+-- 'cardtrader:live:<id>' id that is not a uuid, and are bought by a redirect to
+-- cardtrader.com, not added by id. A tile whose cheapest actionable price is such
+-- an offer renders its Ask as a link to the card page (market/src/tile-quote.js),
+-- never as an add button and never as "Last sold".
 --
 -- Apply on the nezopt writer (the replica follows), same as the marketplace
 -- schema the rails script writes.
@@ -33,13 +47,12 @@ with available as (
                l.created_at desc nulls last, l.id asc
     ) as rn
   from public.marketplace_user_listings l
-  -- Mirrors GET /api/marketplace-listings for a buyer (read_listings):
-  -- status='active', quantity_available>0, the game resolves to pokemon
-  -- (a null/'' marketplace_game means pokemon), plus the client's inStock
-  -- extras (ungraded, price>0). Same rule, so the tile's ask price is the
-  -- price of the listing the Ask button adds.
-  where coalesce(nullif(l.marketplace_game, ''), 'pokemon') = 'pokemon'
-    and l.status = 'active'
+  -- The buyer's universe for a card is this table (GET /api/marketplace-listings,
+  -- read_sql): active, quantity > 0, ungraded, price > 0. No game clause — a
+  -- card-scoped read is cross-game, so every game the tile renders is quoted.
+  -- Native Pokoin and CardTrader-seller-import listings are both here, both added
+  -- to the cart by their uuid; CardTrader live offers are not (see the header).
+  where l.status = 'active'
     and not l.graded
     and l.quantity_available > 0
     and l.price_pkn > 0
@@ -72,8 +85,11 @@ open_buys as (
       where f.buy_order_id = b.id and l.status in ('active', 'sold_out')
     ), 0) as remaining
   from public.marketplace_buy_orders b
-  where b.marketplace_game = 'pokemon'
-    and b.status = 'open'
+  -- Open buy orders for the card, every game (a card_id belongs to one game, so
+  -- no game clause: the ask side is cross-game too). Expired orders drop out;
+  -- fills only count while the seller's listing is still live (active/sold_out),
+  -- matching the still-listed rule, so a filled-but-removed order stays open bid.
+  where b.status = 'open'
     and (b.expires_at is null or b.expires_at > now())
 ),
 buys as (
@@ -117,12 +133,11 @@ left join bid_count using (card_id);
 -- Partial indexes so a batch `where card_id = any($1)` stays cheap.
 create index if not exists marketplace_tile_quote_listings_idx
   on public.marketplace_user_listings (card_id, price_pkn)
-  where coalesce(nullif(marketplace_game, ''), 'pokemon') = 'pokemon'
-    and status = 'active'
+  where status = 'active'
     and not graded
     and quantity_available > 0
     and price_pkn > 0;
 
 create index if not exists marketplace_tile_quote_buys_idx
   on public.marketplace_buy_orders (card_id, price_pkn desc)
-  where marketplace_game = 'pokemon' and status = 'open';
+  where status = 'open';

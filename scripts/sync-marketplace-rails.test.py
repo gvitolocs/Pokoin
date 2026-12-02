@@ -422,7 +422,11 @@ class StockQuoteTilePayloadTests(unittest.TestCase):
         self.assertIn("not l.graded", sql)
         self.assertIn("l.quantity_available > 0", sql)
         self.assertIn("l.price_pkn > 0", sql)
-        self.assertIn("coalesce(nullif(l.marketplace_game, ''), 'pokemon') = 'pokemon'", sql)
+        # Cross-game: a card-scoped buyer read already spans every game
+        # (read_sql's game clause only applies with neither id nor cardId), so
+        # the view must NOT restrict to pokemon — a non-Pokémon tile gets a quote.
+        self.assertNotIn("marketplace_game = 'pokemon'", sql)
+        self.assertNotIn("'pokemon') = 'pokemon'", sql)
         self.assertIn("order by l.price_pkn asc, l.updated_at desc nulls last", sql)
         self.assertIn("ask_listing_id", sql)
         self.assertIn("ask_condition", sql)
