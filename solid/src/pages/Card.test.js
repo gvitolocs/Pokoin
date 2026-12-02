@@ -801,3 +801,26 @@ test('what the graph creates at mount reads only what it declared above', () => 
     'these functions run when they are created, so every value they call is declared first',
   );
 });
+
+test('a sold day over the axis is an arrow that quotes its own price', () => {
+  const graph = fs.readFileSync(new URL('../components/desk/SoldPriceGraph.jsx', import.meta.url), 'utf8');
+  const rows = fs.readFileSync(new URL('../../../market/src/sold-graph.js', import.meta.url), 'utf8');
+  const sheet = fs.readFileSync(new URL('../../../market/src/styles.css', import.meta.url), 'utf8');
+  // The axis ignores a lone day over three times the median of its own line, so that
+  // day draws clamped to the top edge — the same pixel as a day that sold for exactly
+  // the ceiling. The graph asks the helper which points the axis cannot hold.
+  assert.match(rows, /offScale: value > ceiling/);
+  assert.match(graph, /^ {2}soldGraphOffScale,$/m);
+  assert.match(graph, /soldGraphOffScale\(values, scale\.max\)\.forEach\(\(point, index\) => \{/);
+  assert.match(graph, /Boolean\(offScale\.get\(row\)\)/);
+  // An off-scale row gets the arrow; every other row keeps the dot it always had.
+  assert.match(graph, /when=\{point\(\)\[2\]\}[\s\S]{0,120}fallback=\{\([\s\S]{0,400}'sold-graph-dot'/);
+  const at = graph.indexOf('when={point()[2]}');
+  const arrow = graph.slice(at, graph.indexOf('sold-graph-tip', at));
+  assert.match(arrow, /<path/);
+  assert.match(arrow, /'sold-graph-off is-active' : 'sold-graph-off'/);
+  assert.match(sheet, /\.sold-graph-off \{/);
+  assert.match(sheet, /\.sold-graph-off\.is-active \{/);
+  // The tooltip quotes the row's own median, never the height it was pinned to.
+  assert.match(graph, /const price = \(\) => \(active\(\) \? formatValue\(active\(\)\.medianPkn\) : ''\);/);
+});

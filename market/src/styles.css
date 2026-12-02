@@ -4885,6 +4885,18 @@ html:root:root .card-page.flutter-page .card-desk .desk-cell {
   stroke-width: 1.6;
 }
 
+/* A sold day priced above the axis: an arrow at its top edge, because a dot
+   clamped there would read as a day that sold for exactly the ceiling. */
+.sold-graph-off {
+  fill: var(--sold-line, var(--yellow));
+}
+
+.sold-graph-off.is-active {
+  fill: #fff;
+  stroke: var(--sold-line, var(--yellow));
+  stroke-width: 1.6;
+}
+
 .sold-graph-grid {
   stroke: rgb(255 255 255 / 0.06);
   stroke-width: 1;
