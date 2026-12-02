@@ -6,6 +6,9 @@ PaddlePaddle/en_PP-OCRv5_mobile_rec_onnx (same family as CPU Paddle).
 ROCMExecutionProvider first — not MIGraphX (PP-OCR rec is dynamic width).
 MIOpen JIT needs ~/.local/rocm/include (rocrand + Triton's hip_runtime.h);
 there is no /opt/rocm on this box.
+
+--device cpu skips all of that and runs the same two ONNX models on the
+installed CPU-only onnxruntime, for a few hundred cards a night.
 """
 from __future__ import annotations
 
@@ -37,6 +40,45 @@ PARITY_HELP = {
     "odd": "only odd ct_id",
 }
 PARITY_CHOICES = tuple(PARITY_HELP)
+DEVICES = ("gpu", "cpu")
+ENGINES = {"gpu": "ppocrv5-onnx-rocm", "cpu": "ppocrv5-onnx-cpu"}
+DEFAULT_THREADS = 4
+THREADS_MIN = 1
+THREADS_MAX = 64
+
+
+def thread_count(value: str) -> int:
+    """argparse type: --threads must land inside 1..64."""
+    try:
+        threads = int(value)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"--threads needs an integer, got {value!r}")
+    if not THREADS_MIN <= threads <= THREADS_MAX:
+        raise argparse.ArgumentTypeError(
+            f"--threads must be {THREADS_MIN}..{THREADS_MAX}, got {threads}"
+        )
+    return threads
+
+
+def resolve_threads(value: int | None) -> tuple[int, bool]:
+    """(threads, given on the command line) — unset keeps the old default of 4."""
+    if value is None:
+        return DEFAULT_THREADS, False
+    return value, True
+
+
+def apply_threads(env: dict, threads: int, given: bool) -> None:
+    """OMP_NUM_THREADS before the heavy imports; an unset flag must not clobber
+    a value the caller already exported."""
+    if given or "OMP_NUM_THREADS" not in env:
+        env["OMP_NUM_THREADS"] = str(threads)
+
+
+def prepare_runtime(args: argparse.Namespace, env: dict, path_entries: list) -> None:
+    """Threads on both devices; the ROCm environment only for --device gpu."""
+    apply_threads(env, args.threads, args.threads_given)
+    if args.device == "gpu":
+        prepare_gpu_env(env, path_entries)
 
 
 def prepare_gpu_env(env: dict, path_entries: list) -> None:
@@ -47,7 +89,6 @@ def prepare_gpu_env(env: dict, path_entries: list) -> None:
     """
     env.setdefault("HIP_VISIBLE_DEVICES", "0")
     env.setdefault("HSA_OVERRIDE_GFX_VERSION", "11.0.0")
-    env.setdefault("OMP_NUM_THREADS", "4")
     env.setdefault("ROCM_PATH", ROCM_HOME)
     env.setdefault("HIP_PATH", ROCM_HOME)
     inc = str(Path(ROCM_HOME) / "include")
@@ -181,6 +222,28 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     )
     parser.add_argument("--also-done", action="append", default=None)
     parser.add_argument(
+        "--device",
+        choices=DEVICES,
+        default="gpu",
+        help=(
+            "gpu = the 7900 XTX through ROCmExecutionProvider, the default. "
+            "cpu = the installed CPU-only onnxruntime with CPUExecutionProvider: "
+            "no ROCm environment, no onnxruntime-rocm build, records tagged "
+            f"{ENGINES['cpu']}. Works with --footer-only, --retry-junk-footer "
+            "and every other mode."
+        ),
+    )
+    parser.add_argument(
+        "--threads",
+        type=thread_count,
+        default=None,
+        metavar="N",
+        help=(
+            f"CPU threads the OCR uses, {THREADS_MIN}..{THREADS_MAX} "
+            f"(default {DEFAULT_THREADS}). Sets OMP_NUM_THREADS."
+        ),
+    )
+    parser.add_argument(
         "--parity",
         choices=PARITY_CHOICES,
         default="even",
@@ -205,6 +268,7 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
         ),
     )
     args = parser.parse_args(argv)
+    args.threads, args.threads_given = resolve_threads(args.threads)
     if args.footer_only and args.retry_junk_footer:
         parser.error("--footer-only cannot be combined with --retry-junk-footer")
     if not args.csv:
@@ -226,19 +290,28 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
 def main() -> None:
     args = parse_args(sys.argv[1:])
 
-    prepare_gpu_env(os.environ, sys.path)
+    prepare_runtime(args, os.environ, sys.path)
 
     import numpy as np
     import onnxruntime as ort
     from PIL import Image
     from rapidocr_onnxruntime import RapidOCR
 
-    print("ort", ort.__version__, "providers", ort.get_available_providers(), flush=True)
-    if "ROCMExecutionProvider" not in ort.get_available_providers():
-        raise SystemExit("ROCMExecutionProvider missing")
+    print(
+        args.device,
+        ENGINES[args.device],
+        "ort",
+        ort.__version__,
+        "providers",
+        ort.get_available_providers(),
+        flush=True,
+    )
+    if args.device == "gpu":
+        if "ROCMExecutionProvider" not in ort.get_available_providers():
+            raise SystemExit("ROCMExecutionProvider missing")
+        patch_rapidocr_rocm()
 
-    patch_rapidocr_rocm()
-    ocr = RapidOCR(
+    ocr_kwargs = dict(
         use_cls=False,
         det_model_path=DET_ONNX,
         rec_model_path=REC_ONNX,
@@ -252,6 +325,11 @@ def main() -> None:
         det_box_thresh=0.6,
         det_unclip_ratio=1.5,
     )
+    if args.device == "cpu":
+        # rapidocr_onnxruntime folds keywords into its session config; OMP_NUM_THREADS
+        # is the guarantee, this is the per-session hint.
+        ocr_kwargs["intra_op_num_threads"] = args.threads
+    ocr = RapidOCR(**ocr_kwargs)
     print(
         "ppocrv5-onnx ready",
         "det_ep",
@@ -297,7 +375,7 @@ def main() -> None:
     if args.limit:
         todo = todo[: args.limit]
     print(
-        f"gpu ppocrv5-onnx-rocm todo {len(todo)} resume {len(done)} "
+        f"{args.device} {ENGINES[args.device]} todo {len(todo)} resume {len(done)} "
         f"parity={parity} footer={args.retry_junk_footer} footer_only={args.footer_only} "
         f"dup_dropped={dup_dropped}",
         flush=True,
@@ -319,7 +397,7 @@ def main() -> None:
                 "ct_id": int(row["ct_id"]),
                 "name": row["name"],
                 "num": row["num"],
-                "engine": "ppocrv5-onnx-rocm",
+                "engine": ENGINES[args.device],
             }
             record["crop"] = (
                 "footer"
@@ -391,7 +469,7 @@ def main() -> None:
                 elapsed = time.time() - started
                 rate = index / elapsed if elapsed else 0
                 print(
-                    f"gpu {index}/{len(todo)} ok={ok} junk={junk} fail={fail} "
+                    f"{args.device} {index}/{len(todo)} ok={ok} junk={junk} fail={fail} "
                     f"{rate:.2f}/s last={record.get('s')}s "
                     f"eta={(len(todo)-index)/rate/60 if rate else 0:.1f}m",
                     flush=True,
