@@ -5,6 +5,11 @@
 //! a path segment, a token arrives as `?key=`. This module is the other half of
 //! `columns.rs` — one table of rules, applied to every event row before it is
 //! written and to every earlier export by `scrub`.
+//!
+//! Two values are public and the study asks for them by name: the `key` of
+//! `/api/marketplace-list`, which says which list or set page was opened, and a value
+//! that is only a list of numeric ids, which are cards rather than people. Every other
+//! rule still holds on both.
 
 use crate::keys;
 use crate::salt::Salt;
@@ -55,6 +60,19 @@ pub const UID_LEN: usize = 28;
 /// a report asks for.
 pub const OPAQUE_LEN: usize = 64;
 
+/// The one path whose `key` is not a secret: a list or set page's public key, which the
+/// study asks for. Anywhere else, the same name is a token.
+pub const LIST_KEY_PATH: &str = "/api/marketplace-list";
+
+/// The parameter name of that pair.
+pub const LIST_KEY_NAME: &str = "key";
+
+/// The event field holding the request path.
+pub const PATH_FIELD: &str = "clientRequestPath";
+
+/// The event field holding the query, whose exemptions are read from that path.
+pub const QUERY_FIELD: &str = "clientRequestQuery";
+
 /// `solid/src/routes/browse.js`, `account.js` and the API's `user-photos` route name
 /// a person in the path, so this is the one place that says which segments.
 pub fn is_account_name(name: &str) -> bool {
@@ -103,6 +121,35 @@ fn is_uid_shaped(token: &str) -> bool {
     token.len() == UID_LEN && token.bytes().all(|byte| byte.is_ascii_alphanumeric())
 }
 
+/// `^[0-9]+((,|%2C|%2c)[0-9]+)*$`: a list of numeric ids, which are cards and not people,
+/// however long the list gets. Checked on the decoded value, so a client that escaped the
+/// comma is the same list.
+fn is_numeric_id_list(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    let mut at = 0;
+    loop {
+        let start = at;
+        while at < bytes.len() && bytes[at].is_ascii_digit() {
+            at += 1;
+        }
+        if at == start {
+            return false;
+        }
+        if at == bytes.len() {
+            return true;
+        }
+        let rest = &text[at..];
+        let separator = if rest.starts_with(',') {
+            1
+        } else if rest.starts_with("%2C") || rest.starts_with("%2c") {
+            3
+        } else {
+            return false;
+        };
+        at += separator;
+    }
+}
+
 /// Every maximal alphanumeric run of `UID_LEN` becomes the account key of that run.
 fn keyed_uids(salt: &Salt, text: &str) -> String {
     let bytes = text.as_bytes();
@@ -135,16 +182,21 @@ fn keyed_shape(salt: &Salt, raw: &str, decoded: &str, exempt_len: bool) -> Optio
     if carries_at(raw) || carries_at(decoded) {
         return Some(REDACTED.to_string());
     }
-    if !exempt_len && decoded.chars().count() >= OPAQUE_LEN {
+    if !exempt_len && !is_numeric_id_list(decoded) && decoded.chars().count() >= OPAQUE_LEN {
         return Some(REDACTED.to_string());
     }
     let keyed = keyed_uids(salt, decoded);
     (keyed != decoded).then_some(keyed)
 }
 
-/// One query, parameters split and rebuilt. Anything this cannot read is
-/// `redacted` whole: a query that failed to parse is never written as it came.
-pub fn query(salt: &Salt, raw: &str) -> String {
+/// The one exempted pair: this path's `key` is the public list page it opened.
+fn is_list_key(path: &str, name: &str) -> bool {
+    path.eq_ignore_ascii_case(LIST_KEY_PATH) && name.eq_ignore_ascii_case(LIST_KEY_NAME)
+}
+
+/// A query whose request path is known, so the list-page exemption can be read. A query
+/// this cannot parse is `redacted` whole: an unparsable url is never written as it came.
+pub fn query_at(salt: &Salt, path: &str, raw: &str) -> String {
     let mut parts: Vec<String> = Vec::new();
     for part in raw.split('&') {
         let (name, value) = match part.split_once('=') {
@@ -165,7 +217,8 @@ pub fn query(salt: &Salt, raw: &str) -> String {
             parts.push(part.to_string());
             continue;
         }
-        if is_secret_name(&decoded_name) && !is_account_name(&decoded_name) {
+        let listed = is_list_key(path, &decoded_name);
+        if !listed && is_secret_name(&decoded_name) && !is_account_name(&decoded_name) {
             parts.push(format!("{name}={REDACTED}"));
             continue;
         }
@@ -173,12 +226,18 @@ pub fn query(salt: &Salt, raw: &str) -> String {
             parts.push(format!("{name}={}", keys::user_key(salt, &decoded_value)));
             continue;
         }
-        match keyed_shape(salt, value, &decoded_value, is_opaque_name(&decoded_name)) {
+        let exempt_len = listed || is_opaque_name(&decoded_name);
+        match keyed_shape(salt, value, &decoded_value, exempt_len) {
             Some(text) => parts.push(format!("{name}={text}")),
             None => parts.push(part.to_string()),
         }
     }
     parts.join("&")
+}
+
+/// A query on its own: nothing here is exempt as a public list key, because no path says so.
+pub fn query(salt: &Salt, raw: &str) -> String {
+    query_at(salt, "", raw)
 }
 
 /// One path: the segments a route table says are a person are keyed, and the
@@ -235,19 +294,29 @@ fn follows_marker(segments: &[String], start: usize, marker: &[&str]) -> bool {
     })
 }
 
-/// The event fields this module owns, both rewritten in place.
+/// The event fields this module owns. The path goes first: the query's one exemption is read
+/// from the path this row will actually write.
 pub fn row(salt: &Salt, row: &mut serde_json::Map<String, serde_json::Value>) {
-    for field in ["clientRequestPath", "clientRequestQuery"] {
-        let Some(text) = row.get(field).and_then(serde_json::Value::as_str) else {
-            continue;
-        };
-        let keyed = if field.ends_with("Query") {
-            query(salt, text)
-        } else {
-            path(salt, text)
-        };
-        row.insert(field.into(), serde_json::Value::String(keyed));
+    let route = text_field(row, PATH_FIELD);
+    let search = text_field(row, QUERY_FIELD);
+    let listed = match route {
+        Some(text) => {
+            let keyed = path(salt, &text);
+            row.insert(PATH_FIELD.into(), serde_json::Value::String(keyed.clone()));
+            keyed
+        }
+        None => String::new(),
+    };
+    if let Some(raw) = search {
+        let keyed = query_at(salt, &listed, &raw);
+        row.insert(QUERY_FIELD.into(), serde_json::Value::String(keyed));
     }
+}
+
+fn text_field(row: &serde_json::Map<String, serde_json::Value>, field: &str) -> Option<String> {
+    row.get(field)
+        .and_then(serde_json::Value::as_str)
+        .map(str::to_string)
 }
 
 #[cfg(test)]
@@ -265,6 +334,14 @@ mod tests {
 
     fn key(text: &str) -> String {
         keys::user_key(&salt(), text)
+    }
+
+    fn written(fields: &serde_json::Map<String, serde_json::Value>, name: &str) -> String {
+        fields
+            .get(name)
+            .and_then(serde_json::Value::as_str)
+            .expect("text")
+            .to_string()
     }
 
     #[test]
@@ -364,6 +441,128 @@ mod tests {
             query(&salt(), &format!("blob={}", "b".repeat(64))),
             format!("blob={REDACTED}")
         );
+    }
+
+    /// The public list-page key as the day's traffic actually used it, plus a long one.
+    const LIST_KEY: &str = "storm-emeralda-set-page";
+
+    #[test]
+    fn the_list_page_key_is_kept_because_it_names_a_page_and_not_a_token() {
+        for search in [
+            format!("key={LIST_KEY}&limit=20"),
+            format!("key={LIST_KEY}-{LIST_KEY}-{LIST_KEY}&offset=40"),
+            format!("KEY={LIST_KEY}&game=pokemon"),
+        ] {
+            assert_eq!(
+                query_at(&salt(), LIST_KEY_PATH, &search),
+                search,
+                "{search}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_same_key_name_on_any_other_path_is_still_redacted() {
+        assert_eq!(
+            query(&salt(), &format!("key={LIST_KEY}")),
+            format!("key={REDACTED}"),
+            "a query with no path around it claims nothing"
+        );
+        for route in [
+            "/api/marketplace-lists",
+            "/api/marketplace-list/extra",
+            "/api/marketplace-list/",
+            "/marketplace/en/lists",
+        ] {
+            assert_eq!(
+                query_at(&salt(), route, &format!("key={LIST_KEY}")),
+                format!("key={REDACTED}"),
+                "{route}"
+            );
+        }
+        // Only that name is exempt on that path: another token name is still a token.
+        assert_eq!(
+            query_at(&salt(), LIST_KEY_PATH, "token=abc123"),
+            format!("token={REDACTED}")
+        );
+    }
+
+    #[test]
+    fn a_list_key_that_hides_an_account_is_rewritten_anyway() {
+        assert_eq!(
+            query_at(&salt(), LIST_KEY_PATH, &format!("key={FAKE_UID}")),
+            format!("key={}", key(FAKE_UID))
+        );
+        assert_eq!(
+            query_at(
+                &salt(),
+                LIST_KEY_PATH,
+                &format!("key={LIST_KEY}/{FAKE_UID}")
+            ),
+            format!("key={LIST_KEY}/{}", key(FAKE_UID))
+        );
+        assert_eq!(
+            query_at(&salt(), LIST_KEY_PATH, "key=seller%40pokoin.com"),
+            format!("key={REDACTED}")
+        );
+        assert_eq!(
+            query_at(&salt(), LIST_KEY_PATH, "key=seller@pokoin.com"),
+            format!("key={REDACTED}")
+        );
+    }
+
+    #[test]
+    fn a_list_of_numeric_ids_keeps_its_length_whatever_it_is_named() {
+        let joined = (1..=40)
+            .map(|n| n.to_string())
+            .collect::<Vec<_>>()
+            .join(",");
+        let ids = format!("ids={joined}");
+        assert!(joined.len() > OPAQUE_LEN, "the list must be over the rule");
+        assert_eq!(query(&salt(), &ids), ids);
+        assert_eq!(query(&salt(), "recent=1%2C22%2c333"), "recent=1%2C22%2c333");
+        let cart = format!("cart={}", "9".repeat(200));
+        assert_eq!(query(&salt(), &cart), cart);
+        assert_eq!(
+            self::path(&salt(), &format!("/api/cards/{}", "9".repeat(200))),
+            format!("/api/cards/{}", "9".repeat(200)),
+            "a numeric segment is an id in a path too"
+        );
+    }
+
+    #[test]
+    fn a_numeric_list_with_one_other_item_is_subject_to_the_length_rule_again() {
+        let mixed = format!("ids={},{}", "1".repeat(60), "card");
+        assert_eq!(query(&salt(), &mixed), format!("ids={REDACTED}"));
+        let trailing = format!("ids={},", "7".repeat(70));
+        assert_eq!(query(&salt(), &trailing), format!("ids={REDACTED}"));
+        let spaced = format!("ids={} 7", "7".repeat(70));
+        assert_eq!(query(&salt(), &spaced), format!("ids={REDACTED}"));
+    }
+
+    #[test]
+    fn a_row_keeps_the_list_key_that_its_own_path_grants() {
+        let fields = json!({
+            "clientRequestPath": LIST_KEY_PATH,
+            "clientRequestQuery": format!("key={LIST_KEY}&uid={FAKE_UID}"),
+        })
+        .as_object()
+        .expect("object")
+        .clone();
+        let mut with_path = fields.clone();
+        self::row(&salt(), &mut with_path);
+        assert_eq!(written(&with_path, PATH_FIELD), LIST_KEY_PATH);
+        assert_eq!(
+            written(&with_path, QUERY_FIELD),
+            format!("key={LIST_KEY}&uid={}", key(FAKE_UID))
+        );
+        // Without the path in the row, nothing grants the exemption.
+        let mut pathless = json!({"clientRequestQuery": format!("key={LIST_KEY}")})
+            .as_object()
+            .expect("object")
+            .clone();
+        self::row(&salt(), &mut pathless);
+        assert_eq!(written(&pathless, QUERY_FIELD), format!("key={REDACTED}"));
     }
 
     #[test]
