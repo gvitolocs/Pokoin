@@ -722,5 +722,31 @@ class LeftoverScans(unittest.TestCase):
             self.assertEqual(hit["layout"], "bleed", msg=f"{name} {hit}")
 
 
+class CtIdSelection(unittest.TestCase):
+    def groups(self) -> dict[str, list[dict]]:
+        return {
+            "v1": [{"ct_id": 10}, {"ct_id": 11}],
+            "v2": [{"ct_id": "20"}],
+            "v3": [{"ct_id": 30, "card_id": 60}],
+        }
+
+    def test_empty_id_set_keeps_every_group(self):
+        groups = self.groups()
+        self.assertIs(MOD.select_groups_by_ct_ids(groups, set()), groups)
+        self.assertEqual(MOD.select_groups_by_ct_ids(groups, set()), groups)
+
+    def test_ids_in_two_groups_select_only_those_groups(self):
+        picked = MOD.select_groups_by_ct_ids(self.groups(), {11, 20})
+        self.assertEqual(set(picked), {"v1", "v2"})
+        self.assertEqual(picked["v1"], [{"ct_id": 10}, {"ct_id": 11}])
+
+    def test_id_in_no_group_selects_nothing(self):
+        self.assertEqual(MOD.select_groups_by_ct_ids(self.groups(), {999}), {})
+
+    def test_ct_id_tokens_split_on_commas_and_lines(self):
+        self.assertEqual(MOD.parse_ct_ids(["10, 11", "20"]), {10, 11, 20})
+        self.assertEqual(MOD.parse_ct_ids([]), set())
+
+
 if __name__ == "__main__":
     unittest.main()
