@@ -70,3 +70,79 @@ pub fn parse_day(text: &str) -> Result<Day, String> {
 pub fn yesterday_utc() -> Day {
     Day(Utc::now().date_naive() - chrono::Duration::days(1))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_day_is_exactly_one_utc_day_of_seconds() {
+        for text in ["2026-11-30", "2024-02-29", "2026-12-31", "2026-01-01"] {
+            let bounds = parse_day(text).expect("a real day").bounds();
+            assert_eq!(bounds.secs(), 86_400, "{text}");
+            assert_eq!(
+                Day::stamp(bounds.start),
+                format!("{text}T00:00:00Z"),
+                "{text} starts at midnight"
+            );
+        }
+    }
+
+    #[test]
+    fn the_end_of_one_day_is_the_start_of_the_next() {
+        let one = parse_day("2026-02-28").expect("a real day").bounds();
+        let two = parse_day("2026-03-01").expect("a real day").bounds();
+        assert_eq!(one.end, two.start);
+        assert_eq!(
+            Day::stamp(two.start),
+            "2026-03-01T00:00:00Z",
+            "February 2026 has no 29th"
+        );
+    }
+
+    #[test]
+    fn windows_are_half_open_so_a_split_never_repeats_a_second() {
+        let window = Window::new(100, 101);
+        let [left, right] = window.bisect();
+        assert_eq!(
+            (left.start, left.end, right.start, right.end),
+            (100, 100, 100, 101)
+        );
+        let wide = Window::new(0, 7);
+        let [left, right] = wide.bisect();
+        assert_eq!((left.secs(), right.secs()), (3, 4));
+        assert_eq!(left.end, right.start);
+        assert_eq!(left.start + wide.secs(), right.end);
+    }
+
+    #[test]
+    fn stamps_are_the_utc_instant_of_a_second() {
+        assert_eq!(Day::stamp(0), "1970-01-01T00:00:00Z");
+        assert_eq!(Day::stamp(1_700_000_000), "2023-11-14T22:13:20Z");
+    }
+
+    #[test]
+    fn next_crosses_the_year_without_losing_a_day() {
+        assert_eq!(
+            parse_day("2026-12-31").expect("a real day").next().iso(),
+            "2027-01-01"
+        );
+    }
+
+    #[test]
+    fn a_bad_day_says_what_it_wanted() {
+        for text in ["11/30/2026", "2026-13-01", "yesterday", ""] {
+            let error = parse_day(text).expect_err("not a day");
+            assert!(error.contains("YYYY-MM-DD"), "{text:?} → {error}");
+        }
+    }
+
+    #[test]
+    fn yesterday_is_the_day_before_today_in_utc() {
+        let day = yesterday_utc();
+        let bounds = day.bounds();
+        let today = Utc::now().timestamp();
+        assert!(bounds.start <= today && today < bounds.end + 86_400);
+        assert_eq!(day.next().bounds().start, bounds.start + 86_400);
+    }
+}

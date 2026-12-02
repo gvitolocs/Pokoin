@@ -64,7 +64,11 @@ fn end_field(field: &mut Vec<u8>, fields: &mut Vec<Option<String>>, quoted: bool
     let text = String::from_utf8(bytes)
         .unwrap_or_else(|error| String::from_utf8_lossy(error.as_bytes()).into_owned());
     // A quoted `\N` is the two letters, a bare one is the NULL marker.
-    fields.push(if quoted { Some(text) } else { decode_field(&text) });
+    fields.push(if quoted {
+        Some(text)
+    } else {
+        decode_field(&text)
+    });
 }
 
 /// One record, or `None` at clean end of input. A quoted field may hold a
@@ -164,10 +168,118 @@ pub fn read_record<R: BufRead>(reader: &mut R) -> io::Result<Option<Vec<Option<S
 }
 
 /// Every record of a reader, header included.
-pub fn read_all<R: BufRead>(reader: &mut R) -> io::Result<Vec<Vec<Option<String>>>> {
+pub fn read_all<R: BufRead>(mut reader: R) -> io::Result<Vec<Vec<Option<String>>>> {
     let mut out = Vec::new();
-    while let Some(record) = read_record(reader)? {
+    while let Some(record) = read_record(&mut reader)? {
         out.push(record);
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::BufReader;
+
+    fn some(text: &str) -> Option<String> {
+        Some(text.to_string())
+    }
+
+    fn bytes_of(records: &[Vec<Option<String>>]) -> Vec<u8> {
+        let mut out = Vec::new();
+        for record in records {
+            write_record(&mut out, record).expect("writable");
+        }
+        out
+    }
+
+    fn round_trip(records: &[Vec<Option<String>>]) -> Vec<Vec<Option<String>>> {
+        read_all(BufReader::new(bytes_of(records).as_slice())).expect("readable")
+    }
+
+    #[test]
+    fn an_export_ends_every_record_with_a_newline() {
+        assert_eq!(bytes_of(&[vec![some("a"), some("b")]]), b"a,b\n");
+    }
+
+    #[test]
+    fn null_and_the_empty_string_stay_apart() {
+        let records = round_trip(&[vec![None, some(""), some(NULL), some("x")]]);
+        assert_eq!(records, vec![vec![None, some(""), some(NULL), some("x")]]);
+    }
+
+    #[test]
+    fn a_comma_a_quote_and_a_newline_survive_the_round_trip() {
+        let rows = [
+            vec![some("one,two"), some("say \"hi\"")],
+            vec![some("line\nbreak"), some("carriage\rreturn")],
+            vec![some("  spaced  "), None],
+        ];
+        assert_eq!(round_trip(&rows[..]), rows.to_vec());
+    }
+
+    #[test]
+    fn utf8_is_not_read_back_one_byte_at_a_time() {
+        let records = round_trip(&[vec![some("ピカチュウ"), some("Éaù"), some("🂠")]]);
+        assert_eq!(records[0][0].as_deref(), Some("ピカチュウ"));
+        assert_eq!(records[0][1].as_deref(), Some("Éaù"));
+        assert_eq!(records[0][2].as_deref(), Some("🂠"));
+    }
+
+    #[test]
+    fn crlf_line_endings_read_as_one_record() {
+        let records = read_all(BufReader::new("a,b\r\nc,d\r\n".as_bytes())).expect("readable");
+        assert_eq!(
+            records,
+            vec![vec![some("a"), some("b")], vec![some("c"), some("d")]]
+        );
+    }
+
+    #[test]
+    fn the_last_record_needs_no_final_newline() {
+        let records = read_all(BufReader::new("a,b\nc,d".as_bytes())).expect("readable");
+        assert_eq!(records.len(), 2);
+        assert_eq!(records[1], vec![some("c"), some("d")]);
+    }
+
+    #[test]
+    fn empty_input_yields_no_record_at_all() {
+        assert_eq!(
+            read_all(BufReader::new("".as_bytes()))
+                .expect("readable")
+                .len(),
+            0
+        );
+        assert!(read_record(&mut BufReader::new("".as_bytes()))
+            .expect("clean")
+            .is_none());
+    }
+
+    #[test]
+    fn a_record_that_ends_inside_a_quote_is_an_error_not_a_truncation() {
+        let error = read_all(BufReader::new("a,\"unclosed".as_bytes())).expect_err("must fail");
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        assert!(error.to_string().contains("quoted field"), "{error}");
+    }
+
+    #[test]
+    fn a_bare_quote_inside_an_unquoted_field_does_not_swallow_the_row() {
+        let records = round_trip(&[vec![some("he said \"hi\" loudly"), some("next")]]);
+        assert_eq!(records[0][1].as_deref(), Some("next"));
+    }
+
+    #[test]
+    fn a_quoted_null_marker_is_the_two_letters_and_not_a_null() {
+        let records =
+            read_all(BufReader::new(format!("\"{NULL}\"\n").as_bytes())).expect("readable");
+        assert_eq!(records, vec![vec![some(NULL)]]);
+    }
+
+    #[test]
+    fn encoding_a_whole_record_matches_writing_it_field_by_field() {
+        let fields = vec![some("a"), None, some("b,c")];
+        let text = String::from_utf8(bytes_of(std::slice::from_ref(&fields))).expect("utf8");
+        assert_eq!(text, encode_record(&fields));
+        assert_eq!(encode_field(NULL), format!("\"{NULL}\""));
+    }
 }

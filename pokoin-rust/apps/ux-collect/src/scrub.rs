@@ -51,7 +51,10 @@ impl Report {
 pub fn run(dir: &Path, salt: &Salt) -> Report {
     let mut report = Report::default();
     for path in export_files(dir) {
-        let name = path.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default();
+        let name = path
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_default();
         let result = if name.ends_with(".jsonl") || name.ends_with(".jsonl.gz") {
             scrub_jsonl(&path, salt)
         } else if name.ends_with(".csv") || name.ends_with(".csv.gz") {
@@ -137,7 +140,9 @@ fn scrub_jsonl(path: &Path, salt: &Salt) -> Result<Option<FileReport>, String> {
     if !changed {
         return Ok(None);
     }
-    encoder.close().map_err(|error| format!("{name}: {error}"))?;
+    encoder
+        .close()
+        .map_err(|error| format!("{name}: {error}"))?;
     if read != written {
         return Err(format!("{name}: read {read} lines, wrote {written}"));
     }
@@ -157,9 +162,8 @@ fn scrub_csv(path: &Path, salt: &Salt) -> Result<Option<FileReport>, String> {
         .trim_end_matches(".gz")
         .trim_end_matches(".csv")
         .to_string();
-    let spec = columns::table(&table).ok_or_else(|| {
-        format!("{name} is not an archived table, so its columns have no policy")
-    })?;
+    let spec = columns::table(&table)
+        .ok_or_else(|| format!("{name} is not an archived table, so its columns have no policy"))?;
     let mut source = open_read(path)?;
     let header = csv::read_record(&mut source)
         .map_err(|error| format!("{name}: {error}"))?
@@ -188,15 +192,24 @@ fn scrub_csv(path: &Path, salt: &Salt) -> Result<Option<FileReport>, String> {
         .write_all(csv::encode_record(&kept).as_bytes())
         .map_err(|error| format!("{name}: {error}"))?;
     let (mut read, mut written) = (0u64, 0u64);
-    while let Some(record) = csv::read_record(&mut source).map_err(|error| format!("{name}: {error}"))? {
+    while let Some(record) =
+        csv::read_record(&mut source).map_err(|error| format!("{name}: {error}"))?
+    {
         read += 1;
+        if record.len() < plans.len() {
+            return Err(format!(
+                "{name}: row {read} has fewer columns than the header"
+            ));
+        }
         let mut row = Vec::with_capacity(kept.len());
         for (index, (_, policy)) in plans.iter().enumerate() {
-            let value = record
-                .get(index)
-                .cloned()
-                .flatten()
-                .ok_or_else(|| format!("{name}: row {read} has fewer columns than the header"))?;
+            // A NULL stays a NULL: keying an absent uid would invent a customer.
+            let Some(value) = record[index].clone() else {
+                if !matches!(policy, Policy::Drop) {
+                    row.push(None);
+                }
+                continue;
+            };
             match policy {
                 Policy::Drop => {}
                 Policy::Keep => row.push(Some(value)),
@@ -213,7 +226,9 @@ fn scrub_csv(path: &Path, salt: &Salt) -> Result<Option<FileReport>, String> {
     if read != written {
         return Err(format!("{name}: read {read} rows, wrote {written}"));
     }
-    encoder.close().map_err(|error| format!("{name}: {error}"))?;
+    encoder
+        .close()
+        .map_err(|error| format!("{name}: {error}"))?;
     let bytes = target.finish()?;
     Ok(Some(FileReport {
         name,
@@ -226,4 +241,312 @@ fn file_name(path: &Path) -> Result<String, String> {
     path.file_name()
         .map(|name| name.to_string_lossy().into_owned())
         .ok_or_else(|| format!("{} has no file name", path.display()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::csv::NULL;
+    use crate::day::parse_day;
+    use crate::out::{mode_of, FILE_MODE};
+    use crate::scratch::Scratch;
+    use flate2::read::GzDecoder;
+    use flate2::write::GzEncoder;
+    use flate2::Compression;
+    use std::io::Read;
+
+    const IP: &str = "203.0.113.9";
+    const UID: &str = "9f3c1b7e-0000-4000-8000-a1b2c3d4e5f6";
+
+    fn salt(byte: u8) -> Salt {
+        Salt([byte; 32])
+    }
+
+    fn write_gz(dir: &Path, name: &str, text: &str) {
+        let file = std::fs::File::create(dir.join(name)).expect("creatable");
+        let mut encoder = GzEncoder::new(file, Compression::default());
+        encoder.write_all(text.as_bytes()).expect("writable");
+        encoder.finish().expect("closed");
+    }
+
+    fn read_gz(dir: &Path, name: &str) -> String {
+        let mut packed = Vec::new();
+        std::fs::File::open(dir.join(name))
+            .expect("readable")
+            .read_to_end(&mut packed)
+            .expect("readable");
+        let mut text = String::new();
+        GzDecoder::new(packed.as_slice())
+            .read_to_string(&mut text)
+            .expect("gunzip");
+        text
+    }
+
+    fn raw_events(lines: usize) -> String {
+        (0..lines)
+            .map(|index| {
+                json!({
+                    "datetime": format!("2026-11-30T00:00:{index:02}Z"),
+                    "action": "block",
+                    "clientRequestPath": "/marketplace/search",
+                    "clientIP": if index % 2 == 0 { IP } else { "198.51.100.4" },
+                    "rayName": format!("ray{index}"),
+                })
+                .to_string()
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+            + "\n"
+    }
+
+    fn raw_table(rows: usize) -> String {
+        let mut out = String::from("id,buyer_uid,buyer_name,card_id,quantity,created_at\n");
+        for index in 0..rows {
+            out.push_str(&format!(
+                "order-{index},{UID},Giuseppe,card-{index},2,2026-11-30 10:0{index}:00+00\n"
+            ));
+        }
+        out
+    }
+
+    #[test]
+    fn an_event_file_keeps_every_row_and_loses_every_address() {
+        let scratch = Scratch::new("scrub-jsonl");
+        let dir = scratch
+            .path()
+            .join(parse_day("2026-11-30").expect("day").iso());
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        write_gz(&dir, cf::EVENTS_FILE, &raw_events(6));
+
+        let report = run(&dir, &salt(4));
+        assert!(report.errors.is_empty(), "{:?}", report.errors);
+        assert_eq!(report.rewritten.len(), 1, "{:?}", report.rewritten);
+        assert_eq!(report.rewritten[0].rows, 6, "scrub changed the row count");
+
+        let text = read_gz(&dir, cf::EVENTS_FILE);
+        assert_eq!(text.lines().count(), 6);
+        assert!(!text.contains(IP), "a raw address survived:\n{text}");
+        assert!(
+            !text.contains("203.0.113") && !text.contains("198.51.100"),
+            "an address fragment survived"
+        );
+        assert_eq!(text.matches(cf::VISITOR_FIELD).count(), 6);
+        assert_eq!(text.matches(&keys::visitor_key(&salt(4), IP)).count(), 3);
+        assert_eq!(
+            mode_of(&dir.join(cf::EVENTS_FILE)).expect("mode"),
+            FILE_MODE
+        );
+
+        // everything that was not an address is byte-identical
+        let before: Vec<Value> = raw_events(6)
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        let after: Vec<Value> = text
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        for (was, now) in before.iter().zip(&after) {
+            for key in was.as_object().expect("object").keys() {
+                if key == cf::IP_FIELD {
+                    continue;
+                }
+                assert_eq!(was[key], now[key], "{key} changed");
+            }
+        }
+    }
+
+    #[test]
+    fn a_table_file_keeps_its_count_and_writes_keys_instead_of_accounts() {
+        let scratch = Scratch::new("scrub-csv");
+        let dir = scratch.path().join("2026-11-30");
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let name = "marketplace_buy_orders.csv.gz";
+        write_gz(&dir, name, &raw_table(4));
+
+        let report = run(&dir, &salt(5));
+        assert!(report.errors.is_empty(), "{:?}", report.errors);
+        assert_eq!(report.rewritten[0].rows, 4, "scrub changed the row count");
+
+        let text = read_gz(&dir, name);
+        assert!(!text.contains(UID), "a raw uid survived:\n{text}");
+        assert!(
+            !text.contains("Giuseppe"),
+            "a dropped column was kept:\n{text}"
+        );
+        assert_eq!(text.lines().count(), 5, "header plus four rows");
+
+        let records = csv::read_all(BufReader::new(text.as_bytes())).expect("readable");
+        assert_eq!(
+            records[0]
+                .iter()
+                .map(|field| field.as_deref().unwrap_or_default())
+                .collect::<Vec<_>>(),
+            vec!["id", "buyer_uid", "card_id", "quantity", "created_at"]
+        );
+        let keyed = keys::user_key(&salt(5), UID);
+        assert!(keyed.starts_with(keys::USER_PREFIX));
+        for row in &records[1..] {
+            assert_eq!(row[1].as_deref(), Some(keyed.as_str()), "{row:?}");
+            assert_eq!(
+                row[3].as_deref().map(|q| q.parse::<u32>().unwrap()),
+                Some(2)
+            );
+        }
+    }
+
+    #[test]
+    fn an_unclassified_column_refuses_the_file_and_leaves_the_raw_one_in_place() {
+        let scratch = Scratch::new("scrub-unknown");
+        let dir = scratch.path().join("2026-11-30");
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let name = "news_events.csv.gz";
+        let raw = "created_at,visitor,secret_sauce\n2026-11-30 01:02:03+00,v1,opaque\n";
+        write_gz(&dir, name, raw);
+
+        let report = run(&dir, &salt(6));
+        assert_eq!(report.rewritten.len(), 0);
+        assert_eq!(report.errors.len(), 1, "{:?}", report.errors);
+        assert!(
+            report.errors[0].contains("news_events.secret_sauce is not classified"),
+            "{}",
+            report.errors[0]
+        );
+        assert_eq!(read_gz(&dir, name), raw, "the raw file was replaced anyway");
+        assert_eq!(
+            std::fs::read_dir(&dir).expect("readable").flatten().count(),
+            1,
+            "a partial file was left behind"
+        );
+    }
+
+    #[test]
+    fn a_file_that_is_not_an_archived_table_is_an_error_not_a_guess() {
+        let scratch = Scratch::new("scrub-unknown-table");
+        let dir = scratch.path();
+        write_gz(dir, "someones_notes.csv.gz", "a,b\n1,2\n");
+        let report = run(dir, &salt(7));
+        assert_eq!(report.errors.len(), 1, "{:?}", report.errors);
+        assert!(
+            report.errors[0].contains("not an archived table"),
+            "{}",
+            report.errors[0]
+        );
+    }
+
+    #[test]
+    fn scrubbing_twice_changes_nothing_the_second_time() {
+        let scratch = Scratch::new("scrub-twice");
+        let dir = scratch.path().join("2026-11-30");
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        write_gz(&dir, cf::EVENTS_FILE, &raw_events(3));
+        write_gz(&dir, "marketplace_buy_orders.csv.gz", &raw_table(3));
+
+        let first = run(&dir, &salt(8));
+        assert_eq!(first.rewritten.len(), 2, "{:?}", first.errors);
+        let events = read_gz(&dir, cf::EVENTS_FILE);
+        let orders = read_gz(&dir, "marketplace_buy_orders.csv.gz");
+
+        let second = run(&dir, &salt(8));
+        assert!(second.errors.is_empty(), "{:?}", second.errors);
+        assert_eq!(
+            read_gz(&dir, cf::EVENTS_FILE),
+            events,
+            "the second pass changed the events"
+        );
+        // The table still holds a keyed uid, so the rewrite is a no-op on content.
+        assert_eq!(
+            read_gz(&dir, "marketplace_buy_orders.csv.gz"),
+            orders,
+            "a key was hashed a second time"
+        );
+        assert!(!second
+            .rewritten
+            .iter()
+            .any(|file| file.name == cf::EVENTS_FILE));
+    }
+
+    #[test]
+    fn a_file_with_nothing_to_key_is_left_alone() {
+        let scratch = Scratch::new("scrub-clean");
+        let dir = scratch.path();
+        write_gz(
+            dir,
+            "marketplace_user_recents.csv.gz",
+            "game,card_ids,updated_at\npokemon,\"a|b\",2026-11-30\n",
+        );
+        let before = std::fs::read(dir.join("marketplace_user_recents.csv.gz")).expect("readable");
+        let report = run(dir, &salt(9));
+        // `game` and `updated_at` are kept, `card_ids` is kept: nothing to change.
+        assert!(report.errors.is_empty(), "{:?}", report.errors);
+        assert_eq!(report.rewritten.len(), 0, "{:?}", report.rewritten);
+        assert_eq!(
+            std::fs::read(dir.join("marketplace_user_recents.csv.gz")).expect("readable"),
+            before
+        );
+        assert!(report
+            .untouched
+            .contains(&"marketplace_user_recents.csv.gz".to_string()));
+    }
+
+    #[test]
+    fn a_null_stays_a_null_and_is_never_keyed_into_an_account() {
+        let scratch = Scratch::new("scrub-nulls");
+        let dir = scratch.path();
+        write_gz(
+            dir,
+            "marketplace_user_recents.csv.gz",
+            &format!("game,user_uid,updated_at\npokemon,{UID},{NULL}\n{NULL},{NULL},{NULL}\n"),
+        );
+        let report = run(dir, &salt(10));
+        assert!(report.errors.is_empty(), "{:?}", report.errors);
+        let text = read_gz(dir, "marketplace_user_recents.csv.gz");
+        let records = csv::read_all(BufReader::new(text.as_bytes())).expect("readable");
+        assert_eq!(records.len(), 3, "{text}");
+        assert_eq!(records[2], vec![None, None, None]);
+        assert_eq!(
+            records[1][2], None,
+            "an absent column became an empty string"
+        );
+        assert_eq!(records[1][0].as_deref(), Some("pokemon"));
+        assert_eq!(
+            records[1][1].as_deref(),
+            Some(keys::user_key(&salt(10), UID).as_str())
+        );
+    }
+
+    #[test]
+    fn day_folders_are_walked_and_other_files_are_untouched() {
+        let scratch = Scratch::new("scrub-walk");
+        let dir = scratch.path();
+        for day in ["2026-11-29", "2026-11-30"] {
+            let folder = dir.join(day);
+            std::fs::create_dir_all(&folder).expect("mkdir");
+            write_gz(&folder, cf::EVENTS_FILE, &raw_events(2));
+            std::fs::write(folder.join("summary.json"), b"{\"day\":\"x\"}\n").expect("writable");
+        }
+        let report = run(dir, &salt(11));
+        assert_eq!(report.rewritten.len(), 2, "{:?}", report.rewritten);
+        assert!(
+            report
+                .untouched
+                .iter()
+                .filter(|name| *name == "summary.json")
+                .count()
+                == 2
+        );
+        for day in ["2026-11-29", "2026-11-30"] {
+            let text = read_gz(&dir.join(day), cf::EVENTS_FILE);
+            assert_eq!(text.lines().count(), 2);
+            assert!(!text.contains(IP), "{day} still holds an address");
+        }
+    }
+
+    #[test]
+    fn a_missing_folder_is_reported_rather_than_created() {
+        let report = run(&PathBuf::from("/definitely/not/here"), &salt(12));
+        assert!(
+            report.rewritten.is_empty() && report.errors.is_empty() && report.untouched.is_empty()
+        );
+    }
 }

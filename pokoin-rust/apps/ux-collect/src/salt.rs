@@ -39,10 +39,13 @@ impl Salt {
         std::fs::File::open(path)
             .and_then(|mut file| file.read_to_end(&mut bytes))
             .map_err(|error| format!("{}: {error}", path.display()))?;
-        let salt: [u8; SALT_LEN] = bytes
-            .as_slice()
-            .try_into()
-            .map_err(|_| format!("{} holds {} bytes, needs {SALT_LEN}", path.display(), bytes.len()))?;
+        let salt: [u8; SALT_LEN] = bytes.as_slice().try_into().map_err(|_| {
+            format!(
+                "{} holds {} bytes, needs {SALT_LEN}",
+                path.display(),
+                bytes.len()
+            )
+        })?;
         Ok(Salt(salt))
     }
 
@@ -67,5 +70,82 @@ impl Salt {
         std::fs::set_permissions(path, std::fs::Permissions::from_mode(SALT_MODE))
             .map_err(|error| format!("{}: {error}", path.display()))?;
         Ok(Salt(salt))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::scratch::Scratch;
+    use std::os::unix::fs::PermissionsExt;
+
+    fn path_in(scratch: &Scratch, name: &str) -> std::path::PathBuf {
+        scratch.path().join(name)
+    }
+
+    #[test]
+    fn a_missing_salt_is_created_owner_only_and_random() {
+        let scratch = Scratch::new("salt-create");
+        let path = path_in(&scratch, "salt");
+        let salt = Salt::load_or_create(&path).expect("a fresh salt");
+        assert_eq!(
+            std::fs::metadata(&path)
+                .expect("created")
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600
+        );
+        assert_eq!(
+            std::fs::metadata(&path).expect("created").len(),
+            SALT_LEN as u64
+        );
+        assert_ne!(salt.0, [0u8; SALT_LEN], "a salt of zeros is no salt");
+
+        let other = Salt::load_or_create(&path_in(&scratch, "other")).expect("a second salt");
+        assert_ne!(salt.0, other.0, "two runs must not share a generated salt");
+    }
+
+    #[test]
+    fn the_same_file_reads_back_the_same_salt_on_every_later_day() {
+        let scratch = Scratch::new("salt-stable");
+        let path = path_in(&scratch, "salt");
+        let first = Salt::load_or_create(&path).expect("created");
+        let second = Salt::load_or_create(&path).expect("read back");
+        assert_eq!(first.0, second.0);
+    }
+
+    #[test]
+    fn a_salt_the_world_can_read_is_refused() {
+        for mode in [0o644u32, 0o606, 0o640, 0o400, 0o666] {
+            let scratch = Scratch::new("salt-mode");
+            let path = path_in(&scratch, "salt");
+            std::fs::write(&path, [7u8; SALT_LEN]).expect("writable");
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).expect("chmod");
+            let error = Salt::load_or_create(&path).expect_err("must refuse");
+            assert!(error.contains("must be 0600"), "{mode:o} → {error}");
+            assert!(error.contains(&format!("{mode:04o}")), "{mode:o} → {error}");
+        }
+    }
+
+    #[test]
+    fn a_salt_of_the_wrong_length_is_refused_rather_than_padded() {
+        for len in [0usize, 16, 31, 33, 64] {
+            let scratch = Scratch::new("salt-len");
+            let path = path_in(&scratch, "salt");
+            std::fs::write(&path, vec![9u8; len]).expect("writable");
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).expect("chmod");
+            let error = Salt::load_or_create(&path).expect_err("must refuse");
+            assert!(error.contains("needs 32"), "{len} bytes → {error}");
+        }
+    }
+
+    #[test]
+    fn a_directory_is_not_a_salt_file() {
+        let scratch = Scratch::new("salt-dir");
+        let path = path_in(&scratch, "salt");
+        std::fs::create_dir(&path).expect("mkdir");
+        let error = Salt::load_or_create(&path).expect_err("must refuse");
+        assert!(error.contains("is not a file"), "{error}");
     }
 }

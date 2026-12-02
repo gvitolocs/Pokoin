@@ -46,11 +46,7 @@ async fn collect_day(args: Collect) -> Result<i32, String> {
     let dir = args.out.join(day.iso());
     out::ensure_dir(&dir)?;
     let _ = out::discard_partials(&dir);
-    eprintln!(
-        "pokoin-ux-collect: {} into {}",
-        day.iso(),
-        dir.display()
-    );
+    eprintln!("pokoin-ux-collect: {} into {}", day.iso(), dir.display());
 
     let mut summary = Summary::new(&day.iso(), &now_iso());
     summary.notes.push(REQUEST_LOG_NOTE.to_string());

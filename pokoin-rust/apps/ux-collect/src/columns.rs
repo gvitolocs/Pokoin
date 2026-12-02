@@ -26,17 +26,28 @@ pub struct Table {
 
 /// A column whose name says it holds a person, an account or a secret is never
 /// exported, whatever the list says about its neighbours.
-pub const DROP_IF_CONTAINS: [&str; 6] =
-    ["email", "name", "phone", "token", "photo", "address"];
+pub const DROP_IF_CONTAINS: [&str; 6] = ["email", "name", "phone", "token", "photo", "address"];
 
 /// A column whose name says it identifies an account or a visitor is keyed.
 pub const REPLACE_IF_CONTAINS: [&str; 2] = ["_uid", "uid_"];
-pub const REPLACE_IF_EQUALS: [&str; 5] =
-    ["holder_key", "visitor", "session_id", "listing_id", "debug_id"];
+pub const REPLACE_IF_EQUALS: [&str; 5] = [
+    "holder_key",
+    "visitor",
+    "session_id",
+    "listing_id",
+    "debug_id",
+];
 
 /// Free-form JSON holds anything a browser or a seller typed, so only the one
 /// column the journey actually needs survives; the rest are dropped.
-pub const DROP_JSON: [&str; 6] = ["items", "saved", "cart_items", "defaults", "payload", "metadata"];
+pub const DROP_JSON: [&str; 6] = [
+    "items",
+    "saved",
+    "cart_items",
+    "defaults",
+    "payload",
+    "metadata",
+];
 
 const fn keep(column: &'static str) -> (&'static str, Policy) {
     (column, Policy::Keep)
@@ -214,16 +225,173 @@ pub fn policy(spec: &Table, column: &str) -> Option<Policy> {
     if let Some((_, found)) = spec.columns.iter().find(|(name, _)| *name == column) {
         return Some(*found);
     }
-    if DROP_IF_CONTAINS.iter().any(|needle| column.contains(needle)) {
+    if DROP_IF_CONTAINS
+        .iter()
+        .any(|needle| column.contains(needle))
+    {
         return Some(Policy::Drop);
     }
     if DROP_JSON.contains(&column) {
         return Some(Policy::Drop);
     }
-    if REPLACE_IF_CONTAINS.iter().any(|needle| column.contains(needle))
+    if REPLACE_IF_CONTAINS
+        .iter()
+        .any(|needle| column.contains(needle))
         || REPLACE_IF_EQUALS.contains(&column)
     {
         return Some(Policy::Replace);
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const NAMED_TABLES: [&str; 9] = [
+        "marketplace_card_events",
+        "marketplace_user_listing_events",
+        "scan_sessions",
+        "news_events",
+        "flutter_debug_logs",
+        "marketplace_user_recents",
+        "marketplace_user_carts",
+        "marketplace_buy_orders",
+        "poko_user_personal_snapshot",
+    ];
+
+    #[test]
+    fn every_archived_table_is_listed_once_with_the_day_it_filters_on() {
+        for name in NAMED_TABLES {
+            let spec = table(name).unwrap_or_else(|| panic!("{name} is not in TABLES"));
+            assert_eq!(
+                TABLES.iter().filter(|spec| spec.name == name).count(),
+                1,
+                "{name}"
+            );
+            assert!(!spec.columns.is_empty(), "{name} classifies nothing");
+        }
+        // The four day tables carry a time column; the four copies do not.
+        for name in [
+            "marketplace_card_events",
+            "marketplace_user_listing_events",
+            "scan_sessions",
+            "news_events",
+            "flutter_debug_logs",
+        ] {
+            assert!(
+                table(name).expect("table").time_column.is_some(),
+                "{name} needs a day filter"
+            );
+        }
+        for name in [
+            "marketplace_user_recents",
+            "marketplace_user_carts",
+            "marketplace_buy_orders",
+            "poko_user_personal_snapshot",
+        ] {
+            assert_eq!(
+                table(name).expect("table").time_column,
+                None,
+                "{name} is a full copy"
+            );
+        }
+        assert!(table("nope").is_none());
+    }
+
+    #[test]
+    fn a_time_column_is_classified_like_any_other() {
+        for spec in TABLES {
+            if let Some(column) = spec.time_column {
+                assert_eq!(
+                    policy(spec, column),
+                    Some(Policy::Keep),
+                    "{}.{column} is the day filter and must be exported",
+                    spec.name
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn every_account_column_of_every_table_is_keyed_or_dropped() {
+        for spec in TABLES {
+            for (column, declared) in spec.columns {
+                let lower = column.to_lowercase();
+                let speaks_of_a_person = ["email", "phone", "token", "photo", "address"]
+                    .iter()
+                    .any(|needle| lower.contains(needle));
+                if speaks_of_a_person {
+                    assert_eq!(
+                        *declared,
+                        Policy::Drop,
+                        "{}.{column} names a person",
+                        spec.name
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_name_rule_decides_a_column_nobody_mentioned() {
+        let spec = table("news_events").expect("table");
+        for column in [
+            "visitor_email",
+            "phone_label",
+            "access_token",
+            "photo_url",
+            "home_address",
+            "display_name",
+        ] {
+            assert_eq!(policy(spec, column), Some(Policy::Drop), "{column}");
+        }
+        for column in [
+            "holder_key",
+            "visitor",
+            "session_id",
+            "listing_id",
+            "debug_id",
+            "buyer_uid",
+            "uid_seller",
+        ] {
+            assert_eq!(policy(spec, column), Some(Policy::Replace), "{column}");
+        }
+    }
+
+    #[test]
+    fn free_json_survives_only_where_the_journey_needs_it() {
+        let events = table("marketplace_card_events").expect("table");
+        assert_eq!(policy(events, "metadata"), Some(Policy::Keep));
+        for spec in TABLES {
+            if spec.name == "marketplace_card_events" {
+                continue;
+            }
+            for column in DROP_JSON {
+                assert_ne!(
+                    policy(spec, column),
+                    Some(Policy::Keep),
+                    "{}.{column} is free text from a browser",
+                    spec.name
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_column_nobody_classified_has_no_policy_rather_than_a_default() {
+        let spec = table("news_events").expect("table");
+        for column in ["secret", "ip", "customer", "referrer", "cookie", "raw_ua"] {
+            assert_eq!(policy(spec, column), None, "{column} silently decided");
+        }
+    }
+
+    #[test]
+    fn the_explicit_list_wins_over_the_name_rules() {
+        let spec = table("flutter_debug_logs").expect("table");
+        // `route_path` would be dropped by no rule and kept by no rule: it is written here.
+        assert_eq!(policy(spec, "route_path"), Some(Policy::Keep));
+        assert_eq!(policy(spec, "client_user_id"), Some(Policy::Replace));
+        assert_eq!(policy(spec, "payload"), Some(Policy::Drop));
+    }
 }

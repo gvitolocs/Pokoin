@@ -176,3 +176,132 @@ impl Write for Sink<'_> {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::scratch::Scratch;
+    use std::io::Read;
+
+    fn written(dir: &Path, name: &str, bytes: &[u8]) -> u64 {
+        let mut file = create_partial(dir, name).expect("a partial");
+        file.write_all(bytes).expect("writable");
+        file.finish().expect("published")
+    }
+
+    #[test]
+    fn a_day_folder_is_owner_only_and_survives_a_second_call() {
+        let scratch = Scratch::new("out-dir");
+        let dir = scratch.path().join("daily").join("2026-11-30");
+        ensure_dir(&dir).expect("created");
+        assert_eq!(mode_of(&dir).expect("mode"), DIR_MODE);
+        ensure_dir(&dir).expect("a second run is not an error");
+        assert_eq!(mode_of(&dir).expect("mode"), DIR_MODE);
+    }
+
+    #[test]
+    fn a_file_is_invisible_until_the_whole_of_it_is_written() {
+        let scratch = Scratch::new("out-partial");
+        let dir = scratch.path();
+        let mut file = create_partial(dir, EVENTS).expect("a partial");
+        file.write_all(b"{\"datetime\":").expect("writable");
+        assert!(
+            !dir.join(EVENTS).exists(),
+            "a partial export is readable as the real file"
+        );
+        assert!(dir.join(format!("events.json{PARTIAL_SUFFIX}")).exists());
+        let bytes = file.finish().expect("published");
+        assert_eq!(bytes, 12);
+        assert_eq!(
+            std::fs::read(dir.join(EVENTS)).expect("published"),
+            b"{\"datetime\":"
+        );
+        assert_eq!(mode_of(&dir.join(EVENTS)).expect("mode"), FILE_MODE);
+        assert!(
+            !dir.join(format!("events.json{PARTIAL_SUFFIX}")).exists(),
+            "the temp was left behind"
+        );
+    }
+
+    #[test]
+    fn a_rerun_of_the_same_day_replaces_its_files() {
+        let scratch = Scratch::new("out-rerun");
+        let dir = scratch.path();
+        written(dir, EVENTS, b"the first export of the day\n");
+        let bytes = written(dir, EVENTS, b"second\n");
+        assert_eq!(bytes, 7);
+        let text = std::fs::read_to_string(dir.join(EVENTS)).expect("published");
+        assert_eq!(text, "second\n");
+        assert!(!text.contains("first export"), "the rerun appended: {text}");
+        assert_eq!(
+            std::fs::read_dir(dir).expect("readable").flatten().count(),
+            1,
+            "a rerun left extra files or a partial"
+        );
+    }
+
+    #[test]
+    fn a_dropped_partial_never_disturbs_the_export_it_replaces() {
+        let scratch = Scratch::new("out-drop");
+        let dir = scratch.path();
+        written(dir, EVENTS, b"the good day\n");
+        {
+            let mut file = create_partial(dir, EVENTS).expect("a partial");
+            file.write_all(b"truncated").expect("writable");
+        }
+        assert_eq!(
+            std::fs::read_to_string(dir.join(EVENTS)).expect("published"),
+            "the good day\n"
+        );
+        assert!(!dir.join(format!("events.json{PARTIAL_SUFFIX}")).exists());
+    }
+
+    #[test]
+    fn a_partial_an_earlier_crash_left_behind_is_discarded() {
+        let scratch = Scratch::new("out-discard");
+        let dir = scratch.path();
+        std::fs::write(
+            dir.join(format!("cf-events.jsonl.gz{PARTIAL_SUFFIX}")),
+            b"garbage",
+        )
+        .unwrap();
+        written(dir, DAILY, b"{}\n");
+        discard_partials(dir).expect("discard");
+        assert!(!dir.join("cf-events.jsonl.gz.partial").exists());
+        assert!(dir.join(DAILY).exists(), "discard removed a published file");
+        discard_partials(&dir.join("nowhere")).expect("a missing folder is not an error");
+    }
+
+    #[test]
+    fn a_sink_writes_gzip_when_the_export_is_named_gz() {
+        let scratch = Scratch::new("out-sink");
+        let dir = scratch.path();
+        for name in ["events.jsonl.gz", "events.jsonl"] {
+            let gzip = Sink::is_gzip(name);
+            let mut file = create_partial(dir, name).expect("a partial");
+            {
+                let mut sink = Sink::new(file.borrow(), gzip);
+                sink.write_all(b"hello hello hello\n").expect("writable");
+                sink.close().expect("closed");
+            }
+            file.finish().expect("published");
+            let raw = std::fs::read(dir.join(name)).expect("published");
+            let text = if gzip {
+                assert!(raw.starts_with(&[0x1f, 0x8b]), "{name} is not gzip");
+                let mut decoded = Vec::new();
+                flate2::read::GzDecoder::new(raw.as_slice())
+                    .read_to_end(&mut decoded)
+                    .expect("decodable");
+                decoded
+            } else {
+                assert!(!raw.starts_with(&[0x1f, 0x8b]), "{name} was gzipped anyway");
+                raw
+            };
+            assert_eq!(text, b"hello hello hello\n", "{name} lost its bytes");
+            assert_eq!(mode_of(&dir.join(name)).expect("mode"), FILE_MODE);
+        }
+    }
+
+    const EVENTS: &str = "events.json";
+    const DAILY: &str = "daily.json";
+}
