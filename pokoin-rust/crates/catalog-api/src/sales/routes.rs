@@ -624,6 +624,23 @@ fn graph_request(q: &http::Query) -> (bool, bool) {
     (graph, SoldSlice::from_query(q).reverse.unwrap_or(false))
 }
 
+/// The TCGplayer history of a price-history request: a graph ask reads the
+/// pre-expanded `tcg_graph_series` days with only the view tail beside them
+/// (PK-C054); every other ask reads `all_daily_prices` as today.
+async fn tcg_history(
+    graph: bool,
+    game_id: &str,
+    card_id: &str,
+    from: &str,
+    to: &str,
+) -> Result<Value, TcgError> {
+    if graph {
+        tcgcsv::read_tcgplayer_graph_history(game_id, card_id, from, to).await
+    } else {
+        tcgcsv::read_tcgplayer_history(game_id, card_id, from, to).await
+    }
+}
+
 /// The `cmLanguage`/`cmCondition` facet of the `cardmarketOffers` leg: what the
 /// desk's condition chip and language chip asked, as the stored keys. Absent is
 /// the leg's default facet; anything else is the 400 this handler gives every
@@ -836,7 +853,7 @@ pub async fn card_price_history(State(state): State<RouteState>, method: Method,
     };
     let (cardtrader, tcg, cardmarket, cardmarket_offers, pokoin, rates) = tokio::join!(
         cardtrader_history(&pool, ct.as_deref(), &from, &to),
-        tcgcsv::read_tcgplayer_history(&game_id, &card_id, &from, &to),
+        tcg_history(graph, &game_id, &card_id, &from, &to),
         history_sources::cardmarket_history(&pool, &game_id, ct.as_deref(), &from, &to),
         history_sources::cardmarket_offers_history(
             &pool,
