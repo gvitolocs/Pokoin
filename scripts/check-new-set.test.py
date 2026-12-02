@@ -14,9 +14,24 @@ spec.loader.exec_module(check)
 ROOT = Path(__file__).resolve().parents[1]
 
 
-def single(card_id, name, image):
-    return {'id': str(card_id), 'card_id': str(card_id), 'name': name, 'itemKind': 'single', 'productType': 'card',
+CARDMARKET_PRODUCT = 'https://www.cardmarket.com/en/Pokemon/Products?idProduct=918850'
+CARDMARKET_SEARCH = ('https://www.cardmarket.com/en/Pokemon/Products/Singles?searchMode=v2&idCategory=51'
+                     '&idExpansion=0&searchString=rotom+034&idRarity=0&perSite=30')
+
+
+def single(card_id, name, image, artist='Tomokazu Komiya', art_layout='window'):
+    return {'id': str(card_id), 'card_id': str(card_id), 'number': str(card_id), 'name': name,
+            'itemKind': 'single', 'productType': 'card', 'artist': artist, 'artLayout': art_layout,
             'imageUrl': image, 'homepageImageUrl': image.replace('.jpg', '_homepage.webp')}
+
+
+def singles(count, artist='Tomokazu Komiya', art_layout='window'):
+    return [single(i, f'Card {i}', f'/card-images/{i // 2}_card.jpg', artist, art_layout) for i in range(1, count + 1)]
+
+
+def pokemon_page(cards):
+    return {'expansion': {'name': 'Delta Reign', 'cardCount': len(cards), 'symbolImageUrl': 'https://cdn.example/s.png'},
+            'cards': cards}
 
 
 def pokemon_fake(overrides=None, rail_set='Delta Reign'):
@@ -35,6 +50,8 @@ def pokemon_fake(overrides=None, rail_set='Delta Reign'):
                     'cards': [single(2, 'Pikachu', '/card-images/1_pikachu.jpg')]}
         if 'version-set' in url:
             return {'version': 'v1'}
+        if 'cardmarket-matches' in url:
+            return {'primary': CARDMARKET_PRODUCT, 'matches': [CARDMARKET_PRODUCT]}
         if 'q=Pikachu' in url:
             return {'groups': [{'printings': [{'id': '2'}]}]}
         if 'suggest' in url:
@@ -64,6 +81,8 @@ def satellite_fake(game='one_piece', overrides=None):
                               single(10, 'Nojiko', f'/card-images/{prefix}/5_nojiko.jpg')]}
         if 'version-set' in url:
             return {'version': 'name:nojiko', 'printings': [{'card_id': '10'}]}
+        if 'cardmarket-matches' in url:
+            return {'primary': CARDMARKET_PRODUCT.replace('/Pokemon/', f'/{prefix}/'), 'matches': []}
         return {'groups': [{'printings': [{'id': '10', 'itemKind': 'single', 'productType': 'card'}]}]}
     return fake
 
