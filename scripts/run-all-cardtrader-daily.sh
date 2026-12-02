@@ -25,7 +25,8 @@ POKOIN_DAILY_MEM_ARTWORK="${POKOIN_DAILY_MEM_ARTWORK-4800M}"
 POKOIN_DAILY_MEM_CARDS="${POKOIN_DAILY_MEM_CARDS-6G}"
 POKOIN_DAILY_MEM_PRICES="${POKOIN_DAILY_MEM_PRICES-1800M}"
 POKOIN_DAILY_MEM_SOLD="${POKOIN_DAILY_MEM_SOLD-8G}"
-POKOIN_DAILY_MEM_SOLD_MAGIC="${POKOIN_DAILY_MEM_SOLD_MAGIC-12G}"
+# Magic: measured 11.9G on 2026-12-02 in a 14G scope; lower it once the sold tool bounds its memory.
+POKOIN_DAILY_MEM_SOLD_MAGIC="${POKOIN_DAILY_MEM_SOLD_MAGIC-14G}"
 # The games the sold graph replays in its own scope; magic is not in this list because it runs
 # alone in the stage after it. An override set to empty keeps the list: skipping the sold replay
 # is POKOIN_CT_SOLD=off, which skips both stages.
@@ -58,6 +59,12 @@ dump_pid=""
 # signal can arrive in the window between `&` and dump_pid=$!, and a stage that runs directly
 # has no unit for anyone to stop.
 dump_unit=""
+# The same unit name, kept for the sold stages: they ask systemd whether that scope is still
+# active before they start. It outlives the wait on the dump, while dump_unit does not, so a
+# signal arriving after the dump has been reaped never asks to stop a scope that is already gone.
+dump_scope_unit=""
+# Set by the wait on the dump's pid: the sold stages refuse to start without it.
+dump_waited=0
 # The stage that is running right now, so a signal can stop it: a scope is outside the
 # unit, so `systemctl stop` of the unit no longer reaches it.
 running_stage=""
@@ -100,6 +107,19 @@ scope_lost() { [[ -n "$scope_dir" && -e "$scope_dir/lost" ]]; }
 # Would the next stage run in a scope of its own? The dump names its unit with this same test,
 # so a stage that is going to run directly is never asked of systemd afterwards.
 use_scope() { [[ "$daily_scope_mode" == scope && -n "$scope_dir" ]] && ! scope_lost; }
+
+# Is the listing dump still alive? The sold stages replay the books the dump writes, so they
+# start only once it has finished — by this question and the wait that records it, never by an
+# assumed duration. Two things must hold: this shell has waited for the dump's pid, and, when the
+# dump ran in a scope of its own, systemd no longer calls that scope active (--collect retires it
+# when the command exits, so a finished scope answers "inactive"). A dump that was refused before
+# it started is not running either, and a stage that ran directly has no unit to ask about.
+dump_running() {
+  (( dump_waited )) || return 0
+  [[ -n "$dump_scope_unit" ]] || return 1
+  systemctl --user is-active --quiet "$dump_scope_unit" 2>/dev/null && return 0
+  return 1
+}
 
 # Decide once per run whether scopes can be used at all: without systemd-run, or without a
 # marker directory to tell a started stage from a failed scope, the stages run directly,
@@ -335,7 +355,10 @@ stage_args+=(--stage-result "catalog=$catalog_result")
 # dump_pid=$!, and only when the dump is going to run in a scope: a stage that runs directly has
 # no unit, and naming one would send four doomed stop requests and print a failure that did not
 # happen.
-if use_scope; then dump_unit="$(stage_unit dump)"; fi
+if use_scope; then
+  dump_unit="$(stage_unit dump)"
+  dump_scope_unit="$dump_unit"
+fi
 if [[ -x "$DUMP_BIN" ]]; then
   run_stage dump "$POKOIN_DAILY_MEM_DUMP" -- "$DUMP_BIN" &
 else
@@ -380,6 +403,9 @@ stage_args+=(--stage-result "cards=$cards_result")
 # failed with ConnectionRefused. sync-refreshed-catalogue-search.cjs is unused.
 dump_result=0
 wait "$dump_pid" || dump_result=$?
+# The wait is the guarantee the sold stages rely on; dump_scope_unit stays set so they can ask
+# systemd to confirm it, and dump_pid/dump_unit go because nothing may signal a reaped job twice.
+dump_waited=1
 dump_pid=""
 dump_unit=""
 (( dump_result == 0 )) || result=1
@@ -404,7 +430,14 @@ stage_args+=(--stage-result "prices=$prices_result")
 sold_result=0
 sold_magic_result=0
 if [[ "${POKOIN_CT_SOLD:-on}" != off ]]; then
-  if [[ -f "$SOLD_BIN" && -x "$SOLD_BIN" ]]; then
+  if dump_running; then
+    # 125 is the status of a start request that was never carried out. Neither sold stage runs:
+    # replaying the books while the dump is still writing them is the 2026-11-28 night again, and
+    # no stage of this run is worth that to the dump.
+    echo "run-all-cardtrader-daily: sold: the dump is still running; sold stages not started" >&2
+    sold_result=125
+    sold_magic_result=125
+  elif [[ -f "$SOLD_BIN" && -x "$SOLD_BIN" ]]; then
     # Two stages, two scopes, two results: whatever the games replay ends with, the magic replay
     # is still started, and nothing runs after it but the notifier.
     run_stage sold "$POKOIN_DAILY_MEM_SOLD" -- "$SOLD_BIN" --game "$POKOIN_CT_SOLD_GAMES_FIRST" || sold_result=$?
