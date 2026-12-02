@@ -609,3 +609,94 @@ fn a_price_that_moves_and_stays_counts_from_the_third_day_at_it() {
         .collect();
     assert_eq!(skips, vec![(6, 1), (7, 1)]);
 }
+
+#[test]
+fn a_pull_at_two_hundred_times_the_book_is_not_a_repeated_level() {
+    // Two 100 PKN asks hold the reference, so the cap is 1 000 PKN. Three sellers
+    // pull 1 500, 3 000 and then 20 000 PKN stacks on three days: two pulls at two
+    // prices are two events, and the third is a hundred times the book. The mean of
+    // the first two was the reference until round four, so 20 000 PKN counted.
+    use cardtrader_sold::sold::sold_rows_guarded;
+    let mut b = Book::new();
+    let asks: Vec<serde_json::Value> = (0..2)
+        .map(|row| product(700 + row, 3, 20 + row, 1, 50))
+        .collect();
+    let pulls: Vec<serde_json::Value> = [750i64, 1_500, 10_000]
+        .iter()
+        .enumerate()
+        .map(|(row, cents)| product(30 + row as u64, 3, 7 + row as u64, 1, *cents))
+        .collect();
+    for day in 0..12i32 {
+        let mut all: Vec<serde_json::Value> = asks.clone();
+        all.push(keeper());
+        all.extend(
+            pulls
+                .iter()
+                .enumerate()
+                .filter(|(row, _)| day < (*row as i32) + 4)
+                .map(|(_, listing)| listing.clone()),
+        );
+        b.night(day, &all);
+    }
+    let (rows, skipped) = sold_rows_guarded(&b.engine, &b.shaper.strings, D0, D0 + 11);
+    let days: Vec<(i32, f64)> = rows
+        .iter()
+        .map(|row| (row.key.day - D0, row.median_pkn))
+        .collect();
+    assert_eq!(days, Vec::new(), "three pulls are not a level");
+    let skips: Vec<(i32, usize)> = skipped
+        .iter()
+        .map(|(day, count)| (*day - D0, *count))
+        .collect();
+    assert_eq!(skips, vec![(4, 1), (5, 1), (6, 1)]);
+}
+
+#[test]
+fn a_level_the_book_keeps_returning_to_counts_and_a_far_one_waits() {
+    // One facet returns to about 1 550 PKN on three days, so its third day sells.
+    // Another pulls 1 500, 3 000, 3 100: 1 500 PKN is not the 3 100 PKN the facet is
+    // at now, so one in-band day confirms nothing and 3 100 waits. Two 100 PKN asks
+    // per facet hold the 1 000 PKN cap.
+    use cardtrader_sold::sold::sold_rows_guarded;
+    let mut b = Book::new();
+    let asks: Vec<serde_json::Value> = (0..2)
+        .map(|row| product(700 + row, 3, 20 + row, 1, 50))
+        .collect();
+    let near: Vec<serde_json::Value> = [750i64, 800, 775]
+        .iter()
+        .enumerate()
+        .map(|(row, cents)| product(30 + row as u64, 3, 7 + row as u64, 1, *cents))
+        .collect();
+    let wide: Vec<serde_json::Value> = [750i64, 1_500, 1_550, 1_450]
+        .iter()
+        .enumerate()
+        .map(|(row, cents)| product(40 + row as u64, 4, 10 + row as u64, 1, *cents))
+        .collect();
+    for day in 0..12i32 {
+        let mut all: Vec<serde_json::Value> = asks.clone();
+        all.push(product(710, 4, 22, 1, 50));
+        all.push(product(711, 4, 23, 1, 50));
+        all.push(keeper());
+        for (listings, span) in [(&near, 4i32), (&wide, 4)] {
+            all.extend(
+                listings
+                    .iter()
+                    .enumerate()
+                    .filter(|(row, _)| day < (*row as i32) + span)
+                    .map(|(_, listing)| listing.clone()),
+            );
+        }
+        b.night(day, &all);
+    }
+    let (rows, skipped) = sold_rows_guarded(&b.engine, &b.shaper.strings, D0, D0 + 11);
+    let days: Vec<(i64, i32, f64)> = rows
+        .iter()
+        .map(|row| (row.key.blueprint, row.key.day - D0, row.median_pkn))
+        .collect();
+    assert_eq!(days, vec![(3, 6, 1_550.0), (4, 7, 2_900.0)]);
+    let skips: Vec<(i32, usize)> = skipped
+        .iter()
+        .map(|(day, count)| (*day - D0, *count))
+        .collect();
+    assert_eq!(skips, vec![(4, 2), (5, 2), (6, 1)]);
+}

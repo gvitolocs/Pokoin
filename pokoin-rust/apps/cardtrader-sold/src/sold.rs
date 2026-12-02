@@ -46,6 +46,11 @@ const OUTLIER_MEDIAN_DAYS: Day = 30;
 /// One value is a price, not a median: neither a lone ask nor a lone counted sale
 /// is a reference.
 const OUTLIER_MEDIAN_SAMPLES: usize = 2;
+/// How far a pending observation may sit from a rejected sale and still be the same
+/// level. Recovery asks for a price the facet keeps returning to, not for anything
+/// within [`OUTLIER_FACTOR`], so a pending observation outside this band neither
+/// confirms nor blocks the candidate — see [`level_recovers`].
+const LEVEL_BAND: f64 = 2.0;
 
 /// The group a live ask is measured over: `pro_floor_all_sql`'s `group by`, plus
 /// the `graded` column this roll already splits rows on, so a slab is never
@@ -140,15 +145,19 @@ struct Pending {
 }
 
 /// Whether a rejected sale is a level the facet keeps returning to rather than one
-/// ask that left. It counts when pending observations sit on at least
-/// [`OUTLIER_MEDIAN_SAMPLES`] distinct days before it — one is a price, not a
-/// median, and two rejections of the same day are one event — and its price is
-/// within [`OUTLIER_FACTOR`] of their median in both directions. Sellers count
-/// too: a single seller pulling and relisting the same stack is the same listing
-/// leaving twice, so where a seller is known the confirming set needs
+/// ask that left. It counts when pending observations within [`LEVEL_BAND`] of its
+/// price — the only ones that speak to this candidate, the rest being different
+/// events — sit on at least [`OUTLIER_MEDIAN_SAMPLES`] distinct days before it: one
+/// is a price, not a repetition, and two rejections of the same day are one event.
+/// Sellers count too: a single seller pulling and relisting the same stack is the
+/// same listing leaving twice, so where a seller is known the confirming set needs
 /// [`OUTLIER_MEDIAN_SAMPLES`] of them.
 fn level_recovers(day: Day, price: f64, seller: u32, pending: &[Pending]) -> bool {
-    let earlier: Vec<&Pending> = pending.iter().filter(|seen| seen.day < day).collect();
+    let earlier: Vec<&Pending> = pending
+        .iter()
+        .filter(|seen| seen.day < day)
+        .filter(|seen| seen.price * LEVEL_BAND >= price && seen.price <= price * LEVEL_BAND)
+        .collect();
     let days: BTreeSet<Day> = earlier.iter().map(|seen| seen.day).collect();
     if days.len() < OUTLIER_MEDIAN_SAMPLES {
         return false;
@@ -159,11 +168,7 @@ fn level_recovers(day: Day, price: f64, seller: u32, pending: &[Pending]) -> boo
         .chain([seller])
         .filter(|known| *known != EMPTY)
         .collect();
-    if !sellers.is_empty() && sellers.len() < OUTLIER_MEDIAN_SAMPLES {
-        return false;
-    }
-    let repeat = median(earlier.iter().map(|seen| seen.price).collect());
-    price * OUTLIER_FACTOR >= repeat && price <= repeat * OUTLIER_FACTOR
+    !sellers.is_empty() && sellers.len() >= OUTLIER_MEDIAN_SAMPLES
 }
 
 /// One sale the roll may count, with everything the row needs.
@@ -495,13 +500,53 @@ mod tests {
                 seller: 8,
             },
         ];
-        // The band is OUTLIER_FACTOR wide in both directions of the pending median,
-        // and its edges still count.
-        assert!(level_recovers(6, 30.0, 9, &two_days));
-        assert!(!level_recovers(6, 29.9, 9, &two_days));
-        assert!(level_recovers(6, 3_000.0, 9, &two_days));
-        assert!(!level_recovers(6, 3_000.01, 9, &two_days));
+        // The band is LEVEL_BAND wide in both directions of the candidate, and its
+        // edges still count. It measured ten times until round four: a facet that
+        // keeps pulling 30 PKN asks is not a facet that sells at 300 PKN.
+        assert!(level_recovers(6, 150.0, 9, &two_days));
+        assert!(!level_recovers(6, 149.9, 9, &two_days));
+        assert!(level_recovers(6, 600.0, 9, &two_days));
+        assert!(!level_recovers(6, 600.01, 9, &two_days));
+        assert!(!level_recovers(6, 30.0, 9, &two_days));
+        assert!(!level_recovers(6, 3_000.0, 9, &two_days));
         // A removal far above the level the facet keeps asking is a different event.
         assert!(!level_recovers(6, 9_000.0, 9, &two_days));
+    }
+
+    #[test]
+    fn a_pending_level_has_to_be_the_same_level() {
+        let pulled = [
+            Pending {
+                day: 1,
+                price: 1_500.0,
+                seller: 7,
+            },
+            Pending {
+                day: 2,
+                price: 3_000.0,
+                seller: 8,
+            },
+        ];
+        // Two pulls at two different prices are two pulls, not a market at a third.
+        // Their mean was the reference until round four, so 20 000 PKN — two hundred
+        // times a 100 PKN book — counted.
+        assert!(!level_recovers(3, 20_000.0, 7, &pulled));
+        // A price between them is still the same level in both directions.
+        assert!(level_recovers(3, 2_250.0, 7, &pulled));
+        // Only the observation inside the band vouches, and one of them confirms
+        // nothing, so 3 100 PKN waits.
+        assert!(!level_recovers(3, 3_100.0, 9, &pulled));
+        // Add that waiting day and the same level has come back three times over two
+        // sellers, which is a market.
+        let three = [
+            pulled[0],
+            pulled[1],
+            Pending {
+                day: 3,
+                price: 3_100.0,
+                seller: 9,
+            },
+        ];
+        assert!(level_recovers(4, 2_900.0, 7, &three));
     }
 }

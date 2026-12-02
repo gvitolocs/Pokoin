@@ -426,6 +426,11 @@ const SOLD_OUTLIER_FACTOR: f64 = 10.0;
 /// trailing days, and one day is not a median.
 const SOLD_OUTLIER_DAYS: i32 = 30;
 const SOLD_OUTLIER_SAMPLES: i32 = 2;
+/// `cardtrader-sold`'s `LEVEL_BAND`, mirrored: recovery asks for a price the facet
+/// keeps selling at, so a pending day outside this factor of the candidate says
+/// nothing about it — neither confirms nor blocks. `SOLD_OUTLIER_FACTOR` stays the
+/// reference's own cap.
+const SOLD_LEVEL_BAND: f64 = 2.0;
 
 /// The `marketplace_price_observations` series, one row per sale day.
 ///
@@ -486,10 +491,10 @@ fn day_ordinal(day: &str) -> Option<i64> {
 /// judgment, so a pulled ask cannot vouch for itself nor lift the days after it, and
 /// a day with too few earlier days to measure against counts as it did before.
 ///
-/// A dropped day is pending, not lost: a day within `SOLD_OUTLIER_FACTOR` of the
-/// median of `SOLD_OUTLIER_SAMPLES` distinct earlier pending days counts too, the
-/// way the roll lets a level the facet keeps returning to back in. These rows are
-/// one-day aggregates over `marketplace_price_observations`, whose columns carry no
+/// A dropped day is pending, not lost: a day with `SOLD_OUTLIER_SAMPLES` distinct
+/// earlier pending days inside the window at the same level — within
+/// `SOLD_LEVEL_BAND` of it, the way the roll lets a level the facet keeps returning
+/// to back in — counts too. These rows are one-day aggregates over `marketplace_price_observations`, whose columns carry no
 /// seller id — `source_item_id` names a listing, not who listed it — so the roll's
 /// two-seller clause cannot be applied here; a whole shop leaving at one level
 /// repeats as a day per row and reads as a market.
@@ -540,25 +545,21 @@ fn guarded_sales_days(rows: &[Value]) -> Vec<Value> {
 }
 
 /// Whether a day the guard dropped is a price the facet keeps selling at: it needs
-/// `SOLD_OUTLIER_SAMPLES` distinct earlier pending days inside the trailing window,
-/// and its median has to hold this day within `SOLD_OUTLIER_FACTOR` in both
-/// directions. One earlier day confirms nothing, and a day that merely repeats a
-/// pulled ask far from the pending level is a second pull, not a market.
+/// `SOLD_OUTLIER_SAMPLES` distinct earlier pending days inside the trailing window
+/// and within `SOLD_LEVEL_BAND` of it in both directions. One earlier day confirms
+/// nothing, an earlier day outside the band is a different event and says nothing
+/// about this one, and a far price that merely repeats twice is a second pull.
 fn repeats_a_level(ordinal: i64, median: f64, pending: &[(i64, f64)]) -> bool {
-    let earlier: Vec<(i64, f64)> = pending
+    let days = pending
         .iter()
         .copied()
         .filter(|(seen, _)| *seen < ordinal)
-        .collect();
-    let days = earlier
-        .iter()
-        .map(|(seen, _)| *seen)
+        .filter(|(_, value)| {
+            value * SOLD_LEVEL_BAND >= median && *value <= median * SOLD_LEVEL_BAND
+        })
+        .map(|(seen, _)| seen)
         .collect::<BTreeSet<_>>();
-    if days.len() < SOLD_OUTLIER_SAMPLES as usize {
-        return false;
-    }
-    let repeat = median_of(&earlier.iter().map(|(_, value)| *value).collect::<Vec<_>>());
-    median * SOLD_OUTLIER_FACTOR >= repeat && median <= repeat * SOLD_OUTLIER_FACTOR
+    days.len() >= SOLD_OUTLIER_SAMPLES as usize
 }
 
 /// `readOracleCardSalesSeries({ cardId, ...slice })`.
@@ -925,8 +926,8 @@ mod tests {
             ]),
             ["2026-10-01", "2026-10-02"]
         );
-        // Two pending days do not admit any price either: 40 000 PKN is not within
-        // ten times the 1 900 PKN they repeat, so it waits as a third event.
+        // Two pending days do not admit any price either: 40 000 PKN is not the
+        // 1 900 PKN they repeat, so it waits as a third event.
         assert_eq!(
             kept(&[
                 ("2026-10-01", 100.0),
@@ -947,6 +948,59 @@ mod tests {
                 ("2026-04-01", 1_500.0),
             ]),
             ["2026-01-01", "2026-01-02", "2026-04-01"]
+        );
+    }
+
+    #[test]
+    fn a_pending_day_has_to_repeat_the_same_level() {
+        let kept = |days: &[(&str, f64)]| -> Vec<String> {
+            let rows: Vec<Value> = days
+                .iter()
+                .map(|(day, median)| json!({"day": day, "median_pkn": median, "sample_count": 1}))
+                .collect();
+            guarded_sales_days(&rows)
+                .iter()
+                .map(|row| js::string_or_empty(row.get("day")))
+                .collect()
+        };
+        // Two 100 PKN days hold the 1 000 PKN cap. A 1 500 and a 3 000 PKN day are two
+        // pulls, not a market, so a 20 000 PKN day — two hundred times the book — is a
+        // third one. Their mean was the reference until round four.
+        assert_eq!(
+            kept(&[
+                ("2026-10-01", 100.0),
+                ("2026-10-02", 100.0),
+                ("2026-10-03", 1_500.0),
+                ("2026-10-04", 3_000.0),
+                ("2026-10-05", 20_000.0),
+            ]),
+            ["2026-10-01", "2026-10-02"]
+        );
+        // The same level three days running is a market that moved, and the days that
+        // waited stay out.
+        assert_eq!(
+            kept(&[
+                ("2026-10-01", 100.0),
+                ("2026-10-02", 100.0),
+                ("2026-10-03", 1_500.0),
+                ("2026-10-04", 1_600.0),
+                ("2026-10-05", 1_550.0),
+            ]),
+            ["2026-10-01", "2026-10-02", "2026-10-05"]
+        );
+        // Only the pending day inside the band vouches: 1 500 PKN is not the 3 100 PKN
+        // the facet later repeats, so one day confirms nothing and 3 100 PKN waits.
+        // With that day pending too, 2 900 PKN sits inside twice and half of all three.
+        assert_eq!(
+            kept(&[
+                ("2026-10-01", 100.0),
+                ("2026-10-02", 100.0),
+                ("2026-10-03", 1_500.0),
+                ("2026-10-04", 3_000.0),
+                ("2026-10-05", 3_100.0),
+                ("2026-10-06", 2_900.0),
+            ]),
+            ["2026-10-01", "2026-10-02", "2026-10-06"]
         );
     }
 
