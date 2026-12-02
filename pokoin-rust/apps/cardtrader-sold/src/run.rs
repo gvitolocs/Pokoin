@@ -8,7 +8,7 @@
 //! earlier run wrote. 093's three complete absences mean the newest days fill
 //! in over the next two nights, exactly as on the Pokémon graph.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
@@ -425,7 +425,7 @@ async fn run_game(
     );
     report["nightFloors"] = json!(floor_count);
     report["nightFloorBytes"] = json!(floor_bytes);
-    let (rows, skipped) = sold_rows_guarded(&engine, &shaper.strings, write_from, to);
+    let (rows, skipped, drops) = sold_rows_guarded(&engine, &shaper.strings, write_from, to);
     let mut per_day: BTreeMap<String, (u64, i64)> = BTreeMap::new();
     for row in &rows {
         let entry = per_day.entry(date_of(row.key.day).to_string()).or_default();
@@ -440,6 +440,24 @@ async fn run_game(
             game.slug,
             date_of(*day),
             skipped_rows
+        );
+    }
+    // And one per rule: a removal that never became a sale row at all, which is what
+    // a row-count difference against the stored table is made of. The engine is not the
+    // only writer, so this names the reason without changing the row set.
+    report["saleDrops"] = json!(drops
+        .iter()
+        .map(|(drop, count)| json!({"reason": drop.name(), "episodes": count}))
+        .collect::<Vec<_>>());
+    if !drops.is_empty() {
+        eprintln!(
+            "pokoin-cardtrader-sold: {} removals in the window never became a sale row: {}",
+            game.slug,
+            drops
+                .iter()
+                .map(|(drop, count)| format!("{}={}", drop.name(), count))
+                .collect::<Vec<_>>()
+                .join(" ")
         );
     }
     report["nights"] = json!(night_reports);
@@ -466,12 +484,14 @@ async fn run_game(
         report["sample"] = sample(&engine, &shaper, &rows, blueprint);
     }
 
-    if let Some(((user, password), port)) = login {
+    if let Some(login) = login {
+        let ((user, password), port) = login;
         // A dry run reports what a rewrite would change, which is the same measure the
         // parity check prints: a measuring pass that says nothing is a measuring pass
         // nobody can review.
         if args.compare || args.dry_run {
-            match compare(game, &rows, write_from, to, user, password, *port).await {
+            let rewritten: BTreeSet<Day> = rewrite.iter().copied().collect();
+            match compare(game, &rows, &rewritten, write_from, to, login).await {
                 Ok(value) => {
                     report["compare"] = value.clone();
                     eprintln!(
@@ -492,6 +512,7 @@ async fn run_game(
                             change["to"].as_f64().unwrap_or(0.0),
                         );
                     }
+                    print_key_diff(&game.slug, &value);
                 }
                 Err(error) => report["error"] = json!(error),
             }
@@ -569,55 +590,59 @@ fn rewrite_days(booked: &[Day], from: Day, to: Day) -> (Vec<Day>, Vec<Day>) {
 }
 
 /// What a rewrite would do to the stored rows: how many are there before and after, how
-/// many sale rows change price, the sum of the change and the largest ones.
+/// many sale rows change price, the sum of the change and the largest ones. PKN is a whole
+/// number, so the report prices both sides with [`crate::db::stored_price`] — the same
+/// boundary the write uses — rather than the floats the engine carries in memory: a
+/// difference of float dust is reported as no change, and no change is printed as a
+/// fraction.
 fn compare_diff(before: &[SoldRow], after: &[SoldRow], top: usize) -> Value {
+    let median = |row: &SoldRow| {
+        crate::db::stored_price(row.median_pkn, crate::db::stored_price(row.min_pkn, 1))
+    };
     let changes: Vec<(&SoldRow, &SoldRow)> = before
         .iter()
         .filter_map(|old| {
             let new = after.iter().find(|row| row.key == old.key)?;
-            let delta = (new.median_pkn - old.median_pkn).abs();
-            (delta > 0.0001).then_some((old, new))
+            (median(new) != median(old)).then_some((old, new))
         })
         .collect();
-    let sum: f64 = changes
+    let sum: i64 = changes
         .iter()
-        .map(|(old, new)| new.median_pkn - old.median_pkn)
+        .map(|(old, new)| median(new) - median(old))
         .sum();
     let mut largest: Vec<&(&SoldRow, &SoldRow)> = changes.iter().collect();
-    largest.sort_by(|a, b| {
-        (b.1.median_pkn - b.0.median_pkn)
-            .abs()
-            .partial_cmp(&(a.1.median_pkn - a.0.median_pkn).abs())
-            .unwrap_or(std::cmp::Ordering::Equal)
-    });
+    largest.sort_by_key(|(old, new)| (median(new) - median(old)).abs());
+    largest.reverse();
     largest.truncate(top);
     json!({
         "rowsBefore": before.len(),
         "rowsAfter": after.len(),
         "changedRows": changes.len(),
-        "medianSumChange": (sum * 100.0).round() / 100.0,
+        "medianSumChange": sum,
         "largestChanges": largest.iter().map(|(old, new)| json!({
             "blueprint": old.key.blueprint,
             "facet": format!("{}/{}/r{}/f{}/g{}", old.key.condition, old.key.language,
                 old.key.reverse, old.key.first_edition, old.key.graded),
             "day": date_of(old.key.day).to_string(),
-            "from": old.median_pkn,
-            "to": new.median_pkn,
+            "from": median(old),
+            "to": median(new),
         })).collect::<Vec<_>>(),
     })
 }
 
-/// Our rows against the stored ones (the Pokémon parity check).
+/// Our rows against the stored ones (the Pokémon parity check). `rewritten` is the set of
+/// days this pass would actually replace: a difference on a night the replay has no book
+/// for is reported as such rather than blamed on a rule.
 async fn compare(
     game: &Game,
     rows: &[SoldRow],
+    rewritten: &BTreeSet<Day>,
     from: Day,
     to: Day,
-    user: &str,
-    password: &str,
-    port: u16,
+    login: &Login,
 ) -> Result<Value, String> {
-    let pool = db::connect(&game.database, user, password, port, true).await?;
+    let ((user, password), port) = login;
+    let pool = db::connect(&game.database, user, password, *port, true).await?;
     let stored = db::read_rows(&pool, from, to)
         .await
         .map_err(|error| db::redact(&error.to_string(), password))?;
@@ -681,11 +706,27 @@ async fn compare(
             }
         }
     }
-    let diff = compare_diff(
-        &stored.iter().map(SoldRow::from_json).collect::<Vec<_>>(),
-        rows,
-        20,
-    );
+    let stored_rows = stored.iter().map(SoldRow::from_json).collect::<Vec<_>>();
+    let diff = compare_diff(&stored_rows, rows, 20);
+    // Which keys disagree, not just how many: the row-count difference is the sum of
+    // these buckets, and each one says whether to read the engine or the SQL.
+    let (only_stored, only_ours) = crate::sold::key_diff(&stored_rows, rows, rewritten, 10);
+    let buckets = |map: &BTreeMap<String, crate::sold::DiffBucket>| {
+        let total = map.values().map(|bucket| bucket.count).sum::<usize>();
+        let mut list = map
+            .iter()
+            .map(|(reason, bucket)| {
+                json!({"reason": reason, "rows": bucket.count, "examples": bucket.examples})
+            })
+            .collect::<Vec<_>>();
+        list.sort_by(|a, b| {
+            b["rows"]
+                .as_i64()
+                .unwrap_or(0)
+                .cmp(&a["rows"].as_i64().unwrap_or(0))
+        });
+        json!({"rows": total, "byReason": list})
+    };
     Ok(json!({
         "ours": rows.len(),
         "stored": stored.len(),
@@ -697,9 +738,42 @@ async fn compare(
         "changedRows": diff["changedRows"],
         "medianSumChange": diff["medianSumChange"],
         "largestChanges": diff["largestChanges"],
+        "keyDiff": json!({"onlyStored": buckets(&only_stored), "onlyEngine": buckets(&only_ours)}),
         "byDay": by_day.iter().map(|(day, v)| json!({"day": day, "oursRows": v[0], "storedRows": v[1],
             "oursQty": v[2], "storedQty": v[3], "bothKeys": v[4], "sameMedian": v[5]})).collect::<Vec<_>>(),
     }))
+}
+
+/// The `--compare` line on the difference in keys, largest reason first, so a row-count
+/// gap is readable off the run log without the JSON.
+fn print_key_diff(slug: &str, value: &Value) {
+    for (side, label) in [
+        ("onlyStored", "stored has, engine has not"),
+        ("onlyEngine", "engine has, stored has not"),
+    ] {
+        let Some(list) = value["keyDiff"][side]["byReason"].as_array() else {
+            continue;
+        };
+        eprintln!(
+            "pokoin-cardtrader-sold: {} {} {} rows",
+            slug,
+            label,
+            value["keyDiff"][side]["rows"].as_i64().unwrap_or(0)
+        );
+        for bucket in list {
+            eprintln!(
+                "pokoin-cardtrader-sold:   {} {}",
+                bucket["reason"].as_str().unwrap_or("-"),
+                bucket["rows"].as_i64().unwrap_or(0)
+            );
+            for example in bucket["examples"].as_array().into_iter().flatten() {
+                eprintln!(
+                    "pokoin-cardtrader-sold:     {}",
+                    example.as_str().unwrap_or("-")
+                );
+            }
+        }
+    }
 }
 
 fn default_root() -> PathBuf {
@@ -945,12 +1019,12 @@ mod tests {
         assert_eq!(diff["rowsBefore"], 3);
         assert_eq!(diff["rowsAfter"], 3);
         assert_eq!(diff["changedRows"], 2);
-        assert_eq!(diff["medianSumChange"], -950.0);
+        assert_eq!(diff["medianSumChange"], -950);
         let largest = diff["largestChanges"].as_array().unwrap();
         assert_eq!(largest.len(), 2);
         assert_eq!(largest[0]["blueprint"], 1);
-        assert_eq!(largest[0]["from"], 1_000.0);
-        assert_eq!(largest[0]["to"], 100.0);
+        assert_eq!(largest[0]["from"], 1_000);
+        assert_eq!(largest[0]["to"], 100);
         assert_eq!(largest[0]["day"], date_of(FIRST).to_string());
         assert_eq!(largest[0]["facet"], "NM/EN/rfalse/ffalse/gfalse");
         assert_eq!(largest[1]["blueprint"], 2);
@@ -959,5 +1033,39 @@ mod tests {
         let diff = compare_diff(&before, &after[..2], 20);
         assert_eq!(diff["changedRows"], 2);
         assert_eq!(diff["rowsAfter"], 2);
+    }
+
+    #[test]
+    fn the_compare_reports_whole_pkn() {
+        use super::compare_diff;
+        // The values a production run printed for its capped rows. `28.000000000000004`
+        // and `28` are the same price in a scale-0 column, so the report must not call it
+        // a change — and must not print the fraction either.
+        let before = vec![
+            row(1, FIRST, 28.000000000000004),
+            row(2, FIRST, 919.9999999999999),
+        ];
+        let after = vec![row(1, FIRST, 28.0), row(2, FIRST, 920.0)];
+        let diff = compare_diff(&before, &after, 5);
+        assert_eq!(diff["changedRows"], 0);
+        assert_eq!(diff["medianSumChange"], 0);
+        assert!(diff["largestChanges"].as_array().is_some_and(Vec::is_empty));
+        // A price that really moves still shows, whole: 28 to 254 is 226 PKN.
+        let diff = compare_diff(&before, &[row(1, FIRST, 254.0), row(2, FIRST, 920.0)], 5);
+        assert_eq!(diff["changedRows"], 1);
+        assert_eq!(diff["medianSumChange"], 226);
+        let largest = diff["largestChanges"].as_array().unwrap();
+        assert_eq!(largest[0]["from"], 28);
+        assert_eq!(largest[0]["to"], 254);
+        // The report line the operator reads is digits, not a fraction, because the report
+        // prices the row through the same boundary the write uses.
+        assert_eq!(largest[0]["from"].as_i64().unwrap().to_string(), "28");
+        // A sub-PKN price is not a free pass either: the write would store 1 PKN, so the
+        // compare says the row moves rather than reporting a change of zero.
+        let diff = compare_diff(&[row(3, FIRST, 0.4)], &[row(3, FIRST, 0.6)], 5);
+        assert_eq!(diff["changedRows"], 0);
+        let diff = compare_diff(&[row(3, FIRST, 12.0)], &[row(3, FIRST, 0.4)], 5);
+        assert_eq!(diff["largestChanges"][0]["to"], 1);
+        assert_eq!(diff["medianSumChange"], -11);
     }
 }

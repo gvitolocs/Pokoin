@@ -10,7 +10,7 @@ use serde_json::Value;
 use crate::fx::{FxMap, FxSet};
 
 use crate::engine::{Day, Engine, Episode, Reason, Status, MIN_AGE_DAYS};
-use crate::listing::{sold_condition, Listing, Strings, EMPTY};
+use crate::listing::{round_pkn, sold_condition, Listing, Strings, EMPTY};
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct SoldKey {
@@ -94,6 +94,147 @@ impl SoldRow {
                 .unwrap_or_default(),
         }
     }
+
+    /// The row's key as one line, for `--compare`'s diff report: a mismatch should be
+    /// readable off the output, not re-derived from the table.
+    pub fn key_text(&self) -> String {
+        format!(
+            "{} {} {}|{} rev={} 1st={} graded={}",
+            self.key.blueprint,
+            crate::nights::date_of(self.key.day),
+            self.key.condition,
+            self.key.language,
+            self.key.reverse,
+            self.key.first_edition,
+            self.key.graded,
+        )
+    }
+
+    /// Which facet fields differ from another row of the same blueprint and day. The
+    /// blueprint and the day are already equal, so anything left here is a field the two
+    /// writers spell or decide differently.
+    fn facet_diff(&self, other: &Self) -> Vec<&'static str> {
+        let mut out = Vec::new();
+        if self.key.condition != other.key.condition {
+            out.push("condition");
+        }
+        if self.key.language != other.key.language {
+            out.push("language");
+        }
+        if self.key.reverse != other.key.reverse {
+            out.push("reverse");
+        }
+        if self.key.first_edition != other.key.first_edition {
+            out.push("first_edition");
+        }
+        if self.key.graded != other.key.graded {
+            out.push("graded");
+        }
+        out
+    }
+}
+
+/// One reason's share of a key-set difference, with the examples an operator can look up.
+#[derive(Clone, Debug, Default)]
+pub struct DiffBucket {
+    pub count: usize,
+    pub examples: Vec<String>,
+}
+
+impl DiffBucket {
+    fn push(&mut self, example: String, limit: usize) {
+        self.count += 1;
+        if self.examples.len() < limit {
+            self.examples.push(example);
+        }
+    }
+}
+
+/// The two key sets compared, as the rows the stored table has and the engine does not
+/// and the rows the engine wrote and the table does not, each bucketed by the reason that
+/// follows from the keys alone. This reports a difference and never fixes one: the reason
+/// says which side to read, [`sold_rows_guarded`]'s drops say which engine rule skipped a
+/// listing, and `refresh_cardtrader_sold_daily`'s `where` says which SQL predicate.
+pub fn key_diff(
+    stored: &[SoldRow],
+    ours: &[SoldRow],
+    rewritten: &BTreeSet<Day>,
+    examples: usize,
+) -> (BTreeMap<String, DiffBucket>, BTreeMap<String, DiffBucket>) {
+    use std::collections::{HashMap, HashSet};
+
+    let mut ours_by_bp_day: HashMap<(i64, Day), Vec<&SoldRow>> = HashMap::new();
+    let mut stored_by_bp_day: HashMap<(i64, Day), Vec<&SoldRow>> = HashMap::new();
+    for row in ours {
+        ours_by_bp_day
+            .entry((row.key.blueprint, row.key.day))
+            .or_default()
+            .push(row);
+    }
+    for row in stored {
+        stored_by_bp_day
+            .entry((row.key.blueprint, row.key.day))
+            .or_default()
+            .push(row);
+    }
+    let ours_keys: HashSet<&SoldKey> = ours.iter().map(|row| &row.key).collect();
+    let stored_keys: HashSet<&SoldKey> = stored.iter().map(|row| &row.key).collect();
+
+    // One pass per side: a row is missing from the other side because that side has no
+    // row for the blueprint-day at all, or because a row is there under a facet this one
+    // does not match. The second case names the field, which is the whole point.
+    let diff = |left: &[SoldRow],
+                right_keys: &HashSet<&SoldKey>,
+                right_by_bp_day: &HashMap<(i64, Day), Vec<&SoldRow>>,
+                right_name: &str|
+     -> BTreeMap<String, DiffBucket> {
+        let mut out: BTreeMap<String, DiffBucket> = BTreeMap::new();
+        let mut slot = |reason: String, example: String| {
+            out.entry(reason).or_default().push(example, examples)
+        };
+        for row in left {
+            if right_keys.contains(&row.key) {
+                continue;
+            }
+            // A night the replay has no book for is never rewritten, so a difference
+            // there is not something this roll would change.
+            if !rewritten.contains(&row.key.day) {
+                slot("day_not_rewritten".to_string(), row.key_text());
+                continue;
+            }
+            match right_by_bp_day.get(&(row.key.blueprint, row.key.day)) {
+                None => slot(
+                    format!("no_{name}_row_for_blueprint_day", name = right_name),
+                    format!("{} (no {} row for it at all)", row.key_text(), right_name),
+                ),
+                Some(candidates) => {
+                    // Prefer a candidate that agrees where the row can be matched, so the
+                    // field that actually disagrees is the one reported.
+                    let found = candidates
+                        .iter()
+                        .map(|other| (row.facet_diff(other), other))
+                        .min_by_key(|(fields, _)| fields.len());
+                    match found {
+                        Some((fields, other)) if !fields.is_empty() => slot(
+                            fields.join("+"),
+                            format!("{} ({} {})", row.key_text(), right_name, other.key_text()),
+                        ),
+                        // Same blueprint, same day, every facet field equal, and still no
+                        // matching key: only a duplicate row on one side can do that.
+                        _ => slot(
+                            format!("duplicate_{name}_key", name = right_name),
+                            row.key_text(),
+                        ),
+                    }
+                }
+            }
+        }
+        out
+    };
+
+    let only_stored = diff(stored, &ours_keys, &ours_by_bp_day, "engine");
+    let only_ours = diff(ours, &stored_keys, &stored_by_bp_day, "stored");
+    (only_stored, only_ours)
 }
 
 /// A removed-listing "sale" priced more than this many times its facet's
@@ -375,33 +516,89 @@ struct Sale {
     comment: Option<Box<str>>,
 }
 
-/// The episode as the roll sees it: `None` for anything that never counted, both
-/// before the guard decided and after it skipped.
+/// Why one removal episode is not a sold row. The `--compare` pass counts these per
+/// reason so the difference against the stored table can be attributed rather than
+/// argued about; nothing here changes what the roll writes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Drop {
+    /// No reason that sells: id rotation, vacation, a whole-shop withdraw, a cutover.
+    NotSale,
+    /// No dump in this replay ever saw the listing, so its price is not ours to know.
+    NotObserved,
+    /// The event was taken back: a suspicious night, or a copy that came back.
+    NotProvisional,
+    /// Listed for less than [`MIN_AGE_DAYS`], which the rules do not treat as a listing.
+    TooYoung,
+    /// No positive PKN price on the row.
+    NoPrice,
+    /// That listing id vanished on more than one day, so no single day can be blamed.
+    SoldTwice,
+    /// A copy of that listing id is still on the book.
+    StillListed,
+    /// Its condition or language has no sold code, so there is no facet to key it on.
+    NoKey,
+}
+
+impl Drop {
+    pub fn name(self) -> &'static str {
+        match self {
+            Drop::NotSale => "not_a_sale_reason",
+            Drop::NotObserved => "never_seen_by_a_dump",
+            Drop::NotProvisional => "event_retracted",
+            Drop::TooYoung => "listed_under_three_days",
+            Drop::NoPrice => "no_positive_price",
+            Drop::SoldTwice => "same_listing_sold_twice",
+            Drop::StillListed => "copy_still_on_the_book",
+            Drop::NoKey => "no_condition_or_language",
+        }
+    }
+}
+
+/// The episode as the roll sees it: a sale, or the first rule of [`sale_of`] that
+/// refused it.
 fn sale_of(
     strings: &Strings,
     episode: &Episode,
     sale_days: &FxMap<u64, BTreeSet<Day>>,
     live: &FxSet<u64>,
-) -> Option<Sale> {
-    if !episode.observed
-        || episode.status != Status::Provisional
-        || !episode.reason.is_sale()
-        || episode.first_seen > episode.removed_day - MIN_AGE_DAYS
-    {
-        return None;
+) -> Result<Sale, Drop> {
+    if !episode.reason.is_sale() {
+        // The engine already names a young removal its own reason, so the two rules that
+        // refuse a removal get two buckets here.
+        return Err(if episode.reason == Reason::YoungListingRemoved {
+            Drop::TooYoung
+        } else {
+            Drop::NotSale
+        });
     }
-    let price = episode.listing.price_pkn.filter(|price| *price > 0.0)?;
+    if !episode.observed {
+        return Err(Drop::NotObserved);
+    }
+    if episode.status != Status::Provisional {
+        return Err(Drop::NotProvisional);
+    }
+    if episode.first_seen > episode.removed_day - MIN_AGE_DAYS {
+        return Err(Drop::TooYoung);
+    }
+    let Some(price) = episode.listing.price_pkn.filter(|price| *price > 0.0) else {
+        return Err(Drop::NoPrice);
+    };
     if episode.reason == Reason::InferredSale {
         let once = sale_days
             .get(&episode.listing.id)
             .is_some_and(|days| days.len() == 1);
-        if !once || live.contains(&episode.listing.id) {
-            return None;
+        if !once {
+            return Err(Drop::SoldTwice);
+        }
+        if live.contains(&episode.listing.id) {
+            return Err(Drop::StillListed);
         }
     }
     let facet = FacetKey::of(&episode.listing);
-    let key = sold_key(strings, &episode.listing, episode.removed_day)?;
-    Some(Sale {
+    let Some(key) = sold_key(strings, &episode.listing, episode.removed_day) else {
+        return Err(Drop::NoKey);
+    };
+    Ok(Sale {
         facet,
         key,
         price,
@@ -458,15 +655,16 @@ pub fn sold_rows(engine: &Engine, strings: &Strings, from: Day, to: Day) -> Vec<
     sold_rows_guarded(engine, strings, from, to).0
 }
 
-/// The roll with what it decided: the rows and, per removed day, how many sale rows the
-/// outlier guard skipped. A skipped sale is pending, not lost: a level its facet keeps
+/// The roll with what it decided: the rows, per removed day how many sale rows the
+/// outlier guard skipped, and per reason how many removals in the window never became a
+/// sale row at all. A skipped sale is pending, not lost: a level its facet keeps
 /// returning to counts, and the days that waited for it stay out of the series.
 pub fn sold_rows_guarded(
     engine: &Engine,
     strings: &Strings,
     from: Day,
     to: Day,
-) -> (Vec<SoldRow>, BTreeMap<Day, usize>) {
+) -> (Vec<SoldRow>, BTreeMap<Day, usize>, BTreeMap<Drop, usize>) {
     // once_sold: a vanished listing counts on exactly one day.
     let mut sale_days: FxMap<u64, BTreeSet<Day>> = FxMap::default();
     for episode in engine
@@ -482,12 +680,21 @@ pub fn sold_rows_guarded(
     let live = engine.live_listing_ids();
     let references = reference_sets(engine);
     // Every sale of the replay, by facet and then by day, so each day is measured
-    // against the sales the nights before it already counted.
-    let mut sales: Vec<Sale> = engine
-        .episodes
-        .iter()
-        .filter_map(|episode| sale_of(strings, episode, &sale_days, &live))
-        .collect();
+    // against the sales the nights before it already counted. The refusals are counted
+    // for the days this pass writes, which is what `--compare` attributes a row-count
+    // difference with.
+    let mut sales: Vec<Sale> = Vec::new();
+    let mut drops: BTreeMap<Drop, usize> = BTreeMap::new();
+    for episode in engine.episodes.iter() {
+        match sale_of(strings, episode, &sale_days, &live) {
+            Ok(sale) => sales.push(sale),
+            Err(drop) => {
+                if episode.removed_day >= from && episode.removed_day <= to {
+                    *drops.entry(drop).or_default() += 1;
+                }
+            }
+        }
+    }
     sales.sort_unstable_by_key(|sale| (sale.facet, sale.key.day));
 
     let mut groups: BTreeMap<SoldKey, Group> = BTreeMap::new();
@@ -572,16 +779,20 @@ pub fn sold_rows_guarded(
                     Vec::new()
                 },
                 key,
-                median_pkn: percentile_cont(&prices, 0.5),
-                min_pkn: prices[0],
-                max_pkn: prices[prices.len() - 1],
+                // The prices are whole PKN by the time they get here (`listing::price_pkn`
+                // rounds the conversion); the interpolated median of an even count is the
+                // one value this roll can still halve, and `cardtrader_sold_daily` has no
+                // scale to hold it. Rounding all three keeps every report surface whole.
+                median_pkn: round_pkn(percentile_cont(&prices, 0.5)),
+                min_pkn: round_pkn(prices[0]),
+                max_pkn: round_pkn(prices[prices.len() - 1]),
                 sold_qty: quantity,
                 listings: count,
                 sample_count: count,
             }
         })
         .collect();
-    (rows, skipped)
+    (rows, skipped, drops)
 }
 
 /// Postgres `percentile_cont` over sorted values.
@@ -604,6 +815,28 @@ mod tests {
         assert_eq!(percentile_cont(&[1.0], 0.5), 1.0);
         assert_eq!(percentile_cont(&[1.0, 4.0], 0.5), 2.5);
         assert_eq!(percentile_cont(&[1.0, 2.0, 10.0], 0.5), 2.0);
+    }
+
+    #[test]
+    fn a_day_s_prices_keep_their_median_above_their_own_cheapest_sale() {
+        // The roll's three stored prices come out of one sorted list of that day's sales,
+        // so pulling a facet down to the night's cheapest ask pulls the day's cheapest
+        // with it. 22 copies of one pulled listing at 4.60 EUR is the shape the production
+        // compare printed: the median equals the minimum rather than sitting under it.
+        let dusty = 4.6_f64 / 0.005;
+        assert_ne!(dusty, 920.0);
+        let capped = vec![dusty; 22];
+        assert_eq!(percentile_cont(&capped, 0.5), dusty);
+        assert_eq!(capped[0], dusty);
+        // A day that mixes a capped pull with a sale that needed no cap keeps its spread:
+        // the floor of the night is the minimum, the median stands inside the list.
+        let mixed = [900.0, 1_000.0, 1_210.0, 1_500.0];
+        let median = percentile_cont(&mixed, 0.5);
+        assert_eq!(median, 1_105.0);
+        assert!(median >= mixed[0] && median <= mixed[mixed.len() - 1]);
+        // An even count interpolates between the two middles, which is the one value here
+        // that can land on a half and the reason the write boundary rounds.
+        assert_eq!(percentile_cont(&[1_210.0, 1_211.0], 0.5), 1_210.5);
     }
 
     #[test]
@@ -838,5 +1071,127 @@ mod tests {
         // lone copy is a price rather than a median.
         assert_eq!(set.ask_median(20), Some(150.0));
         assert_eq!(set.ask_median(30), None);
+    }
+
+    fn row(
+        blueprint: i64,
+        day: Day,
+        condition: &str,
+        language: &str,
+        reverse: bool,
+        first_edition: bool,
+        graded: bool,
+    ) -> SoldRow {
+        SoldRow {
+            key: SoldKey {
+                blueprint,
+                day,
+                condition: condition.to_string(),
+                language: language.to_string(),
+                reverse,
+                first_edition,
+                graded,
+            },
+            median_pkn: 100.0,
+            min_pkn: 100.0,
+            max_pkn: 100.0,
+            sold_qty: 1,
+            listings: 1,
+            sample_count: 1,
+            graded_comments: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn a_stored_row_keeps_the_day_s_own_cheapest_sale() {
+        use serde_json::json;
+        // `db::read_rows` selects the spread, and the compare floors a median at it rather
+        // than at 1 PKN, so a stored row survives the write boundary the way the table holds
+        // it — whole, and never under what someone actually paid that night.
+        let stored = SoldRow::from_json(&json!({
+            "blueprint": 4, "day": "2026-11-27", "condition": "NM", "language": "EN",
+            "reverse": false, "firstEdition": false, "graded": false,
+            "median": 1210.0, "min": 1000.0, "max": 1500.0,
+            "qty": 3, "listings": 3, "samples": 3,
+        }));
+        assert_eq!(
+            (stored.min_pkn, stored.median_pkn, stored.max_pkn),
+            (1_000.0, 1_210.0, 1_500.0)
+        );
+        assert_eq!(stored.sample_count, 3);
+        assert_eq!(
+            (
+                crate::db::stored_price(stored.min_pkn, 1),
+                crate::db::stored_price(
+                    stored.median_pkn,
+                    crate::db::stored_price(stored.min_pkn, 1)
+                ),
+                crate::db::stored_price(stored.max_pkn, crate::db::stored_price(stored.min_pkn, 1)),
+            ),
+            (1_000, 1_210, 1_500)
+        );
+        // A stored row whose median sits under its own cheapest — the shape a cap could
+        // leave if the cap ever touched a stored row — comes back up to the cheapest.
+        assert_eq!(crate::db::stored_price(900.0, 1_000), 1_000);
+    }
+
+    #[test]
+    fn the_key_diff_names_the_field_that_splits_a_row() {
+        let ours = [
+            row(1, 10, "NM", "en", false, false, false),
+            row(2, 10, "NM", "en", true, false, false),
+            row(3, 11, "NM", "en", false, false, false),
+        ];
+        let stored = [
+            // Same blueprint, same day, the language spelled the other way.
+            row(1, 10, "NM", "EN", false, false, false),
+            // Same again, the foil judged the other way.
+            row(2, 10, "NM", "en", false, false, false),
+            // A facet the engine wrote no row for at all.
+            row(4, 10, "LP", "it", false, false, false),
+            // A night the replay has no book for, so this roll would not touch it.
+            row(5, 12, "NM", "en", false, false, false),
+        ];
+        let rewritten: BTreeSet<Day> = [10, 11].into_iter().collect();
+        let (only_stored, only_ours) = key_diff(&stored, &ours, &rewritten, 10);
+        assert_eq!(only_stored["language"].count, 1);
+        assert_eq!(only_stored["reverse"].count, 1);
+        assert_eq!(only_stored["no_engine_row_for_blueprint_day"].count, 1);
+        assert_eq!(only_stored["day_not_rewritten"].count, 1);
+        assert_eq!(only_ours["language"].count, 1);
+        assert_eq!(only_ours["reverse"].count, 1);
+        assert_eq!(only_ours["no_stored_row_for_blueprint_day"].count, 1);
+        // The example carries both keys, so the split is readable off the output.
+        let example = &only_stored["language"].examples[0];
+        assert!(example.contains("NM|EN"), "{example}");
+        assert!(example.contains("(engine 1 "), "{example}");
+        // A row the two sides agree on is in neither bucket.
+        let agree = [row(1, 10, "NM", "en", false, false, false)];
+        let (both, ours_only) = key_diff(&agree, &agree, &rewritten, 10);
+        assert!(both.is_empty() && ours_only.is_empty());
+    }
+
+    #[test]
+    fn a_row_that_differs_in_two_fields_names_both() {
+        let ours = [row(1, 10, "NM", "en", false, false, false)];
+        let stored = [row(1, 10, "MP", "en", true, false, false)];
+        let rewritten: BTreeSet<Day> = [10].into_iter().collect();
+        let (only_stored, only_ours) = key_diff(&stored, &ours, &rewritten, 10);
+        assert_eq!(only_stored["condition+reverse"].count, 1);
+        assert_eq!(only_ours["condition+reverse"].count, 1);
+    }
+
+    #[test]
+    fn the_diff_keeps_only_the_examples_it_was_asked_for() {
+        let ours: Vec<SoldRow> = (1..=12)
+            .map(|bp| row(bp, 10, "NM", "en", false, false, false))
+            .collect();
+        let stored: Vec<SoldRow> = (1..=12)
+            .map(|bp| row(bp, 10, "NM", "JP", false, false, false))
+            .collect();
+        let rewritten: BTreeSet<Day> = [10].into_iter().collect();
+        let (only_stored, _) = key_diff(&stored, &ours, &rewritten, 3);
+        assert_eq!(only_stored["language"].count, 12);
+        assert_eq!(only_stored["language"].examples.len(), 3);
     }
 }

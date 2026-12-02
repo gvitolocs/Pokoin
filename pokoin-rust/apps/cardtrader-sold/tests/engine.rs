@@ -495,7 +495,7 @@ fn eight_days_of_real_sales_under_a_two_pkn_ask_floor_still_sell() {
         all.push(keeper());
         b.night(day, &all);
     }
-    let (rows, skipped) = sold_rows_guarded(&b.engine, &b.shaper.strings, D0, D0 + 14);
+    let (rows, skipped, _) = sold_rows_guarded(&b.engine, &b.shaper.strings, D0, D0 + 14);
     let days: Vec<(i32, i64, f64)> = rows
         .iter()
         .map(|row| (row.key.day - D0, row.sample_count, row.median_pkn))
@@ -553,7 +553,7 @@ fn a_pulled_stack_with_a_live_copy_counts_at_that_copy() {
             }
             b.night(day, &all);
         }
-        let (rows, skipped) = sold_rows_guarded(&b.engine, &b.shaper.strings, D0, D0 + 35);
+        let (rows, skipped, _) = sold_rows_guarded(&b.engine, &b.shaper.strings, D0, D0 + 35);
         (
             rows.iter()
                 .map(|row| (row.key.day - D0, row.median_pkn))
@@ -604,7 +604,7 @@ fn a_moving_price_counts_at_the_copy_that_stays() {
         );
         b.night(day, &all);
     }
-    let (rows, skipped) = sold_rows_guarded(&b.engine, &b.shaper.strings, D0, D0 + 11);
+    let (rows, skipped, _) = sold_rows_guarded(&b.engine, &b.shaper.strings, D0, D0 + 11);
     let days: Vec<(i32, f64)> = rows
         .iter()
         .map(|row| (row.key.day - D0, row.median_pkn))
@@ -648,7 +648,7 @@ fn a_pull_at_two_hundred_times_the_book_sells_at_the_book() {
         );
         b.night(day, &all);
     }
-    let (rows, skipped) = sold_rows_guarded(&b.engine, &b.shaper.strings, D0, D0 + 11);
+    let (rows, skipped, _) = sold_rows_guarded(&b.engine, &b.shaper.strings, D0, D0 + 11);
     let days: Vec<(i32, f64)> = rows
         .iter()
         .map(|row| (row.key.day - D0, row.median_pkn))
@@ -698,7 +698,7 @@ fn a_level_the_book_keeps_returning_to_sells_at_the_book() {
         }
         b.night(day, &all);
     }
-    let (rows, skipped) = sold_rows_guarded(&b.engine, &b.shaper.strings, D0, D0 + 11);
+    let (rows, skipped, _) = sold_rows_guarded(&b.engine, &b.shaper.strings, D0, D0 + 11);
     let days: Vec<(i64, i32, f64)> = rows
         .iter()
         .map(|row| (row.key.blueprint, row.key.day - D0, row.median_pkn))
@@ -966,7 +966,7 @@ fn the_no_reference_sale_is_judged_by_asking_prices_not_capped_ones() {
         all.push(played.clone());
         b.night(day, &all);
     }
-    let (rows, skipped) = sold_rows_guarded(&b.engine, &b.shaper.strings, D0, D0 + 11);
+    let (rows, skipped, _) = sold_rows_guarded(&b.engine, &b.shaper.strings, D0, D0 + 11);
     let days: Vec<(i32, f64)> = rows
         .iter()
         .map(|row| (row.key.day - D0, row.median_pkn))
@@ -1016,4 +1016,82 @@ fn a_signed_copy_prices_only_signed_sales() {
         .map(|row| (row.key.blueprint, row.median_pkn))
         .collect();
     assert_eq!(facets, vec![(2, 1_000.0), (3, 1_500.0)]);
+}
+
+#[test]
+fn a_cent_price_stores_a_whole_pkn() {
+    // 4.60 EUR / 0.005 comes out 919.9999999999999 in binary — one of the exact values a
+    // production `--compare` printed. `cardtrader_sold_daily` holds scale 0, and the report
+    // prints PKN as digits, so 22 copies of that listing store 920.
+    let mut b = Book::new();
+    let copies: Vec<serde_json::Value> = (0..22)
+        .map(|i| product(10 + i, 2, 100 + i, 1, 460))
+        .collect();
+    let mut nights: Vec<serde_json::Value> = copies.clone();
+    nights.push(product(7, 2, 97, 1, 5_000));
+    nights.push(keeper());
+    for day in 0..4 {
+        b.night(day, &nights);
+    }
+    let rest = [product(7, 2, 97, 1, 5_000), keeper()];
+    for day in 4..9 {
+        b.night(day, &rest);
+    }
+    let rows = sold_rows(&b.engine, &b.shaper.strings, D0, D0 + 8);
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].listings, 22);
+    assert_eq!(rows[0].sold_qty, 22);
+    assert_eq!(
+        (rows[0].median_pkn, rows[0].min_pkn, rows[0].max_pkn),
+        (920.0, 920.0, 920.0)
+    );
+    // What the report prints, not what the float happens to be near.
+    assert_eq!(rows[0].median_pkn.to_string(), "920");
+    // The write boundary holds the same line for a number that never went through the
+    // conversion: whole, at least one PKN, and never below the day's own cheapest.
+    use cardtrader_sold::db::stored_price;
+    assert_eq!(stored_price(4.6_f64 / 0.005, 1), 920);
+    assert_eq!(stored_price(0.14_f64 / 0.005, 1), 28);
+    assert_eq!(stored_price(0.4, 1), 1);
+    assert_eq!(stored_price(900.0, 1_000), 1_000);
+}
+
+#[test]
+fn the_compare_counts_the_removals_that_never_became_a_row() {
+    use cardtrader_sold::sold::{sold_rows_guarded, Drop};
+    let mut b = Book::new();
+    let sale = product(1, 2, 7, 2, 1_000);
+    let young = product(2, 3, 8, 1, 1_000);
+    let old_id = product(3, 4, 9, 1, 1_000);
+    let new_id = product(4, 4, 9, 1, 900);
+    // Each blueprint keeps one copy on sale throughout, so no vanish here is the whole
+    // book leaving (075) rather than one stack.
+    let stay = [
+        product(7, 2, 97, 1, 5_000),
+        product(8, 3, 96, 1, 5_000),
+        product(9, 4, 95, 1, 5_000),
+        keeper(),
+    ];
+    let mut before: Vec<serde_json::Value> = vec![sale.clone(), old_id.clone()];
+    before.extend(stay.iter().cloned());
+    for day in 0..4 {
+        b.night(day, &before);
+    }
+    let mut middle: Vec<serde_json::Value> = vec![young, new_id.clone()];
+    middle.extend(stay.iter().cloned());
+    b.night(4, &middle);
+    // The young stack leaves again the very next night: seen one day, gone.
+    let mut after: Vec<serde_json::Value> = vec![new_id];
+    after.extend(stay.iter().cloned());
+    for day in 5..9 {
+        b.night(day, &after);
+    }
+    let (rows, _skipped, drops) = sold_rows_guarded(&b.engine, &b.shaper.strings, D0, D0 + 8);
+    assert_eq!(rows.len(), 1, "only the stack that really sold");
+    assert_eq!(rows[0].key.blueprint, 2);
+    assert_eq!(drops.get(&Drop::TooYoung), Some(&1), "{drops:?}");
+    assert_eq!(drops.get(&Drop::NotSale), Some(&1), "{drops:?}");
+    // The names are what the report prints, so they stay readable.
+    assert_eq!(Drop::TooYoung.name(), "listed_under_three_days");
+    assert_eq!(Drop::NotSale.name(), "not_a_sale_reason");
 }
