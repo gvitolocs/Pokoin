@@ -4,6 +4,10 @@ from __future__ import annotations
 
 import contextlib
 import io
+import json
+import os
+import subprocess
+import sys
 import tempfile
 import unittest
 from PIL import Image
@@ -25,6 +29,8 @@ GPU = SourceFileLoader(
     "western_gpu_ocr",
     str(Path(__file__).resolve().parent / "western-gpu-ocr.py"),
 ).load_module()
+
+GPU_SOURCE = str(Path(__file__).resolve().parent / "western-gpu-ocr.py")
 
 CSV_COLUMNS = (
     "expansion_id",
@@ -169,6 +175,271 @@ class GpuOcrArguments(unittest.TestCase):
         text = " ".join(out.getvalue().split())
         self.assertIn("A rerun reads every row again and appends", text)
         self.assertIn("LAST record per ct_id", text)
+
+
+ROCM_ENV_KEYS = (
+    "ROCM_PATH",
+    "HIP_PATH",
+    "CPATH",
+    "CPLUS_INCLUDE_PATH",
+    "LD_LIBRARY_PATH",
+    "HIP_VISIBLE_DEVICES",
+    "HSA_OVERRIDE_GFX_VERSION",
+)
+
+# This module already loaded western-gpu-ocr.py above, so a probe must not start
+# from an environment that load may have dirtied.
+PROBE_ENV_KEYS = frozenset(ROCM_ENV_KEYS) | {"OMP_NUM_THREADS", "POKOIN_ORT_ROCM_DIR"}
+
+
+def card_csv(tmpdir: Path) -> str:
+    path = tmpdir / "leftovers.csv"
+    path.write_text("1,Set,SETA,japanese,1234,2000,Card,1/100,2000_homepage.jpg\n")
+    return str(path)
+
+
+def gpu_args(raw: str, *flags: str):
+    """parse_args on a one-row card list plus the flags under test."""
+    return GPU.parse_args(["--csv", card_csv(Path(raw)), *flags])
+
+
+def gpu_rejected(raw: str, *flags: str) -> tuple[int, str]:
+    """(status, stderr) when parse_args refuses those flags."""
+    err = io.StringIO()
+    try:
+        with contextlib.redirect_stderr(err):
+            gpu_args(raw, *flags)
+    except SystemExit as exit_:
+        return int(exit_.code), err.getvalue()
+    raise AssertionError(f"parse_args accepted: {flags}")
+
+
+class GpuOcrImportSideEffects(unittest.TestCase):
+    """The ROCm setup used to run at import; importing must change nothing.
+
+    Measured in a fresh interpreter, because a second import in this one cannot
+    see a side effect the first import already applied.
+    """
+
+    PROBE = "\n".join(
+        (
+            "import json, os, sys",
+            "from importlib.machinery import SourceFileLoader",
+            "env, path = dict(os.environ), list(sys.path)",
+            "SourceFileLoader('western_gpu_ocr_probe', sys.argv[1]).load_module()",
+            "print(json.dumps({",
+            "    'env': {k: v for k, v in os.environ.items() if env.get(k) != v},",
+            "    'path': [p for p in sys.path if p not in path],",
+            "    'heavy': sorted(",
+            "        m",
+            "        for m in ('numpy', 'PIL', 'onnxruntime', 'rapidocr_onnxruntime')",
+            "        if m in sys.modules",
+            "    ),",
+            "}))",
+        )
+    )
+
+    def probe(self) -> dict:
+        clean = {k: v for k, v in os.environ.items() if k not in PROBE_ENV_KEYS}
+        run = subprocess.run(
+            [sys.executable, "-B", "-c", self.PROBE, GPU_SOURCE],
+            capture_output=True,
+            text=True,
+            env=clean,
+        )
+        self.assertEqual(run.returncode, 0, run.stderr)
+        return json.loads(run.stdout)
+
+    def test_import_changes_no_environment_variable(self):
+        self.assertEqual(self.probe()["env"], {})
+
+    def test_import_adds_no_sys_path_entry(self):
+        self.assertEqual(self.probe()["path"], [])
+
+    def test_import_pulls_in_no_engine_modules(self):
+        self.assertEqual(self.probe()["heavy"], [])
+
+
+class GpuOcrDeviceAndThreads(unittest.TestCase):
+    def test_device_defaults_to_gpu_and_threads_to_four(self):
+        with tempfile.TemporaryDirectory() as raw:
+            args = gpu_args(raw)
+        self.assertEqual(args.device, "gpu")
+        self.assertEqual(args.threads, 4)
+        self.assertFalse(args.threads_given)
+
+    def test_device_cpu_and_threads_are_accepted(self):
+        with tempfile.TemporaryDirectory() as raw:
+            args = gpu_args(raw, "--device", "cpu", "--threads", "12")
+            self.assertEqual(args.device, "cpu")
+            self.assertEqual(args.threads, 12)
+            self.assertTrue(args.threads_given)
+            for bounds in ("1", "64"):
+                got = gpu_args(raw, "--device", "cpu", "--threads", bounds)
+                self.assertEqual(got.threads, int(bounds))
+            self.assertEqual(gpu_args(raw).device, "gpu")
+
+    def test_bad_device_exits_2(self):
+        with tempfile.TemporaryDirectory() as raw:
+            code, err = gpu_rejected(raw, "--device", "npu")
+        self.assertEqual(code, 2)
+        self.assertIn("--device", err)
+
+    def test_threads_outside_1_to_64_are_rejected(self):
+        with tempfile.TemporaryDirectory() as raw:
+            for value in ("0", "65"):
+                code, err = gpu_rejected(raw, "--device", "cpu", "--threads", value)
+                self.assertEqual(code, 2)
+                self.assertIn("--threads", err)
+
+    def test_cpu_mode_keeps_every_existing_mode_and_check(self):
+        with tempfile.TemporaryDirectory() as raw:
+            out = str(Path(raw) / "footer.jsonl")
+            self.assertEqual(gpu_args(raw, "--device", "cpu").out, GPU.DEFAULT_OUT)
+            footer = gpu_args(raw, "--device", "cpu", "--footer-only", "--out", out)
+            self.assertTrue(footer.footer_only)
+            self.assertEqual(footer.out, out)
+            retry = gpu_args(raw, "--device", "cpu", "--retry-junk-footer")
+            self.assertTrue(retry.retry_junk_footer)
+            code, err = gpu_rejected(raw, "--device", "cpu", "--footer-only")
+            self.assertEqual(code, 2)
+            self.assertIn("--out", err)
+            code, err = gpu_rejected(
+                raw,
+                "--device",
+                "cpu",
+                "--footer-only",
+                "--retry-junk-footer",
+                "--out",
+                out,
+            )
+            self.assertEqual(code, 2)
+            self.assertIn("--footer-only", err)
+            self.assertIn("--retry-junk-footer", err)
+            missing = io.StringIO()
+            with contextlib.redirect_stderr(missing):
+                with self.assertRaises(SystemExit) as refused:
+                    GPU.parse_args(["--device", "cpu"])
+            self.assertEqual(int(refused.exception.code), 2)
+            self.assertIn("--csv is required", missing.getvalue())
+
+    def test_help_describes_device_threads_and_the_rocm_directory(self):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            with self.assertRaises(SystemExit):
+                GPU.parse_args(["--help"])
+        text = " ".join(out.getvalue().split())
+        self.assertIn("--device", text)
+        self.assertIn("--threads", text)
+        self.assertIn("POKOIN_ORT_ROCM_DIR", text)
+        self.assertIn("1..64", text)
+
+    def test_help_describes_device_threads_and_the_rocm_directory(self):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            with self.assertRaises(SystemExit):
+                GPU.parse_args(["--help"])
+        text = " ".join(out.getvalue().split())
+        self.assertIn("--device", text)
+        self.assertIn("--threads", text)
+        self.assertIn("POKOIN_ORT_ROCM_DIR", text)
+        self.assertIn("1..64", text)
+
+
+class GpuEnvironmentPreparation(unittest.TestCase):
+    def test_prepare_gpu_env_adds_the_rocm_setup(self):
+        with tempfile.TemporaryDirectory() as raw:
+            ort = Path(raw) / "ort"
+            ort.mkdir()
+            env = {GPU.ORT_ENV_VAR: str(ort), "CPATH": "/old/cpath"}
+            path_entries = ["/usr/lib/python3"]
+            GPU.prepare_gpu_env(env, path_entries)
+            self.assertEqual(env["HIP_VISIBLE_DEVICES"], "0")
+            self.assertEqual(env["HSA_OVERRIDE_GFX_VERSION"], "11.0.0")
+            self.assertEqual(env["ROCM_PATH"], GPU.ROCM_HOME)
+            self.assertEqual(env["HIP_PATH"], GPU.ROCM_HOME)
+            include = str(Path(GPU.ROCM_HOME) / "include")
+            self.assertEqual(env["CPATH"], include + os.pathsep + "/old/cpath")
+            self.assertTrue(env["CPLUS_INCLUDE_PATH"].startswith(include + os.pathsep))
+            self.assertEqual(path_entries, [str(ort), "/usr/lib/python3"])
+
+    def test_prepare_gpu_env_appends_to_an_existing_library_path(self):
+        with tempfile.TemporaryDirectory() as raw:
+            ort = Path(raw) / "ort"
+            ort.mkdir()
+            env = {GPU.ORT_ENV_VAR: str(ort), "LD_LIBRARY_PATH": "/old/lib"}
+            GPU.prepare_gpu_env(env, [])
+            entries = env["LD_LIBRARY_PATH"].split(os.pathsep)
+            self.assertEqual(entries[-1], "/old/lib")
+            for added in entries[:-1]:
+                self.assertTrue(Path(added).is_dir(), added)
+
+    def test_prepare_runtime_for_cpu_touches_no_rocm(self):
+        with tempfile.TemporaryDirectory() as raw:
+            args = gpu_args(raw, "--device", "cpu")
+            env, path_entries = {}, ["/usr/lib/python3"]
+            GPU.prepare_runtime(args, env, path_entries)
+            self.assertEqual(path_entries, ["/usr/lib/python3"])
+            for key in ROCM_ENV_KEYS:
+                self.assertNotIn(key, env)
+            self.assertEqual(env, {"OMP_NUM_THREADS": "4"})
+
+    def test_prepare_runtime_for_gpu_does(self):
+        with tempfile.TemporaryDirectory() as raw:
+            ort = Path(raw) / "ort"
+            ort.mkdir()
+            args = gpu_args(raw, "--device", "gpu", "--threads", "8")
+            env = {GPU.ORT_ENV_VAR: str(ort)}
+            path_entries: list[str] = []
+            GPU.prepare_runtime(args, env, path_entries)
+            self.assertEqual(path_entries, [str(ort)])
+            for key in ROCM_ENV_KEYS:
+                self.assertIn(key, env)
+            self.assertEqual(env["OMP_NUM_THREADS"], "8")
+
+    def test_apply_threads_keeps_an_exported_value_when_unset(self):
+        env = {"OMP_NUM_THREADS": "9"}
+        GPU.apply_threads(env, 4, False)
+        self.assertEqual(env["OMP_NUM_THREADS"], "9")
+        GPU.apply_threads(env, 4, True)
+        self.assertEqual(env["OMP_NUM_THREADS"], "4")
+        GPU.apply_threads({}, 4, False)
+
+
+class GpuOcrEngine(unittest.TestCase):
+    def test_engine_per_device(self):
+        self.assertEqual(GPU.ENGINES["gpu"], "ppocrv5-onnx-rocm")
+        self.assertEqual(GPU.ENGINES["cpu"], "ppocrv5-onnx-cpu")
+
+    def test_record_engine_follows_the_device(self):
+        chosen = {"cpu": "ppocrv5-onnx-cpu", "gpu": "ppocrv5-onnx-rocm"}
+        with tempfile.TemporaryDirectory() as raw:
+            for device, engine in chosen.items():
+                args = gpu_args(raw, "--device", device)
+                self.assertEqual(GPU.ENGINES[args.device], engine)
+
+
+class GpuOrtRuntimeDir(unittest.TestCase):
+    def test_default_and_override(self):
+        self.assertEqual(GPU.ort_runtime_dir({}), "/tmp/pokoin-ort-rocm")
+        self.assertEqual(
+            GPU.ort_runtime_dir({"POKOIN_ORT_ROCM_DIR": "/srv/ort-rocm"}),
+            "/srv/ort-rocm",
+        )
+
+    def test_missing_directory_exits_2_naming_it_and_the_variable(self):
+        with tempfile.TemporaryDirectory() as raw:
+            missing = str(Path(raw) / "gone")
+            err = io.StringIO()
+            with contextlib.redirect_stderr(err):
+                with self.assertRaises(SystemExit) as caught:
+                    GPU.prepare_gpu_env({GPU.ORT_ENV_VAR: missing}, ["x"])
+            self.assertEqual(int(caught.exception.code), 2)
+        text = err.getvalue()
+        self.assertEqual(text.count("\n"), 1)
+        self.assertIn(missing, text)
+        self.assertIn("POKOIN_ORT_ROCM_DIR", text)
+        self.assertIn("--device cpu", text)
 
 
 class GpuOcrCardList(unittest.TestCase):
