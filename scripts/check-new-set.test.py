@@ -205,6 +205,85 @@ class CheckNewSetTests(unittest.TestCase):
             check.run('Play! Pokémon Prize Pack Series One', 'pokemon')
         self.assertIn('OK: symbol (bundled Prize Pack mark): market/public/expansion-symbols/play-pokemon-prize-pack.png', out.getvalue())
 
+    def test_cardmarket_product_url_rule(self):
+        product = check.is_cardmarket_product
+        self.assertTrue(product('https://www.cardmarket.com/en/Pokemon/Products?idProduct=918850'))
+        self.assertTrue(product('https://www.cardmarket.com/en/Pokemon/Products/Singles/Evolution_Union-Brave_Smallfly/Wartortle-26'))
+        self.assertFalse(product(CARDMARKET_SEARCH))
+        self.assertFalse(product('https://www.cardmarket.com/en/OnePiece/Products/Search?searchString=x'))
+        self.assertFalse(product('https://www.cardmarket.com/en/Pokemon/Products/Singles'))
+        self.assertFalse(product('https://www.cardmarket.com/en/Pokemon/Products'))
+        self.assertFalse(product('https://www.cardmarket.com/en/Pokemon/Products?idExpansion=511'))
+        self.assertFalse(product('https://cardmarket.com.example.org/en/Pokemon/Products/Singles/A/B'))
+        self.assertFalse(product('https://www.ebay.com/itm/918850'))
+        self.assertFalse(product(''))
+        self.assertFalse(product(None))
+
+    def test_sample_singles_picks_first_middle_and_last_without_repeats(self):
+        for count, ids in ((0, []), (1, ['1']), (2, ['1', '2']), (3, ['1', '2', '3']), (10, ['1', '5', '10'])):
+            picked = check.sample_singles(singles(count))
+            self.assertEqual([check.card_key(c) for c in picked], ids)
+            self.assertEqual(len(picked), len({id(c) for c in picked}), ids)
+
+    def test_pokemon_artist_and_layout_steps_report_coverage(self):
+        fake = pokemon_fake({'expansion-page': pokemon_page(singles(3)), 'q=Card': {'groups': [{'printings': [{'id': '1', 'itemKind': 'single', 'productType': 'card'}]}]}})
+        code, text = run_check(fake, 'Delta Reign', 'pokemon')
+        self.assertEqual(code, 0, text)
+        self.assertIn('OK: artist: 3 of 3 singles have an artist', text)
+        self.assertIn('OK: artwork layout: 3 of 3 singles have an artwork layout', text)
+        self.assertIn('OK: cardmarket link: 3 of 3 sampled singles open a product page', text)
+
+    def test_artist_step_lists_every_missing_single_over_the_whole_set(self):
+        code, text = run_check(pokemon_fake({'expansion-page': pokemon_page(singles(12, artist=''))}), 'Delta Reign', 'pokemon')
+        self.assertEqual(code, 1)
+        self.assertIn('MISSING: artist: 12 of 12 singles have no artist: '
+                      + '; '.join(f'{i} Card {i}' for i in range(1, 11)) + ' (+2 more)', text)
+        self.assertNotIn('11 Card 11', text)
+
+    def test_layout_step_lists_every_missing_single_over_the_whole_set(self):
+        code, text = run_check(pokemon_fake({'expansion-page': pokemon_page(singles(11, art_layout=''))}), 'Delta Reign', 'pokemon')
+        self.assertEqual(code, 1)
+        self.assertIn('MISSING: artwork layout: 11 of 11 singles have no artwork layout: '
+                      + '; '.join(f'{i} Card {i}' for i in range(1, 11)) + ' (+1 more)', text)
+        self.assertIn('OK: artist: 11 of 11 singles have an artist', text)
+
+    def test_coverage_step_trims_values_and_accepts_the_aliases(self):
+        keys = ('artist', 'illustrator')
+        blank = singles(1)[0]
+        blank['artist'] = '   '
+        alias = singles(1)[0]
+        alias['artist'] = ''
+        alias['illustrator'] = 'Kou Sato'
+        self.assertEqual(check.coverage_step([alias], keys, 'have an artist', 'have no artist'),
+                         (True, '1 of 1 singles have an artist'))
+        self.assertEqual(check.coverage_step([blank], keys, 'have an artist', 'have no artist'),
+                         (False, '1 of 1 singles have no artist: 1 Card 1'))
+        snake = {'id': '7', 'number': '7', 'name': 'Voltorb', 'artLayout': '', 'art_layout': 'window'}
+        self.assertEqual(check.coverage_step([snake], ('artLayout', 'art_layout'), 'have an artwork layout', 'have no artwork layout'),
+                         (True, '1 of 1 singles have an artwork layout'))
+
+    def test_artist_and_layout_steps_are_skipped_for_other_games(self):
+        code, text = run_check(satellite_fake(), 'EB-05', 'one_piece')
+        self.assertEqual(code, 0, text)
+        self.assertIn('SKIPPED: artist: artists are Pokémon-only; the API returns none for this game', text)
+        self.assertIn('SKIPPED: artwork layout: Pokémon-only', text)
+        self.assertIn('OK: cardmarket link: 1 of 1 sampled singles open a product page', text)
+
+    def test_cardmarket_link_search_address_is_missing_for_every_sample(self):
+        fake = pokemon_fake({'expansion-page': pokemon_page(singles(3)), 'cardmarket-matches': {'primary': CARDMARKET_SEARCH}})
+        code, text = run_check(fake, 'Delta Reign', 'pokemon')
+        self.assertEqual(code, 1)
+        for card_id in ('1', '2', '3'):
+            self.assertIn(f'MISSING: cardmarket link: {card_id} Card {card_id} opens a search: {CARDMARKET_SEARCH}', text)
+        self.assertNotIn('OK: cardmarket link', text)
+
+    def test_cardmarket_link_without_a_product_is_missing_never_ok(self):
+        gone = urllib.error.HTTPError('u', 404, 'Not Found', {}, io.BytesIO(b'no cardmarket product for this card'))
+        code, text = run_check(pokemon_fake({'cardmarket-matches': gone}), 'Delta Reign', 'pokemon')
+        self.assertEqual(code, 1)
+        self.assertIn('MISSING: cardmarket link: HTTP 404 no cardmarket product for this card', text)
+        self.assertNotIn('OK: cardmarket link', text)
+
     def test_webp_header_sizes(self):
         def webp(kind, payload):
             return b'RIFF' + b'\0' * 4 + b'WEBP' + kind + b'\0' * 4 + payload
