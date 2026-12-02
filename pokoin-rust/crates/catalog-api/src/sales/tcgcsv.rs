@@ -559,4 +559,29 @@ mod tests {
             ]
         );
     }
+
+    /// 834,980 source rows have no subtype: the series keeps the null, and the
+    /// merge puts it last the way `ORDER BY` sorts NULL last.
+    #[test]
+    fn a_null_subtype_expands_to_null_and_sorts_last() {
+        let mut row = series_row("2024-02-08", json!([85, 95]));
+        row["subtype"] = Value::Null;
+        let rows = expand_series_row(&row, day("2024-02-08"), day("2024-02-09"));
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0]["subtype"], Value::Null, "the null subtype is kept");
+        let named = observation("2026-01-01", 3, "900001", "normal");
+        let mut without = named.clone();
+        without["subtype"] = Value::Null;
+        let merged = merge_graph_observations(vec![without, named]);
+        assert_eq!(
+            merged[0]["subtype"],
+            json!("normal"),
+            "the named subtype comes first"
+        );
+        assert_eq!(
+            merged[1]["subtype"],
+            Value::Null,
+            "the null subtype comes last"
+        );
+    }
 }

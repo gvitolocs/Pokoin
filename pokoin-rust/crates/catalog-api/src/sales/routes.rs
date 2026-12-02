@@ -1064,4 +1064,34 @@ mod tests {
             "the graph day of the last price survives"
         );
     }
+
+    /// A series row may carry no subtype (834,980 source rows have none): the
+    /// expansion keeps the null, and `tcgplayer_source` answers it byte for byte
+    /// as it answers the view row it stands for.
+    #[test]
+    fn a_null_subtype_series_answers_exactly_like_the_view_row() {
+        let series = json!({
+            "product_id": "900001", "category_id": 3, "group_id": Value::Null,
+            "subtype": Value::Null, "first_day": "2026-08-10T00:00:00.000Z",
+            "market_cents": [250, null],
+        });
+        let day = |text: &str| chrono::NaiveDate::parse_from_str(text, "%Y-%m-%d").expect("day");
+        let expanded = tcgcsv::expand_series_row(&series, day("2026-08-10"), day("2026-08-11"));
+        assert_eq!(expanded.len(), 1);
+        assert_eq!(expanded[0]["subtype"], Value::Null);
+        let view = json!({
+            "product_id": "900001", "category_id": 3, "group_id": Value::Null,
+            "subtype": Value::Null, "observed_on": "2026-08-10T00:00:00.000Z",
+            "market_price": json!("2.5000"), "low_price": Value::Null, "mid_price": Value::Null,
+            "high_price": Value::Null, "direct_low_price": Value::Null,
+            "snapshot_timestamp": Value::Null,
+        });
+        let rates =
+            history_sources::FxRates::from_rows(&[json!({ "day": "2026-08-10", "rate": 1.1 })]);
+        assert_eq!(
+            serde_json::to_string(&tcgplayer_source(&expanded, &rates, None)).expect("json"),
+            serde_json::to_string(&tcgplayer_source(&[view], &rates, None)).expect("json"),
+            "null subtype parity"
+        );
+    }
 }
