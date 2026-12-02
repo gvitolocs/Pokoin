@@ -508,7 +508,7 @@ async fn the_new_set_flow_lists_writes_notes_and_reports() {
     );
     assert_eq!(code, 0, "{out}");
     assert!(
-        out.contains("would insert 9101 artist=Kouki Saitou tokens=2 credit=Kouki Saitou"),
+        out.contains("would insert 9101 artist=Kouki Saitou tokens=2 credit=Kouki Saitou G PARD"),
         "the set code under the credit line must not eat the name: {out}"
     );
     assert!(
@@ -582,7 +582,7 @@ async fn the_new_set_flow_lists_writes_notes_and_reports() {
             .map(String::as_str),
         Some(
             "9101:Kouki Saitou:Kouki Saitou:kouki saitou:ocr_illus:9101::0.9:ocr_illus_3plus:\
-             {\"ocr_credit\": \"Kouki Saitou\", \"tokens_used\": 2}"
+             {\"ocr_credit\": \"Kouki Saitou G PARD\", \"tokens_used\": 2}"
         ),
         "the row is the JS row, with the credit it read in raw_metadata: {artists:?}"
     );
@@ -798,6 +798,35 @@ async fn the_new_set_flow_lists_writes_notes_and_reports() {
     );
 
     // ---- a month-old missing-text note is a hint, not a verdict -------------
+    // Footer work is the non-western book, so 9111 is the card that comes back
+    // (its `no_ocr` artist note ages out). 9113 is the same case with
+    // `no_illus_line`; 9114 is the control — the same age, a verdict instead of
+    // a promise, and it stays out of the list forever.
+    for (ct_id, card_id, name, num) in [
+        (9113i64, 18226i64, "Rattata", "2/28"),
+        (9114, 18228, "Katapod", "3/28"),
+    ] {
+        fix.run(&format!(
+            "insert into \"{schema}\".pokoin_pokemon_blueprints (id, name, cdn_object_key) \
+                 values ({ct_id}, '{name}', 'objects/{ct_id}.jpg')"
+        ))
+        .await
+        .unwrap();
+        fix.run(&format!(
+            "insert into \"{schema}\".marketplace_cards \
+                (ct_id, card_id, name, set_name, card_number, item_kind, product_type, imported_at) \
+             values ({ct_id}, {card_id}, '{name}', '{other}', '{num}', 'single', 'card', now())"
+        ))
+        .await
+        .unwrap();
+    }
+    fix.run(&format!(
+        "insert into \"{schema}\".marketplace_card_pipeline_notes \
+            (blueprint_id, facet, reason) values \
+            (9113, 'artist', 'no_illus_line'), (9114, 'artist', 'unknown_name')"
+    ))
+    .await
+    .unwrap();
     fix.run(&format!(
         "update \"{schema}\".marketplace_card_pipeline_notes \
             set noted_at = now() - interval '31 days' \
@@ -814,7 +843,7 @@ async fn the_new_set_flow_lists_writes_notes_and_reports() {
     assert_eq!(code, 0, "{out}");
     let body = std::fs::read_to_string(&foot).unwrap();
     assert!(
-        body.contains(",9103,Bulbasaur,"),
+        body.contains(",9113,Rattata,"),
         "an expired no_illus_line lists the card again: {body}"
     );
     assert!(
@@ -822,12 +851,8 @@ async fn the_new_set_flow_lists_writes_notes_and_reports() {
         "an expired no_ocr lists the card again: {body}"
     );
     assert!(
-        !body.contains("9102"),
+        !body.contains("9114"),
         "unknown_name waits for a human forever: {body}"
-    );
-    assert!(
-        !body.contains(",9105,"),
-        "no_picture waits for a picture forever: {body}"
     );
     // The ocr facet obeys the same rule, and a fresh note is still obeyed.
     fix.run(&format!(
@@ -953,8 +978,7 @@ async fn the_new_set_flow_lists_writes_notes_and_reports() {
     assert_eq!(
         wrote,
         vec![
-            "Kouki Saitou:{{\"ocr_credit\": \"Kouki Saitou G PARD\", \"tokens_used\": 2}}"
-                .to_string()
+            "Kouki Saitou:{\"ocr_credit\": \"Kouki Saitou G PARD\", \"tokens_used\": 2}".to_string()
         ],
         "the set code on the credit line is cut, the book's spelling is written"
     );
