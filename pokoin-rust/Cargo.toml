@@ -13,6 +13,7 @@ members = [
   "apps/tcgplayer-match",
   "apps/cardmarket-catalog",
   "apps/tcgplayer-sync-box",
+  "apps/ux-collect",
   "crates/config",
   "crates/db",
   "crates/cache",

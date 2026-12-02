@@ -1,0 +1,30 @@
+[package]
+name = "ux-collect"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+# Daily visitor-data archive (Cloudflare analytics GraphQL + the marketplace
+# writer), pseudonymised with an HMAC salt before anything reaches disk.
+[lib]
+path = "src/lib.rs"
+
+[[bin]]
+name = "pokoin-ux-collect"
+path = "src/main.rs"
+
+[dependencies]
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+flate2 = "1"
+futures-util = { version = "0.3", default-features = false, features = ["std"] }
+hex = { workspace = true }
+hmac = "0.12"
+reqwest = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+sqlx = { workspace = true }
+tokio = { workspace = true }
+
+[lints.rust]
+unsafe_code = "forbid"
