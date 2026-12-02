@@ -5,7 +5,7 @@ import { createAskFlow } from '@market/cart-add.js';
 import { cardHref, deskArtUrl, formatPkn, imageSrc, rememberCardId } from '@market/api.js';
 import { cardReference, writeListingDrag } from '@market/chat-listing.js';
 import { displayName, isSingleKind, printingIdentity } from '@market/identity.js';
-import { askHalf, bidFromCard, quoteAmount, sellQuery, trendFromCard } from '@market/tile-quote.js';
+import { askHalf, bidFromCard, buyQuery, quoteAmount, sellQuery, trendFromCard } from '@market/tile-quote.js';
 import { tileOfferPricePkn, tilePricePkn } from '@market/pkn.js';
 import { cardImageAlt } from '@market/seo.js';
 import { Action, track } from '@market/track.js';
@@ -29,11 +29,14 @@ import { gameHref } from '@market/game.js';
  *
  * PH-C051 — a SINGLE card in the grid/rail layout becomes a stock quote: the
  * picture only, with an Ask (left) and Bid (right) split bar over the bottom of
- * the art and a trend chip top-right. Ask is ONE concrete listing — the cheapest
- * available over all conditions/languages, with its condition + language shown —
- * and adds that exact listing (by id, only if its price is unchanged); a
- * repriced or vanished listing refreshes the bar and says so instead of adding.
- * With no listing the half is not a button and reads "Last sold" / "No offers".
+ * the art and a trend chip top-right. Ask is the cheapest listing a buyer can act
+ * on, every game: a cart-addable one (native Pokoin + CardTrader seller-import)
+ * is ONE concrete listing — shown with its condition + language and added by id
+ * (only if its price is unchanged; a repriced/vanished listing refreshes the bar
+ * and says so instead of adding). When the cheapest is instead a redirect-only
+ * CardTrader-live offer, the Ask is a LINK to the desk buy flow at that price —
+ * never a button that adds something else and never "Last sold". With nothing to
+ * act on the half is static and reads "Last sold" / "No offers".
  * Bid is a real link to the desk's sell flow carrying the best buy offer's facet.
  * Sealed products, album (cut) tiles, list rows and bundles keep their text
  * footer. The tile uses no router hook, so it renders on the landing island too.
@@ -88,6 +91,8 @@ export default function CardTile(props) {
   const showBid = () => bidView() != null && bidAmount() != null;
   const deskUrl = () => gameHref(cardHref(card()));
   const sellHref = () => `${deskUrl()}${sellQuery(bidView() || {})}`;
+  // CardTrader-cheapest Ask: a link into the desk buy flow, facet preselected when known.
+  const askHref = () => `${deskUrl()}${buyQuery(askView())}`;
 
   createEffect(() => card(), () => { setAskOverride(null); setNote(''); });
 
@@ -163,10 +168,21 @@ export default function CardTile(props) {
     rememberCardId(card());
   }
 
+  // Ask link (CardTrader-cheapest): same buy intent + preloads as the button, then
+  // the anchor navigates to the desk buy flow — nothing is added on the tile.
+  function onAskLink() {
+    track(Action.buyIntent, card(), { resultRank: props.rank });
+    handOffCard(card());
+    rememberCardId(card());
+  }
+
   const askName = () => {
     const view = askView();
     if (view.kind === 'ask' && view.hasAmount) {
       return `Buy from ${view.amount} ${view.code}, ${view.offers} offers, ${view.facet || 'any condition'}`;
+    }
+    if (view.kind === 'link' && view.hasAmount) {
+      return `Cheapest on CardTrader: ${view.amount} ${view.code}, ${view.offers} offers — open the card to buy`;
     }
     if (view.kind === 'sold') return 'No listing; shows the median sold price';
     return 'No offers on this card';
@@ -229,17 +245,32 @@ export default function CardTile(props) {
               </span>
             </Show>
             <div class={['quote-bar', showBid() ? '' : 'is-full']}>
-              <Show when={askView().isButton} fallback={
-                <span class="quote-ask is-static" title={askName()}>
-                  <Show when={askView().kind === 'sold'}>
-                    <span class="quote-tag">Last sold</span>
+              <Show when={askView().kind === 'ask'} fallback={
+                <Show when={askView().kind === 'link'} fallback={
+                  <span class="quote-ask is-static" title={askName()}>
+                    <Show when={askView().kind === 'sold'}>
+                      <span class="quote-tag">Last sold</span>
+                      <span class="quote-amt">{askView().amount}</span>
+                      <span class="quote-cur">{askView().code}</span>
+                    </Show>
+                    <Show when={askView().kind === 'none'}>
+                      <span class="quote-tag">No offers</span>
+                    </Show>
+                  </span>
+                }>
+                  <a
+                    class={['quote-ask', 'is-link']}
+                    href={askHref()}
+                    onClick={onAskLink}
+                    aria-label={askName()}
+                    title="Cheapest on CardTrader — open the card to buy"
+                  >
+                    <span class="quote-tag">Ask × {askView().offers}</span>
+                    <Show when={askView().facet}><span class="quote-facet">{askView().facet}</span></Show>
                     <span class="quote-amt">{askView().amount}</span>
                     <span class="quote-cur">{askView().code}</span>
-                  </Show>
-                  <Show when={askView().kind === 'none'}>
-                    <span class="quote-tag">No offers</span>
-                  </Show>
-                </span>
+                  </a>
+                </Show>
               }>
                 <button
                   type="button"

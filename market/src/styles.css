@@ -2224,6 +2224,11 @@ html.is-card-banding * {
 
 .tile-quote .quote-ask.is-busy { opacity: 0.6; cursor: progress; }
 
+/* CardTrader-cheapest ask: an anchor into the desk buy flow (adds nothing here).
+   Keeps the button look; the underlined amount marks it as a link, not an add. */
+.tile-quote .quote-ask.is-link { text-decoration: none; }
+.tile-quote .quote-ask.is-link .quote-amt { text-decoration: underline; text-underline-offset: 2px; }
+
 /* Transient D1/D2 outcome caption over the bar ("Price changed…", "No offers"). */
 .tile-quote .quote-note {
   position: absolute;

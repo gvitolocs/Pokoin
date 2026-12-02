@@ -126,7 +126,7 @@ test('PH-C051: a single-card grid tile becomes a stock quote (ask / bid / trend)
   // ONE decision gates the text-free quote: a single card in the grid/rail.
   assert.match(tile, /const quote = \(\) => !list\(\) && !cut\(\) && isSingleKind\(card\(\)\)/);
   assert.match(tile, /import \{ displayName, isSingleKind, printingIdentity \} from '@market\/identity\.js'/);
-  assert.match(tile, /import \{ askHalf, bidFromCard, quoteAmount, sellQuery, trendFromCard \} from '@market\/tile-quote\.js'/);
+  assert.match(tile, /import \{ askHalf, bidFromCard, buyQuery, quoteAmount, sellQuery, trendFromCard \} from '@market\/tile-quote\.js'/);
   // PKN is opt-in only; the tile reads the viewer store and prefers local by default.
   assert.match(tile, /const preferPkn = \(\) => priceUnit\(\) === 'pkn'/);
   assert.match(tile, /import \{ priceUnit \} from '\.\.\/stores\/price-unit\.js'/);
@@ -157,9 +157,15 @@ test('PH-C051: a single-card grid tile becomes a stock quote (ask / bid / trend)
   // D3: the button is disabled while a request is in flight (a second click is a no-op).
   assert.match(tile, /if \(busy\(\)\) return;/);
   // D1: no listing → NOT a button, reads "Last sold" / "No offers".
-  assert.match(tile, /<Show when=\{askView\(\)\.isButton\} fallback=\{/);
+  assert.match(tile, /<Show when=\{askView\(\)\.kind === 'ask'\} fallback=\{/);
   assert.match(tile, /class="quote-ask is-static"[\s\S]*?Last sold/);
   assert.match(tile, /<span class="quote-tag">No offers<\/span>/);
+  // Item 2 (PH-C051): a cheaper CardTrader-live offer is a LINK to the desk buy
+  // flow (buyQuery), NOT an add button and NOT "Last sold".
+  assert.match(tile, /const askHref = \(\) => `\$\{deskUrl\(\)\}\$\{buyQuery\(askView\(\)\)\}`/);
+  assert.match(tile, /<Show when=\{askView\(\)\.kind === 'link'\} fallback=\{/);
+  assert.match(tile, /<a[\s\S]*?class=\{\['quote-ask', 'is-link'\]\}[\s\S]*?href=\{askHref\(\)\}[\s\S]*?onClick=\{onAskLink\}[\s\S]*?aria-label=\{askName\(\)\}/);
+  assert.match(tile, /function onAskLink\(\) \{[\s\S]*?track\(Action\.buyIntent, card\(\)/);
 
   // D9: Bid is a real link (no router) carrying the best buy offer's own facet.
   assert.match(tile, /const sellHref = \(\) => `\$\{deskUrl\(\)\}\$\{sellQuery\(bidView\(\) \|\| \{\}\)\}`/);

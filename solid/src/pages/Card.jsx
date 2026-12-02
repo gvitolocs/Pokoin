@@ -1183,6 +1183,24 @@ function CardDesk(props) {
       untrack(() => buy.pickSell(target));
     },
   );
+  // PH-C051: a CardTrader-cheapest Ask tile links here with `?buy=1` (and that
+  // offer's facet when the tile knows it) so the desk opens the BUY flow on it.
+  let buyDeepLinkFired = false;
+  createEffect(
+    () => [String(searchParams.buy), offersReady()],
+    ([buy, ready]) => {
+      if (buyDeepLinkFired || buy !== '1' || !ready) return;
+      buyDeepLinkFired = true;
+      const cond = String(searchParams.condition || '').toUpperCase();
+      const lang = String(searchParams.language || '').toUpperCase();
+      if (!cond && !lang) return;
+      untrack(() => {
+        if (lang) pickDealLang(lang);
+        if (cond) pickDealCond(cond);
+        document.querySelector('.desk-band .buy-btn')?.scrollIntoView({ block: 'center', behavior: 'smooth' });
+      });
+    },
+  );
   /**
    * The facets Quick Sell lets the seller change: the desk's own condition and
    * language chips, and Reverse / 1st Ed. where this printing has them. Each pick

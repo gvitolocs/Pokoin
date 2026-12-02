@@ -4,12 +4,15 @@ import { cheapestAvailableListing, resolveAskListing } from './cart-offer.js';
 import { createAskFlow } from './cart-add.js';
 import {
   askFromCard, bidFromCard, trendFromCard, facetLabel,
-  quoteAmount, askHalf, sellQuery, medianSoldPkn,
+  quoteAmount, askHalf, sellQuery, buyQuery, medianSoldPkn,
 } from './tile-quote.js';
 
 const listing = (id, pricePkn, condition, language, extra = {}) => ({
   id, pricePkn, condition, language, quantityAvailable: 1, graded: false, ...extra,
 });
+
+// A redirect-only CardTrader LIVE offer: not a cart uuid, never added from a tile.
+const liveCt = (id, pricePkn, condition, language) => listing(id, pricePkn, condition, language, { source: 'cardtrader_live' });
 
 // ---------------------------------------------------------------- cheapest rule
 
@@ -172,4 +175,74 @@ test('PH-C051 sellQuery carries the bid facet (D9)', () => {
   assert.equal(sellQuery({ condition: 'NM', language: 'EN' }), '?sell=1&condition=NM&language=EN');
   assert.equal(sellQuery({}), '?sell=1');
   assert.equal(sellQuery({ language: 'en' }), '?sell=1&language=EN');
+});
+
+// ------------------------------------------------ Ask universe: cart-addable vs link
+
+test('PH-C051 Ask: a card with ONLY CardTrader-live offers is a link, not a button or Last sold', () => {
+  const rows = [liveCt('cardtrader:live:c1', 5, 'NM', 'EN'), liveCt('cardtrader:live:c2', 7, 'LP', 'EN')];
+  const ask = askFromCard({ offers: rows });
+  assert.equal(ask.kind, 'link');
+  assert.equal(ask.pricePkn, 5);
+  assert.equal(ask.offers, 2);
+  const view = askHalf({ offers: rows }, { preferPkn: true });
+  assert.equal(view.isButton, false, 'a live-CT ask is never an add button');
+  assert.equal(view.isLink, true);
+  assert.equal(view.kind, 'link', 'never "Last sold" when a CardTrader price exists');
+});
+
+test('PH-C051 Ask: a cheaper native listing is an add button (seller-import counts as native)', () => {
+  const rows = [
+    listing('nat-1', 4, 'NM', 'EN', { source: 'pokoin' }),
+    listing('ct-imp', 6, 'NM', 'EN', { source: 'cardtrader_seller_import' }),
+    liveCt('cardtrader:live:c1', 8, 'NM', 'EN'),
+  ];
+  const ask = askFromCard({ offers: rows });
+  assert.equal(ask.kind, 'ask');
+  assert.equal(ask.listingId, 'nat-1');
+  assert.equal(ask.pricePkn, 4);
+  assert.equal(ask.offers, 2, '× n counts the cart-addable universe (nat + seller-import), not the live CT');
+});
+
+test('PH-C051 Ask: a cheaper CardTrader-live offer becomes a link at its price and facet', () => {
+  const rows = [
+    listing('nat-1', 10, 'EX', 'DE', { source: 'pokoin' }),
+    liveCt('cardtrader:live:c1', 6, 'NM', 'EN'),
+  ];
+  const ask = askFromCard({ offers: rows });
+  assert.equal(ask.kind, 'link');
+  assert.equal(ask.pricePkn, 6, 'shows the cheaper CardTrader price, not the native one');
+  assert.equal(ask.condition, 'NM');
+  assert.equal(ask.language, 'EN');
+  const view = askHalf({ offers: rows }, { preferPkn: true });
+  assert.equal(view.facet, 'NM · EN', 'the link carries that offer facet');
+});
+
+test('PH-C051 Ask: a non-Pokémon card still gets a quote', () => {
+  const ask = askFromCard({ game: 'magic', askListingId: 'mtg-1', askPricePkn: 3, askCondition: 'NM', askLanguage: 'EN', offers: 4 });
+  assert.equal(ask.kind, 'ask');
+  assert.equal(ask.listingId, 'mtg-1');
+  assert.equal(ask.offers, 4);
+  assert.equal(askHalf({ game: 'yugioh', askListingId: 'y-1', askPricePkn: 12, offers: 1 }, { preferPkn: true }).isButton, true);
+});
+
+test('PH-C051 Ask: a rail tile (stamped, no fetched offers) links only when nothing is addable', () => {
+  // No cart-addable listing, but the market cache shows a price → a link, never "Last sold".
+  const onlyMarket = { price: 5, cardtraderEligibleListingCount: 3 };
+  const ask = askFromCard(onlyMarket);
+  assert.equal(ask.kind, 'link');
+  assert.equal(ask.pricePkn, 5);
+  assert.equal(ask.offers, 3);
+  // With a live addable ask the rail stays a button, even if the (possibly stale)
+  // nightly cache price is lower — never promise a figure the cart cannot add now.
+  assert.equal(askFromCard({ askListingId: 'nat-1', askPricePkn: 9, offers: 1, price: 5 }).kind, 'ask');
+  assert.equal(askFromCard({ askListingId: 'nat-1', askPricePkn: 5, offers: 1, price: 8 }).kind, 'ask');
+  // Nothing addable and nothing in the market cache → sold / none.
+  assert.equal(askFromCard({ medianSoldEur: 0.02 }), null);
+});
+
+test('PH-C051 buyQuery opens the desk buy flow with the facet when known', () => {
+  assert.equal(buyQuery({}), '?buy=1');
+  assert.equal(buyQuery({ condition: 'NM', language: 'EN' }), '?buy=1&condition=NM&language=EN');
+  assert.equal(buyQuery({ language: 'de' }), '?buy=1&language=DE');
 });
