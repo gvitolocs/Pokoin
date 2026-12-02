@@ -266,6 +266,21 @@ export function soldGraphY(value, top, padT, plotH) {
   return padT + (1 - Math.min(v, ceiling) / ceiling) * plotH;
 }
 
+/**
+ * Which of the plotted points the settled axis cannot hold. A point is a number or
+ * `{ value }`, and the result keeps each one's value with an `offScale` flag: over
+ * the axis top it is `true`, because `soldGraphY` draws such a point pinned to the
+ * edge rather than off the picture. A marker has to say so, or a day that sold for
+ * ten times the axis reads as a day that sold for exactly its ceiling.
+ */
+export function soldGraphOffScale(points, top) {
+  const ceiling = Number(top) > 0 ? Number(top) : 1;
+  return (Array.isArray(points) ? points : []).map((point) => {
+    const value = Math.max(0, Number(point?.value ?? point) || 0);
+    return { value, offScale: value > ceiling };
+  });
+}
+
 export function formatSoldAxisTick(value) {
   const n = Number(value) || 0;
   if (n >= 10000 && n % 1000 === 0) {

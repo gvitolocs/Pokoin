@@ -18,6 +18,7 @@ import {
   soldGraphGapSegments,
   soldGraphHoverRows,
   soldGraphNearDay,
+  soldGraphOffScale,
   soldGraphRangeBounds,
   soldGraphRangeDays,
   soldGraphScale,
@@ -286,6 +287,13 @@ export default function SoldPriceGraph(props) {
       line: lineOf.get(every[index]),
     }));
     const scale = soldGraphScale(soldGraphAxisExtent(axis), { minStep: factor === 1 ? 10 : 0.01 });
+    // A day the axis cannot hold is pinned to its top edge so it stays in the
+    // picture. The flag is what keeps it honest: a different marker at the edge,
+    // and a tooltip that still quotes the price it really sold at.
+    const offScale = new Map();
+    soldGraphOffScale(values, scale.max).forEach((point, index) => {
+      if (point.offScale && every[index]) offScale.set(every[index], true);
+    });
     // The selected range, clipped to the first and last day anything has.
     const window = soldGraphDateWindow(every, bounds());
     if (!window) return null;
@@ -301,6 +309,7 @@ export default function SoldPriceGraph(props) {
     const place = (row) => [
       pad.l + (single ? plotW / 2 : ((dayMs(row) - start) / range) * plotW),
       soldGraphY(price(row) * factor, scale.max, pad.t, plotH),
+      Boolean(offScale.get(row)),
     ];
     const join = (pts) => pts.map(([x, y]) => `${x},${y}`).join(' ');
     // A sold series only has a point on a day it sold. Between two sales the line
@@ -774,12 +783,24 @@ export default function SoldPriceGraph(props) {
               </For>
               <For each={geo().points} keyed={false}>
                 {(point, index) => (
-                  <circle
-                    cx={point()[0]}
-                    cy={point()[1]}
-                    r={index === hoverIndex() ? 4.4 : (geo().points.length === 1 ? 3.5 : 2.4)}
-                    class={index === hoverIndex() ? 'sold-graph-dot is-active' : 'sold-graph-dot'}
-                  />
+                  <Show
+                    when={point()[2]}
+                    fallback={(
+                      <circle
+                        cx={point()[0]}
+                        cy={point()[1]}
+                        r={index === hoverIndex() ? 4.4 : (geo().points.length === 1 ? 3.5 : 2.4)}
+                        class={index === hoverIndex() ? 'sold-graph-dot is-active' : 'sold-graph-dot'}
+                      />
+                    )}
+                  >
+                    {/* Over the axis top: an arrow pinned to that edge, so a clamped
+                        day never reads as a day that sold for the ceiling. */}
+                    <path
+                      d={`M ${point()[0] - 4} ${point()[1] + 8.5} L ${point()[0]} ${point()[1] + 1.5} L ${point()[0] + 4} ${point()[1] + 8.5} Z`}
+                      class={index === hoverIndex() ? 'sold-graph-off is-active' : 'sold-graph-off'}
+                    />
+                  </Show>
                 )}
               </For>
               <text x={geo().pad.l} y={geo().height - 7} class="sold-graph-axis">{geo().firstLabel}</text>

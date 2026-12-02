@@ -14,6 +14,7 @@ import {
   soldGraphGapSegments,
   soldGraphHoverRows,
   soldGraphNearDay,
+  soldGraphOffScale,
   soldGraphRangeBounds,
   soldGraphRangeDays,
   soldGraphRowPrice,
@@ -394,4 +395,37 @@ test('a day with one sale never sets the sold axis on its own', () => {
   ]), 900);
   // Series share one axis: an ignored day of one line cannot stretch it for the other.
   assert.equal(soldGraphAxisExtent([...line, { value: 300, sampleCount: 6, line: 'cardmarket' }]), 300);
+});
+
+test('a point over the sold axis is reported off scale, not pinned to its top', () => {
+  // The axis stops at 48 PKN and ignores the 620 PKN single-sample day, so that day
+  // is drawn against an axis whose top is 50. `soldGraphY` clamps it to the top edge,
+  // which is a lie unless the point says it is off scale and is drawn as such.
+  const line = [
+    { value: 40, sampleCount: 5 },
+    { value: 44, sampleCount: 2 },
+    { value: 48, sampleCount: 2 },
+    { value: 620, sampleCount: 1 },
+  ].map((point) => ({ ...point, line: 'sold' }));
+  const scale = soldGraphScale(soldGraphAxisExtent(line), { minStep: 10 });
+  assert.equal(scale.max, 50);
+  assert.deepEqual(soldGraphOffScale(line, scale.max), [
+    { value: 40, offScale: false },
+    { value: 44, offScale: false },
+    { value: 48, offScale: false },
+    { value: 620, offScale: true },
+  ]);
+  // Both points really do land on the same pixel: the flag is the only thing that
+  // tells them apart, and the tooltip goes on quoting 620 PKN.
+  assert.equal(soldGraphY(620, scale.max, 68, 300), 68);
+  assert.equal(soldGraphY(50, scale.max, 68, 300), 68);
+  // Bare numbers are points too, a point exactly at the top is on scale, and an
+  // empty or missing list is nothing to draw.
+  assert.deepEqual(soldGraphOffScale([10, 80], 50), [
+    { value: 10, offScale: false },
+    { value: 80, offScale: true },
+  ]);
+  assert.equal(soldGraphOffScale([{ value: 50 }], 50)[0].offScale, false);
+  assert.deepEqual(soldGraphOffScale([], 50), []);
+  assert.deepEqual(soldGraphOffScale(undefined, 50), []);
 });
