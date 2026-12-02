@@ -463,10 +463,10 @@ def stamp_trend(cards: list[dict]) -> list[dict]:
     return cards
 
 
-# PH-C051: the Ask/Bid quote comes from the SAME view the Rust tile builders read
-# (public.marketplace_tile_quote), so "cheapest listing / best buy offer" is one
-# definition. One batched fetch per build, cached, degrades to {} if the view is
-# not applied yet.
+# PH-C051: the Ask/Bid quote comes from the SAME function the Rust tile builders
+# call (public.marketplace_tile_quote), so "cheapest listing / best buy offer" is
+# one definition. One batched fetch per build (NULL = the whole catalogue), cached,
+# degrades to {} if the function is not applied yet.
 QUOTE_PAYLOAD_KEYS = (
     "askListingId", "askPricePkn", "askCondition", "askLanguage", "offers",
     "bidPkn", "bidCondition", "bidLanguage", "bids",
@@ -511,7 +511,7 @@ SELECT row_to_json(t)
 FROM (
   SELECT card_id, ask_listing_id, ask_price_pkn, ask_condition, ask_language,
          offers, bid_pkn, bid_condition, bid_language, bids
-  FROM public.marketplace_tile_quote
+  FROM public.marketplace_tile_quote(NULL::text[])
 ) t;
 """
     rows = psql_json_lines(sql, timeout=60)

@@ -413,18 +413,27 @@ class StockQuoteTilePayloadTests(unittest.TestCase):
         self.assertNotIn('AS "bidPkn"', sql)
         self.assertNotIn("marketplace_buy_orders", sql)
 
-    def test_tile_quote_view_sql_defines_the_shared_ask_bid(self):
+    def test_tile_quote_function_sql_defines_the_shared_ask_bid(self):
         sql = Path("scripts/sql/151_marketplace_tile_quote.sql").read_text(encoding="utf-8")
-        self.assertIn("create or replace view public.marketplace_tile_quote", sql)
-        # cheapest available listing over ALL facets (the D1 rule), with its facet,
+        # PH-C051 N2a: a card-id-filtered FUNCTION, not a view. The filter is applied
+        # inside the scan before any ranking/count, so it pushes into the index.
+        self.assertIn("create or replace function public.marketplace_tile_quote", sql)
+        self.assertNotIn("create or replace view", sql)
+        self.assertIn("p_card_ids text[]", sql)
+        self.assertIn("p_card_ids is null or", sql)
+        self.assertIn("card_id = any (p_card_ids)", sql)
+        # The cheapest available listing over ALL facets (the D1 rule), with its facet,
         # matching GET /api/marketplace-listings for a buyer exactly.
         self.assertIn("status = 'active'", sql)
         self.assertIn("not l.graded", sql)
         self.assertIn("l.quantity_available > 0", sql)
         self.assertIn("l.price_pkn > 0", sql)
+        # PH-C051 N3: the SQL mirrors the client cartAddable exclusion exactly.
+        self.assertIn("not l.reserve_available", sql)
+        self.assertIn("l.source not in ('cardtrader_live', 'cardtrader')", sql)
         # Cross-game: a card-scoped buyer read already spans every game
         # (read_sql's game clause only applies with neither id nor cardId), so
-        # the view must NOT restrict to pokemon — a non-Pokémon tile gets a quote.
+        # the function must NOT restrict to pokemon — a non-Pokémon tile gets a quote.
         self.assertNotIn("marketplace_game = 'pokemon'", sql)
         self.assertNotIn("'pokemon') = 'pokemon'", sql)
         self.assertIn("order by l.price_pkn asc, l.updated_at desc nulls last", sql)
@@ -437,12 +446,22 @@ class StockQuoteTilePayloadTests(unittest.TestCase):
         self.assertIn("bid_condition", sql)
         self.assertIn("as bids", sql)
         self.assertIn("as offers", sql)
+        # PH-C051 N2a: the count is a window over one scan, not a second-read CTE.
+        self.assertNotIn("group by card_id", sql)
+        self.assertNotIn("from available", sql)
+        # The ask scan reuses the existing partial index; only the buy index is new.
+        self.assertIn("marketplace_user_listings_card_active_idx", sql)
+        self.assertIn("create index if not exists marketplace_tile_quote_buys_idx", sql)
         # scripts/check-migrations.sh rule (c): the header a new migration needs.
         head = "\n".join(sql.splitlines()[:10])
         self.assertIn("-- db: writer", head)
         self.assertIn("-- phase: expand", head)
-        # Rule (g): a new numbered migration is undoable — the revert exists.
-        self.assertTrue(Path("scripts/sql-reverts/151_marketplace_tile_quote.revert.sql").exists())
+        # Rule (g): a new numbered migration is undoable — the revert drops the function.
+        revert_path = Path("scripts/sql-reverts/151_marketplace_tile_quote.revert.sql")
+        self.assertTrue(revert_path.exists())
+        revert = revert_path.read_text(encoding="utf-8")
+        self.assertIn("drop function if exists public.marketplace_tile_quote(text[])", revert)
+        self.assertNotIn("drop view", revert)
 
     def test_quote_row_to_payload_maps_snake_to_camel(self):
         row = {

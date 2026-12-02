@@ -5,139 +5,151 @@
 -- PH-C051 (TILE-QUOTE): the one shared source for a single-card tile's quote.
 --
 -- The rails script (scripts/sync-marketplace-rails.py) stamps these columns
--- into public.marketplace_card_tiles.payload, and the Rust tile builders batch
--- read the same view (where card_id = any($1)), so Ask / Bid / offers are
--- computed in exactly one place for every surface. Trend is not here: it needs
--- the sold-daily window the rails script precomputes per build into the payload.
+-- into public.marketplace_card_tiles.payload, and the Rust tile builders call the
+-- same function for the page's card ids, so Ask / Bid / offers are computed in
+-- exactly one place for every surface. Trend is not here: it needs the sold-daily
+-- window the rails script precomputes per build into the payload.
+--
+-- It is a FUNCTION, not a view (PH-C051 N2a). A view whose aggregate CTE is read
+-- twice is materialised, so `where card_id = any($1)` cannot be pushed into the
+-- scan and every response would re-scan the whole listings + buy-order books. The
+-- function takes the page's card ids and filters `card_id = any (p_card_ids)`
+-- before any ranking or counting, and each derived set is read exactly once
+-- (row_number picks the cheapest ask while count(*) over the same partition counts
+-- its offers in one pass). Passing NULL p_card_ids returns the whole catalogue for
+-- the nightly rails stamp; a bounded array is the per-response batch read.
 --
 -- The ask listing is the cheapest BUYABLE Pokoin-cart listing over ALL games,
 -- conditions and languages. "Buyable" is exactly what the cart can add: a row of
 -- public.marketplace_user_listings with a uuid id that GET /api/marketplace-listings
--- returns for a buyer (active, ungraded, quantity > 0, price > 0) and that
--- checkout/orders can decrement by that uuid (crates/commerce/src/handlers/
--- orders.rs). That table holds both native Pokoin listings and the CardTrader
--- listings a seller imported into Pokoin (source 'cardtrader_seller_import'), so
--- both providers the cart buys are covered; a game-scoped card read is already
--- cross-game (read_sql applies its game clause only when neither id nor cardId is
--- given), so this view must not add one. It is NOT a facet-preferred pick — the
--- price the tile shows is the price of the listing its Ask button adds. Each
--- figure carries the concrete listing's condition + language.
+-- returns for a buyer (active, quantity > 0, price > 0) and that checkout/orders can
+-- decrement by that uuid (crates/commerce/src/handlers/orders.rs). That table holds
+-- both native Pokoin listings and the CardTrader listings a seller imported into
+-- Pokoin (source 'cardtrader_seller_import'), so both providers the cart buys are
+-- covered; a game-scoped card read is already cross-game (read_sql applies its game
+-- clause only when neither id nor cardId is given), so this function adds none. It is
+-- NOT a facet-preferred pick — the price the tile shows is the price of the listing
+-- its Ask button adds. Each figure carries the concrete listing's condition+language.
+-- The exclusions are the client cartAddable mirror (PH-C051 N3): ungraded,
+-- not reserve_available (a reserve listing is held, never added), and not a
+-- redirect-only cardtrader_live source.
 --
--- CardTrader LIVE offers are deliberately absent: they are merged only into the
--- listings GET at read time (crates/commerce/src/handlers/listings.rs), carry a
--- 'cardtrader:live:<id>' id that is not a uuid, and are bought by a redirect to
--- cardtrader.com, not added by id. A tile whose cheapest actionable price is such
+-- CardTrader LIVE offers are deliberately absent from the ask side: they are merged
+-- only into the listings GET at read time (crates/commerce/src/handlers/listings.rs),
+-- carry a 'cardtrader:live:<id>' id that is not a uuid, and are bought by a redirect
+-- to cardtrader.com, not added by id. A tile whose cheapest actionable price is such
 -- an offer renders its Ask as a link to the card page (market/src/tile-quote.js),
 -- never as an add button and never as "Last sold".
 --
 -- Apply on the nezopt writer (the replica follows), same as the marketplace
 -- schema the rails script writes.
 
-create or replace view public.marketplace_tile_quote as
-with available as (
-  select
-    l.card_id::text as card_id,
-    l.id::text      as listing_id,
-    l.price_pkn     as price_pkn,
-    upper(btrim(coalesce(l.condition, ''))) as condition,
-    upper(btrim(coalesce(l.language, '')))  as language,
-    row_number() over (
-      partition by l.card_id
-      order by l.price_pkn asc, l.updated_at desc nulls last,
-               l.created_at desc nulls last, l.id asc
-    ) as rn
-  from public.marketplace_user_listings l
-  -- The buyer's universe for a card is this table (GET /api/marketplace-listings,
-  -- read_sql): active, quantity > 0, ungraded, price > 0. No game clause — a
-  -- card-scoped read is cross-game, so every game the tile renders is quoted.
-  -- Native Pokoin and CardTrader-seller-import listings are both here, both added
-  -- to the cart by their uuid; CardTrader live offers are not (see the header).
-  where l.status = 'active'
-    and not l.graded
-    and l.quantity_available > 0
-    and l.price_pkn > 0
-),
-ask as (
-  select card_id,
-         listing_id                          as ask_listing_id,
-         round(price_pkn::numeric, 2)        as ask_price_pkn,
-         condition                           as ask_condition,
-         language                            as ask_language
-  from available
-  where rn = 1
-),
-ask_count as (
-  select card_id, count(*)::int as offers
-  from available
-  group by card_id
-),
-open_buys as (
-  select
-    b.card_id::text as card_id,
-    b.price_pkn     as price_pkn,
-    upper(btrim(coalesce(b.condition, ''))) as condition,
-    upper(btrim(coalesce(b.language, '')))  as language,
-    b.id::text      as order_id,
-    b.quantity - coalesce((
-      select sum(f.quantity)
-      from public.marketplace_buy_order_fills f
-      join public.marketplace_user_listings l on l.id = f.listing_id
-      where f.buy_order_id = b.id and l.status in ('active', 'sold_out')
-    ), 0) as remaining
-  from public.marketplace_buy_orders b
-  -- Open buy orders for the card, every game (a card_id belongs to one game, so
-  -- no game clause: the ask side is cross-game too). Expired orders drop out;
-  -- fills only count while the seller's listing is still live (active/sold_out),
-  -- matching the still-listed rule, so a filled-but-removed order stays open bid.
-  where b.status = 'open'
-    and (b.expires_at is null or b.expires_at > now())
-),
-buys as (
-  select * from open_buys where remaining > 0
-),
-best_bid as (
-  select distinct on (card_id)
-    card_id,
-    round(price_pkn::numeric, 2) as bid_pkn,
-    condition as bid_condition,
-    language  as bid_language
-  from buys
-  order by card_id, price_pkn desc, order_id asc
-),
-bid_count as (
-  select card_id, count(*)::int as bids
-  from buys
-  group by card_id
+create or replace function public.marketplace_tile_quote(p_card_ids text[])
+returns table (
+  card_id         text,
+  ask_listing_id  text,
+  ask_price_pkn   numeric,
+  ask_condition   text,
+  ask_language    text,
+  offers          bigint,
+  bid_pkn         numeric,
+  bid_condition   text,
+  bid_language    text,
+  bids            bigint
 )
-select
-  base.card_id,
-  ask.ask_listing_id,
-  ask.ask_price_pkn,
-  ask.ask_condition,
-  ask.ask_language,
-  coalesce(ask_count.offers, 0) as offers,
-  best_bid.bid_pkn,
-  best_bid.bid_condition,
-  best_bid.bid_language,
-  coalesce(bid_count.bids, 0)   as bids
-from (
-  select card_id from ask
-  union
-  select card_id from best_bid
-) base
-left join ask       using (card_id)
-left join ask_count using (card_id)
-left join best_bid  using (card_id)
-left join bid_count using (card_id);
+language sql
+stable
+as $fn$
+  with ask_ranked as (
+    select
+      l.card_id,
+      l.id::text as ask_listing_id,
+      round(l.price_pkn::numeric, 2) as ask_price_pkn,
+      upper(btrim(coalesce(l.condition, ''))) as ask_condition,
+      upper(btrim(coalesce(l.language, '')))  as ask_language,
+      row_number() over (
+        partition by l.card_id
+        order by l.price_pkn asc, l.updated_at desc nulls last,
+                 l.created_at desc nulls last, l.id asc
+      ) as rn,
+      count(*) over (partition by l.card_id) as offers
+    from public.marketplace_user_listings l
+    -- The buyer's universe for a card is this table (GET /api/marketplace-listings,
+    -- read_sql): active, quantity > 0, ungraded, price > 0, not reserve, not a
+    -- redirect-only live source — exactly market/src/cart-offer.js cartAddable. No
+    -- game clause: a card-scoped read is cross-game, so every game the tile renders
+    -- is quoted. Native Pokoin and CardTrader-seller-import listings are both here.
+    where (p_card_ids is null or l.card_id = any (p_card_ids))
+      and l.status = 'active'
+      and not l.graded
+      and l.quantity_available > 0
+      and l.price_pkn > 0
+      and not l.reserve_available
+      and l.source not in ('cardtrader_live', 'cardtrader')
+  ),
+  ask as (
+    select card_id, ask_listing_id, ask_price_pkn, ask_condition, ask_language, offers
+    from ask_ranked
+    where rn = 1
+  ),
+  buy_ranked as (
+    select
+      b.card_id,
+      round(b.price_pkn::numeric, 2) as bid_pkn,
+      upper(btrim(coalesce(b.condition, ''))) as bid_condition,
+      upper(btrim(coalesce(b.language, '')))  as bid_language,
+      row_number() over (
+        partition by b.card_id
+        order by b.price_pkn desc, b.updated_at desc nulls last,
+                 b.created_at desc nulls last, b.id asc
+      ) as rn,
+      count(*) over (partition by b.card_id) as bids
+    from public.marketplace_buy_orders b
+    -- Open buy orders for the card, every game (a card_id belongs to one game).
+    -- Expired orders drop out; a fill only counts while the seller's listing is
+    -- still live (active/sold_out), so remaining = quantity - counting fills.
+    where (p_card_ids is null or b.card_id = any (p_card_ids))
+      and b.status = 'open'
+      and (b.expires_at is null or b.expires_at > now())
+      and b.quantity - coalesce((
+        select sum(f.quantity)
+        from public.marketplace_buy_order_fills f
+        join public.marketplace_user_listings l on l.id = f.listing_id
+        where f.buy_order_id = b.id and l.status in ('active', 'sold_out')
+      ), 0) > 0
+  ),
+  bid as (
+    select card_id, bid_pkn, bid_condition, bid_language, bids
+    from buy_ranked
+    where rn = 1
+  )
+  select
+    coalesce(a.card_id, d.card_id),
+    a.ask_listing_id, a.ask_price_pkn, a.ask_condition, a.ask_language,
+    coalesce(a.offers, 0),
+    d.bid_pkn, d.bid_condition, d.bid_language,
+    coalesce(d.bids, 0)
+  from ask a
+  full outer join bid d on d.card_id = a.card_id
+$fn$;
 
--- Partial indexes so a batch `where card_id = any($1)` stays cheap.
-create index if not exists marketplace_tile_quote_listings_idx
-  on public.marketplace_user_listings (card_id, price_pkn)
-  where status = 'active'
-    and not graded
-    and quantity_available > 0
-    and price_pkn > 0;
+-- Indexes for the batch `card_id = any (p_card_ids)` read and its price ordering.
+--
+-- Ask side: no new index. marketplace_user_listings_card_active_idx
+-- (card_id, price_pkn) where status = 'active' and quantity_available > 0 already
+-- exists (crates/commerce/sql/001_commerce.sql) and serves the card-keyed,
+-- price-ordered scan; the extra ungraded / reserve / live-source / price > 0
+-- predicates are rechecked on the fetched rows. The partial index this migration
+-- once added duplicated card_active, so it is dropped.
+drop index if exists public.marketplace_tile_quote_listings_idx;
 
+-- Buy side: needed. The existing marketplace_buy_orders_card_open_idx leads with
+-- marketplace_game, which this card-keyed read does not constrain, so it cannot
+-- serve a `card_id = any(...)` lookup; a card_id-leading open index can.
 create index if not exists marketplace_tile_quote_buys_idx
   on public.marketplace_buy_orders (card_id, price_pkn desc)
   where status = 'open';
+
+-- The fills remaining subquery joins on buy_order_id;
+-- marketplace_buy_order_fills_order_idx (buy_order_id) already exists
+-- (scripts/sql/142_marketplace_buy_orders.sql) — no new index is needed.
