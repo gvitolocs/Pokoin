@@ -20,8 +20,8 @@ pub const SCHEMA_ENV: &str = "NEWSET_SCHEMA";
 pub const DEFAULT_SCHEMA: &str = "public";
 /// The only database `--apply` may write when it is not the test database.
 pub const PRODUCTION_DATABASE: &str = "pokoin_marketplace";
-/// Migration 148: the table this tool notes into.
-pub const NOTES_SQL_FILE: &str = "scripts/sql/148_newset_pipeline_notes.sql";
+/// Migration 149: the table this tool notes into.
+pub const NOTES_SQL_FILE: &str = "scripts/sql/149_newset_pipeline_notes.sql";
 pub const NOTES_TABLE: &str = "marketplace_card_pipeline_notes";
 /// A statement that reads the whole artist book must not be killed by an idle
 /// writer, and must not hold a connection forever either.
@@ -105,7 +105,7 @@ pub fn redact(text: &str, url: &str) -> String {
 }
 
 /// An open connection to the writer, the schema in force, and whether migration
-/// 148 has been applied.
+/// 149 has been applied.
 pub struct Db {
     pub conn: PgConnection,
     pub schema: Schema,

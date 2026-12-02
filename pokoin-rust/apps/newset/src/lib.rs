@@ -7,7 +7,7 @@
 //! queue: it lists the work in the shape the workers already read
 //! (`scripts/western-gpu-ocr.py --csv`), writes the names their OCR implies,
 //! marks the cards it could not resolve in
-//! `marketplace_card_pipeline_notes` (148), and reports what is still missing.
+//! `marketplace_card_pipeline_notes` (149), and reports what is still missing.
 //!
 //! Pokémon only, `item_kind = 'single'` and `product_type = 'card'`; blueprint
 //! id = `ct_id`, public id = `card_id = ct_id * 2`. Every command reads, and

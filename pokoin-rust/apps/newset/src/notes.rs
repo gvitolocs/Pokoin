@@ -1,4 +1,4 @@
-//! The pipeline-notes half of migration 148: what this tool writes when it
+//! The pipeline-notes half of migration 149: what this tool writes when it
 //! leaves a card alone, and what it removes when the reason is gone.
 //!
 //! A note is written only when its `reason` or `detail` actually changed, so a

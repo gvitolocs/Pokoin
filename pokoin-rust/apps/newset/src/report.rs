@@ -81,7 +81,7 @@ pub fn report_sql(db: &Db) -> String {
                   count(*) filter (where a.blueprint_id is null and n.reason = 'no_picture') as note_no_picture,
                   count(*) filter (where a.blueprint_id is null and n.blueprint_id is null) as unnoted,"#
     } else {
-        // No migration 148 yet: nothing is noted, so every card without an
+        // No migration 149 yet: nothing is noted, so every card without an
         // artist is blocking. The report still answers its own question.
         "0 as noted, 0 as note_no_ocr, 0 as note_no_illus_line, 0 as note_unknown_name, 0 as note_no_picture, count(*) filter (where a.blueprint_id is null) as unnoted,"
     };
