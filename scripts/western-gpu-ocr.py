@@ -22,6 +22,7 @@ import time
 from pathlib import Path
 
 ORT = "/tmp/pokoin-ort-rocm"
+ORT_ENV_VAR = "POKOIN_ORT_ROCM_DIR"
 ROCM_HOME = str(Path.home() / ".local/rocm")
 SONAMES = str(Path.home() / ".local/lib/rocm-sonames")
 TORCH_LIB = "/home/nez/Projects/AI/ai-toolkit/venv/lib/python3.12/site-packages/torch/lib"
@@ -81,12 +82,29 @@ def prepare_runtime(args: argparse.Namespace, env: dict, path_entries: list) -> 
         prepare_gpu_env(env, path_entries)
 
 
+def ort_runtime_dir(env: dict) -> str:
+    """Where the private onnxruntime-rocm build lives; /tmp does not survive a reboot."""
+    return env.get(ORT_ENV_VAR) or ORT
+
+
+def require_ort_runtime_dir(env: dict) -> str:
+    location = ort_runtime_dir(env)
+    if not Path(location).is_dir():
+        usage_error(
+            f"{location}: no onnxruntime-rocm build there (--device gpu reads it "
+            f"from {ORT_ENV_VAR}, default {ORT}): restore it, point the variable "
+            "at it, or run --device cpu"
+        )
+    return location
+
+
 def prepare_gpu_env(env: dict, path_entries: list) -> None:
     """ROCm environment plus the private onnxruntime-rocm build.
 
     This ran at module import; moving it here keeps importing the file free of
     side effects, and main() still runs it before the heavy imports.
     """
+    location = require_ort_runtime_dir(env)
     env.setdefault("HIP_VISIBLE_DEVICES", "0")
     env.setdefault("HSA_OVERRIDE_GFX_VERSION", "11.0.0")
     env.setdefault("ROCM_PATH", ROCM_HOME)
@@ -98,8 +116,8 @@ def prepare_gpu_env(env: dict, path_entries: list) -> None:
     if env.get("LD_LIBRARY_PATH"):
         ld.append(env["LD_LIBRARY_PATH"])
     env["LD_LIBRARY_PATH"] = os.pathsep.join(ld)
-    if ORT not in path_entries:
-        path_entries.insert(0, ORT)
+    if location not in path_entries:
+        path_entries.insert(0, location)
 
 
 def load_cpu_mod():
@@ -230,7 +248,9 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
             "cpu = the installed CPU-only onnxruntime with CPUExecutionProvider: "
             "no ROCm environment, no onnxruntime-rocm build, records tagged "
             f"{ENGINES['cpu']}. Works with --footer-only, --retry-junk-footer "
-            "and every other mode."
+            "and every other mode. gpu reads the onnxruntime-rocm build from "
+            f"{ORT} unless {ORT_ENV_VAR} names another directory; that directory "
+            "is lost on reboot, so point the variable at one that survives."
         ),
     )
     parser.add_argument(
