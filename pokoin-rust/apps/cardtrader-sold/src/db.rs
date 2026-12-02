@@ -99,8 +99,21 @@ pub async fn pokemon_nationality(pool: &PgPool) -> Result<HashMap<i64, String>, 
     Ok(map)
 }
 
+/// What the table can hold for one of a row's prices: whole PKN as the `numeric` column with
+/// scale 0 stores it, never below `floor`, and never below one PKN. `row_json` is the only
+/// place a price crosses into the table, so this is where those rules are actually enforced
+/// rather than assumed about whoever produced the number. It returns an integer so the
+/// payload carries `920` and not `920.0000000000001` or a value that only becomes whole when
+/// Postgres rounds it.
+pub fn stored_price(value: f64, floor: i64) -> i64 {
+    crate::listing::round_pkn(value).max(floor as f64).max(1.0) as i64
+}
+
 fn row_json(row: &SoldRow) -> Value {
-    let round = |value: f64| (value * 1e6).round() / 1e6;
+    // The day's own cheapest sale floors the whole row: a cap measures the ask book, and
+    // an asking price is never proof that the card changed hands for less than the
+    // cheapest sale of that day.
+    let min = stored_price(row.min_pkn, 1);
     json!({
         "blueprint_id": row.key.blueprint,
         "observed_day": date_of(row.key.day).to_string(),
@@ -109,9 +122,9 @@ fn row_json(row: &SoldRow) -> Value {
         "reverse": row.key.reverse,
         "first_edition": row.key.first_edition,
         "graded": row.key.graded,
-        "median_pkn": round(row.median_pkn),
-        "min_pkn": round(row.min_pkn),
-        "max_pkn": round(row.max_pkn),
+        "median_pkn": stored_price(row.median_pkn, min),
+        "min_pkn": min,
+        "max_pkn": stored_price(row.max_pkn, min),
         "sold_qty": row.sold_qty.min(i64::from(i32::MAX)),
         "listings": row.listings.min(i64::from(i32::MAX)),
         "sample_count": row.sample_count.min(i64::from(i32::MAX)),
@@ -244,11 +257,15 @@ pub async fn stored_span(pool: &PgPool, from: i32, to: i32) -> Result<Value, sql
     }))
 }
 
-/// Stored rows of `[from, to]`, keyed like [`crate::sold::SoldKey`] (compare mode).
+/// Stored rows of `[from, to]`, keyed like [`crate::sold::SoldKey`] (compare mode). The
+/// cheapest and dearest of the day come back too, because `SoldRow::from_json` builds the row
+/// the write boundary reads: without them the compare would floor a stored median at 1 PKN
+/// instead of at the sale the table says was actually the cheapest that night.
 pub async fn read_rows(pool: &PgPool, from: i32, to: i32) -> Result<Vec<Value>, sqlx::Error> {
     let rows = sqlx::query(
         "select blueprint_id, observed_day::text as day, condition, language, reverse, first_edition, graded,
-                median_pkn::float8 as median, sold_qty::int8 as qty, listings::int8 as listings
+                median_pkn::float8 as median, min_pkn::float8 as min, max_pkn::float8 as max,
+                sold_qty::int8 as qty, listings::int8 as listings, sample_count::int8 as samples
          from public.cardtrader_sold_daily
          where observed_day between $1::date and $2::date",
     )
@@ -267,8 +284,11 @@ pub async fn read_rows(pool: &PgPool, from: i32, to: i32) -> Result<Vec<Value>, 
             "firstEdition": row.try_get::<bool, _>("first_edition")?,
             "graded": row.try_get::<bool, _>("graded")?,
             "median": row.try_get::<f64, _>("median")?,
+            "min": row.try_get::<f64, _>("min")?,
+            "max": row.try_get::<f64, _>("max")?,
             "qty": row.try_get::<i64, _>("qty")?,
             "listings": row.try_get::<i64, _>("listings")?,
+            "samples": row.try_get::<i64, _>("samples")?,
         }));
     }
     Ok(out)
@@ -284,7 +304,79 @@ pub async fn has_owner_ledger(pool: &PgPool) -> Result<bool, sqlx::Error> {
 
 #[cfg(test)]
 mod tests {
-    use super::{LOCK_DAY, SOLD_DAY_LOCK_CLASS};
+    use super::{row_json, stored_price, LOCK_DAY, SOLD_DAY_LOCK_CLASS};
+    use crate::sold::{SoldKey, SoldRow};
+    use serde_json::json;
+
+    /// The five floats the production compare printed.
+    #[test]
+    fn the_write_boundary_stores_whole_pkn() {
+        let row = SoldRow {
+            key: SoldKey {
+                blueprint: 7,
+                day: 10,
+                condition: "NM".to_string(),
+                language: "EN".to_string(),
+                reverse: false,
+                first_edition: false,
+                graded: false,
+            },
+            median_pkn: 919.9999999999999,
+            min_pkn: 919.9999999999999,
+            max_pkn: 120107.99999999999,
+            sold_qty: 22,
+            listings: 22,
+            sample_count: 22,
+            graded_comments: Vec::new(),
+        };
+        let written = row_json(&row);
+        assert_eq!(written["median_pkn"], json!(920));
+        assert_eq!(written["min_pkn"], json!(920));
+        assert_eq!(written["max_pkn"], json!(120108));
+        for (dusty, whole) in [
+            (28.000000000000004, 28),
+            (919.9999999999999, 920),
+            (120107.99999999999, 120_108),
+            (3647.9999999999995, 3_648),
+            (6904.000000000001, 6_904),
+        ] {
+            assert_eq!(stored_price(dusty, 1), whole);
+        }
+    }
+
+    /// A cap measures the ask book, so it must not write a median below the cheapest sale
+    /// the day actually saw, nor a price below one PKN.
+    #[test]
+    fn a_written_price_is_never_below_the_day_s_cheapest_or_one_pkn() {
+        // The floor is the row's own minimum, so a row whose median sits under it — a
+        // stored row from before this engine, or a rounding step — comes back up.
+        assert_eq!(stored_price(900.0, 1_000), 1_000);
+        assert_eq!(stored_price(0.4, 1), 1);
+        assert_eq!(stored_price(0.0, 0), 1);
+        let row = SoldRow {
+            key: SoldKey {
+                blueprint: 7,
+                day: 10,
+                condition: "NM".to_string(),
+                language: "EN".to_string(),
+                reverse: false,
+                first_edition: false,
+                graded: false,
+            },
+            median_pkn: 900.0,
+            min_pkn: 1_000.0,
+            max_pkn: 0.4,
+            sold_qty: 1,
+            listings: 1,
+            sample_count: 1,
+            graded_comments: Vec::new(),
+        };
+        let written = row_json(&row);
+        assert_eq!(written["min_pkn"], json!(1000));
+        assert_eq!(written["median_pkn"], json!(1000));
+        // The dearest is floored too, so the three columns stay ordered.
+        assert_eq!(written["max_pkn"], json!(1000));
+    }
 
     /// The engine's lock and migration 150's guard have to name the same advisory lock, or a
     /// claimed day still races the Oracle rebuild. No test in this crate opens a database, so

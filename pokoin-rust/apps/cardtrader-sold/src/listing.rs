@@ -569,18 +569,28 @@ pub fn sold_condition(value: &str) -> Option<String> {
     Some(code.into())
 }
 
+/// One PKN is a whole number: `cardtrader_sold_daily.median_pkn` is `numeric` with scale 0
+/// and every stored median is whole, and the SQL this mirrors divides `numeric`, where
+/// `0.14 / 0.005` is exactly `28`. In binary the same division is `28.000000000000004`, and
+/// that digit then travels into the cap, the facet's ask median and the row's median. The
+/// conversion is therefore the one place that rounds, half away from zero, which is what
+/// PostgreSQL's `round()` does.
+pub fn round_pkn(value: f64) -> f64 {
+    value.round()
+}
+
 /// `marketplace_price_pkn_from_cardtrader`.
 pub fn price_pkn(amount: Option<f64>, currency: &str, rate: f64) -> Option<f64> {
     let amount = amount.filter(|value| value.is_finite() && *value > 0.0)?;
     if matches!(currency.trim().to_uppercase().as_str(), "PKN" | "POKOIN") {
-        return Some(amount);
+        return Some(round_pkn(amount));
     }
     let rate = if rate.is_finite() && rate > 0.0 {
         rate
     } else {
         0.005
     };
-    Some(amount / rate)
+    Some(round_pkn(amount / rate))
 }
 
 #[cfg(test)]
@@ -726,6 +736,36 @@ mod tests {
             s.listing(&json!({"id": 11}), Some(44)).unwrap().blueprint,
             44
         );
+    }
+
+    #[test]
+    fn a_cent_price_is_a_whole_pkn() {
+        // Some cent amounts divide clean and some do not: 1.27 / 0.005 is 254 exactly in
+        // binary, 0.14 / 0.005 is 28.000000000000004. `numeric` — the division the SQL this
+        // mirrors does — has no such digit, and the sold column is scale 0.
+        assert_eq!(price_pkn(Some(1.27), "EUR", 0.005), Some(254.0));
+        assert_eq!(price_pkn(Some(21.0), "EUR", 0.005), Some(4_200.0));
+        // The exact values a production `--compare` printed for its capped rows: each one
+        // is a whole PKN whose binary division is not.
+        assert_ne!(0.14_f64 / 0.005, 28.0);
+        for (euros, pkn) in [
+            (0.14, 28.0),
+            (4.6, 920.0),
+            (600.54, 120_108.0),
+            (18.24, 3_648.0),
+            (34.52, 6_904.0),
+        ] {
+            assert_eq!(
+                price_pkn(Some(euros), "EUR", 0.005),
+                Some(pkn),
+                "{euros} EUR"
+            );
+        }
+        // Half a PKN has nowhere to be stored either, and it goes away from zero.
+        assert_eq!(price_pkn(Some(200.5), "PKN", 0.005), Some(201.0));
+        // Another configured rate is no excuse for a fraction.
+        assert_eq!(price_pkn(Some(1.0), "EUR", 0.0075), Some(133.0));
+        assert_eq!(round_pkn(-2.5), -3.0);
     }
 
     #[test]
