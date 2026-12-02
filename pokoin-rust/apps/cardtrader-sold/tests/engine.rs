@@ -464,3 +464,141 @@ fn a_facet_with_no_live_ask_falls_back_to_its_own_median() {
     );
     assert!(rows.iter().all(|row| row.key.day != D0 + 12));
 }
+
+#[test]
+fn eight_days_of_real_sales_under_a_two_pkn_ask_floor_still_sell() {
+    // Two sellers ask 0.01 EUR (2 PKN) on a printing that genuinely sells at 1.50
+    // EUR (300 PKN) every day. The ask median is the only reference, so it calls
+    // every one of those sales 150x the market and the facet sells nothing at all.
+    // A level eight sellers keep leaving is real: its first two days wait as
+    // pending observations, and from the third day the facet sells again.
+    use cardtrader_sold::sold::sold_rows_guarded;
+    let mut b = Book::new();
+    let sales: Vec<serde_json::Value> = (0..8)
+        .map(|row| product(10 + row, 1, 7 + row, 1, 150))
+        .collect();
+    let asks: Vec<serde_json::Value> = (0..2)
+        .map(|row| product(700 + row, 1, 20 + row, 1, 1))
+        .collect();
+    for day in 0..15 {
+        let mut all: Vec<serde_json::Value> = sales
+            .iter()
+            .enumerate()
+            .filter(|(row, _)| day < row + 4)
+            .map(|(_, listing)| listing.clone())
+            .collect();
+        all.extend(asks.iter().cloned());
+        all.push(keeper());
+        b.night(day, &all);
+    }
+    let (rows, skipped) = sold_rows_guarded(&b.engine, &b.shaper.strings, D0, D0 + 14);
+    let days: Vec<(i32, i64, f64)> = rows
+        .iter()
+        .map(|row| (row.key.day - D0, row.sample_count, row.median_pkn))
+        .collect();
+    assert_eq!(
+        days,
+        vec![
+            (6, 1, 300.0),
+            (7, 1, 300.0),
+            (8, 1, 300.0),
+            (9, 1, 300.0),
+            (10, 1, 300.0),
+            (11, 1, 300.0),
+        ],
+        "the first two days wait, the third onward counts"
+    );
+    let skips: Vec<(i32, usize)> = skipped
+        .iter()
+        .map(|(day, count)| (*day - D0, *count))
+        .collect();
+    assert_eq!(skips, vec![(4, 1), (5, 1)]);
+}
+
+#[test]
+fn a_pulled_stack_counts_as_a_level_only_with_a_second_seller() {
+    // One seller pulls a 1.50 EUR stack, relists it and pulls it again, on three
+    // separate days, against the same two 0.01 EUR asks. That is one shop leaving
+    // and coming back, not a market: all three days stay out of the series. When
+    // the third removal belongs to another seller, two sellers stand at 1.50 EUR
+    // and the level counts.
+    use cardtrader_sold::sold::sold_rows_guarded;
+    let replay = |third: u64| {
+        let mut b = Book::new();
+        let asks: Vec<serde_json::Value> = (0..2)
+            .map(|row| product(700 + row, 1, 20 + row, 1, 1))
+            .collect();
+        // Relisted beyond the engine's ten-night continuity window, so each
+        // pulling is read as a sale of a stack rather than a rotation.
+        let first = product(10, 1, 7, 1, 150);
+        let second = product(11, 1, 7, 1, 150);
+        let third = product(12, 1, third, 1, 150);
+        for day in 0..36 {
+            let mut all = asks.clone();
+            all.push(keeper());
+            if day < 4 {
+                all.push(first.clone());
+            }
+            if (14..18).contains(&day) {
+                all.push(second.clone());
+            }
+            if (28..32).contains(&day) {
+                all.push(third.clone());
+            }
+            b.night(day, &all);
+        }
+        let (rows, skipped) = sold_rows_guarded(&b.engine, &b.shaper.strings, D0, D0 + 35);
+        (
+            rows.iter()
+                .map(|row| (row.key.day - D0, row.median_pkn))
+                .collect::<Vec<_>>(),
+            skipped
+                .iter()
+                .map(|(day, count)| (*day - D0, *count))
+                .collect::<Vec<_>>(),
+        )
+    };
+    assert_eq!(replay(7).0, Vec::new(), "one seller confirms nothing");
+    assert_eq!(replay(7).1, vec![(4, 1), (18, 1), (32, 1)]);
+    assert_eq!(replay(6).1, vec![(4, 1), (18, 1)]);
+    assert_eq!(replay(6).0, vec![(32, 300.0)], "two sellers make a level");
+}
+
+#[test]
+fn a_price_that_moves_and_stays_counts_from_the_third_day_at_it() {
+    // The printing sells at 100 PKN on two days, then the market moves and three
+    // days sell at 1500 PKN. The kept series still measures the jump against its
+    // own 100 PKN median, so the first two 1500 PKN days wait; the third repeats a
+    // level two sellers already left at, and the facet follows the new price.
+    use cardtrader_sold::sold::sold_rows_guarded;
+    let mut b = Book::new();
+    // One copy that never leaves: a facet's lone ask is no reference at all.
+    let anchor = product(500, 5, 60, 1, 50);
+    let cheap: Vec<serde_json::Value> = (0..2)
+        .map(|row| product(10 + row, 5, 7 + row, 1, 50))
+        .collect();
+    let dear: Vec<serde_json::Value> = (0..3)
+        .map(|row| product(20 + row, 5, 9 + row, 1, 750))
+        .collect();
+    for day in 0..12 {
+        let mut all: Vec<serde_json::Value> = vec![anchor.clone()];
+        all.extend(cheap.iter().enumerate().filter_map(|(row, listing)| {
+            (day < row + 4).then(|| listing.clone())
+        }));
+        all.extend(dear.iter().enumerate().filter_map(|(row, listing)| {
+            (day < row + 6).then(|| listing.clone())
+        }));
+        b.night(day, &all);
+    }
+    let (rows, skipped) = sold_rows_guarded(&b.engine, &b.shaper.strings, D0, D0 + 11);
+    let days: Vec<(i32, f64)> = rows
+        .iter()
+        .map(|row| (row.key.day - D0, row.median_pkn))
+        .collect();
+    assert_eq!(days, vec![(4, 100.0), (5, 100.0), (8, 1_500.0)]);
+    let skips: Vec<(i32, usize)> = skipped
+        .iter()
+        .map(|(day, count)| (*day - D0, *count))
+        .collect();
+    assert_eq!(skips, vec![(6, 1), (7, 1)]);
+}

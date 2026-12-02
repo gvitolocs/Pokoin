@@ -35,7 +35,9 @@ pub struct SoldRow {
 /// A removed-listing "sale" priced more than this many times its facet's
 /// reference is an overpriced ask a seller pulled, not a copy that changed hands.
 /// The row stays in `cardtrader_market_listing_removed_history` untouched; only
-/// its contribution to the sold series is skipped.
+/// its contribution to the sold series is skipped. A sale the guard rejects is not
+/// thrown away at once: it waits as a pending observation, and a level the facet
+/// keeps returning to counts — see [`level_recovers`].
 pub const OUTLIER_FACTOR: f64 = 10.0;
 /// `pro_floor_all_sql` reads an offer no dump saw for this many days as gone.
 const OUTLIER_ASK_DAYS: Day = 3;
@@ -127,12 +129,50 @@ fn ask_medians(engine: &Engine, as_of: Day) -> FxMap<FacetKey, f64> {
         .collect()
 }
 
+/// A sale the guard rejected, kept for the rest of the run as its facet's own
+/// pending observation. Nothing is stored: the next night's replay starts from the
+/// book again, and a level that is real shows up in the book every time.
+#[derive(Clone, Copy, Debug)]
+struct Pending {
+    day: Day,
+    price: f64,
+    seller: u32,
+}
+
+/// Whether a rejected sale is a level the facet keeps returning to rather than one
+/// ask that left. It counts when pending observations sit on at least
+/// [`OUTLIER_MEDIAN_SAMPLES`] distinct days before it — one is a price, not a
+/// median, and two rejections of the same day are one event — and its price is
+/// within [`OUTLIER_FACTOR`] of their median in both directions. Sellers count
+/// too: a single seller pulling and relisting the same stack is the same listing
+/// leaving twice, so where a seller is known the confirming set needs
+/// [`OUTLIER_MEDIAN_SAMPLES`] of them.
+fn level_recovers(day: Day, price: f64, seller: u32, pending: &[Pending]) -> bool {
+    let earlier: Vec<&Pending> = pending.iter().filter(|seen| seen.day < day).collect();
+    let days: BTreeSet<Day> = earlier.iter().map(|seen| seen.day).collect();
+    if days.len() < OUTLIER_MEDIAN_SAMPLES {
+        return false;
+    }
+    let sellers: FxSet<u32> = earlier
+        .iter()
+        .map(|seen| seen.seller)
+        .chain([seller])
+        .filter(|known| *known != EMPTY)
+        .collect();
+    if !sellers.is_empty() && sellers.len() < OUTLIER_MEDIAN_SAMPLES {
+        return false;
+    }
+    let repeat = median(earlier.iter().map(|seen| seen.price).collect());
+    price * OUTLIER_FACTOR >= repeat && price <= repeat * OUTLIER_FACTOR
+}
+
 /// One sale the roll may count, with everything the row needs.
 struct Sale {
     facet: FacetKey,
     key: SoldKey,
     price: f64,
     quantity: i64,
+    seller: u32,
     comment: Option<Box<str>>,
 }
 
@@ -166,6 +206,7 @@ fn sale_of(
         key,
         price,
         quantity: i64::from(episode.listing.quantity),
+        seller: episode.listing.seller,
         comment: episode.listing.comment.clone(),
     })
 }
@@ -217,7 +258,8 @@ pub fn sold_rows(engine: &Engine, strings: &Strings, from: Day, to: Day) -> Vec<
 }
 
 /// The same roll, reporting per removed day how many sale rows the outlier guard
-/// skipped.
+/// skipped. A skipped sale is pending, not lost: a level its facet keeps returning
+/// to to counts, and the days that waited for it stay out of the series.
 pub fn sold_rows_guarded(
     engine: &Engine,
     strings: &Strings,
@@ -250,6 +292,7 @@ pub fn sold_rows_guarded(
     let mut groups: BTreeMap<SoldKey, (Vec<f64>, i64, BTreeSet<String>)> = BTreeMap::new();
     let mut skipped: BTreeMap<Day, usize> = BTreeMap::new();
     let mut counted: VecDeque<(Day, f64)> = VecDeque::new();
+    let mut pending: VecDeque<Pending> = VecDeque::new();
     let mut facet: Option<FacetKey> = None;
     for sale in sales.iter() {
         // The replay reaches further back than the roll writes: an older day only
@@ -258,6 +301,7 @@ pub fn sold_rows_guarded(
         if facet != Some(sale.facet) {
             facet = Some(sale.facet);
             counted.clear();
+            pending.clear();
         }
         while counted
             .front()
@@ -265,8 +309,21 @@ pub fn sold_rows_guarded(
         {
             counted.pop_front();
         }
+        while pending
+            .front()
+            .is_some_and(|seen| seen.day < sale.key.day - OUTLIER_MEDIAN_DAYS)
+        {
+            pending.pop_front();
+        }
         let ask = asks.get(&sale.facet).copied();
-        if !counts_as_sale(sale.price, ask, median_before(&counted, sale.key.day)) {
+        if !counts_as_sale(sale.price, ask, median_before(&counted, sale.key.day))
+            && !level_recovers(sale.key.day, sale.price, sale.seller, &pending)
+        {
+            pending.push_back(Pending {
+                day: sale.key.day,
+                price: sale.price,
+                seller: sale.seller,
+            });
             if in_window {
                 *skipped.entry(sale.key.day).or_default() += 1;
             }
@@ -361,5 +418,100 @@ mod tests {
         assert_eq!(ask_median(&[2.0]), None);
         assert_eq!(ask_median(&[22.0, 38.0, 40.0, 40.0, 48.0]), Some(40.0));
         assert_eq!(ask_median(&[22.0, 38.0, 40.0, 44.0]), Some(39.0));
+    }
+
+    #[test]
+    fn a_recovered_level_needs_two_earlier_days_and_two_sellers() {
+        let one_day = [Pending {
+            day: 4,
+            price: 300.0,
+            seller: 7,
+        }];
+        // One pending observation is one event: it confirms nothing.
+        assert!(!level_recovers(6, 300.0, 7, &one_day));
+        let two_days = [
+            Pending {
+                day: 4,
+                price: 300.0,
+                seller: 7,
+            },
+            Pending {
+                day: 5,
+                price: 300.0,
+                seller: 7,
+            },
+        ];
+        // Two days of one seller is that seller's own listing pulled and relisted.
+        assert!(!level_recovers(6, 300.0, 7, &two_days));
+        // A second seller asking the same level is a market, not one shop.
+        assert!(level_recovers(6, 300.0, 8, &two_days));
+        // The day must be earlier: a rejection of the day under judgment says nothing.
+        assert!(!level_recovers(
+            4,
+            300.0,
+            8,
+            &[two_days[0].clone(), two_days[1].clone()]
+        ));
+        // Two rejections of one day are still one event.
+        assert!(!level_recovers(
+            6,
+            300.0,
+            8,
+            &[
+                Pending {
+                    day: 4,
+                    price: 300.0,
+                    seller: 7,
+                },
+                Pending {
+                    day: 4,
+                    price: 300.0,
+                    seller: 8,
+                },
+            ]
+        ));
+        // Where no listing carries a seller at all, nothing measures that, and the
+        // day count alone decides.
+        assert!(level_recovers(
+            6,
+            300.0,
+            EMPTY,
+            &[
+                Pending {
+                    day: 4,
+                    price: 300.0,
+                    seller: EMPTY,
+                },
+                Pending {
+                    day: 5,
+                    price: 300.0,
+                    seller: EMPTY,
+                },
+            ]
+        ));
+    }
+
+    #[test]
+    fn a_recovered_level_holds_a_band_and_not_a_spike() {
+        let two_days = [
+            Pending {
+                day: 4,
+                price: 300.0,
+                seller: 7,
+            },
+            Pending {
+                day: 5,
+                price: 300.0,
+                seller: 8,
+            },
+        ];
+        // The band is OUTLIER_FACTOR wide in both directions of the pending median,
+        // and its edges still count.
+        assert!(level_recovers(6, 30.0, 9, &two_days));
+        assert!(!level_recovers(6, 29.9, 9, &two_days));
+        assert!(level_recovers(6, 3_000.0, 9, &two_days));
+        assert!(!level_recovers(6, 3_000.01, 9, &two_days));
+        // A removal far above the level the facet keeps asking is a different event.
+        assert!(!level_recovers(6, 9_000.0, 9, &two_days));
     }
 }

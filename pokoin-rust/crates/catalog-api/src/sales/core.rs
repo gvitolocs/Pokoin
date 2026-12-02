@@ -1,7 +1,7 @@
 //! Port of the `marketplace-card-sales.js` helpers (sold graph, slices, filters,
 //! last-day median) shared by card-sales and card-last-median.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use pokoin_api_common::pg::{self, Bind};
 use serde_json::{json, Map, Value};
@@ -485,6 +485,14 @@ fn day_ordinal(day: &str) -> Option<i64> {
 /// reference is built from kept days only and never includes the day under
 /// judgment, so a pulled ask cannot vouch for itself nor lift the days after it, and
 /// a day with too few earlier days to measure against counts as it did before.
+///
+/// A dropped day is pending, not lost: a day within `SOLD_OUTLIER_FACTOR` of the
+/// median of `SOLD_OUTLIER_SAMPLES` distinct earlier pending days counts too, the
+/// way the roll lets a level the facet keeps returning to back in. These rows are
+/// one-day aggregates over `marketplace_price_observations`, whose columns carry no
+/// seller id — `source_item_id` names a listing, not who listed it — so the roll's
+/// two-seller clause cannot be applied here; a whole shop leaving at one level
+/// repeats as a day per row and reads as a market.
 fn guarded_sales_days(rows: &[Value]) -> Vec<Value> {
     let mut days: Vec<(i64, f64, &Value)> = rows
         .iter()
@@ -509,18 +517,48 @@ fn guarded_sales_days(rows: &[Value]) -> Vec<Value> {
         .collect();
     days.sort_by_key(|(ordinal, _, _)| *ordinal);
     let mut history: Vec<(i64, f64)> = Vec::with_capacity(days.len());
+    let mut pending: Vec<(i64, f64)> = Vec::with_capacity(days.len());
     let mut kept: Vec<Value> = Vec::with_capacity(days.len());
     for (ordinal, median, row) in days {
         history.retain(|(seen, _)| *seen >= ordinal - i64::from(SOLD_OUTLIER_DAYS));
+        pending.retain(|(seen, _)| *seen >= ordinal - i64::from(SOLD_OUTLIER_DAYS));
         let reference = (history.len() >= SOLD_OUTLIER_SAMPLES as usize)
             .then(|| median_of(&history.iter().map(|(_, value)| *value).collect::<Vec<_>>()));
         if reference.is_some_and(|reference| median > reference * SOLD_OUTLIER_FACTOR) {
-            continue;
+            // A level this facet keeps returning to is not one ask that left, so the
+            // days the guard already dropped get their say.
+            let repeats = repeats_a_level(ordinal, median, &pending);
+            if !repeats {
+                pending.push((ordinal, median));
+                continue;
+            }
         }
         history.push((ordinal, median));
         kept.push(row.clone());
     }
     kept
+}
+
+/// Whether a day the guard dropped is a price the facet keeps selling at: it needs
+/// `SOLD_OUTLIER_SAMPLES` distinct earlier pending days inside the trailing window,
+/// and its median has to hold this day within `SOLD_OUTLIER_FACTOR` in both
+/// directions. One earlier day confirms nothing, and a day that merely repeats a
+/// pulled ask far from the pending level is a second pull, not a market.
+fn repeats_a_level(ordinal: i64, median: f64, pending: &[(i64, f64)]) -> bool {
+    let earlier: Vec<(i64, f64)> = pending
+        .iter()
+        .copied()
+        .filter(|(seen, _)| *seen < ordinal)
+        .collect();
+    let days = earlier
+        .iter()
+        .map(|(seen, _)| *seen)
+        .collect::<BTreeSet<_>>();
+    if days.len() < SOLD_OUTLIER_SAMPLES as usize {
+        return false;
+    }
+    let repeat = median_of(&earlier.iter().map(|(_, value)| *value).collect::<Vec<_>>());
+    median * SOLD_OUTLIER_FACTOR >= repeat && median <= repeat * SOLD_OUTLIER_FACTOR
 }
 
 /// `readOracleCardSalesSeries({ cardId, ...slice })`.
@@ -848,6 +886,62 @@ mod tests {
         assert!(sql.contains("source = 'cardtrader_removed_sale'"));
         assert!(sql.contains("group by 1"));
         assert!(!sql.contains("reference"));
+    }
+
+    #[test]
+    fn the_api_fallback_counts_a_level_that_keeps_coming_back() {
+        // A 100 PKN day and a 200 PKN day give a 150 PKN median, so the cap is 1500:
+        // 1900 is over it on its own, and a price the facet keeps selling at is a
+        // market that moved, not one ask that left. The dropped days wait, the third
+        // day at the new level counts, and the days that waited stay out.
+        let kept = |days: &[(&str, f64)]| -> Vec<String> {
+            let rows: Vec<Value> = days
+                .iter()
+                .map(|(day, median)| json!({"day": day, "median_pkn": median, "sample_count": 1}))
+                .collect();
+            guarded_sales_days(&rows)
+                .iter()
+                .map(|row| js::string_or_empty(row.get("day")))
+                .collect()
+        };
+        assert_eq!(
+            kept(&[
+                ("2026-10-01", 100.0),
+                ("2026-10-02", 100.0),
+                ("2026-10-03", 1_500.0),
+                ("2026-10-04", 1_500.0),
+                ("2026-10-05", 1_500.0),
+                ("2026-10-06", 1_500.0),
+            ]),
+            [
+                "2026-10-01",
+                "2026-10-02",
+                "2026-10-05",
+                "2026-10-06",
+            ]
+        );
+        // One earlier pending day confirms nothing, and neither does a day far from
+        // the level the facet keeps asking: a second pull is not a market.
+        assert_eq!(
+            kept(&[
+                ("2026-10-01", 100.0),
+                ("2026-10-02", 100.0),
+                ("2026-10-03", 1_900.0),
+                ("2026-10-04", 40_000.0),
+            ]),
+            ["2026-10-01", "2026-10-02"]
+        );
+        // The window is thirty trailing days: a pending level that old is history.
+        assert_eq!(
+            kept(&[
+                ("2026-01-01", 100.0),
+                ("2026-01-02", 100.0),
+                ("2026-01-03", 1_500.0),
+                ("2026-01-04", 1_500.0),
+                ("2026-04-01", 1_500.0),
+            ]),
+            ["2026-01-01", "2026-01-02", "2026-04-01"]
+        );
     }
 
     #[test]
