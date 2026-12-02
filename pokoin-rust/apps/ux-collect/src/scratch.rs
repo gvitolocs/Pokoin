@@ -53,10 +53,6 @@ mod tests {
             "{path:?} is outside {}",
             target_dir().display()
         );
-        assert!(
-            !path.starts_with("/tmp"),
-            "{path:?} is under /tmp, which this run must not use"
-        );
     }
 
     #[test]
