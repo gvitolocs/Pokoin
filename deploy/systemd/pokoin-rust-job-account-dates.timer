@@ -1,0 +1,13 @@
+[Unit]
+Description=Pokoin native job account-dates (Firebase Auth sign-up dates, dates only)
+
+[Timer]
+# 00:10 UTC, so yesterday is closed and counted and the day key the job writes
+# is the one a morning report reads.
+OnCalendar=*-*-* 00:10:00 UTC
+RandomizedDelaySec=5min
+Persistent=true
+Unit=pokoin-rust-job-account-dates.service
+
+[Install]
+WantedBy=timers.target
