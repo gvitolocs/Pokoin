@@ -522,18 +522,29 @@ mod tests {
             &window,
             &["clientRequestHTTPHost", "edgeResponseStatus"],
         );
-        // The exact line the API answers: dimensions are a selection, never an
-        // argument, and the groups come back ordered by count.
+        let sent: Value = serde_json::from_str(&body).expect("a JSON body");
+        let text = sent["query"].as_str().expect("the query");
+        let lines = text.lines().map(str::trim).collect::<Vec<_>>();
+        // The exact lines the API answers: dimensions are a selection under
+        // `dimensions`, never an argument of the group, and the groups come by count.
         assert!(
-            body.contains(
-                "httpRequestsAdaptiveGroups(limit: 10000, filter: $filter, orderBy: [count_DESC]) {"
-            ),
-            "{body}"
+            lines.contains(&"httpRequestsAdaptiveGroups(limit: 10000, filter: $filter, orderBy: [count_DESC]) {"),
+            "{text}"
         );
-        assert!(body.contains("count\ndimensions {\n          clientRequestHTTPHost edgeResponseStatus\n        }"), "{body}");
+        let selected = lines
+            .iter()
+            .position(|line| *line == "dimensions {")
+            .expect("a dimensions selection");
+        assert_eq!(lines[selected - 1], "count", "{text}");
+        assert_eq!(
+            lines[selected + 1],
+            "clientRequestHTTPHost edgeResponseStatus",
+            "{text}"
+        );
+        assert_eq!(lines[selected + 2], "}", "{text}");
         assert!(
-            !body.contains("dimension:"),
-            "the argument shape is what the API refused: {body}"
+            !text.contains("dimension:"),
+            "the argument shape is what the API refused: {text}"
         );
         assert!(body.contains("\"datetime_lt\":\"2026-12-01T00:00:00Z\""));
         assert_eq!(DAILY_DIMENSIONS.len(), 4);
@@ -542,11 +553,15 @@ mod tests {
     #[test]
     fn the_host_alone_cut_selects_only_the_host() {
         let body = daily_body("z", &day().bounds(), &["clientRequestHTTPHost"]);
-        assert!(
-            body.contains("dimensions {\n          clientRequestHTTPHost\n        }"),
-            "{body}"
-        );
-        assert_eq!(body.matches("clientRequestHTTPHost").count(), 1);
+        let sent: Value = serde_json::from_str(&body).expect("a JSON body");
+        let text = sent["query"].as_str().expect("the query");
+        let lines = text.lines().map(str::trim).collect::<Vec<_>>();
+        let selected = lines
+            .iter()
+            .position(|line| *line == "dimensions {")
+            .expect("a dimensions selection");
+        assert_eq!(lines[selected + 1], "clientRequestHTTPHost", "{text}");
+        assert_eq!(text.matches("clientRequestHTTPHost").count(), 1);
     }
 
     #[test]
