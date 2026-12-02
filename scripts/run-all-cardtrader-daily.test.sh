@@ -67,4 +67,182 @@ notify_line="$(grep 'cardtrader-daily-notify.py' "$log" || true)"
 [[ -n "$notify_line" ]] || fail "no summary after SIGTERM"
 [[ "$notify_line" == *"--exit-code 143"* && "$notify_line" == *"interrupted=143"* ]] || fail "SIGTERM summary: $notify_line"
 [[ "$notify_line" != *"catalog="* ]] || fail "unfinished stage reported: $notify_line"
+
+# --- SP-C001: every stage in its own memory-capped scope ----------------------
+# Stub systemd-run logs its arguments and runs the command after `--`, so a test can see the
+# unit name and cap each stage was started with; the systemctl stub logs the stop requests.
+cat >"$tmp/bin/systemd-run" <<STUB
+#!/usr/bin/env bash
+echo "systemd-run \$*" >>"$log"
+while [[ "\$#" -gt 1 && "\$1" != -- ]]; do shift; done
+[[ "\$1" == -- ]] && shift
+exec "\$@"
+STUB
+cat >"$tmp/bin/systemctl" <<STUB
+#!/usr/bin/env bash
+echo "systemctl \$*" >>"$log"
+exit 0
+STUB
+# The pictures/artwork interpreter: ARTWORK_EXIT makes the artwork stage die with that status.
+cat >"$tmp/bin/ai-python" <<STUB
+#!/usr/bin/env bash
+echo "ai-python \$*" >>"$log"
+[[ " \$* " == *match-refreshed-pokemon-artwork.py* ]] && [[ -n "\${ARTWORK_EXIT:-}" ]] && exit "\$ARTWORK_EXIT"
+exit 0
+STUB
+# The listing dump the kernel kills: it dies on its own, before the runner waits for it.
+cat >"$tmp/bin/dump-killed" <<STUB
+#!/usr/bin/env bash
+echo "dump start" >>"$log"
+sleep "\${DUMP_SLEEP:-0.2}"
+exit 137
+STUB
+for stage in cards prices sold; do
+  printf '#!/usr/bin/env bash\necho "%s stage" >>"%s"\nexit 0\n' "$stage" "$log" >"$tmp/bin/say-$stage"
+done
+chmod +x "$tmp/bin/systemd-run" "$tmp/bin/systemctl" "$tmp/bin/ai-python" \
+  "$tmp/bin/dump-killed" "$tmp/bin/say-cards" "$tmp/bin/say-prices" "$tmp/bin/say-sold"
+printf '#!/usr/bin/env bash\nexit 0\n' >"$tmp/bin/no-exec-price"
+# PATH for the "systemd-run is not installed" case: same stubs and host tools, no systemd-run.
+mkdir -p "$tmp/bin-nosr"
+cp -a "$tmp/bin/." "$tmp/bin-nosr/"
+rm -f "$tmp/bin-nosr/systemd-run" "$tmp/bin-nosr/systemctl"
+for tool in bash cat date dirname env git grep mkdir rm sed sleep true; do
+  src="$(command -v "$tool" || true)"
+  [[ -n "$src" ]] && ln -sf "$src" "$tmp/bin-nosr/$tool"
+done
+# Scope cases: every installed stage logs that it ran, so a case can prove it was reached.
+stubs=(POKOIN_AI_PYTHON="$tmp/bin/ai-python" POKOIN_CT_DUMP_BIN="$tmp/bin/ok"
+  POKOIN_CARD_REFRESH_BIN="$tmp/bin/say-cards" POKOIN_CT_PRICE_BIN="$tmp/bin/say-prices"
+  POKOIN_CT_SOLD_BIN="$tmp/bin/say-sold")
+scoped=(POKOIN_DAILY_SCOPES=on "${stubs[@]}")
+runner="$tmp/repo/scripts/run-all-cardtrader-daily.sh"
+
+# 3. Every stage is started through the helper, in its own capped scope, with the command
+#    line (binaries, arguments, environment) it had before: one systemd-run line per stage.
+: >"$log"
+code=0
+env "${scoped[@]}" bash "$runner" >"$tmp/out" 2>"$tmp/err" || code=$?
+scope_lines="$(grep -c -- '--unit=pokoin-daily-' "$log" || true)"
+[[ "$scope_lines" == 9 ]] || fail "scoped run: want 9 scoped stages, got $scope_lines"
+cap_re='-p MemoryMax=[0-9]+[MG] -p MemorySwapMax=0 --'
+for pair in \
+  "preflight|-- bash scripts/cardtrader-daily-preflight.sh" \
+  "catalog|-- node scripts/refresh-all-cardtrader-catalogues.cjs --apply" \
+  "dump|-- $tmp/bin/ok" \
+  "pictures|-- $tmp/bin/gpu-lease run --mb 4000 --wait 14400 --name catalog-pictures -- $tmp/bin/ai-python scripts/refresh-all-cardtrader-pictures.py" \
+  "picture-sync|-- python3 scripts/sync-catalog-pictures.py" \
+  "artwork|-- $tmp/bin/ai-python scripts/match-refreshed-pokemon-artwork.py" \
+  "cards|-- env DAILY=$tmp/run $tmp/bin/say-cards" \
+  "prices|-- $tmp/bin/say-prices" \
+  "sold|-- $tmp/bin/say-sold"; do
+  stage="${pair%%|*}" want="${pair#*|}"
+  line="$(grep -- "--unit=pokoin-daily-$stage-[0-9]\{8\}T[0-9]\{6\}Z " "$log" || true)"
+  [[ "$(printf '%s\n' "$line" | grep -c .)" == 1 ]] || fail "scoped run: $stage started $line, want one scope"
+  [[ "$line" == "systemd-run --user --scope --quiet --collect --slice=pokoin-daily.slice --unit=pokoin-daily-$stage-"* ]] \
+    || fail "scoped run: $stage flags, slice or unit: $line"
+  [[ "$line" =~ $cap_re ]] \
+    || fail "scoped run: $stage has no MemoryMax cap before its command: $line"
+  [[ "$line" == *"$want" ]] || fail "scoped run: $stage command line changed: $line"
+done
+grep -q 'cardtrader-daily-notify.py' "$log" || fail "scoped run: no summary"
+grep -q -- '--exit-code' "$log" || fail "scoped run: summary without an exit code"
+grep -q 'without their own scope' "$tmp/err" && fail "scoped run: fallback line printed with scopes in use"
+
+# 4. Caps and slice come from the environment, and the gpu branch leases the same command.
+: >"$log"
+env "${scoped[@]}" POKOIN_DAILY_MEM_SOLD=1G POKOIN_DAILY_SLICE=pokoin-odd.slice \
+  POKOIN_ARTWORK_DEVICE=gpu bash "$runner" >/dev/null 2>&1 || true
+grep -q -- '--slice=pokoin-odd.slice --unit=pokoin-daily-sold-.*-p MemoryMax=1G ' "$log" \
+  || fail "override: sold not capped from POKOIN_DAILY_MEM_SOLD: $(grep -- '--unit=pokoin-daily-sold-' "$log")"
+grep -q -- '--unit=pokoin-daily-artwork-.*--name catalog-artwork -- '"$tmp"'/bin/ai-python scripts/match-refreshed-pokemon-artwork.py' "$log" \
+  || fail "gpu artwork: leased command not scoped as before: $(grep -- '--unit=pokoin-daily-artwork-' "$log")"
+
+# 5. The artwork stage killed (137): the stages after it still run, the summary names it.
+: >"$log"
+code=0
+env ARTWORK_EXIT=137 "${scoped[@]}" bash "$runner" >/dev/null 2>&1 || code=$?
+(( code != 0 )) || fail "artwork 137: runner exited 0"
+notify_line="$(grep 'cardtrader-daily-notify.py' "$log")"
+[[ "$notify_line" == *"artwork=137"* && "$notify_line" == *"--exit-code 1"* ]] \
+  || fail "artwork 137: summary $notify_line"
+[[ "$notify_line" == *"dump=0"* ]] || fail "artwork 137: the dump was not waited on: $notify_line"
+for want in "cards stage" "prices stage" "sold stage"; do
+  grep -q "^$want$" "$log" || fail "artwork 137: stage after it never ran ($want)"
+done
+
+# 6. The background dump killed before the wait: its status is reported, the rest runs.
+: >"$log"
+code=0
+env DUMP_SLEEP=0.2 "${scoped[@]}" POKOIN_CT_DUMP_BIN="$tmp/bin/dump-killed" \
+  bash "$runner" >/dev/null 2>&1 || code=$?
+(( code != 0 )) || fail "dump 137: runner exited 0"
+notify_line="$(grep 'cardtrader-daily-notify.py' "$log")"
+[[ "$notify_line" == *"dump=137"* ]] || fail "dump 137: summary $notify_line"
+for want in "cards stage" "prices stage" "sold stage"; do
+  grep -q "^$want$" "$log" || fail "dump 137: stage after the wait never ran ($want)"
+done
+
+# 7. A missing or non-executable prices/sold binary fails its stage with 127; the
+#    POKOIN_CT_SOLD=off switch still skips sold with 0.
+for pair in "prices:POKOIN_CT_PRICE_BIN" "sold:POKOIN_CT_SOLD_BIN"; do
+  stage="${pair%%:*}" var="${pair#*:}"
+  : >"$log"
+  for missing in "$tmp/bin/nope" "$tmp/bin/no-exec-price"; do
+    code=0
+    env "${scoped[@]}" "$var=$missing" bash "$runner" >/dev/null 2>"$tmp/err" || code=$?
+    (( code != 0 )) || fail "$stage $missing: runner exited 0"
+    notify_line="$(grep 'cardtrader-daily-notify.py' "$log")"
+    [[ "$notify_line" == *"$stage=127"* ]] || fail "$stage $missing: summary $notify_line"
+    grep -q "not executable: $missing" "$tmp/err" || fail "$stage $missing: nothing named the path"
+    : >"$log"
+  done
+done
+: >"$log"
+env "${scoped[@]}" POKOIN_CT_SOLD_BIN="$tmp/bin/nope" POKOIN_CT_SOLD=off bash "$runner" >/dev/null 2>&1 || true
+notify_line="$(grep 'cardtrader-daily-notify.py' "$log")"
+[[ "$notify_line" == *"sold=0"* ]] || fail "POKOIN_CT_SOLD=off: summary $notify_line"
+grep -q -- '--unit=pokoin-daily-sold-' "$log" && fail "POKOIN_CT_SOLD=off: sold was started anyway"
+
+# 8. An empty cap is a programming error: the stage is refused with 2 and named, and the
+#    stages after it still run.
+: >"$log"
+code=0
+env "${scoped[@]}" POKOIN_DAILY_MEM_CARDS= bash "$runner" >/dev/null 2>"$tmp/err" || code=$?
+(( code != 0 )) || fail "empty cap: runner exited 0"
+notify_line="$(grep 'cardtrader-daily-notify.py' "$log")"
+[[ "$notify_line" == *"cards=2"* ]] || fail "empty cap: summary $notify_line"
+grep -q 'stage cards has no memory cap' "$tmp/err" || fail "empty cap: cards not named on stderr"
+grep -q -- '--unit=pokoin-daily-cards-' "$log" && fail "empty cap: cards was started uncapped"
+for want in "prices stage" "sold stage"; do
+  grep -q "^$want$" "$log" || fail "empty cap: stage after cards never ran ($want)"
+done
+
+# 9. No systemd-run on PATH and no POKOIN_DAILY_SCOPES: one fallback line, stages run.
+: >"$log"
+env -u POKOIN_DAILY_SCOPES PATH="$tmp/bin-nosr" "${stubs[@]}" bash "$runner" >/dev/null 2>"$tmp/err" || true
+[[ "$(grep -c 'stages run without their own scope' "$tmp/err")" == 1 ]] \
+  || fail "fallback: want one line on stderr, got $(grep -c 'stages run without their own scope' "$tmp/err")"
+for want in "node scripts/refresh-all-cardtrader-catalogues.cjs --apply" "cards stage" "prices stage" "sold stage"; do
+  grep -qF "$want" "$log" || fail "fallback: stage never ran ($want)"
+done
+grep -q -- '--unit=' "$log" && fail "fallback: a scope was started without systemd-run"
+
+# 10. SIGTERM while a scope is running: the handler asks systemd to stop that scope, then
+#     sends the summary marked interrupted (the unit's stop no longer reaches the scope).
+: >"$log"
+NODE_SLEEP=30 setsid env "${scoped[@]}" bash "$runner" >/dev/null 2>&1 &
+pid=$!
+for _ in $(seq 50); do grep -q -- '--unit=pokoin-daily-catalog-' "$log" 2>/dev/null && break; sleep 0.1; done
+kill -TERM -- "-$pid"
+code=0
+wait "$pid" || code=$?
+[[ "$code" == 143 ]] || fail "scoped SIGTERM exit code $code, want 143"
+notify_line="$(grep 'cardtrader-daily-notify.py' "$log" || true)"
+[[ -n "$notify_line" && "$notify_line" == *"--exit-code 143"* && "$notify_line" == *"interrupted=143"* ]] \
+  || fail "scoped SIGTERM summary: $notify_line"
+[[ "$notify_line" != *"catalog="* ]] || fail "scoped SIGTERM: unfinished stage reported: $notify_line"
+grep -q '^systemctl --user stop pokoin-daily-catalog-[0-9]\{8\}T[0-9]\{6\}Z$' "$log" \
+  || fail "scoped SIGTERM: the running scope was not asked to stop: $(grep '^systemctl' "$log")"
+
 echo "run-all-cardtrader-daily: ok"
