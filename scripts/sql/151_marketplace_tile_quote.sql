@@ -13,11 +13,14 @@
 -- It is a FUNCTION, not a view (PH-C051 N2a). A view whose aggregate CTE is read
 -- twice is materialised, so `where card_id = any($1)` cannot be pushed into the
 -- scan and every response would re-scan the whole listings + buy-order books. The
--- function takes the page's card ids and filters `card_id = any (p_card_ids)`
--- before any ranking or counting, and each derived set is read exactly once
+-- function REQUIRES the page's card ids: every scan is filtered by
+-- `card_id = any (p_card_ids)` ALONE (no `is null` branch — that disjunction is not
+-- an index condition in a non-inlined SQL function, so the read would seq-scan)
+-- before any ranking or counting, so each scan is an index/bitmap scan of just the
+-- requested cards (see the index notes below). Each derived set is read exactly once
 -- (row_number picks the cheapest ask while count(*) over the same partition counts
--- its offers in one pass). Passing NULL p_card_ids returns the whole catalogue for
--- the nightly rails stamp; a bounded array is the per-response batch read.
+-- its offers in one pass). A NULL or empty p_card_ids returns NO rows; the nightly
+-- rails stamp passes the exact ids it is stamping, and a response passes its page ids.
 --
 -- The ask listing is the cheapest BUYABLE Pokoin-cart listing over ALL games,
 -- conditions and languages. "Buyable" is exactly what the cart can add: a row of
@@ -79,7 +82,9 @@ as $fn$
     -- redirect-only live source — exactly market/src/cart-offer.js cartAddable. No
     -- game clause: a card-scoped read is cross-game, so every game the tile renders
     -- is quoted. Native Pokoin and CardTrader-seller-import listings are both here.
-    where (p_card_ids is null or l.card_id = any (p_card_ids))
+    -- card_id = any (p_card_ids) alone is the index condition (no is-null branch) so
+    -- marketplace_user_listings_card_active_idx (card_id, price_pkn) serves the scan.
+    where l.card_id = any (p_card_ids)
       and l.status = 'active'
       and not l.graded
       and l.quantity_available > 0
@@ -108,7 +113,9 @@ as $fn$
     -- Open buy orders for the card, every game (a card_id belongs to one game).
     -- Expired orders drop out; a fill only counts while the seller's listing is
     -- still live (active/sold_out), so remaining = quantity - counting fills.
-    where (p_card_ids is null or b.card_id = any (p_card_ids))
+    -- card_id = any (p_card_ids) alone lets marketplace_tile_quote_buys_idx
+    -- (card_id, price_pkn desc) where status = 'open' serve the scan.
+    where b.card_id = any (p_card_ids)
       and b.status = 'open'
       and (b.expires_at is null or b.expires_at > now())
       and b.quantity - coalesce((
@@ -134,6 +141,13 @@ as $fn$
 $fn$;
 
 -- Indexes for the batch `card_id = any (p_card_ids)` read and its price ordering.
+--
+-- EXPLAIN shape the lead verifies on production before applying (PH-C051 N2): with
+-- the filter a bare `card_id = any (p_card_ids)` (no `is null` disjunction), each side
+-- must be an Index Scan / Bitmap Index Scan (Bitmap Heap Scan) on the card-keyed
+-- partial index below — NOT a Seq Scan on marketplace_user_listings or
+-- marketplace_buy_orders. A `card_id = any($1)` array of a page's ids is small, so the
+-- planner should pick the bitmap path; a large nightly batch may use the index scan.
 --
 -- Ask side: no new index. marketplace_user_listings_card_active_idx
 -- (card_id, price_pkn) where status = 'active' and quantity_available > 0 already

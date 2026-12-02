@@ -415,12 +415,16 @@ class StockQuoteTilePayloadTests(unittest.TestCase):
 
     def test_tile_quote_function_sql_defines_the_shared_ask_bid(self):
         sql = Path("scripts/sql/151_marketplace_tile_quote.sql").read_text(encoding="utf-8")
-        # PH-C051 N2a: a card-id-filtered FUNCTION, not a view. The filter is applied
-        # inside the scan before any ranking/count, so it pushes into the index.
+        # PH-C051 N2a/N2: a card-id-filtered FUNCTION, not a view. The filter is a BARE
+        # `card_id = any (p_card_ids)` (no `is null` disjunction — that is not an index
+        # condition in a non-inlined function and would seq-scan), applied inside the
+        # scan before any ranking/count, so it pushes into the partial index.
         self.assertIn("create or replace function public.marketplace_tile_quote", sql)
         self.assertNotIn("create or replace view", sql)
         self.assertIn("p_card_ids text[]", sql)
-        self.assertIn("p_card_ids is null or", sql)
+        self.assertNotIn("p_card_ids is null or", sql)
+        self.assertIn("where l.card_id = any (p_card_ids)", sql)
+        self.assertIn("where b.card_id = any (p_card_ids)", sql)
         self.assertIn("card_id = any (p_card_ids)", sql)
         # The cheapest available listing over ALL facets (the D1 rule), with its facet,
         # matching GET /api/marketplace-listings for a buyer exactly.
@@ -462,6 +466,24 @@ class StockQuoteTilePayloadTests(unittest.TestCase):
         revert = revert_path.read_text(encoding="utf-8")
         self.assertIn("drop function if exists public.marketplace_tile_quote(text[])", revert)
         self.assertNotIn("drop view", revert)
+
+    def test_rails_stamp_passes_ids_never_null(self):
+        # PH-C051 N2: the whole-catalogue NULL call is gone — the nightly stamp passes
+        # the ids it is stamping, so the read is a bounded index scan on each side.
+        src = Path("scripts/sync-marketplace-rails.py").read_text(encoding="utf-8")
+        self.assertNotIn("marketplace_tile_quote(NULL::text[])", src)
+        self.assertIn("public.marketplace_tile_quote({sql_text_array(ids)})", src)
+        # The array literal is built only from ids in the public-card-id alphabet.
+        self.assertIn("def sql_text_array", src)
+        self.assertIn("_SAFE_CARD_ID", src)
+        self.assertIn("'{}'::text[]", src)
+        # stamp_quote threads the cards' own ids into the (now id-taking) map.
+        self.assertIn("ids = [str(card.get(\"card_id\") or card.get(\"id\")", src)
+        self.assertIn("tile_quote_map(ids)", src)
+        # sql_text_array keeps a safe id and drops one carrying SQL punctuation.
+        self.assertEqual(rails.sql_text_array(["42", "mtg:9a_b"]), "ARRAY['42','mtg:9a_b']::text[]")
+        self.assertEqual(rails.sql_text_array(["42", "x'); DROP TABLE t;--"]), "ARRAY['42']::text[]")
+        self.assertEqual(rails.sql_text_array([]), "'{}'::text[]")
 
     def test_quote_row_to_payload_maps_snake_to_camel(self):
         row = {
@@ -509,6 +531,8 @@ class StockQuoteTilePayloadTests(unittest.TestCase):
             "askLanguage": "DE", "offers": 12, "bidPkn": 9.0,
             "bidCondition": "NM", "bidLanguage": "EN", "bids": 3,
         }}
+        # "9" is already queried (no quote) so this stays hermetic — no psql subprocess.
+        rails._QUOTE_CACHE["done"] = {"42", "9"}
         try:
             cards = [{"card_id": "42", "id": "42"}, {"card_id": "9", "id": "9"}]
             rails.stamp_quote(cards)

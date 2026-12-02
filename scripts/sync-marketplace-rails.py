@@ -504,14 +504,34 @@ def apply_quote(card: dict, quote: dict | None) -> dict:
     return card
 
 
-def psql_tile_quote_map() -> dict:
+_SAFE_CARD_ID = re.compile(r"[A-Za-z0-9:_-]{1,80}")
+
+
+def sql_text_array(values: list[str]) -> str:
+    """Inline a validated text[] literal for psql (no bind parameters here). Any id
+    outside the public-card-id alphabet is dropped, so a catalogue row can never
+    break the SQL string."""
+    parts: list[str] = []
+    for value in values:
+        text = str(value)
+        if _SAFE_CARD_ID.fullmatch(text):
+            parts.append("'" + text + "'")
+    return "ARRAY[" + ",".join(parts) + "]::text[]" if parts else "'{}'::text[]"
+
+
+def psql_tile_quote_map(ids: list[str]) -> dict:
+    # PH-C051 N2: the function REQUIRES the ids — no NULL whole-catalogue call. The
+    # nightly stamp passes exactly the cards it is building, so every read is a bounded
+    # `card_id = any(...)` index/bitmap scan, never a seq-scan of the listings book.
+    if not ids:
+        return {}
     sql = f"""
 {session_sql("40s")}
 SELECT row_to_json(t)
 FROM (
   SELECT card_id, ask_listing_id, ask_price_pkn, ask_condition, ask_language,
          offers, bid_pkn, bid_condition, bid_language, bids
-  FROM public.marketplace_tile_quote(NULL::text[])
+  FROM public.marketplace_tile_quote({sql_text_array(ids)})
 ) t;
 """
     rows = psql_json_lines(sql, timeout=60)
@@ -523,22 +543,31 @@ FROM (
     return out
 
 
-_QUOTE_CACHE: dict = {}
+_QUOTE_CACHE: dict = {"map": {}, "done": set()}
 
 
-def tile_quote_map() -> dict:
-    if "map" not in _QUOTE_CACHE:
+def tile_quote_map(ids: list[str]) -> dict:
+    # Incremental: fetch only the ids this build has not queried yet, so many rails
+    # each stamping a page of cards stay bounded index reads rather than one giant
+    # array. An id with no quote is remembered in `done` so it is not re-queried.
+    cache = _QUOTE_CACHE
+    cache.setdefault("map", {})
+    cache.setdefault("done", set())
+    wanted = [str(i) for i in ids if i not in (None, "")]
+    missing = [i for i in wanted if i not in cache["done"]]
+    if missing:
         try:
-            _QUOTE_CACHE["map"] = psql_tile_quote_map()
+            cache["map"].update(psql_tile_quote_map(missing))
         except Exception as error:  # noqa: BLE001 - quote is a nicety, never fatal
             print(f"tile quote skipped: {error}", file=sys.stderr)
-            _QUOTE_CACHE["map"] = {}
-    return _QUOTE_CACHE["map"]
+        cache["done"].update(missing)
+    return cache["map"]
 
 
 def stamp_quote(cards: list[dict]) -> list[dict]:
-    """Attach the Ask/Bid quote to each card dict from the batched view (in place)."""
-    quotes = tile_quote_map()
+    """Attach the Ask/Bid quote to each card dict from the batched function (in place)."""
+    ids = [str(card.get("card_id") or card.get("id") or "") for card in cards or []]
+    quotes = tile_quote_map(ids)
     if not quotes:
         return cards
     for card in cards or []:
