@@ -9,7 +9,7 @@ use chrono::NaiveDate;
 use serde_json::json;
 use sqlx::Row;
 
-use crate::db::Db;
+use crate::db::{WESTERN, Db};
 
 /// A row of the report: one set, one day.
 #[derive(Clone, Debug, Default)]
@@ -34,8 +34,12 @@ pub struct SetRow {
 }
 
 impl SetRow {
+    /// The nationalities the OCR work list is built for, from the same list the
+    /// work list uses: `report` and `worklist ocr --mode full` must never disagree
+    /// about which sets the OCR pass reads — `french` included
+    /// (`fill-missing-artists-from-ocr-io.js:30`).
     pub fn is_western(&self) -> bool {
-        matches!(self.nationality.as_str(), "western" | "american")
+        WESTERN.contains(&self.nationality.as_str())
     }
 }
 
@@ -325,6 +329,27 @@ mod tests {
         assert!(!unknown.is_western(), "an empty nationality is not western");
         unknown.nationality = "japanese".into();
         assert!(!unknown.is_western());
+    }
+
+    #[test]
+    fn french_is_western_work_too() {
+        // `scripts/fill-missing-artists-from-ocr-io.js:30` counts a french print
+        // with the western ones, so the report asks for its OCR row as well.
+        let mut french = row(0);
+        french.nationality = "french".into();
+        french.without_ocr = Some(7);
+        assert!(french.is_western());
+        let line = table(&[french])
+            .lines()
+            .last()
+            .unwrap_or_default()
+            .to_string();
+        assert!(line.contains(" 7 "), "the OCR column is printed: {line}");
+        for other in ["japanese", "korean", "indonesian", ""] {
+            let mut nation = row(0);
+            nation.nationality = other.into();
+            assert!(!nation.is_western(), "{other} is not western");
+        }
     }
 
     #[test]

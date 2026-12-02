@@ -8,7 +8,7 @@ use sqlx::Row;
 
 use crate::args::Mode;
 use crate::csvout;
-use crate::db::Db;
+use crate::db::{Db, NOTES_TABLE, Schema, WESTERN};
 
 /// One candidate single, with what the CSV and the note decision need.
 #[derive(Debug, Clone)]
@@ -25,10 +25,11 @@ pub struct Candidate {
     pub object_key: Option<String>,
 }
 
-/// The shared `from` and `where` shape. Every value is a bind parameter; only
-/// table names are interpolated, and those come from `Db::t`.
-fn candidate_sql(db: &Db, mode: Mode, sets: usize, with_notes: bool) -> String {
-    let (cards, expansions, blueprints, artists, ocr, notes) = (
+/// The shared `from` and `where` shape, as a function of the schema alone: every
+/// value in it is a bind parameter, only the table names are interpolated, and
+/// those come from `Schema::t`.
+fn candidate_sql(db: &Schema, mode: Mode, sets: usize, with_notes: bool) -> String {
+    let (cards, expansions, blueprints, artists, ocr, note_table) = (
         db.t("marketplace_cards"),
         db.t("pokoin_pokemon_expansions"),
         db.t("pokoin_pokemon_blueprints"),
@@ -36,13 +37,22 @@ fn candidate_sql(db: &Db, mode: Mode, sets: usize, with_notes: bool) -> String {
         db.t("marketplace_card_ocr"),
         db.t(crate::db::NOTES_TABLE),
     );
-    let western = "lower(coalesce(e.nationality, '')) in ('western', 'american')";
+    // `western`, `american` AND `french`: the nationalities the OCR program reads
+    // (`fill-missing-artists-from-ocr-io.js:30`), from one list shared with the
+    // report so the two can never disagree about what "western" means.
+    let western = WESTERN;
+    let in_list = western
+        .iter()
+        .map(|nation| format!("'{nation}'"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let western_sql = format!("lower(coalesce(e.nationality, '')) in ({in_list})");
     let nationality = match mode {
         // Sets with no expansions row at all count as unknown, so they are
         // footer work: the rule is "every other nationality, also empty or
         // unknown", not "the ones we recognisingly call japanese".
-        Mode::Full => format!("and {western}"),
-        Mode::Footer => format!("and not ({western})"),
+        Mode::Full => format!("and {western_sql}"),
+        Mode::Footer => format!("and not ({western_sql})"),
     };
     let unstudied = match mode {
         Mode::Full => format!("and not exists (select 1 from {ocr} o where o.card_id = cast(coalesce(c.card_id, c.ct_id * 2) as text))"),
@@ -52,8 +62,21 @@ fn candidate_sql(db: &Db, mode: Mode, sets: usize, with_notes: bool) -> String {
         Mode::Full => "ocr",
         Mode::Footer => "artist",
     };
+    // A note keeps a card out of the list, except the two reasons that are only a
+    // promise about the next OCR run: `no_ocr` (no text yet) and
+    // `no_illus_line` (text with no credit in it). Thirty days after the note the
+    // card is listed again — see `db::NOTE_EXPIRY_DAYS`. `unknown_name` waits for
+    // a human and `no_picture` waits for a picture, so both stay excluded.
     let unnoted = if with_notes {
-        format!("and not exists (select 1 from {notes} n where n.blueprint_id = c.ct_id and n.facet = '{facet}')")
+        format!(
+            "and not exists (select 1 from {note_table} n \
+              where n.blueprint_id = c.ct_id and n.facet = '{facet}' \
+                and (n.reason not in ('{}', '{}') \
+                     or n.noted_at > now() - interval '{} days'))",
+            crate::notes::REASON_NO_OCR,
+            crate::notes::REASON_NO_ILLUS_LINE,
+            crate::db::NOTE_EXPIRY_DAYS,
+        )
     } else {
         String::new()
     };
@@ -102,7 +125,7 @@ pub async fn ocr(
     limit: Option<i64>,
 ) -> Result<Worklist, String> {
     let with_notes = db.notes_exist;
-    let sql = candidate_sql(db, mode, sets.len(), with_notes);
+    let sql = candidate_sql(&db.schema, mode, sets.len(), with_notes);
     let mut query = sqlx::query(&sql);
     if !sets.is_empty() {
         query = query.bind(sets);
@@ -170,6 +193,28 @@ pub fn write_out(path: &Path, lines: &[String]) -> Result<(), String> {
         .map_err(|error| format!("cannot write {}: {error}", path.display()))
 }
 
+/// An `ocr / no_picture` note says the blueprint has no stored scan, which is the
+/// only reason the OCR program could not be handed the card at all. When a picture
+/// arrives the note becomes a lie and the card must return to the work list, so
+/// `worklist ocr --apply` deletes every such note whose blueprint now has a key.
+/// It runs even when this list is empty: a note is a statement about the whole
+/// book, not about the rows this call happened to look at.
+pub async fn clear_obsolete_notes(db: &mut Db) -> Result<u64, String> {
+    let (note_table, blueprints) = (db.t(NOTES_TABLE), db.t("pokoin_pokemon_blueprints"));
+    let sql = format!(
+        r#"delete from {note_table} n
+          where n.facet = 'ocr' and n.reason = 'no_picture'
+            and exists (select 1 from {blueprints} b
+                         where b.id = n.blueprint_id
+                           and coalesce(nullif(b.cdn_object_key, ''), '') <> '')"#
+    );
+    let out = sqlx::query(&sql)
+        .execute(&mut db.conn)
+        .await
+        .map_err(|error| db.why("the obsolete picture note clear failed", error))?;
+    Ok(out.rows_affected())
+}
+
 /// `worklist layout`: one ct_id per line, same order, same cuts.
 pub async fn layout(db: &mut Db, sets: &[String], limit: Option<i64>) -> Result<Vec<i64>, String> {
     let (cards, candidates, layouts) = (
@@ -210,4 +255,97 @@ pub async fn layout(db: &mut Db, sets: &[String], limit: Option<i64>) -> Result<
         ids.truncate(n as usize);
     }
     Ok(ids)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sql(mode: Mode) -> String {
+        candidate_sql(&Schema::DEFAULT, mode, 0, true)
+    }
+
+    #[test]
+    fn the_western_nationalities_are_one_shared_list() {
+        // `french` is western work (`fill-missing-artists-from-ocr-io.js:30`); a
+        // japanese, korean or indonesian print is footer work.
+        assert_eq!(WESTERN.join(", "), "western, american, french");
+        let in_list = "('western', 'american', 'french')";
+        let full = sql(Mode::Full);
+        let footer = sql(Mode::Footer);
+        assert!(full.contains(in_list), "{full}");
+        assert!(footer.contains(in_list), "{footer}");
+        assert!(
+            full.contains(&format!("and lower(coalesce(e.nationality, '')) in {in_list}")),
+            "{full}"
+        );
+        assert!(
+            footer.contains(&format!("and not (lower(coalesce(e.nationality, '')) in {in_list})")),
+            "{footer}"
+        );
+        for nation in ["japanese", "korean", "indonesian", "thai", "vietnamese"] {
+            assert!(!WESTERN.contains(&nation), "{nation} is footer work");
+        }
+    }
+
+    #[test]
+    fn a_thirty_day_old_missing_text_note_lists_the_card_again() {
+        for (mode, facet) in [(Mode::Full, "ocr"), (Mode::Footer, "artist")] {
+            let list = candidate_sql(&Schema::DEFAULT, mode, 0, true);
+            assert!(list.contains(&format!("n.facet = '{facet}'")), "{list}");
+            assert!(
+                list.contains("n.reason not in ('no_ocr', 'no_illus_line')"),
+                "{facet}"
+            );
+            assert!(
+                list.contains("n.noted_at > now() - interval '30 days'"),
+                "{facet}"
+            );
+            // The two verdicts are never given an expiry arm: a name nobody knows
+            // waits for a human, and a missing picture waits for a picture.
+            assert!(!list.contains("unknown_name"), "{facet}");
+            assert!(!list.contains("no_picture"), "{facet}");
+        }
+    }
+
+    #[test]
+    fn without_the_notes_table_the_clause_is_absent_not_assumed() {
+        let list = candidate_sql(&Schema::DEFAULT, Mode::Full, 0, false);
+        assert!(!list.contains("pipeline_notes"), "{list}");
+        assert!(!list.contains("noted_at"), "{list}");
+    }
+
+    #[test]
+    fn both_lists_read_only_singles_in_the_schema_in_force() {
+        let full = sql(Mode::Full);
+        assert!(
+            full.contains("\"public\".marketplace_cards c"),
+            "{full}"
+        );
+        assert!(
+            full.contains("coalesce(nullif(c.item_kind, ''), 'single') = 'single'"),
+            "{full}"
+        );
+        assert!(
+            full.contains("coalesce(nullif(c.product_type, ''), 'card') = 'card'"),
+            "{full}"
+        );
+        assert!(
+            full.contains("order by c.imported_at desc nulls last, c.ct_id"),
+            "{full}"
+        );
+        // Full asks for text, footer asks for a name; neither asks for both.
+        assert!(full.contains("marketplace_card_ocr o"), "{full}");
+        assert!(!full.contains("a.blueprint_id = c.ct_id"), "{full}");
+        let footer = sql(Mode::Footer);
+        assert!(
+            footer.contains("marketplace_blueprint_artists a where a.blueprint_id = c.ct_id"),
+            "{footer}"
+        );
+        assert!(!footer.contains("marketplace_card_ocr"), "{footer}");
+        // A set filter is a bind parameter, never interpolated text.
+        let scoped = candidate_sql(&Schema::DEFAULT, Mode::Full, 2, true);
+        assert!(scoped.contains("c.set_name = any($1::text[])"), "{scoped}");
+        assert!(!sql(Mode::Full).contains("any($1"), "no sets, no filter");
+    }
 }

@@ -18,6 +18,12 @@ pub const TEST_URL_ENV: &str = "NEWSET_TEST_DATABASE_URL";
 /// test points it at a throwaway schema of its own.
 pub const SCHEMA_ENV: &str = "NEWSET_SCHEMA";
 pub const DEFAULT_SCHEMA: &str = "public";
+/// How long an `ocr/no_ocr` or `artist/no_illus_line` note keeps a card out of the
+/// work lists: OCR is rerun and a card that once showed no credit line may yet
+/// have one, so a note that old is a hint, not a verdict. The other reasons —
+/// `unknown_name` waits for a human and `no_picture` waits for a picture — never
+/// expire on their own.
+pub const NOTE_EXPIRY_DAYS: i64 = 30;
 /// The only database `--apply` may write when it is not the test database.
 pub const PRODUCTION_DATABASE: &str = "pokoin_marketplace";
 /// Migration 149: the table this tool notes into.
@@ -26,6 +32,12 @@ pub const NOTES_TABLE: &str = "marketplace_card_pipeline_notes";
 /// A statement that reads the whole artist book must not be killed by an idle
 /// writer, and must not hold a connection forever either.
 pub const STATEMENT_TIMEOUT: &str = "600s";
+/// The nationalities the western OCR program reads. `french` belongs here because
+/// the original script says so: `WESTERN = new Set(['western', 'american',
+/// 'french'])` at `scripts/fill-missing-artists-from-ocr-io.js:30`. Anything else
+/// — japanese, korean, indonesian, and a set with no expansions row — is footer
+/// work.
+pub const WESTERN: [&str; 3] = ["western", "american", "french"];
 
 /// Where the URL came from, which is what decides whether a non-production
 /// database may be written.
@@ -50,8 +62,21 @@ impl UrlSource {
 pub struct Schema(&'static str);
 
 impl Schema {
+    /// The schema in force when `NEWSET_SCHEMA` is unset — and the one a test URL
+    /// may not write (`Db::require_writable`).
+    pub const DEFAULT: Schema = Schema(DEFAULT_SCHEMA);
+
     pub fn table(&self, name: &str) -> String {
         format!("\"{}\".{}", self.0, name)
+    }
+
+    /// The bare name, for `to_regprocedure` and other catalog lookups.
+    pub fn name(&self) -> &'static str {
+        self.0
+    }
+
+    pub fn is_default(&self) -> bool {
+        self.0 == DEFAULT_SCHEMA
     }
 }
 
@@ -61,7 +86,7 @@ pub fn schema_ident() -> Result<Schema, String> {
     let raw = std::env::var(SCHEMA_ENV).unwrap_or_default();
     let value = raw.trim();
     if value.is_empty() {
-        return Ok(Schema(DEFAULT_SCHEMA));
+        return Ok(Schema::DEFAULT);
     }
     let ok = value.len() <= 63
         && value.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
@@ -162,6 +187,16 @@ impl Db {
     /// The database-name rule for `--apply`, checked on the server so a URL
     /// cannot claim to be something it is not.
     pub async fn require_writable(&mut self) -> Result<(), String> {
+        // The schema rule comes first and asks no query: a test URL pointed at the
+        // default schema is refused whatever else is true of the database.
+        if self.source == UrlSource::TestEnv && self.schema.is_default() {
+            return Err(format!(
+                "refusing to write: the URL came from {} and {SCHEMA_ENV} is not set, so the \
+                 tool would write into the default schema `{DEFAULT_SCHEMA}` — name a throwaway \
+                 schema in {SCHEMA_ENV}, or use {WRITER_URL_ENV} for the real book",
+                self.source.env()
+            ));
+        }
         self.require_notes_table()?;
         let database: String = sqlx::query_scalar("select current_database()")
             .fetch_one(&mut self.conn)
@@ -220,4 +255,53 @@ pub async fn pairs(conn: &mut PgConnection, sql: &str) -> Result<Vec<(String, i6
             )
         })
         .collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_connection_string_never_leaves_in_an_error() {
+        let url = "postgres://writer:sup3rs3cret@15t.internal:5432/pokoin_marketplace";
+        let text = redact(&format!("cannot connect to the marketplace writer: {url}"), url);
+        assert!(!text.contains("sup3rs3cret"), "{text}");
+        assert!(!text.contains("writer:"), "{text}");
+        assert!(text.starts_with("cannot connect to the marketplace writer: "));
+        // A message that does not quote the URL at all comes back unchanged.
+        let plain = redact("relation does not exist", url);
+        assert_eq!(plain, "relation does not exist");
+    }
+
+    #[test]
+    fn a_schema_name_is_a_plain_identifier_or_nothing() {
+        assert_eq!(Schema::DEFAULT.name(), DEFAULT_SCHEMA);
+        assert!(Schema::DEFAULT.is_default());
+        assert_eq!(
+            Schema::DEFAULT.table("x"),
+            "\"public\".x",
+            "the write target is always schema-qualified"
+        );
+        assert!(!Schema("scratch_1").is_default());
+        assert_eq!(UrlSource::WriterEnv.env(), WRITER_URL_ENV);
+        assert_eq!(UrlSource::TestEnv.env(), TEST_URL_ENV);
+        assert_eq!(NOTE_EXPIRY_DAYS, 30);
+    }
+
+    #[test]
+    fn the_western_list_and_the_test_url_env_are_the_ones_the_tool_uses() {
+        assert_eq!(WESTERN, ["western", "american", "french"]);
+        assert_eq!(PRODUCTION_DATABASE, "pokoin_marketplace");
+        assert_eq!(NOTES_TABLE, "marketplace_card_pipeline_notes");
+        assert_eq!(
+            NOTES_SQL_FILE,
+            "scripts/sql/149_newset_pipeline_notes.sql"
+        );
+    }
+
+    #[test]
+    fn a_schema_is_always_quoted_and_the_western_list_is_the_shared_one() {
+        assert_eq!(Schema("scratch_1").table("x"), "\"scratch_1\".x");
+        assert_eq!(WESTERN, ["western", "american", "french"]);
+    }
 }
