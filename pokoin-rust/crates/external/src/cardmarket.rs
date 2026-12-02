@@ -341,4 +341,38 @@ pub async fn matches(db:&DbPools,game:&str,id:&str,hint:&str,locale:&str)->ApiRe
             search_fallback(&many, "en", "pokemon")
         );
     }
+    #[test]
+    fn the_private_row_keys_stay_inside_the_row() {
+        let row = json!({"card_id":"836960","name":"Rotom","expansion_name":"Delta Reign","expansion_number":"034","card_market_ids":[918850],"confirmed_blueprint_id":"418480","cardmarket_url":SHARPEDO_V1,"cardmarket_locale":"en","priority":0});
+        let address = generated(&row, "pokemon", "en").unwrap();
+        assert_eq!(
+            address,
+            "https://www.cardmarket.com/en/Pokemon/Products?idProduct=918850"
+        );
+        let redirect = json!({"url":address});
+        let stored = merge_matches(&[], &[row], "en");
+        assert_eq!(
+            stored.iter().map(|m| m.source).collect::<Vec<_>>(),
+            vec!["verified_link"]
+        );
+        let primary = stored.first().map(|m| m.url.clone()).unwrap_or_default();
+        assert_eq!(primary, SHARPEDO_V1);
+        let body = json!({"primary": primary, "matches": stored});
+        let wire = format!(
+            "{}{}",
+            serde_json::to_string(&body).unwrap(),
+            serde_json::to_string(&redirect).unwrap()
+        );
+        assert!(!wire.contains("confirmed_blueprint_id") && !wire.contains("card_market_ids"));
+        let keys = |value: &Value| {
+            let mut k: Vec<String> = value
+                .as_object()
+                .map(|o| o.keys().cloned().collect())
+                .unwrap_or_default();
+            k.sort_unstable();
+            k
+        };
+        assert_eq!(keys(&body["matches"][0]), vec!["label", "source", "url"]);
+        assert_eq!(keys(&redirect), vec!["url"]);
+    }
 }
