@@ -150,6 +150,9 @@ async fn mobile_activity_is_private_and_paginates_legacy_and_current_records() {
             .unwrap();
     }
 
+    std::env::set_var("POKOIN_LISTING_SYNC_WORKER", "0");
+    std::env::set_var("POKOIN_SELLER_WEBHOOK_WORKER", "0");
+    std::env::set_var("POKOIN_SELLER_BOOK_WORKER", "0");
     let pool = sqlx::postgres::PgPoolOptions::new()
         .connect_lazy("postgres://127.0.0.1:1/none")
         .unwrap();
