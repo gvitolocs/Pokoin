@@ -10,7 +10,7 @@ use serde_json::Value;
 use crate::fx::{FxMap, FxSet};
 
 use crate::engine::{Day, Engine, Episode, Reason, Status, MIN_AGE_DAYS};
-use crate::listing::{round_pkn, sold_condition, Listing, Strings, EMPTY};
+use crate::listing::{round_pkn, sold_condition, Listing, Strings, EMPTY, REVERSE_FACET};
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct SoldKey {
@@ -18,7 +18,7 @@ pub struct SoldKey {
     pub day: Day,
     pub condition: String,
     pub language: String,
-    /// Pokémon reverse holo; the game's foil elsewhere.
+    /// Pokémon: a reverse holo only. Every other game: any foil facet — [`row_reverse`].
     pub reverse: bool,
     pub first_edition: bool,
     pub graded: bool,
@@ -237,6 +237,57 @@ pub fn key_diff(
     (only_stored, only_ours)
 }
 
+/// How many rows differ from a stored row in `reverse` and nothing else: same blueprint,
+/// same night, same condition, language, edition and grading, the flag the other way.
+/// `--compare` prints it per database, because that one field is the whole of the Pokémon
+/// facet rule [`row_reverse`] changed and the lead has to see its size on production
+/// before any write. A pair is counted once, and only when both sides actually have the
+/// row, so a night the engine never priced contributes nothing.
+pub fn reverse_only_pairs(
+    stored: &[SoldRow],
+    ours: &[SoldRow],
+    examples: usize,
+) -> (usize, Vec<String>) {
+    use std::collections::HashMap;
+
+    // The key without the flag: what two rows must share to be the same row arguing about
+    // one column.
+    type Slot<'a> = (i64, Day, &'a str, &'a str, bool, bool);
+    fn slot(row: &SoldRow) -> Slot<'_> {
+        (
+            row.key.blueprint,
+            row.key.day,
+            row.key.condition.as_str(),
+            row.key.language.as_str(),
+            row.key.first_edition,
+            row.key.graded,
+        )
+    }
+    let mut open: HashMap<Slot<'_>, Vec<&SoldRow>> = HashMap::new();
+    for row in ours {
+        open.entry(slot(row)).or_default().push(row);
+    }
+    let mut pairs = 0;
+    let mut out: Vec<String> = Vec::new();
+    for row in stored {
+        let Some(candidates) = open.get_mut(&slot(row)) else {
+            continue;
+        };
+        let Some(found) = candidates
+            .iter()
+            .position(|other| other.key.reverse != row.key.reverse)
+        else {
+            continue;
+        };
+        let other = candidates.remove(found);
+        pairs += 1;
+        if out.len() < examples {
+            out.push(format!("{} -> {}", row.key_text(), other.key_text()));
+        }
+    }
+    (pairs, out)
+}
+
 /// A removed-listing "sale" priced more than this many times its facet's
 /// reference is an overpriced ask a seller pulled, not a copy that changed hands.
 /// The row stays in `cardtrader_market_listing_removed_history` untouched; only
@@ -275,6 +326,10 @@ pub(crate) struct FacetKey {
     blueprint: i64,
     condition: u32,
     language: u32,
+    /// The listing's whole foil facet, not the row's collapsed `reverse` boolean: a
+    /// reverse holo and a cold foil are separate reference sets, so neither ever caps the
+    /// other. The row key [`row_reverse`] folds them for Pokémon because that is the
+    /// column `cardtrader_sold_daily` has; the cap has no reason to.
     foil: u32,
     first_edition: bool,
     graded: bool,
@@ -561,6 +616,7 @@ fn sale_of(
     episode: &Episode,
     sale_days: &FxMap<u64, BTreeSet<Day>>,
     live: &FxSet<u64>,
+    pokemon: bool,
 ) -> Result<Sale, Drop> {
     if !episode.reason.is_sale() {
         // The engine already names a young removal its own reason, so the two rules that
@@ -595,7 +651,7 @@ fn sale_of(
         }
     }
     let facet = FacetKey::of(&episode.listing);
-    let Some(key) = sold_key(strings, &episode.listing, episode.removed_day) else {
+    let Some(key) = sold_key(strings, &episode.listing, episode.removed_day, pokemon) else {
         return Err(Drop::NoKey);
     };
     Ok(Sale {
@@ -609,9 +665,30 @@ fn sale_of(
     })
 }
 
+/// The row's `reverse` column from the listing's foil facet.
+///
+/// Pokémon: [`crate::listing::listing_is_reverse`], so a cold foil, a rainbow foil or a
+/// "Gold Cold Foil" is an ordinary copy of the printing and only a reverse holo is
+/// `reverse` — exactly what
+/// `refresh_cardtrader_sold_daily` writes (`scripts/sql/cardtrader-listing-qty-diff.sql:72`-`86`,
+/// called at `scripts/sql/sanitize-same-stack-still-listed-inferred-sales.sql:142`-`146`) and
+/// what the sold graph's reader expects (`crates/external/src/price_sources.rs:98`-`101`:
+/// "Pokémon's only finish is reverse"). Before this rule the engine wrote any facet as
+/// `reverse`, which folded a Pokémon cold-foil sale into its reverse-holo row.
+///
+/// Every other game: any foil facet, unchanged, because the 15 game databases were filled
+/// that way and their readers still read it that way.
+pub fn row_reverse(pokemon: bool, facet: &str) -> bool {
+    if pokemon {
+        facet == REVERSE_FACET
+    } else {
+        !facet.is_empty()
+    }
+}
+
 /// The row's sold facet: the collapsed condition and the sold language, exactly
 /// as the graph's slices read them.
-fn sold_key(strings: &Strings, listing: &Listing, day: Day) -> Option<SoldKey> {
+fn sold_key(strings: &Strings, listing: &Listing, day: Day, pokemon: bool) -> Option<SoldKey> {
     let condition = strings.get(listing.condition);
     let condition = if condition.is_empty() {
         "NM"
@@ -628,7 +705,7 @@ fn sold_key(strings: &Strings, listing: &Listing, day: Day) -> Option<SoldKey> {
         day,
         condition,
         language,
-        reverse: listing.foil != EMPTY,
+        reverse: row_reverse(pokemon, strings.get(listing.foil)),
         first_edition: listing.first_edition,
         graded: listing.graded,
     })
@@ -686,7 +763,7 @@ pub fn sold_rows_guarded(
     let mut sales: Vec<Sale> = Vec::new();
     let mut drops: BTreeMap<Drop, usize> = BTreeMap::new();
     for episode in engine.episodes.iter() {
-        match sale_of(strings, episode, &sale_days, &live) {
+        match sale_of(strings, episode, &sale_days, &live, engine.pokemon) {
             Ok(sale) => sales.push(sale),
             Err(drop) => {
                 if episode.removed_day >= from && episode.removed_day <= to {
@@ -1193,5 +1270,64 @@ mod tests {
         let (only_stored, _) = key_diff(&stored, &ours, &rewritten, 3);
         assert_eq!(only_stored["language"].count, 12);
         assert_eq!(only_stored["language"].examples.len(), 3);
+    }
+
+    /// Pokémon's row rule is `cardtrader_listing_is_reverse` and nothing else; every other
+    /// game keeps the facet-folded mapping its stored rows were written with.
+    #[test]
+    fn only_a_reverse_holo_is_reverse_on_pokemon() {
+        for (facet, pokemon, wanted) in [
+            ("", false, false),
+            ("", true, false),
+            ("reverse", true, true),
+            ("reverse", false, true),
+            // The production defect: these folded into the reverse row.
+            ("foil", true, false),
+            ("rainbow foil", true, false),
+            ("cold foil", true, false),
+            ("gold cold foil", true, false),
+            // Unchanged for the other games.
+            ("foil", false, true),
+            ("rainbow foil", false, true),
+            ("cold foil", false, true),
+        ] {
+            assert_eq!(
+                row_reverse(pokemon, facet),
+                wanted,
+                "row_reverse({pokemon}, {facet:?})"
+            );
+        }
+    }
+
+    /// The `--compare` count of rows whose only difference from the stored row is `reverse`:
+    /// one pair per row, and nothing that differs in another field.
+    #[test]
+    fn reverse_only_pairs_counts_the_rows_the_rule_moves() {
+        let stored = [row(1, 10, "NM", "EN", true, false, false)];
+        let ours = [row(1, 10, "NM", "EN", false, false, false)];
+        let (pairs, examples) = reverse_only_pairs(&stored, &ours, 10);
+        assert_eq!(pairs, 1);
+        assert_eq!(examples.len(), 1);
+        assert!(
+            examples[0].contains("rev=true") && examples[0].contains("rev=false"),
+            "{examples:?}"
+        );
+        // Another field apart is not this rule, and neither is a row with no partner.
+        let apart = [row(1, 10, "MP", "EN", false, false, false)];
+        assert_eq!(reverse_only_pairs(&stored, &apart, 10).0, 0);
+        assert_eq!(reverse_only_pairs(&stored, &[], 10).0, 0);
+        // One stored row pairs with one engine row: an extra on either side is not a pair.
+        let stored_two = [
+            row(2, 10, "NM", "EN", true, false, false),
+            row(2, 10, "NM", "EN", true, false, true),
+        ];
+        let ours_two = [
+            row(2, 10, "NM", "EN", false, false, false),
+            row(2, 10, "NM", "EN", false, false, true),
+        ];
+        assert_eq!(reverse_only_pairs(&stored_two, &ours_two, 10).0, 2);
+        assert_eq!(reverse_only_pairs(&stored_two, &ours_two[..1], 10).0, 1);
+        // The example limit holds, as everywhere else in the diff.
+        assert_eq!(reverse_only_pairs(&stored_two, &ours_two, 1).1.len(), 1);
     }
 }
