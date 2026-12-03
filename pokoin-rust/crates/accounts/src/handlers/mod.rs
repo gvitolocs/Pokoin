@@ -1,5 +1,6 @@
 //! Shared handler helpers: CORS, bearer extraction, JSON bodies and responses.
 
+pub mod account_profile;
 pub mod associate;
 pub mod auth;
 pub mod cardrails;

@@ -1025,6 +1025,57 @@ async fn an_insufficient_transfer_is_refused_and_changes_nothing() {
 }
 
 #[tokio::test]
+async fn mobile_order_detail_has_distinct_buyer_and_seller_views() {
+    let (app, store, _) = harness_with_store(|_| {}).await;
+    store
+        .create_document(
+            "orders",
+            "mobile-order",
+            &json!({
+                "buyerUid": "buyer",
+                "sellerUids": ["seller-a", "seller-b"],
+                "createdAt": "2026-10-04T00:00:00Z",
+                "totalPkn": 91,
+                "paymentStatus": "paid",
+                "buyerEmail": "private@example.test",
+                "items": [
+                    {"sellerUid": "seller-a", "listingId": "l1", "quantity": 2, "unitPricePkn": 15},
+                    {"sellerUid": "seller-b", "listingId": "l2", "quantity": 3, "unitPricePkn": 20}
+                ]
+            }),
+        )
+        .await
+        .unwrap();
+    let path = "/api/marketplace-orders?action=detail&orderId=mobile-order";
+    let (status, body) = call_as(&app, "uid:seller-a", "GET", path, None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["order"]["sellerItemsSubtotalPkn"], 30);
+    assert_eq!(body["order"]["items"].as_array().unwrap().len(), 1);
+    assert_eq!(body["order"]["items"][0]["listingId"], "l1");
+    assert!(body["order"].get("totalPkn").is_none());
+    let (status, body) = call_as(&app, "uid:buyer", "GET", path, None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["order"]["totalPkn"], 91);
+    assert_eq!(body["order"]["items"].as_array().unwrap().len(), 2);
+    assert!(body["order"].get("buyerEmail").is_none());
+    assert_eq!(
+        call_as(&app, "uid:outsider", "GET", path, None).await,
+        call_as(
+            &app,
+            "uid:outsider",
+            "GET",
+            "/api/marketplace-orders?action=detail&orderId=missing",
+            None
+        )
+        .await
+    );
+    assert_eq!(
+        call_as(&app, "uid:outsider", "GET", path, None).await.0,
+        StatusCode::NOT_FOUND
+    );
+}
+
+#[tokio::test]
 async fn money_request_create_list_pay_over_the_real_router() {
     let (app, firestore) = harness().await;
     // Registry + profiles the handlers resolve through.

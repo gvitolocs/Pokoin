@@ -247,6 +247,10 @@ pub fn router(state: DomainState) -> Router {
         )
         // PKN wallet
         .route(
+            "/api/marketplace-wallet-activity",
+            get(handlers::mobile_activity::wallet_activity),
+        )
+        .route(
             "/api/top-up-account-balance",
             post(handlers::wallet::top_up_account_balance),
         )
@@ -412,6 +416,7 @@ mod tests {
             ("POST", "/api/unlock-silver"),
             ("GET", "/api/extension-download"),
             ("GET", "/api/money-request"),
+            ("GET", "/api/marketplace-wallet-activity"),
             ("POST", "/api/money-request"),
             ("POST", "/api/earn-pkn"),
             ("OPTIONS", "/api/earn-pkn"),

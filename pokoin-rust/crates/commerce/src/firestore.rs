@@ -297,11 +297,28 @@ impl FirestoreClient {
         paths: &[String],
         transaction: &str,
     ) -> Result<Vec<Option<Value>>, StoreError> {
+        self.batch_get(paths, Some(transaction)).await
+    }
+
+    /// Fetch known document paths outside a transaction in one request.
+    pub async fn get_documents(&self, paths: &[String]) -> Result<Vec<Option<Value>>, StoreError> {
+        self.batch_get(paths, None).await
+    }
+
+    async fn batch_get(
+        &self,
+        paths: &[String],
+        transaction: Option<&str>,
+    ) -> Result<Vec<Option<Value>>, StoreError> {
         let names: Vec<String> = paths.iter().map(|path| resource_name(path)).collect();
         let url = format!("{}/../documents:batchGet", self.base);
+        let payload = match transaction {
+            Some(transaction) => json!({ "documents": names, "transaction": transaction }),
+            None => json!({ "documents": names }),
+        };
         let request = self.authorized(self.http.post(&url)).await?;
         let response = request
-            .json(&json!({ "documents": names, "transaction": transaction }))
+            .json(&payload)
             .timeout(Duration::from_secs(10))
             .send()
             .await
@@ -997,6 +1014,8 @@ pub struct StructuredQuery {
     pub order_by: Vec<OrderBy>,
     pub limit: Option<u32>,
     pub parent_document: Option<String>,
+    start_at: Option<Value>,
+    end_at: Option<Value>,
 }
 
 impl StructuredQuery {
@@ -1007,6 +1026,8 @@ impl StructuredQuery {
             order_by: Vec::new(),
             limit: None,
             parent_document: None,
+            start_at: None,
+            end_at: None,
         }
     }
 
@@ -1027,6 +1048,13 @@ impl StructuredQuery {
 
     pub fn limit(mut self, limit: u32) -> Self {
         self.limit = Some(limit);
+        self
+    }
+
+    /// Bounds with Firestore-encoded values, including timestamp and reference types.
+    pub fn cursor_bounds(mut self, start: Vec<Value>, inclusive: bool, end: Vec<Value>) -> Self {
+        self.start_at = Some(json!({ "values": start, "before": inclusive }));
+        self.end_at = Some(json!({ "values": end, "before": false }));
         self
     }
 
@@ -1059,6 +1087,12 @@ impl StructuredQuery {
         }
         if let Some(limit) = self.limit {
             query.insert("limit".into(), json!(limit));
+        }
+        if let Some(start_at) = &self.start_at {
+            query.insert("startAt".into(), start_at.clone());
+        }
+        if let Some(end_at) = &self.end_at {
+            query.insert("endAt".into(), end_at.clone());
         }
         Value::Object(query)
     }

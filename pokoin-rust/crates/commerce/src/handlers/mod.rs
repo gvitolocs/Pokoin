@@ -7,6 +7,7 @@ pub mod channel_sync;
 pub mod crypto;
 pub mod extension;
 pub mod listings;
+pub mod mobile_activity;
 pub mod orders;
 pub mod pricer;
 pub mod seller;
