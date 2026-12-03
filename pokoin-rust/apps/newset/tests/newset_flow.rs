@@ -5,14 +5,17 @@
 //! test prints the skip line and passes — a missing database is not a failing
 //! change. The lead runs it against a copy of the nezopt writer.
 //!
-//! The schema is random and dropped by the `Drop` of [`Fixture`], which also
-//! runs while a failing assertion unwinds. The tool reaches it through
+//! The schema is random, is dropped by [`Fixture::drop_schema`] at the end of the
+//! happy path and by the `Drop` of [`Fixture`] — which also runs while a failing
+//! assertion unwinds. Both paths carry the URL, not a session: a connection
+//! belongs to the runtime that opened it, and a test that has stopped polling its
+//! own cannot drive it from another thread. The tool reaches the schema through
 //! `NEWSET_SCHEMA`, so the SQL that runs against `public` in production is what
 //! is exercised here.
 
 use std::path::Path;
 use std::process::Command as Exec;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use newset::db::PRODUCTION_DATABASE;
 use sqlx::postgres::PgConnectOptions;
@@ -22,6 +25,9 @@ const BIN: &str = env!("CARGO_BIN_EXE_pokoin-newset");
 const WESTERN: &str = "Test Set";
 const OTHER: &str = "Test JP Set";
 const PLACEHOLDER: &str = "newset_flow_placeholder";
+/// How long the teardown may take before the fixture stops waiting on it: a
+/// schema left behind is a nuisance, a test that never ends is worse.
+const TEARDOWN_SECONDS: u64 = 30;
 
 fn test_url() -> Option<String> {
     std::env::var("NEWSET_TEST_DATABASE_URL")
@@ -52,8 +58,14 @@ fn newset(url: &str, schema: &str, writer_url: Option<&str>, args: &[&str]) -> (
 /// in. Dropping it removes both, panic or not.
 struct Fixture {
     schema: String,
+    /// What the teardown reconnects with. A `PgConnection` belongs to the runtime
+    /// that opened it: driven from another thread by a test that has stopped
+    /// polling that runtime, its reply is never read and the teardown hangs.
+    url: String,
     conn: Option<PgConnection>,
     dir: std::path::PathBuf,
+    /// Set once the schema is gone, so the `Drop` does not report it twice.
+    dropped: bool,
 }
 
 impl Fixture {
@@ -73,10 +85,17 @@ impl Fixture {
         std::fs::create_dir_all(&dir).map_err(|error| format!("cannot make {dir:?}: {error}"))?;
         let mut fixture = Fixture {
             schema,
+            url: url.to_string(),
             conn: Some(conn),
             dir,
+            dropped: false,
         };
-        fixture.create().await?;
+        // A fixture that is never returned has no `Drop` to run, so the schema a
+        // failed `create` left behind is removed here.
+        if let Err(error) = fixture.create().await {
+            fixture.drop_schema().await;
+            return Err(error);
+        }
         Ok(fixture)
     }
 
@@ -134,37 +153,110 @@ impl Fixture {
     fn path(&self, name: &str) -> String {
         self.dir.join(name).to_string_lossy().to_string()
     }
+
+    /// End the test's own session. While it lives it is a second session holding
+    /// locks on the schema, and the drop waits for them.
+    async fn close_conn(&mut self) {
+        let Some(conn) = self.conn.take() else {
+            return;
+        };
+        if let Err(error) = conn.close().await {
+            eprintln!("newset fixture: the test session did not close cleanly: {error}");
+        }
+    }
+
+    /// Drop the schema from the runtime that can await it, then say what happened.
+    /// The `Drop` below is the same teardown for a test that never gets here.
+    async fn drop_schema(&mut self) {
+        let outcome = self.teardown().run().await;
+        self.dropped = outcome.is_ok();
+        report_teardown(&self.schema, outcome);
+    }
+
+    /// The teardown, owned, so that either the test or the `Drop` thread can run
+    /// it on the runtime they are on.
+    fn teardown(&self) -> Teardown {
+        Teardown {
+            url: self.url.clone(),
+            schema: self.schema.clone(),
+        }
+    }
+}
+
+/// What a teardown needs, by value: the URL to reconnect with and the schema to
+/// remove.
+struct Teardown {
+    url: String,
+    schema: String,
+}
+
+impl Teardown {
+    /// Open a session of our own, drop the schema over it, close it — the whole of
+    /// it inside [`TEARDOWN_SECONDS`], so this cannot hang.
+    async fn run(self) -> Result<(), String> {
+        let Teardown { url, schema } = self;
+        let sql = format!("drop schema if exists \"{schema}\" cascade");
+        let work = async move {
+            let options: PgConnectOptions = url
+                .parse()
+                .map_err(|error| format!("the test URL does not parse: {error}"))?;
+            let mut conn = PgConnection::connect_with(&options)
+                .await
+                .map_err(|error| format!("the teardown could not connect: {error}"))?;
+            let dropped = sqlx::query(&sql)
+                .execute(&mut conn)
+                .await
+                .map(|_| ())
+                .map_err(|error| format!("{error}"));
+            let _ = conn.close().await;
+            dropped
+        };
+        match tokio::time::timeout(Duration::from_secs(TEARDOWN_SECONDS), work).await {
+            Ok(result) => result,
+            Err(_) => Err(format!(
+                "the teardown did not answer in {TEARDOWN_SECONDS} s"
+            )),
+        }
+    }
+}
+
+/// The one place the fixture's outcome is said out loud, so the test and the
+/// unwinding `Drop` report the same way. Never panics.
+fn report_teardown(schema: &str, outcome: Result<(), String>) {
+    match outcome {
+        Ok(()) => println!("newset fixture: schema {schema} dropped"),
+        Err(why) => eprintln!("newset fixture: the schema {schema} was left behind: {why}"),
+    }
 }
 
 impl Drop for Fixture {
     fn drop(&mut self) {
-        let Some(mut conn) = self.conn.take() else {
-            return;
-        };
         let schema = self.schema.clone();
         let dir = self.dir.clone();
-        // Drop cannot await, so the teardown gets its own current-thread
-        // runtime; a panic that unwinds into here still drops the schema.
-        let joined = std::thread::spawn(move || {
-            let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-            else {
-                return Err("no runtime for the teardown".to_string());
-            };
-            runtime.block_on(async move {
-                let sql = format!("drop schema if exists \"{schema}\" cascade");
-                sqlx::query(&sql)
-                    .execute(&mut conn)
-                    .await
-                    .map(|_| ())
-                    .map_err(|error| format!("{error}"))
+        // The test's session is not driven from here: its socket belongs to the
+        // test reactor, which by now has stopped polling it, so the answer to
+        // anything sent over it would never be read. Releasing it closes it.
+        self.conn = None;
+        if !self.dropped {
+            let teardown = self.teardown();
+            // Drop cannot await, so the teardown gets its own current-thread
+            // runtime, its own connection and its own deadline; a panic that
+            // unwinds into here still drops the schema.
+            let joined = std::thread::spawn(move || {
+                let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                else {
+                    return Err("no runtime for the teardown".to_string());
+                };
+                runtime.block_on(teardown.run())
             })
-        })
-        .join();
-        match joined {
-            Ok(Ok(())) => println!("newset fixture: schema dropped"),
-            other => eprintln!("newset fixture: the schema was left behind: {other:?}"),
+            .join();
+            let outcome = match joined {
+                Ok(result) => result,
+                Err(_) => Err("the teardown thread panicked".to_string()),
+            };
+            report_teardown(&schema, outcome);
         }
         std::fs::remove_dir_all(&dir).ok();
     }
@@ -1034,6 +1126,12 @@ async fn the_new_set_flow_lists_writes_notes_and_reports() {
         );
         assert!(!out.contains(&url), "the URL is never echoed back: {out}");
     }
+
+    // The end of the happy path is where an await is still possible: the test's
+    // session closes first, because a second session holds locks the drop waits
+    // for, and the schema then goes over one the teardown opens and closes itself.
+    fix.close_conn().await;
+    fix.drop_schema().await;
 }
 
 /// The same server, a database that is certainly not the production one.
