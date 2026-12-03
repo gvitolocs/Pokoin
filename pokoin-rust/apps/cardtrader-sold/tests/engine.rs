@@ -29,6 +29,14 @@ impl Book {
         }
     }
 
+    /// The same replay with Pokémon's row rule: the sold `reverse` column is a reverse holo
+    /// and no other foil (`game_id` 5, `sold::row_reverse`).
+    fn pokemon() -> Self {
+        let mut book = Self::new();
+        book.engine.pokemon = true;
+        book
+    }
+
     fn rows(&mut self, products: &[serde_json::Value]) -> Vec<Listing> {
         products
             .iter()
@@ -1094,4 +1102,164 @@ fn the_compare_counts_the_removals_that_never_became_a_row() {
     // The names are what the report prints, so they stay readable.
     assert_eq!(Drop::TooYoung.name(), "listed_under_three_days");
     assert_eq!(Drop::NotSale.name(), "not_a_sale_reason");
+}
+
+/// A Pokémon listing of blueprint `blueprint`, priced in cents: `facet` is the finish
+/// property CardTrader names it with (`pokemon_reverse`, `pokemon_cold_foil`, …), and
+/// `None` is a plain copy.
+fn pokemon(
+    id: u64,
+    blueprint: i64,
+    seller: u64,
+    cents: i64,
+    facet: Option<(&str, &str)>,
+) -> serde_json::Value {
+    let mut p = product(id, blueprint, seller, 1, cents);
+    p["properties_hash"] = json!({"condition": "Near Mint", "pokemon_language": "en"});
+    if let Some((key, value)) = facet {
+        p["properties_hash"][key] = json!(value);
+    }
+    p
+}
+
+/// `cardtrader_listing_is_reverse` is the whole of Pokémon's `reverse` column: a cold foil
+/// is an ordinary copy of its printing, so its sale lands in the `reverse = false` row and
+/// the reverse holo's in its own. Folded together, as this engine used to fold them, the
+/// two would be one row with one median.
+#[test]
+fn a_pokemon_cold_foil_is_not_a_reverse_holo() {
+    let mut b = Book::pokemon();
+    let cold = pokemon(1, 7, 7, 3_000, Some(("pokemon_cold_foil", "Cold Foil")));
+    let rainbow = pokemon(
+        2,
+        7,
+        8,
+        3_000,
+        Some(("pokemon_rainbow_foil", "Rainbow Foil")),
+    );
+    let holo = pokemon(3, 7, 9, 3_100, Some(("pokemon_reverse", "true")));
+    let plain = pokemon(4, 7, 10, 5_000, None);
+    let plain2 = pokemon(5, 7, 11, 5_200, None);
+    for day in 0..4 {
+        b.night(
+            day,
+            &[
+                cold.clone(),
+                rainbow.clone(),
+                holo.clone(),
+                plain.clone(),
+                plain2.clone(),
+            ],
+        );
+    }
+    for day in 4..10 {
+        b.night(day, &[plain.clone(), plain2.clone()]);
+    }
+    let rows = sold_rows(&b.engine, &b.shaper.strings, D0, D0 + 9);
+    let facets: Vec<(bool, i32, f64)> = rows
+        .iter()
+        .map(|row| (row.key.reverse, row.key.day - D0, row.median_pkn))
+        .collect();
+    // The two non-reverse foils share the ordinary row (6000, 6000); the holo is its own.
+    assert_eq!(facets, vec![(false, 4, 6_000.0), (true, 4, 6_200.0)]);
+    assert_eq!(
+        rows[0].sold_qty, 2,
+        "cold foil and rainbow foil sold together"
+    );
+}
+
+/// A reverse holo is `reverse`, and only that: the same book with no reverse listing has no
+/// `reverse` row at all, however many foil copies it sold.
+#[test]
+fn a_pokemon_reverse_holo_is_reverse() {
+    let mut b = Book::pokemon();
+    let holo = pokemon(1, 7, 7, 3_000, Some(("pokemon_reverse", "true")));
+    let plain = pokemon(2, 7, 8, 5_000, None);
+    let plain2 = pokemon(3, 7, 9, 5_200, None);
+    for day in 0..4 {
+        b.night(day, &[holo.clone(), plain.clone(), plain2.clone()]);
+    }
+    for day in 4..10 {
+        b.night(day, &[plain.clone(), plain2.clone()]);
+    }
+    let rows = sold_rows(&b.engine, &b.shaper.strings, D0, D0 + 9);
+    assert_eq!(
+        rows.len(),
+        1,
+        "{:?}",
+        rows.iter().map(|row| &row.key).collect::<Vec<_>>()
+    );
+    assert!(rows[0].key.reverse, "a reverse holo is the reverse row");
+    assert_eq!(rows[0].median_pkn, 6_000.0);
+}
+
+/// The other 15 databases were filled with any foil facet folded into `reverse`, and the
+/// readers still read it that way (`crates/external/src/price_sources.rs:98`-`101`), so a
+/// Magic book is untouched: its foil copies keep plotting as `reverse`.
+#[test]
+fn a_magic_foil_still_plots_as_reverse() {
+    let mut b = Book::new();
+    assert!(!b.engine.pokemon, "Magic is not the Pokémon database");
+    let mut foil = product(51, 5, 7, 1, 3_000);
+    foil["properties_hash"]["mtg_foil"] = json!(true);
+    let mut second = product(52, 5, 8, 1, 3_200);
+    second["properties_hash"]["mtg_foil"] = json!(true);
+    let plain = product(53, 5, 9, 1, 9_000);
+    for day in 0..4 {
+        b.night(day, &[foil.clone(), second.clone(), plain.clone()]);
+    }
+    for day in 4..10 {
+        b.night(day, std::slice::from_ref(&plain));
+    }
+    let rows = sold_rows(&b.engine, &b.shaper.strings, D0, D0 + 9);
+    assert_eq!(rows.len(), 1);
+    assert!(rows[0].key.reverse, "a Magic foil is still the reverse row");
+    assert_eq!(rows[0].median_pkn, 6_200.0);
+}
+
+/// A cap is the cheapest *other* copy of the same facet, and the facet the cap groups by is
+/// the listing's whole foil value, not the row's collapsed `reverse` column. So a 0.10 EUR
+/// cold foil never prices a reverse holo's sale, and a 0.10 EUR reverse holo never prices a
+/// cold foil's — even though on Pokémon both now share one row with the plain copies.
+#[test]
+fn the_cap_never_crosses_a_reverse_holo_and_a_foil() {
+    let mut b = Book::pokemon();
+    // Blueprint 7: the reverse holo leaves at 30 EUR while a cold foil asks 0.10 EUR.
+    let holo = pokemon(71, 7, 7, 3_000, Some(("pokemon_reverse", "true")));
+    let cheap_cold = pokemon(72, 7, 8, 10, Some(("pokemon_cold_foil", "Cold Foil")));
+    // Blueprint 8: the same pair the other way round.
+    let cold = pokemon(81, 8, 7, 3_000, Some(("pokemon_cold_foil", "Cold Foil")));
+    let cheap_holo = pokemon(82, 8, 8, 10, Some(("pokemon_reverse", "true")));
+    let plain = pokemon(90, 7, 9, 9_000, None);
+    let plain8 = pokemon(91, 8, 10, 9_000, None);
+    for day in 0..4 {
+        b.night(
+            day,
+            &[
+                holo.clone(),
+                cold.clone(),
+                cheap_cold.clone(),
+                cheap_holo.clone(),
+                plain.clone(),
+                plain8.clone(),
+            ],
+        );
+    }
+    for day in 4..10 {
+        b.night(
+            day,
+            &[
+                cheap_cold.clone(),
+                cheap_holo.clone(),
+                plain.clone(),
+                plain8.clone(),
+            ],
+        );
+    }
+    let rows = sold_rows(&b.engine, &b.shaper.strings, D0, D0 + 9);
+    let facets: Vec<(i64, bool, f64)> = rows
+        .iter()
+        .map(|row| (row.key.blueprint, row.key.reverse, row.median_pkn))
+        .collect();
+    assert_eq!(facets, vec![(7, true, 6_000.0), (8, false, 6_000.0)]);
 }

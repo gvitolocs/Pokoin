@@ -202,7 +202,7 @@ async fn run_game(
     // it two writers would overwrite each other every night. The refusal is per database,
     // so the other games and a measuring --dry-run are unaffected.
     let mut claims_days = false;
-    if game.game_id == 5 {
+    if game.is_pokemon() {
         let Some(((user, password), port)) = login else {
             report["error"] =
                 json!("Pokémon needs the database login: its nationality and its ownership ledger are both there");
@@ -247,6 +247,9 @@ async fn run_game(
     }
     let mut shaper = Shaper::new(rate, nationality);
     let mut engine = Engine::default();
+    // The sold row's `reverse` column is a reverse holo here and any foil facet
+    // elsewhere: the other games' stored rows and their readers agree on that today.
+    engine.pokemon = game.is_pokemon();
     let mut night_reports = Vec::new();
     // The nights this game actually has a book on: a night without one is not rewritten,
     // because the replay cannot say what left the facet that night.
@@ -630,6 +633,14 @@ fn compare_diff(before: &[SoldRow], after: &[SoldRow], top: usize) -> Value {
     })
 }
 
+/// The `--compare` line for the one column whose meaning this engine changed on Pokémon:
+/// rows that pair with a stored row on every key field except `reverse`. Every other game
+/// must read zero — its mapping is deliberately untouched.
+fn reverse_only(stored: &[SoldRow], ours: &[SoldRow]) -> Value {
+    let (rows, examples) = crate::sold::reverse_only_pairs(stored, ours, 10);
+    json!({"rows": rows, "examples": examples})
+}
+
 /// Our rows against the stored ones (the Pokémon parity check). `rewritten` is the set of
 /// days this pass would actually replace: a difference on a night the replay has no book
 /// for is reported as such rather than blamed on a rule.
@@ -708,6 +719,10 @@ async fn compare(
     }
     let stored_rows = stored.iter().map(SoldRow::from_json).collect::<Vec<_>>();
     let diff = compare_diff(&stored_rows, rows, 20);
+    // The one column whose Pokémon meaning this engine changed: rows that pair up on every
+    // other key field and disagree only on `reverse`. Counted per database so a dry run
+    // shows what the rule moves before anything is written.
+    let reverse_only = reverse_only(&stored_rows, rows);
     // Which keys disagree, not just how many: the row-count difference is the sum of
     // these buckets, and each one says whether to read the engine or the SQL.
     let (only_stored, only_ours) = crate::sold::key_diff(&stored_rows, rows, rewritten, 10);
@@ -739,6 +754,7 @@ async fn compare(
         "medianSumChange": diff["medianSumChange"],
         "largestChanges": diff["largestChanges"],
         "keyDiff": json!({"onlyStored": buckets(&only_stored), "onlyEngine": buckets(&only_ours)}),
+        "reverseOnly": reverse_only,
         "byDay": by_day.iter().map(|(day, v)| json!({"day": day, "oursRows": v[0], "storedRows": v[1],
             "oursQty": v[2], "storedQty": v[3], "bothKeys": v[4], "sameMedian": v[5]})).collect::<Vec<_>>(),
     }))
@@ -747,6 +763,24 @@ async fn compare(
 /// The `--compare` line on the difference in keys, largest reason first, so a row-count
 /// gap is readable off the run log without the JSON.
 fn print_key_diff(slug: &str, value: &Value) {
+    // One line per database for the `reverse` rule, whose two sides are the same row:
+    // the count is what the Pokémon facet fix moves, and every other game should read 0.
+    let flips = value["reverseOnly"]["rows"].as_i64().unwrap_or(0);
+    eprintln!(
+        "pokoin-cardtrader-sold: {slug} {flips} rows differ from the stored row in reverse only"
+    );
+    if flips > 0 {
+        for example in value["reverseOnly"]["examples"]
+            .as_array()
+            .into_iter()
+            .flatten()
+        {
+            eprintln!(
+                "pokoin-cardtrader-sold:   {}",
+                example.as_str().unwrap_or("-")
+            );
+        }
+    }
     for (side, label) in [
         ("onlyStored", "stored has, engine has not"),
         ("onlyEngine", "engine has, stored has not"),
@@ -1067,5 +1101,25 @@ mod tests {
         let diff = compare_diff(&[row(3, FIRST, 12.0)], &[row(3, FIRST, 0.4)], 5);
         assert_eq!(diff["largestChanges"][0]["to"], 1);
         assert_eq!(diff["medianSumChange"], -11);
+    }
+
+    /// The `--compare` payload for the `reverse` rule: the rows that pair with a stored row
+    /// on every key field except that one column, and nothing else.
+    #[test]
+    fn the_compare_counts_the_rows_that_differ_in_reverse_only() {
+        let mut stored = row(1, FIRST, 600.0);
+        stored.key.reverse = true;
+        let ours = row(1, FIRST, 600.0);
+        let value = super::reverse_only(&[stored.clone()], std::slice::from_ref(&ours));
+        assert_eq!(value["rows"], 1);
+        assert_eq!(value["examples"].as_array().unwrap().len(), 1);
+        assert!(value["examples"][0]
+            .as_str()
+            .is_some_and(|line| line.contains("rev=true")));
+        // Another field apart is not this rule, and neither is a row that only exists here.
+        let mut apart = row(1, FIRST, 600.0);
+        apart.key.condition = "MP".into();
+        assert_eq!(super::reverse_only(&[stored], &[apart])["rows"], 0);
+        assert_eq!(super::reverse_only(&[], &[ours])["rows"], 0);
     }
 }
