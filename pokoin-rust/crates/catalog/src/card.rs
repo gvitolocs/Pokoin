@@ -184,11 +184,16 @@ mod tests {
         assert_eq!(flat["bids"], 0);
         // Surfaces without the prebuilt quote payload omit every quote key entirely.
         let bare = react_record(&json!({"card_id":20,"ct_id":10}));
-        assert!(
-            ["trendPct", "bidPkn", "bids", "askListingId", "askPricePkn", "offers"]
-                .iter()
-                .all(|k| bare.get(*k).is_none())
-        );
+        assert!([
+            "trendPct",
+            "bidPkn",
+            "bids",
+            "askListingId",
+            "askPricePkn",
+            "offers"
+        ]
+        .iter()
+        .all(|k| bare.get(*k).is_none()));
     }
  #[test] fn multigame_ids_are_not_rewritten() {
   let card=react_record(&json!({"card_id":20,"ct_id":10,"cdn_image_url":"https://cdn.pokoin.com/magic/10_card.jpg"}));

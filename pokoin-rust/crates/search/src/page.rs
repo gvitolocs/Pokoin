@@ -429,7 +429,10 @@ mod tests {
         // An unstamped row carries none of these keys.
         let bare = react_card(&row("Charizard", "4/102", 1.0));
         for key in ["askListingId", "askPricePkn", "bidPkn", "bids", "offers"] {
-            assert!(bare.get(key).is_none(), "{key} must be absent without a quote");
+            assert!(
+                bare.get(key).is_none(),
+                "{key} must be absent without a quote"
+            );
         }
     }
 }
