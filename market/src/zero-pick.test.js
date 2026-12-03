@@ -2,13 +2,18 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
   alsoInLabels,
+  availabilityKnown,
   confirmPickEntry,
+  copyCoversLine,
   dropUnsentPicks,
   inventoryNote,
+  issueLabel,
   lineChoices,
   lineCopies,
+  noOtherCopyText,
   pickedFromText,
   undoListingIds,
+  UNAVAILABLE_ISSUE,
   pickTaken,
   lineFacets,
   lineFinishLabel,
@@ -437,21 +442,26 @@ test('chooser: smart locations off, read-only or no candidates list offers no bo
   const line = {
     listingId: 'L1',
     location: 'box·1',
+    quantityAvailable: 0,
     candidates: [{ listingId: 'L2', location: 'box·2', quantityAvailable: 3 }],
   };
-  // On: the one other copy, named by its location.
+  // On: the one other copy, named by its location, eligible for the whole line.
   assert.deepEqual(pickChoices(line), {
-    choices: [{ listingId: 'L2', label: 'box·2', quantityAvailable: 3, taken: false, isOwn: false }],
+    choices: [{ listingId: 'L2', label: 'box·2', quantityAvailable: 3, taken: false, short: false, eligible: true, isOwn: false }],
+    offers: [{ listingId: 'L2', label: 'box·2', quantityAvailable: 3, taken: false, short: false, eligible: true, isOwn: false }],
     disabled: false,
     pickLine: false,
     ownBox: { listingId: 'L1', label: 'box·1', disabled: false, isOwn: true },
+    blocked: false,
+    notice: '',
   });
   // Off: no chooser at all, the line's own Pick still works.
   assert.equal(pickChoices(line, { enabled: false }).choices.length, 0);
   assert.equal(pickChoices(line, { enabled: false }).disabled, true);
   assert.equal(pickChoices(line, { enabled: false }).pickLine, false);
+  assert.equal(pickChoices(line, { enabled: false }).blocked, false, 'a line nobody can click says nothing');
   // One box only: nothing to choose between.
-  assert.equal(pickChoices({ listingId: 'L1', location: 'box·1', candidates: [] }).choices.length, 0);
+  assert.equal(pickChoices({ listingId: 'L1', location: 'box·1', quantityAvailable: 0, candidates: [] }).choices.length, 0);
   // No `candidates` array (a list that named no other copy) offers no box either.
   assert.equal(pickChoices({ listingId: 'L1', location: 'box·1' }).choices.length, 0);
   // An unknown box is not reported free when the list named no copies.
@@ -479,6 +489,94 @@ test('chooser: a taken box is disabled, an already picked line keeps its own box
   // cleared that location leaves `homeLocation`, which is what the label reads.
   assert.equal(state.ownBox.label, 'box·1');
   assert.equal(pickChoices({ ...line, location: '', homeLocation: 'box·1' }).ownBox.label, 'box·1');
+});
+
+test('a blocked default box offers only copies that can cover the whole line', () => {
+  const line = {
+    itemId: 12,
+    lineKey: '12@L1',
+    quantity: 3,
+    listingId: 'L1',
+    location: 'box·1',
+    quantityAvailable: 0,
+    ownTaken: true,
+    candidates: [
+      { listingId: 'L2', location: 'box·2', quantityAvailable: 1 },
+      { listingId: 'L3', location: 'box·3', quantityAvailable: 3, taken: true },
+    ],
+  };
+  const state = pickChoices(line);
+  // The screenshot's bug: "choose another box" while box·2 holds 1 of the 3 the
+  // line needs (the handler answers `insufficient_quantity`) and box·3 is taken.
+  assert.deepEqual(state.offers, [], 'a short box is never an alternate');
+  assert.equal(state.disabled, true);
+  assert.equal(state.blocked, true);
+  assert.match(state.notice, /^No other copy of this card is available:/);
+  assert.match(state.notice, /1 copy is already picked for another line/);
+  assert.match(state.notice, /1 box holds fewer copies than this line/);
+  assert.deepEqual(state.choices.map((entry) => [entry.listingId, entry.taken, entry.short, entry.eligible]), [
+    ['L2', false, true, false],
+    ['L3', true, false, false],
+  ]);
+  // The same line with a free box of enough copies: it is the one offered, and
+  // nothing is said about the unusable ones.
+  const free = pickChoices({ ...line, candidates: [...line.candidates, { listingId: 'L4', location: 'box·4', quantityAvailable: 4 }] });
+  assert.deepEqual(free.offers.map((entry) => entry.listingId), ['L4']);
+  assert.equal(free.blocked, false);
+  assert.equal(free.notice, '');
+  assert.equal(free.disabled, false);
+  // A free default box is never blocked: the plain Pick answers the line.
+  assert.equal(pickChoices({ ...line, ownTaken: false }).blocked, false);
+});
+
+test('a list that could not read the stock says listed, never available', () => {
+  assert.equal(availabilityKnown({ listingId: 'L1', candidates: [] }), false);
+  assert.equal(availabilityKnown({ listingId: 'L1', quantityAvailable: 0, candidates: [] }), true);
+  assert.equal(availabilityKnown({ quantityAvailable: 2 }), false);
+  // ownTaken with no read behind it (an old payload): the honest wording.
+  assert.equal(
+    pickChoices({ itemId: 1, lineKey: '1', quantity: 1, listingId: 'L1', location: 'box·1', ownTaken: true }).notice,
+    'No other copy of this card is listed, so this line has no other box to pick from.',
+  );
+  // The read worked and the card really is in one box only.
+  assert.equal(
+    pickChoices({ itemId: 1, lineKey: '1', quantity: 1, listingId: 'L1', location: 'box·1', quantityAvailable: 0, ownTaken: true, candidates: [] }).notice,
+    'This card is in no other box, so this line has nowhere else to pick from.',
+  );
+  assert.equal(noOtherCopyText({ quantityAvailable: 1, candidates: [] }, []), 'This card is in no other box, so this line has nowhere else to pick from.');
+});
+
+test('copyCoversLine: an unknown count stays the server\'s answer, a short count is no alternate', () => {
+  assert.equal(copyCoversLine({ quantityAvailable: 3 }, 3), true);
+  assert.equal(copyCoversLine({ quantityAvailable: 2 }, 3), false);
+  assert.equal(copyCoversLine({ quantityAvailable: null }, 3), true);
+  assert.equal(copyCoversLine({}, 3), true);
+  assert.equal(copyCoversLine({ quantityAvailable: 0 }, 1), false);
+  assert.equal(copyCoversLine({ quantityAvailable: 1 }, 0), true, 'a line is at least one copy');
+});
+
+test('marking a line unavailable reports missing and credits no pick', () => {
+  const line = { itemId: 9, lineKey: '9', quantity: 2, picked: 0 };
+  const cache = setPickEntry({}, line, { issue: { ...UNAVAILABLE_ISSUE } });
+  assert.deepEqual(cache['9'], {
+    picked: 0,
+    issue: { type: 'missing', note: 'No copy available for this line.' },
+    dirty: true,
+  });
+  assert.equal(lineDone(line, cache), false, 'the line stays to pick: nothing was taken');
+  assert.equal(issueLabel(cache['9'].issue), 'Missing');
+  assert.deepEqual(pickSaveBody(9, '9', cache['9'], ['issue']), {
+    orderId: '9',
+    lineKey: '9',
+    issue: { type: 'missing', note: 'No copy available for this line.' },
+  });
+  // The issue travels only when asked for: with no field the body is the pick,
+  // and `Mark unavailable` writes 0 copies, so it credits nothing either way.
+  assert.deepEqual(pickSaveBody(9, '9', cache['9'], []), { orderId: '9', lineKey: '9', picked: 0 });
+  // It survives the reload as an unsaved report, and clears like any issue.
+  assert.deepEqual(dirtyPickEntries(cache), [{ lineKey: '9', picked: 0, issue: { type: 'missing', note: 'No copy available for this line.' } }]);
+  assert.deepEqual(dropUnsentPicks(cache, [line]), cache);
+  assert.equal(lineDone(line, setPickEntry(cache, line, { issue: null })), false);
 });
 
 test('chooser: copies that would read alike are numbered, not left identical', () => {

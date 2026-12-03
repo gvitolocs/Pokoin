@@ -57,8 +57,16 @@ export default function ZeroTile(props) {
   const flag = () => (item().language ? listingLanguageFlag(item().language) : null);
   const also = () => alsoInLabels(item());
   const chooser = () => pickChoices(item(), { enabled: interactive() && !done() });
-  const choose = () => chooser().choices.length > 0;
+  /** An alternate is a pick action only when that copy can cover the whole line. */
+  const choose = () => chooser().offers.length > 0;
+  const blocked = () => chooser().blocked;
   const ownTaken = () => Boolean(item().ownTaken);
+  const mainTitle = () => {
+    if (done() || !ownTaken()) return `Pick from ${chooser().ownBox.label || 'the box this line names'}`;
+    return blocked()
+      ? chooser().notice || 'That box has no copy left for this line.'
+      : "That box's copy was already picked for another line; choose another box below";
+  };
   const comment = () => String(item().comment || '').trim();
   return (
     <article
@@ -69,6 +77,7 @@ export default function ZeroTile(props) {
         'has-issue': Boolean(pick().issue),
         'is-match': Boolean(props.match),
         'is-current': Boolean(props.current),
+        'is-blocked': blocked(),
       }]}
       draggable="false"
       data-zero-line={interactive() ? lineKeyOf(item()) : undefined}
@@ -149,6 +158,7 @@ export default function ZeroTile(props) {
           <span class="zero-also">also in: {also().join(', ')}</span>
         </Show>
         <Show when={props.pickedFrom}><span class="zero-picked-from">{props.pickedFrom}</span></Show>
+        <Show when={chooser().notice}><span class="zero-no-other" role="status">{chooser().notice}</span></Show>
         <Show when={props.note}><span class="zero-inventory-note" role="status">{props.note}</span></Show>
         <Show when={props.error}><span class="zero-save-error" role="alert">{props.error}</span></Show>
       </div>
@@ -159,23 +169,39 @@ export default function ZeroTile(props) {
             type="button"
             draggable="false"
             disabled={props.busy || (ownTaken() && !done())}
-            title={ownTaken() && !done() ? "That box's copy was already picked for another line; choose another box" : `Pick from ${chooser().ownBox.label || 'the box this line names'}`}
+            title={mainTitle()}
             aria-pressed={done() ? 'true' : 'false'}
             onClick={() => (done() ? props.onUndo(item()) : props.onPick(item()))}
           >
             {props.busy ? 'Saving…' : done() ? 'Undo' : 'Pick'}
-            <Show when={ownTaken() && !done()}> · taken</Show>
+            <Show when={ownTaken() && !done()}>
+              {blocked() ? ' · no copy left' : ' · taken'}
+            </Show>
           </button>
           <Show when={choose()}>
             <div class="zero-box-choice" role="group" aria-label="Pick from another box">
               <span class="thread-meta">Other copies:</span>
               <For each={chooser().choices}>
                 {(copy) => (
-                  <button class="btn ghost" type="button" disabled={props.busy || copy.taken} onClick={() => props.onPick(item(), copy.listingId)}>
-                    {copy.label}
-                    <Show when={copy.quantityAvailable != null}> ({copy.quantityAvailable} available)</Show>
-                    <Show when={copy.taken}> · taken</Show>
-                  </button>
+                  <Show
+                    when={copy.eligible}
+                    fallback={(
+                      <span
+                        class="zero-box-off is-out"
+                        title={copy.taken ? 'Already picked for another line' : 'This box holds fewer copies than this line'}
+                      >
+                        {copy.label}
+                        <Show when={copy.quantityAvailable != null}> ({copy.quantityAvailable} available)</Show>
+                        <Show when={copy.taken}> · taken</Show>
+                        <Show when={!copy.taken && copy.short}> · too few</Show>
+                      </span>
+                    )}
+                  >
+                    <button class="btn ghost" type="button" disabled={props.busy} onClick={() => props.onPick(item(), copy.listingId)}>
+                      {copy.label}
+                      <Show when={copy.quantityAvailable != null}> ({copy.quantityAvailable} available)</Show>
+                    </button>
+                  </Show>
                 )}
               </For>
             </div>
@@ -185,10 +211,16 @@ export default function ZeroTile(props) {
               Picked from another box…
             </button>
           </Show>
+          <Show when={blocked() && !pick().issue}>
+            <button class="btn zero-unavailable" type="button" disabled={props.busy} onClick={() => props.onUnavailable?.(item())}>
+              Mark unavailable
+            </button>
+          </Show>
           <Show
             when={pick().issue}
             fallback={<button class="btn ghost zero-report" type="button" onClick={() => props.onIssue(item())}>Report issue</button>}
           >
+            <button class="btn ghost zero-report" type="button" onClick={() => props.onIssue(item())}>Edit issue</button>
             <button class="btn ghost zero-report" type="button" onClick={() => props.onClearIssue(item())}>Clear issue</button>
           </Show>
         </div>

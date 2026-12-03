@@ -1,5 +1,5 @@
 import { createMemo, createSignal, For, onSettled, Show, untrack } from 'solid-js';
-import { lineKeyOf, lineLocation, lineLocationFromPt, lineQuantity, pickChoices } from '@market/zero-pick.js';
+import { issueLabel, lineKeyOf, lineLocation, lineLocationFromPt, lineQuantity, pickChoices } from '@market/zero-pick.js';
 import ScanImage from '../ScanImage.jsx';
 import { FacetBadges, IssueBadge, lineImage, linePrice, lineWhere, PtPlace, TakeBits } from './zero-bits.jsx';
 
@@ -22,6 +22,10 @@ export default function PickingMode(props) {
   const pick = () => props.pickOf(line());
   const doneCount = () => props.lines.filter((entry) => props.isDone(entry)).length;
   const slot = () => line()?.slot || null;
+  const chooser = () => pickChoices(line(), { enabled: true });
+  /** The line's own box is off: a copy below is offered, or nothing covers the line. */
+  const pickLine = () => Boolean(line()?.ownTaken) && !props.isDone(line());
+  const blocked = () => pickLine() && chooser().blocked;
 
   function nextOpen(from) {
     const lines = props.lines;
@@ -36,7 +40,13 @@ export default function PickingMode(props) {
     const current = untrack(index);
     const entry = props.lines[current];
     if (!entry || props.isBusy?.(entry)) return;
-    if (entry.ownTaken && !props.isDone(entry)) return; // that box's copy is taken: choose another box
+    if (blocked()) {
+      // No copy covers this line: walk on, crediting nothing. The report below is
+      // the action, and ← → still bring the picker back to it.
+      setIndex((current + 1) % props.lines.length);
+      return;
+    }
+    if (entry.ownTaken && !props.isDone(entry)) return; // that box's copy is taken: pick one offered below
     if (!props.isDone(entry)) props.onSetPicked(entry, lineQuantity(entry));
     setIndex(nextOpen(current));
   }
@@ -90,7 +100,7 @@ export default function PickingMode(props) {
           </Show>
         </div>
         <Show when={line()}>
-          <div class={['zero-picking-body', { 'is-done': props.isDone(line()) }]} data-line-key={lineKeyOf(line())}>
+          <div class={['zero-picking-body', { 'is-done': props.isDone(line()), 'is-blocked': blocked() }]} data-line-key={lineKeyOf(line())}>
             <div class="zero-picking-art">
               <ScanImage src={lineImage(line())} label={line().name} letterClass="zero-card-fallback" width="252" height="352" />
             </div>
@@ -123,19 +133,53 @@ export default function PickingMode(props) {
               <Show when={linePrice(line())}><p class="zero-card-price">{linePrice(line())}</p></Show>
               <Show when={line().powerTools?.bin}><p class="thread-meta">PT bin {line().powerTools.bin}</p></Show>
               <Show when={props.pickedFromOf?.(line())}><p class="zero-picked-from">{props.pickedFromOf(line())}</p></Show>
-              <Show when={props.onPick && !props.isDone(line()) && pickChoices(line(), { enabled: true }).choices.length}>
+              <Show when={props.onPick && !props.isDone(line()) && chooser().choices.length}>
                 <div class="zero-box-choice" role="group" aria-label="Pick from another box">
                   <span class="thread-meta">Other copies:</span>
-                  <For each={pickChoices(line(), { enabled: true }).choices}>
+                  <For each={chooser().choices}>
                     {(copy) => (
-                      <button class="btn ghost" type="button" disabled={props.isBusy?.(line()) || copy.taken} onClick={() => props.onPick(line(), copy.listingId)}>
-                        {copy.label}
-                        <Show when={copy.quantityAvailable != null}> ({copy.quantityAvailable} available)</Show>
-                        <Show when={copy.taken}> · taken</Show>
-                      </button>
+                      <Show
+                        when={copy.eligible}
+                        fallback={(
+                          <span
+                            class="zero-box-off is-out"
+                            title={copy.taken ? 'Already picked for another line' : 'This box holds fewer copies than this line'}
+                          >
+                            {copy.label}
+                            <Show when={copy.quantityAvailable != null}> ({copy.quantityAvailable} available)</Show>
+                            <Show when={copy.taken}> · taken</Show>
+                            <Show when={!copy.taken && copy.short}> · too few</Show>
+                          </span>
+                        )}
+                      >
+                        <button class="btn ghost" type="button" disabled={props.isBusy?.(line())} onClick={() => props.onPick(line(), copy.listingId)}>
+                          {copy.label}
+                          <Show when={copy.quantityAvailable != null}> ({copy.quantityAvailable} available)</Show>
+                        </button>
+                      </Show>
                     )}
                   </For>
                 </div>
+              </Show>
+              <Show when={chooser().notice && !props.isDone(line())}>
+                <p class="zero-no-other" role="status">{chooser().notice}</p>
+              </Show>
+              <Show when={blocked() && props.onUnavailable && !pick().issue}>
+                <button class="btn zero-unavailable" type="button" onClick={() => props.onUnavailable(line())}>
+                  Mark unavailable
+                </button>
+              </Show>
+              <Show when={pick().issue}>
+                <p class="zero-unavailable-line thread-meta">
+                  {issueLabel(pick().issue)}
+                  <Show when={pick().issue.note}>: {pick().issue.note}</Show>
+                  <Show when={props.onIssue}>
+                    <button class="zero-issue-link" type="button" onClick={() => props.onIssue(line())}>Edit</button>
+                  </Show>
+                  <Show when={props.onClearIssue}>
+                    <button class="zero-issue-link" type="button" onClick={() => props.onClearIssue(line())}>Clear</button>
+                  </Show>
+                </p>
               </Show>
               <Show when={props.noteOf?.(line())}><p class="zero-inventory-note" role="status">{props.noteOf(line())}</p></Show>
               <Show when={props.errorOf?.(line())}><p class="zero-save-error" role="alert">{props.errorOf(line())}</p></Show>
@@ -145,13 +189,19 @@ export default function PickingMode(props) {
         <div class="zero-picking-actions">
           <button class="btn ghost" type="button" onClick={() => go(-1)} disabled={index() <= 0}>Previous</button>
           <button class="btn ghost" type="button" onClick={unpick} disabled={!line() || props.isBusy?.(line()) || !pick().picked}>Unpick</button>
-          <button class="btn" type="button" onClick={pickAndNext} disabled={!line() || props.isBusy?.(line()) || Boolean(line().ownTaken && !props.isDone(line()))}>
-            {line() && props.isBusy?.(line()) ? 'Saving…' : 'Picked, next'}
+          <button
+            class={['btn', { ghost: blocked() }]}
+            type="button"
+            onClick={pickAndNext}
+            disabled={!line() || props.isBusy?.(line())}
+            title={blocked() ? chooser().notice : pickLine() ? 'Choose one of the other copies above' : 'Mark this line picked and move on'}
+          >
+            {line() && props.isBusy?.(line()) ? 'Saving…' : blocked() ? 'Skip, next' : 'Picked, next'}
           </button>
           <button class="btn ghost" type="button" onClick={() => go(1)} disabled={index() >= props.lines.length - 1}>Next</button>
         </div>
         <p class="zero-picking-keys thread-meta">
-          Enter or Space: picked, next · ← →: walk · Backspace: unpick{props.inline ? '' : ' · Esc: close'}
+          Enter or Space: {blocked() ? 'skip, next' : 'picked, next'} · ← →: walk · Backspace: unpick{props.inline ? '' : ' · Esc: close'}
         </p>
       </div>
   );
