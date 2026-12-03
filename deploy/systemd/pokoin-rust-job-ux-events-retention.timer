@@ -1,0 +1,13 @@
+[Unit]
+Description=Pokoin native job ux-events-retention (journey events older than 90 days, row cap)
+
+[Timer]
+# 03:40 UTC: after the 23:00 CardTrader digest and before the 04:30 price work, so
+# a night that deletes millions of rows does not compete with a market snapshot.
+OnCalendar=*-*-* 03:40:00 UTC
+RandomizedDelaySec=5min
+Persistent=true
+Unit=pokoin-rust-job-ux-events-retention.service
+
+[Install]
+WantedBy=timers.target
