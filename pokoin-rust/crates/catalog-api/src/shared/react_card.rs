@@ -558,7 +558,7 @@ pub fn to_react_card(row: &Value) -> Value {
 /// Each field is read under both the camelCase name the rails script writes and
 /// the snake_case name the SQL view emits; `true` marks a numeric field.
 fn quote_entries(row: &Value) -> Vec<(String, Value)> {
-    const FIELDS: [(&str, &str, bool); 11] = [
+    const FIELDS: [(&str, &str, bool); 13] = [
         ("askListingId", "ask_listing_id", false),
         ("askPricePkn", "ask_price_pkn", true),
         ("askCondition", "ask_condition", false),
@@ -570,6 +570,10 @@ fn quote_entries(row: &Value) -> Vec<(String, Value)> {
         ("bidLanguage", "bid_language", false),
         ("trendPct", "trend_pct", true),
         ("trendFacet", "trend_facet", false),
+        // The distinct sold-day counts behind trendPct: the tile refuses the chip
+        // without them, so a figure from an older rule cannot be shown.
+        ("trendRecentDays", "trend_recent_days", true),
+        ("trendBaselineDays", "trend_baseline_days", true),
     ];
     let mut out = Vec::new();
     for (camel, snake, numeric) in FIELDS {
@@ -978,6 +982,8 @@ mod tests {
             "bidLanguage": "EN",
             "trendPct": -4,
             "trendFacet": "facet",
+            "trendRecentDays": 6,
+            "trendBaselineDays": 5,
         }));
         assert_eq!(card["askListingId"], json!("ct-9"));
         assert_eq!(card["askPricePkn"], json!(650));
@@ -990,6 +996,9 @@ mod tests {
         assert_eq!(card["bidLanguage"], json!("EN"));
         assert_eq!(card["trendPct"], json!(-4));
         assert_eq!(card["trendFacet"], json!("facet"));
+        // The day counts behind the percentage travel with it, or the tile drops the chip.
+        assert_eq!(card["trendRecentDays"], json!(6));
+        assert_eq!(card["trendBaselineDays"], json!(5));
     }
 
     #[test]
@@ -1001,11 +1010,15 @@ mod tests {
             "ask_price_pkn": 900,
             "bid_pkn": 800,
             "bids": 2,
+            "trend_recent_days": 7,
+            "trend_baseline_days": 5,
         }));
         assert_eq!(card["askListingId"], json!("77"));
         assert_eq!(card["askPricePkn"], json!(900));
         assert_eq!(card["bidPkn"], json!(800));
         assert_eq!(card["bids"], json!(2));
+        assert_eq!(card["trendRecentDays"], json!(7));
+        assert_eq!(card["trendBaselineDays"], json!(5));
     }
 
     #[test]
@@ -1025,6 +1038,8 @@ mod tests {
             "bidLanguage",
             "trendPct",
             "trendFacet",
+            "trendRecentDays",
+            "trendBaselineDays",
         ] {
             assert!(card.get(key).is_none(), "{key} must be absent, not null");
         }

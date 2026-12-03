@@ -4,7 +4,7 @@ import { cheapestAvailableListing, resolveAskListing } from './cart-offer.js';
 import { createAskFlow } from './cart-add.js';
 import {
   askFromCard, bidFromCard, trendFromCard, facetLabel,
-  quoteAmount, askHalf, sellQuery, buyQuery, medianSoldPkn,
+  quoteAmount, askHalf, sellQuery, buyQuery, medianSoldPkn, TREND_MIN_DAYS,
 } from './tile-quote.js';
 
 const listing = (id, pricePkn, condition, language, extra = {}) => ({
@@ -131,10 +131,40 @@ test('PH-C051 bidFromCard needs bids and a price, keeps its facet', () => {
 });
 
 test('PH-C051 trendFromCard only reports a real move and says which facet', () => {
-  assert.equal(trendFromCard({ trendPct: 0 }), null);
-  assert.equal(trendFromCard({ trendPct: NaN }), null);
-  assert.deepEqual(trendFromCard({ trendPct: -4.2, trendFacet: 'facet' }), { pct: -4.2, dir: 'down', facet: 'facet' });
-  assert.equal(trendFromCard({ trendPct: 3, trendFacet: '' }).facet, 'blend');
+  const enough = { trendRecentDays: 6, trendBaselineDays: 5 };
+  assert.equal(trendFromCard({ trendPct: 0, ...enough }), null);
+  assert.equal(trendFromCard({ trendPct: NaN, ...enough }), null);
+  assert.deepEqual(
+    trendFromCard({ trendPct: -4.2, trendFacet: 'facet', ...enough }),
+    { pct: -4.2, dir: 'down', facet: 'facet', recentDays: 6, baselineDays: 5 },
+  );
+  assert.equal(trendFromCard({ trendPct: 3, trendFacet: '', ...enough }).facet, 'blend');
+});
+
+test('PH-C051 trendFromCard needs TREND_MIN_DAYS sold days in EACH window', () => {
+  // The producer applies the same rule (scripts/sync-marketplace-rails.py); the
+  // tile re-checks it, so a thin or unverifiable figure draws no badge.
+  const n = TREND_MIN_DAYS;
+  assert.equal(n, 5);
+  assert.deepEqual(
+    trendFromCard({ trendPct: 4, trendRecentDays: n, trendBaselineDays: n }),
+    { pct: 4, dir: 'up', facet: 'blend', recentDays: n, baselineDays: n },
+    'exactly the minimum in both windows is enough',
+  );
+  assert.equal(trendFromCard({ trendPct: 4, trendRecentDays: n - 1, trendBaselineDays: n }), null);
+  assert.equal(trendFromCard({ trendPct: 4, trendRecentDays: n, trendBaselineDays: n - 1 }), null);
+  assert.equal(trendFromCard({ trendPct: -4, trendRecentDays: 40, trendBaselineDays: 40 }).dir, 'down');
+});
+
+test('PH-C051 trendFromCard fails closed when the evidence is absent', () => {
+  // A payload stamped before the day counts existed (or by a run whose trend read
+  // failed) carries a percentage and no proof: nothing is shown, never a stale %.
+  assert.equal(trendFromCard({ trendPct: 12.5 }), null);
+  assert.equal(trendFromCard({ trendPct: 12.5, trendRecentDays: 9 }), null);
+  assert.equal(trendFromCard({ trendPct: 12.5, trendBaselineDays: 9 }), null);
+  assert.equal(trendFromCard({ trendPct: 12.5, trendRecentDays: 0, trendBaselineDays: 0 }), null);
+  assert.equal(trendFromCard({ trendPct: 12.5, trendRecentDays: 'x', trendBaselineDays: 6 }), null);
+  assert.equal(trendFromCard({ trendPct: 12.5, trendRecentDays: 5.5, trendBaselineDays: 6 }), null);
 });
 
 test('PH-C051 facetLabel + medianSoldPkn', () => {

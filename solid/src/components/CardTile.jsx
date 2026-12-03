@@ -28,15 +28,19 @@ import { gameHref } from '@market/game.js';
  * selection. The list layout (set desk list view) zooms the full scan on hover.
  *
  * PH-C051 — a SINGLE card in the grid/rail layout becomes a stock quote: the
- * picture only, with an Ask (left) and Bid (right) split bar over the bottom of
- * the art and a trend chip top-right. Ask is the cheapest listing a buyer can act
+ * picture with a compact red Buy pill (label + price + currency on one line) at the
+ * lower left, the Bid half at the right, and a trend chip top-right. Buy is the
+ * cheapest listing a buyer can act
  * on, every game: a cart-addable one (native Pokoin + CardTrader seller-import)
- * is ONE concrete listing — shown with its condition + language and added by id
- * (only if its price is unchanged; a repriced/vanished listing refreshes the bar
+ * is ONE concrete listing — added by id
+ * (only if its price is unchanged; a repriced/vanished listing refreshes the pill
  * and says so instead of adding). When the cheapest is instead a redirect-only
- * CardTrader-live offer, the Ask is a LINK to the desk buy flow at that price —
+ * CardTrader-live offer, that side is a LINK to the desk buy flow at that price —
  * never a button that adds something else and never "Last sold". With nothing to
- * act on the half is static and reads "Last sold" / "No offers".
+ * act on it is static and reads "Last sold" / "No offers". The offer count and the
+ * listing facet are not painted on the face; they ride in the accessible name and
+ * the tooltip.
+ * The trend chip appears only where the producer shipped its evidence (`trendFromCard`).
  * Bid is a real link to the desk's sell flow carrying the best buy offer's facet.
  * Sealed products, album (cut) tiles, list rows and bundles keep their text
  * footer. The tile uses no router hook, so it renders on the landing island too.
@@ -241,10 +245,11 @@ export default function CardTile(props) {
             <Show when={showTrend()}>
               <span
                 class={['quote-trend', trend().dir === 'up' ? 'is-up' : 'is-down']}
-                title={`${trend().dir === 'up' ? 'Up' : 'Down'} ${Math.abs(trend().pct)}% over the last week (${trend().facet === 'facet' ? 'this condition' : 'all conditions'})`}
+                aria-label={`${trend().dir === 'up' ? 'Up' : 'Down'} ${Math.abs(trend().pct)} percent over the last week on ${trend().recentDays} sale days against ${trend().baselineDays} the week before, ${trend().facet === 'facet' ? 'this condition' : 'all conditions'}`}
+                title={`${trend().dir === 'up' ? 'Up' : 'Down'} ${Math.abs(trend().pct)}% over the last week (${trend().facet === 'facet' ? 'this condition' : 'all conditions'}, ${trend().recentDays} sale days vs ${trend().baselineDays} before)`}
               >
                 <span class="quote-trend-arrow" aria-hidden="true">{trend().dir === 'up' ? '▲' : '▼'}</span>
-                {`${Math.abs(trend().pct)}%`}
+                <span class="quote-trend-value">{`${Math.abs(trend().pct)}%`}</span>
               </span>
             </Show>
             <div class={['quote-bar', showBid() ? '' : 'is-full']}>
@@ -271,32 +276,32 @@ export default function CardTile(props) {
                     href={askHref()}
                     onClick={onAskLink}
                     aria-label={askName()}
-                    title="Cheapest on CardTrader — open the card to buy"
+                    title={askName()}
                   >
-                    <span class="quote-tag">Ask × {askView().offers}</span>
-                    <Show when={askView().facet}><span class="quote-facet">{askView().facet}</span></Show>
-                    <span class="quote-amt">{askView().amount}</span>
-                    <span class="quote-cur">{askView().code}</span>
+                    <span class="quote-tag">Buy</span>
+                    <Show when={askView().hasAmount}>
+                      <span class="quote-amt">{askView().amount}</span>
+                      <span class="quote-cur">{askView().code}</span>
+                    </Show>
                   </a>
                 </Show>
               }>
+                {/* A compact red Buy pill: label + price + unit on ONE line. The offer
+                    count and the listing facet left the face and stay in the
+                    accessible name + tooltip (askName), because the button adds THAT
+                    one listing by id either way. */}
                 <button
                   type="button"
                   class={['quote-ask', { 'is-busy': busy() }]}
                   disabled={busy()}
                   onClick={onAsk}
                   aria-label={askName()}
-                  title={priceTitle()}
+                  title={askName()}
                 >
-                  <Show when={note() === 'Added'} fallback={(
-                    <>
-                      <span class="quote-tag">Ask × {askView().offers}</span>
-                      <Show when={askView().facet}><span class="quote-facet">{askView().facet}</span></Show>
-                      <span class="quote-amt">{askView().amount}</span>
-                      <span class="quote-cur">{askView().code}</span>
-                    </>
-                  )}>
-                    <span class="quote-tag">Added</span>
+                  <span class="quote-tag">{note() === 'Added' ? 'Added' : 'Buy'}</span>
+                  <Show when={askView().hasAmount}>
+                    <span class="quote-amt">{askView().amount}</span>
+                    <span class="quote-cur">{askView().code}</span>
                   </Show>
                 </button>
               </Show>

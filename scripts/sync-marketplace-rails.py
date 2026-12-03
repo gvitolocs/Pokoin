@@ -311,7 +311,13 @@ def has_tile_price(card: dict) -> bool:
 
 
 TREND_WINDOW_DAYS = 7
-TREND_MIN_DAYS = 2
+# A chip needs this many DISTINCT positive sold-data days in EACH 7-day window (the
+# last week and the week before it). Two days was one lucky trade against one unlucky
+# trade, so a quiet market changed colour every few days; five says the median moved
+# across a real stretch of both weeks. TREND_MIN_DAYS is the ONE definition — the
+# tile re-checks the counts it ships with, so a payload stamped by an older, looser
+# rule cannot draw a badge either.
+TREND_MIN_DAYS = 5
 
 
 def _median(values: list[float]) -> float:
@@ -337,11 +343,14 @@ def _as_date(value) -> date | None:
         return None
 
 
-def sold_trend_pct(recent, baseline):
-    """Percent change of the median sold price: the recent window vs the baseline.
+def sold_trend(recent, baseline):
+    """The weekly sold-median move WITH THE EVIDENCE BEHIND IT, or None when thin.
 
-    None when either window is missing, thin (fewer than TREND_MIN_DAYS sale-day
-    medians) or has no positive baseline — so a card that barely traded draws no
+    Returns {"pct", "recentDays", "baselineDays"}; the day counts are how many
+    positive sale-day medians actually went into each window, so a consumer can
+    re-check TREND_MIN_DAYS itself instead of trusting a figure stamped by an older
+    release. None when either window is missing, thin (fewer than TREND_MIN_DAYS
+    such days) or has no positive baseline — so a card that barely traded draws no
     chip instead of a fabricated move. A market that held flat is exactly 0.0.
     """
     def positives(values):
@@ -362,16 +371,31 @@ def sold_trend_pct(recent, baseline):
     was = _median(baseline_vals)
     if was <= 0:
         return None
-    return round((_median(recent_vals) / was - 1.0) * 100.0, 2)
+    return {
+        "pct": round((_median(recent_vals) / was - 1.0) * 100.0, 2),
+        "recentDays": len(recent_vals),
+        "baselineDays": len(baseline_vals),
+    }
+
+
+def sold_trend_pct(recent, baseline):
+    """Percent change of the median sold price: the recent window vs the baseline.
+
+    None when `sold_trend` finds the move too thin to show — see it for the rule.
+    """
+    trend = sold_trend(recent, baseline)
+    return None if trend is None else trend["pct"]
 
 
 def sold_trend_map(rows, *, today=None):
-    """Bucket batched (card_id, day, median_pkn) rows into {card_id: pct}.
+    """Bucket batched (card_id, day, median_pkn) rows into {card_id: evidence}.
 
     The recent window is the last TREND_WINDOW_DAYS calendar days ending `today`
     (the latest observed sale day when not given, so a market that lags real
     time still trends on its own data); the baseline is the equal window before
-    it. A card with too few sale-days in either window yields no entry.
+    it. Days are keyed, so the counts are DISTINCT sale days and a duplicated row
+    cannot inflate them. A card with too few such days in either window yields no
+    entry.
     """
     parsed = []
     latest = None
@@ -396,17 +420,20 @@ def sold_trend_map(rows, *, today=None):
     recent_from = anchor - timedelta(days=TREND_WINDOW_DAYS - 1)
     baseline_to = recent_from - timedelta(days=1)
     baseline_from = baseline_to - timedelta(days=TREND_WINDOW_DAYS - 1)
-    buckets: dict[str, dict[str, list[float]]] = {}
+    buckets: dict[str, dict[str, dict]] = {}
     for cid, day, value in parsed:
         if recent_from <= day <= anchor:
-            buckets.setdefault(cid, {"recent": [], "baseline": []})["recent"].append(value)
+            side = "recent"
         elif baseline_from <= day <= baseline_to:
-            buckets.setdefault(cid, {"recent": [], "baseline": []})["baseline"].append(value)
-    out: dict[str, float] = {}
+            side = "baseline"
+        else:
+            continue
+        buckets.setdefault(cid, {"recent": {}, "baseline": {}})[side][day] = value
+    out: dict[str, dict] = {}
     for cid, bucket in buckets.items():
-        pct = sold_trend_pct(bucket["recent"], bucket["baseline"])
-        if pct is not None:
-            out[cid] = pct
+        trend = sold_trend(list(bucket["recent"].values()), list(bucket["baseline"].values()))
+        if trend is not None:
+            out[cid] = trend
     return out
 
 
@@ -451,15 +478,29 @@ def tile_trend_map() -> dict:
     return _TREND_CACHE["map"]
 
 
+TREND_PAYLOAD_KEYS = (
+    "trendPct", "trendRecentDays", "trendBaselineDays", "trendFacet",
+    "trend_pct", "trend_recent_days", "trend_baseline_days", "trend_facet",
+)
+
+
 def stamp_trend(cards: list[dict]) -> list[dict]:
-    """Attach trendPct to each card dict from the batched window map (in place)."""
+    """Stamp each card with this run's trend and its evidence (in place).
+
+    The obsolete keys are CLEARED when this run found no qualifying trend, so a
+    payload can never keep last release's percentage: what the tile receives is
+    either this run's figure with its day counts, or nothing at all.
+    """
     trend = tile_trend_map()
-    if not trend:
-        return cards
     for card in cards or []:
-        pct = trend.get(str(card.get("card_id") or card.get("id") or ""))
-        if pct is not None:
-            card["trendPct"] = pct
+        entry = trend.get(str(card.get("card_id") or card.get("id") or ""))
+        for key in TREND_PAYLOAD_KEYS:
+            card.pop(key, None)
+        if entry is None:
+            continue
+        card["trendPct"] = entry["pct"]
+        card["trendRecentDays"] = entry["recentDays"]
+        card["trendBaselineDays"] = entry["baselineDays"]
     return cards
 
 

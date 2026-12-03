@@ -116,17 +116,36 @@ export function bidFromCard(card) {
 }
 
 /**
- * The trend chip (PH-C051): a real non-zero move only. `facet` says whether it
- * was measured against the ask listing's own facet ('facet') or the all-facet
- * blend ('blend'), so the tooltip can be honest about which.
+ * The trend chip (PH-C051): a real non-zero move measured over enough data.
+ *
+ * `facet` says whether it was measured against the ask listing's own facet
+ * ('facet') or the all-facet blend ('blend'), so the tooltip can be honest about
+ * which.
+ *
+ * The figure is only shown with its own evidence: TREND_MIN_DAYS DISTINCT positive
+ * CardTrader sold-data days in EACH 7-day window, carried beside the percentage by
+ * the producer (scripts/sync-marketplace-rails.py, the one place the rule is
+ * computed). Both counts must be present and clear the bar, so a payload stamped by
+ * an older, looser rule — or by a run whose trend read failed — draws no badge
+ * instead of a stale or thin percentage.
  */
+export const TREND_MIN_DAYS = 5;
+
 export function trendFromCard(card) {
   const pct = Number(card?.trendPct);
   if (!Number.isFinite(pct) || pct === 0) {
     return null;
   }
+  const recentDays = Number(card?.trendRecentDays);
+  const baselineDays = Number(card?.trendBaselineDays);
+  if (!Number.isInteger(recentDays) || recentDays < TREND_MIN_DAYS) {
+    return null;
+  }
+  if (!Number.isInteger(baselineDays) || baselineDays < TREND_MIN_DAYS) {
+    return null;
+  }
   const facet = String(card?.trendFacet || '').trim().toLowerCase() === 'facet' ? 'facet' : 'blend';
-  return { pct, dir: pct > 0 ? 'up' : 'down', facet };
+  return { pct, dir: pct > 0 ? 'up' : 'down', facet, recentDays, baselineDays };
 }
 
 /** Small facet caption: `EX · DE`, one side alone, or ''. */

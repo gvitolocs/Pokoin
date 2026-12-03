@@ -144,14 +144,18 @@ test('PH-C051: a single-card grid tile becomes a stock quote (ask / bid / trend)
   // An ask press never bubbles into navigation.
   assert.match(tile, /async function onAsk\(event\) \{[\s\S]*?event\.stopPropagation\(\)/);
 
-  // D1: Ask is ONE concrete listing — the cheapest — labelled with its facet.
+  // D1: Ask is ONE concrete listing — the cheapest. Its face is a compact Buy pill
+  // (label + price + currency on one line); the count and the facet live in the
+  // accessible name, not on the picture.
   assert.match(tile, /import \{ createAskFlow \} from '@market\/cart-add\.js'/);
   assert.match(tile, /const askFlow = createAskFlow\(\{ onAdd: addCartItem \}\)/);
   assert.match(tile, /await askFlow\.run\(quoteCard\(\)\)/);
-  assert.match(tile, /Ask × \{askView\(\)\.offers\}<\/span>[\s\S]*?class="quote-facet">\{askView\(\)\.facet\}/);
+  assert.match(tile, /<span class="quote-tag">\{note\(\) === 'Added' \? 'Added' : 'Buy'\}<\/span>\s*<Show when=\{askView\(\)\.hasAmount\}>\s*<span class="quote-amt">\{askView\(\)\.amount\}<\/span>\s*<span class="quote-cur">\{askView\(\)\.code\}<\/span>/);
+  assert.doesNotMatch(tile, /Ask × \{askView\(\)\.offers\}/, 'the offer count is off the face');
+  assert.doesNotMatch(tile, /class="quote-facet">\{askView\(\)\.facet\}/, 'the ask facet is off the face');
   assert.match(tile, /track\(Action\.buyIntent, card\(\)/);
   // D2: success shows a short "Added" state on the button; D1 failure flashes a note.
-  assert.match(tile, /class="quote-tag">Added</);
+  assert.match(tile, /'Added' \? 'Added' : 'Buy'/);
   assert.match(tile, /Price changed: \$\{shown\.amount\} \$\{shown\.code\}/);
   assert.match(tile, /<span class="quote-note" role="status">\{note\(\)\}<\/span>/);
   // D3: the button is disabled while a request is in flight (a second click is a no-op).
@@ -170,6 +174,9 @@ test('PH-C051: a single-card grid tile becomes a stock quote (ask / bid / trend)
   assert.match(tile, /const askHref = \(\) => `\$\{deskUrl\(\)\}\$\{buyQuery\(askView\(\)\)\}`/);
   assert.match(tile, /<Show when=\{askView\(\)\.kind === 'link'\} fallback=\{/);
   assert.match(tile, /<a[\s\S]*?class=\{\['quote-ask', 'is-link'\]\}[\s\S]*?href=\{askHref\(\)\}[\s\S]*?onClick=\{onAskLink\}[\s\S]*?aria-label=\{askName\(\)\}/);
+  // The link face reads "Buy" like the native button; CardTrader stays in the
+  // accessible name/title, not on the visible label.
+  assert.match(tile, /class=\{\['quote-ask', 'is-link'\]\}[\s\S]*?<span class="quote-tag">Buy<\/span>/);
   assert.match(tile, /function onAskLink\(\) \{[\s\S]*?track\(Action\.buyIntent, card\(\)/);
 
   // D9: Bid is a real link (no router) carrying the best buy offer's own facet.
@@ -185,15 +192,25 @@ test('PH-C051: a single-card grid tile becomes a stock quote (ask / bid / trend)
   assert.match(tile, /aria-label=\{hiddenIdentity\(\)\}[\s\S]*?title=\{hiddenIdentity\(\)\}/);
   assert.match(tile, /<span class="sr-only">\{hiddenIdentity\(\)\}<\/span>/);
 
-  // Trend chip is drawn only for a non-zero move, coloured up / down.
+  // Trend chip: only where the tile carries its sold-day evidence (trendFromCard),
+  // drawn for a non-zero move, coloured up / down.
   assert.match(tile, /const showTrend = \(\) => trend\(\) != null/);
   assert.match(tile, /class=\{\['quote-trend', trend\(\)\.dir === 'up' \? 'is-up' : 'is-down'\]\}/);
+  assert.match(tile, /class="quote-trend-value"/);
 
-  // The bar is glass, anchored to the bottom of the art, light text on both themes.
+  // The bar is a ROW OF CONTROLS at the bottom inset, never a full-width strip.
   assert.match(css, /\.tile-quote \.quote-bar \{[^}]*position: absolute;[^}]*bottom: 0/);
+  assert.match(css, /\.tile-quote \.quote-bar \{[^}]*justify-content: space-between/);
+  assert.doesNotMatch(css, /\.tile-quote \.quote-bar\.is-full \.quote-ask \{ flex-basis: 100%; \}/);
+  assert.match(css, /\.tile-quote \.quote-bar\.is-full \.quote-ask \{ flex: 0 0 auto; \}/);
   assert.match(css, /\.tile-quote \.quote-ask,[\s\S]*?background: rgb\(0 0 0 \/ 0\.55\)/);
   assert.match(css, /\.tile-quote \.quote-bar \{[^}]*pointer-events: none/);
   assert.match(css, /\.tile-quote \.quote-ask,[\s\S]*?pointer-events: auto/);
+  // Buy is compact, red, ONE line and AA-legible; Bid keeps its dark caption.
+  assert.match(css, /\.tile-quote \.quote-ask \{[^}]*flex-direction: row;[^}]*white-space: nowrap;[^}]*background: #d0202a/);
+  assert.match(css, /\.tile-quote \.quote-ask:hover,[\s\S]*?background: #b3161f/);
+  assert.match(css, /\.tile-quote \.quote-ask\.is-static \{[^}]*background: rgb\(0 0 0 \/ 0\.55\)/);
+  assert.match(css, /\.tile-quote \.quote-bid:hover,[\s\S]*?background: rgb\(0 0 0 \/ 0\.74\)/);
   // Bid price sits one size class below the ask amount.
   assert.match(css, /\.tile-quote \.quote-amt \{[^}]*font-size: 0\.95rem/);
   assert.match(css, /\.tile-quote \.quote-bid \.quote-amt \{[^}]*font-size: 0\.8rem/);
@@ -201,12 +218,20 @@ test('PH-C051: a single-card grid tile becomes a stock quote (ask / bid / trend)
   assert.match(css, /\.tile-quote \.quote-trend \{[\s\S]*?background: #161d29;/);
   assert.match(css, /\.tile-quote \.quote-trend\.is-up \{ color: #3dcf74; \}/);
   assert.match(css, /\.tile-quote \.quote-trend\.is-down \{ color: #ff7a7a; \}/);
+  // The chip inherits `.tile-art` line-height: 0 — so it sets its own, stays on one
+  // line and ellipsises an extreme figure inside the art instead of overflowing.
+  assert.match(css, /\.tile-quote \.quote-trend \{[^}]*line-height: 1\.25;[^}]*white-space: nowrap;[^}]*max-width: calc\(100% - 0\.9rem\)/);
+  assert.match(css, /\.tile-quote \.quote-trend-value \{[^}]*text-overflow: ellipsis/);
+  assert.match(landing, /\.landing-rail \.tile-quote \.quote-trend \{[^}]*line-height: 1\.25;[^}]*white-space: nowrap;/);
+  assert.match(landing, /\.landing-rail \.tile-quote \.quote-trend-value \{[^}]*text-overflow: ellipsis/);
   // D8: focus-within (not focus-visible on the div) drives the keyboard zoom + rings.
   assert.match(css, /\.tile-quote:focus-within > \.tile-art:has\(> img\) \{[\s\S]*?transform: scale\(1\.12\)/);
   assert.match(css, /\.tile-quote \.tile-link:focus-visible,[\s\S]*?outline: 2px solid var\(--yellow\)/);
   // The landing rails use the same quote DOM, so home.css carries the mirror.
   assert.match(landing, /\.landing-rail \.tile-quote > \.tile-art \{/);
   assert.match(landing, /\.landing-rail \.tile-quote \.quote-bar \{/);
+  assert.match(landing, /\.landing-rail \.tile-quote \.quote-ask \{[^}]*white-space: nowrap;[^}]*background: #d0202a/);
+  assert.match(landing, /\.landing-rail \.tile-quote \.quote-bar\.is-full \.quote-ask \{ flex: 0 0 auto; \}/);
   assert.match(landing, /\.landing-rail \.tile-quote \.quote-trend \{[\s\S]*?background: #161d29;/);
   assert.match(landing, /\.landing-rail \.tile-quote \.quote-trend\.is-up \{ color: #3dcf74; \}/);
 });

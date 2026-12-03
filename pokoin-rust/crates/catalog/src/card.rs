@@ -119,6 +119,13 @@ pub fn react_record(row: &Value) -> Value {
         ("bidLanguage", ["bidLanguage", "bid_language"]),
         ("trendPct", ["trendPct", "trend_pct"]),
         ("trendFacet", ["trendFacet", "trend_facet"]),
+        // The distinct sold-day counts behind trendPct — without them the tile
+        // drops the chip, so a stale figure cannot survive a payload.
+        ("trendRecentDays", ["trendRecentDays", "trend_recent_days"]),
+        (
+            "trendBaselineDays",
+            ["trendBaselineDays", "trend_baseline_days"],
+        ),
     ] {
         if let Some(v) = keys.iter().find_map(|k| row.get(k)) {
             card[target] = v.clone();
@@ -165,7 +172,7 @@ mod tests {
             "ask_listing_id": "ct-9", "ask_price_pkn": 650,
             "ask_condition": "NM", "ask_language": "DE",
             "offers": 12, "bid_condition": "EX", "bid_language": "EN",
-            "trend_facet": "facet",
+            "trend_facet": "facet", "trend_recent_days": 6, "trend_baseline_days": 5,
         }));
         assert_eq!(ask["askListingId"], "ct-9");
         assert_eq!(ask["askPricePkn"], 650);
@@ -175,6 +182,9 @@ mod tests {
         assert_eq!(ask["bidCondition"], "EX");
         assert_eq!(ask["bidLanguage"], "EN");
         assert_eq!(ask["trendFacet"], "facet");
+        // The sold-day counts behind the percentage ride with it, or the tile drops the chip.
+        assert_eq!(ask["trendRecentDays"], 6);
+        assert_eq!(ask["trendBaselineDays"], 5);
         // A flat market (0.0) and a sold-out bid (0 count, null best) keep their value.
         let flat = react_record(
             &json!({"card_id":20,"ct_id":10,"trend_pct":0.0,"bid_pkn":Value::Null,"bids":0}),
@@ -186,6 +196,8 @@ mod tests {
         let bare = react_record(&json!({"card_id":20,"ct_id":10}));
         assert!([
             "trendPct",
+            "trendRecentDays",
+            "trendBaselineDays",
             "bidPkn",
             "bids",
             "askListingId",

@@ -468,6 +468,8 @@ fn rank_record(row:&serde_json::Value,weight:f64,order:usize)->SearchRow {
         put_str("bidLanguage", "bid_language", &mut map);
         put_num("trendPct", "trend_pct", &mut map);
         put_str("trendFacet", "trend_facet", &mut map);
+        put_num("trendRecentDays", "trend_recent_days", &mut map);
+        put_num("trendBaselineDays", "trend_baseline_days", &mut map);
         if map.is_empty() {
             None
         } else {
