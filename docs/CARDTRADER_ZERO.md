@@ -310,9 +310,35 @@ to the default. `POST /api/cardtrader-zero-sort` `{fields?, smartLocations?}` or
 
 **Smart locations** is a display preference only (default on): the API answer is the same
 either way. `alsoIn` (location strings) and `candidates` are always sent, and the box
-chooser (own box first, then the other boxes, each with its location and available count;
-taken ones disabled) shows on image tiles, list rows and the single image whatever the
-setting. Read-only pending tiles and single-box lines have none.
+chooser (own box first, then the other boxes, each with its location and available count)
+shows on image tiles, list rows and the single image whatever the setting. Read-only
+pending tiles and single-box lines have none. A copy is a pick action only when it can
+cover the whole line: the list's `taken` flag answers `copy_already_picked` alone, so the
+chooser also drops a box holding fewer copies than the line (the handler would answer
+`insufficient_quantity`). Taken and short copies stay beside the offered ones, struck
+through and not buttons at all.
+
+### A line no box can cover
+
+The screenshot this section answers: `Pick · taken`, `0/1`, and "choose another box" — with
+no other copy of the card anywhere. A line whose own box is off (`ownTaken`) and which has
+no eligible copy is **blocked**, and a blocked line never names a box to choose:
+
+- `pickChoices` (market/src/zero-pick.js) returns `offers` (the eligible copies), `blocked`
+  and a `notice` saying what is in the way: how many copies other lines took, how many
+  boxes hold too few, or — when the listing read failed and `quantityAvailable` is null —
+  that no other copy is **listed**, never that none is available.
+- Tiles, list rows and the single image show that notice in place of the chooser, mark the
+  Pick button `· no copy left`, and offer **Mark unavailable**: the `missing` issue
+  (`No copy available for this line.`) through the existing issue save. It credits no pick,
+  so the line stays to pick and the report can be edited or cleared like any other.
+- The single image does not stop on a blocked line: Enter / Space reads `Skip, next` and
+  walks to the following line without crediting anything; ← → still bring the picker back.
+- `Picked from another box…` / `Other box…` open only with an eligible copy, and the dialog
+  lists those copies alone.
+- The client guard keeps refusing a taken box before any request. Its message, and the
+  message of a refused `copy_already_picked`, is the notice whenever nothing is offered, so
+  the picker is never told to do the impossible.
 
 ### Power Tools picking order
 
@@ -441,8 +467,8 @@ A missing table or a failed read is no rows, with `picksUnavailable: true`. A fa
 listing read is not "no listings": the rows stay missing, the taken flags and the recovered
 box locations are skipped, and the answer carries `listingsUnavailable: true`.
 
-After a pick, an undo, a refused `copy_already_picked` or `line_already_picked`, or an undo
-that reversed only some
+After a pick, an undo, a refused `copy_already_picked`, `insufficient_quantity` or
+`line_already_picked`, or an undo that reversed only some
 copies, the page reads the list again (cached CardTrader orders; Power Tools only when its
 overlay is shown) so other lines' boxes show what is taken now. The client also refuses a
 pick of a box the server marked taken before sending (buttons, drag, keyboard, single

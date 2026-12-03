@@ -692,6 +692,27 @@ html.is-pointer-dragging .zero-card:hover { transform: none; }
 .zero-swap-list { display: grid; gap: 0.35rem; }
 .zero-swap-list .btn { justify-content: flex-start; }
 
+/* Nothing covers the line: a copy that is not a pick action never looks like
+ * one, and the line says what is in the way instead of naming a box to choose. */
+.zero-box-off { color: var(--muted); font-size: 0.72rem; opacity: 0.72; text-decoration: line-through; overflow-wrap: anywhere; }
+.zero-no-other { color: #f0b86e; font-size: 0.72rem; font-weight: 650; overflow-wrap: anywhere; }
+.zero-tile.is-blocked,
+.zero-row.is-blocked { border-color: rgb(240 184 110 / 0.55); }
+.zero-picking-body.is-blocked { box-shadow: inset 0.25rem 0 0 rgb(240 184 110 / 0.7); }
+.zero-unavailable-line { display: flex; flex-wrap: wrap; align-items: center; gap: 0.35rem; }
+.btn.zero-unavailable,
+.btn.zero-unavailable:not(:disabled) {
+  border-color: rgb(240 184 110 / 0.7);
+  background: linear-gradient(rgb(240 184 110 / 0.22), rgb(240 184 110 / 0.1));
+  color: #f0b86e;
+  font-weight: 700;
+}
+.btn.zero-unavailable { width: 100%; justify-content: center; }
+@media print {
+  .zero-no-other { color: #000 !important; font-size: 7pt; }
+  .btn.zero-unavailable { display: none !important; }
+}
+
 /* Images horizontal: one tile per row, art left / details right */
 .zero-grid.is-horizontal { grid-template-columns: minmax(0, 1fr); }
 .zero-tile.is-horizontal {
