@@ -34,6 +34,22 @@ The Cloudflare Load Balancer also sends about 10% of `api.pokoin.com` to the nez
 
 A handler panic answers `500` and logs `handler panicked` with its method and path. On SIGTERM every listener stops accepting and gets at most 10 s to finish in-flight requests (open streams included), then the process exits; the unit's `TimeoutStopSec` is 20 s. A stop that never logs `shutdown` and ends in SIGKILL means the process was stuck before the signal arrived.
 
+## Firestore indexes for mobile activity
+
+Before deploying the mobile order and wallet history routes, verify that these collection-scope composite indexes are ready in the target Firebase project. Retain the existing indexes.
+
+| Collection | Account filter | Sort |
+| --- | --- | --- |
+| `orders` | `buyerUid` ascending | `createdAt` descending |
+| `orders` | `uid` ascending | `createdAt` descending |
+| `orders` | `sellerUids` array contains | `createdAt` descending |
+| `marketplace_sales` | `sellerUid` ascending | `soldAt` descending |
+| `ledger_entries` | `uid` ascending | `createdAt` descending |
+
+Use the default descending document-name tie-break for each index. The emulator tests exercise the query and cursor behavior, while staging must verify the live project has the indexes. Smoke-test the profile read, name update, bought and sold lists, an order detail, and a wallet page with test accounts.
+
+New native orders include seller membership for the indexed query. Older seller orders can be resolved through their sales rows. A historical order with neither indexed membership nor its first eligible sales row requires a data backfill to appear in seller history. An authorized seller can still open that order by ID when present on its items or shipments.
+
 ## Postgres connection budget
 
 The nezopt writer (`pokoin-marketplace-postgres-15t`) has `max_connections` 120 and also hosts all 24 satellite game databases (`pokoin_magic`, `pokoin_one_piece`, …). Every client shares that limit: the Pi, the k3s overflow pods and CronJobs, host scripts, and `docker exec psql`. On 2026-10-14 between 21:10 and 21:18 UTC it refused 1193 connections ("too many clients already"). Idle per-game pools of 4 connections each had piled up: 91 from nezopt itself (192.168.178.55 is nezopt's LAN IP; the Pi is .46), held by ad hoc SSH sessions, plus 27 idle overflow connections.

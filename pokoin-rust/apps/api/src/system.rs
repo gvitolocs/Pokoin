@@ -222,8 +222,8 @@ pub(crate) fn family_for_path(path: &str) -> &'static str {
             (r"/api/scan-(session|pair|phone|batch|stream)(?:\.js)?$", "scan"),
             (r"cardtrader|/api/ingest", "cardtrader"),
             (r"cardmarket", "cardmarket"),
-            (r"listings|marketplace-cart|marketplace-orders|watchlist|marketplace-recents|marketplace-event", "commerce"),
-            (r"auth-login|user-current-page|cache-google|ensure-username|cardrails-(authorize|token|membership)", "auth"),
+            (r"listings|marketplace-cart|marketplace-orders|marketplace-wallet-activity|watchlist|marketplace-recents|marketplace-event", "commerce"),
+            (r"auth-login|account-me|change-display-name|user-current-page|cache-google|ensure-username|cardrails-(authorize|token|membership)", "auth"),
             (r"stripe|create-pkn|crypto-pkn|earn-pkn|top-up|wpkn|bitcoin", "payments"),
             (r"pokoin-assistant|trainingai", "assistant"),
             (r"social", "social"),
@@ -382,7 +382,7 @@ mod tests {
 
     #[test]
     fn manifest_and_families() {
-        assert_eq!(route_count(), 165);
+        assert_eq!(route_count(), 168);
         assert_eq!(route_rows("page-bff").len(), 5);
         assert_eq!(family_for_path("/api/marketplace-card-page"), "page-bff");
         assert_eq!(family_for_path("/api/searchbar-cards"), "search");

@@ -763,6 +763,7 @@ fn commerce_fallback_router() -> Router {
         "/api/marketplace-shipping-options",
         "/api/marketplace-checkout-quote",
         "/api/marketplace-orders",
+        "/api/marketplace-wallet-activity",
         "/api/marketplace-native-sales",
         "/api/stripe-connect-onboard",
         "/api/create-order-checkout-session",

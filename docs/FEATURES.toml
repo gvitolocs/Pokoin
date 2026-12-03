@@ -21,6 +21,22 @@
 # Comments are whole lines only; string values are in double quotes; arrays stay on one line.
 
 [[flow]]
+id = "mobile-order-activity"
+name = "Mobile buyer and seller read their orders and payment status"
+money = true
+entry = []
+proof = ["pokoin-rust/crates/commerce/tests/firestore_flow.rs::mobile_order_detail_has_distinct_buyer_and_seller_views", "pokoin-rust/crates/commerce/tests/firestore_emulator.rs::mobile_activity_is_private_and_paginates_legacy_and_current_records"]
+status = "partial"
+
+[[flow]]
+id = "mobile-wallet-activity"
+name = "Mobile user reads their PKN wallet activity"
+money = true
+entry = []
+proof = ["pokoin-rust/crates/commerce/tests/firestore_emulator.rs::mobile_activity_is_private_and_paginates_legacy_and_current_records"]
+status = "partial"
+
+[[flow]]
 id = "order-create-pkn"
 name = "Buyer pays a cart with PKN balance"
 money = true
@@ -443,6 +459,14 @@ money = false
 entry = []
 proof = ["pokoin-rust/crates/accounts/tests/router_contract.rs"]
 status = "partial"
+
+[[flow]]
+id = "mobile-account-profile"
+name = "Mobile user reads their own account and updates their display name"
+money = false
+entry = []
+proof = ["pokoin-rust/crates/accounts/tests/router_contract.rs::mobile_account_is_private_and_contains_only_the_callers_profile_and_balance", "pokoin-rust/crates/accounts/tests/router_contract.rs::mobile_display_name_updates_the_profile_and_owned_handle_in_one_transaction"]
+status = "proved"
 
 [[flow]]
 id = "profile-username-avatar"

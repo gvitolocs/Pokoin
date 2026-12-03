@@ -128,6 +128,143 @@ async fn auth_login_returns_the_safe_auth_metadata() {
 }
 
 #[tokio::test]
+async fn mobile_account_is_private_and_contains_only_the_callers_profile_and_balance() {
+    let transport = ScriptedTransport::new();
+    transport.on_json(
+        "/documents/users/mobile-user",
+        200,
+        document(
+            "projects/test/databases/(default)/documents/users/mobile-user",
+            serde_json::json!({
+                "username": {"stringValue": "mobileuser"},
+                "displayName": {"stringValue": "Test Collector"},
+                "role": {"stringValue": "admin"},
+                "email": {"stringValue": "hidden@example.test"},
+                "silverUntil": {"timestampValue": "2027-01-02T00:00:00Z"},
+            }),
+        ),
+    );
+    transport.on_json("/documents/balances/mobile-user", 200, document(
+        "projects/test/databases/(default)/documents/balances/mobile-user",
+        serde_json::json!({"availablePkn": {"integerValue": "123"}, "lockedPkn": {"integerValue": "7"}}),
+    ));
+    let app = router(test_state(&transport));
+    let (status, _, headers) = call(&app, "GET", "/api/account-me", None, None).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    assert_eq!(headers["cache-control"], "private, no-store");
+    let token = sign_id_token(id_token_claims(
+        "mobile-user",
+        "hidden@example.test",
+        chrono::Utc::now().timestamp(),
+    ));
+    let (status, body, headers) = call(
+        &app,
+        "GET",
+        "/api/account-me?uid=someone-else",
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(headers["cache-control"], "private, no-store");
+    assert_eq!(
+        body,
+        serde_json::json!({
+            "username": "mobileuser", "displayName": "Test Collector", "photoUrl": "",
+            "emailVerified": true, "silverUntil": "2027-01-02T00:00:00.000Z",
+            "walletAddress": null, "availablePkn": 123, "lockedPkn": 7,
+        })
+    );
+    assert!(transport.requests_to("someone-else").is_empty());
+}
+
+#[tokio::test]
+async fn mobile_display_name_updates_the_profile_and_owned_handle_in_one_transaction() {
+    let transport = ScriptedTransport::new();
+    let app = router(test_state(&transport));
+    transport.on_json(
+        ":beginTransaction",
+        200,
+        serde_json::json!({"transaction": "dHg="}),
+    );
+    transport.on(":batchGet", |request| {
+        let body: serde_json::Value = serde_json::from_slice(&request.body).unwrap();
+        let name = body["documents"][0].as_str().unwrap();
+        let fields = if name.ends_with("/users/mobile-edit") {
+            serde_json::json!({"username": {"stringValue": "mobileedit"}})
+        } else {
+            assert!(name.ends_with("/usernames/mobileedit"));
+            serde_json::json!({"uid": {"stringValue": "mobile-edit"}})
+        };
+        HttpResponse::json(200, serde_json::json!([{"found": document(name, fields)}]))
+    });
+    transport.on_json(
+        ":commit",
+        200,
+        serde_json::json!({"writeResults": [{}, {}]}),
+    );
+    transport.on_json(
+        "accounts:update",
+        200,
+        serde_json::json!({"localId": "mobile-edit"}),
+    );
+    let token = sign_id_token(id_token_claims(
+        "mobile-edit",
+        "edit@example.test",
+        chrono::Utc::now().timestamp(),
+    ));
+    let (status, _, _) = call(
+        &app,
+        "POST",
+        "/api/change-display-name",
+        None,
+        Some(serde_json::json!({"displayName": "Ash"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    for invalid in [
+        serde_json::json!({"displayName": "me@example.test"}),
+        serde_json::json!({"displayName": "Valid Name", "uid": "another-user"}),
+    ] {
+        let (status, _, _) = call(
+            &app,
+            "POST",
+            "/api/change-display-name",
+            Some(&token),
+            Some(invalid),
+        )
+        .await;
+        assert!(status.is_client_error());
+    }
+    assert!(transport.requests_to(":commit").is_empty());
+    let (status, body, headers) = call(
+        &app,
+        "POST",
+        "/api/change-display-name",
+        Some(&token),
+        Some(serde_json::json!({"displayName": "  Ash   Collector "})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(headers["cache-control"], "private, no-store");
+    assert_eq!(body, serde_json::json!({"displayName": "Ash Collector"}));
+    let writes = transport.requests_to(":commit");
+    assert_eq!(writes.len(), 1);
+    let write: serde_json::Value = serde_json::from_slice(&writes[0].body).unwrap();
+    assert_eq!(write["transaction"], "dHg=");
+    let writes = write["writes"].as_array().unwrap();
+    assert!(writes.iter().any(|entry| entry["update"]["name"]
+        .as_str()
+        .is_some_and(|s| s.ends_with("/users/mobile-edit"))
+        && entry["update"]["fields"]["displayName"]["stringValue"] == "Ash Collector"));
+    assert!(writes.iter().any(|entry| entry["update"]["name"]
+        .as_str()
+        .is_some_and(|s| s.ends_with("/usernames/mobileedit"))
+        && entry["update"]["fields"]["displayNameSearch"]["stringValue"] == "ashcollector"));
+    assert_eq!(transport.requests_to("accounts:update").len(), 1);
+}
+
+#[tokio::test]
 async fn auth_login_rejects_an_expired_token() {
     let transport = ScriptedTransport::new();
     let app = router(test_state(&transport));
