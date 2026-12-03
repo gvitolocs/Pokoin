@@ -155,10 +155,16 @@ impl DiffBucket {
 /// follows from the keys alone. This reports a difference and never fixes one: the reason
 /// says which side to read, [`sold_rows_guarded`]'s drops say which engine rule skipped a
 /// listing, and `refresh_cardtrader_sold_daily`'s `where` says which SQL predicate.
+///
+/// `rewritten` is the set of nights a roll would replace and `partial` the ones whose
+/// book covered part of the catalog. A difference on a partial night is that book's
+/// doing, so its buckets carry the suffix and the unsuffixed counts say what the rules
+/// differ on over the nights both sides really saw.
 pub fn key_diff(
     stored: &[SoldRow],
     ours: &[SoldRow],
     rewritten: &BTreeSet<Day>,
+    partial: &BTreeSet<Day>,
     examples: usize,
 ) -> (BTreeMap<String, DiffBucket>, BTreeMap<String, DiffBucket>) {
     use std::collections::{HashMap, HashSet};
@@ -197,14 +203,20 @@ pub fn key_diff(
                 continue;
             }
             // A night the replay has no book for is never rewritten, so a difference
-            // there is not something this roll would change.
-            if !rewritten.contains(&row.key.day) {
+            // there is not something this roll would change. A night whose book covered
+            // part of the catalog is not either, and is counted under its own name: the
+            // expansions the dump never reached are missing from it, not sold.
+            let tail = if partial.contains(&row.key.day) {
+                "_partial_night"
+            } else if rewritten.contains(&row.key.day) {
+                ""
+            } else {
                 slot("day_not_rewritten".to_string(), row.key_text());
                 continue;
-            }
+            };
             match right_by_bp_day.get(&(row.key.blueprint, row.key.day)) {
                 None => slot(
-                    format!("no_{name}_row_for_blueprint_day", name = right_name),
+                    format!("no_{name}_row_for_blueprint_day{tail}", name = right_name),
                     format!("{} (no {} row for it at all)", row.key_text(), right_name),
                 ),
                 Some(candidates) => {
@@ -216,13 +228,13 @@ pub fn key_diff(
                         .min_by_key(|(fields, _)| fields.len());
                     match found {
                         Some((fields, other)) if !fields.is_empty() => slot(
-                            fields.join("+"),
+                            format!("{fields}{tail}", fields = fields.join("+")),
                             format!("{} ({} {})", row.key_text(), right_name, other.key_text()),
                         ),
                         // Same blueprint, same day, every facet field equal, and still no
                         // matching key: only a duplicate row on one side can do that.
                         _ => slot(
-                            format!("duplicate_{name}_key", name = right_name),
+                            format!("duplicate_{name}_key{tail}", name = right_name),
                             row.key_text(),
                         ),
                     }
@@ -1230,7 +1242,8 @@ mod tests {
             row(5, 12, "NM", "en", false, false, false),
         ];
         let rewritten: BTreeSet<Day> = [10, 11].into_iter().collect();
-        let (only_stored, only_ours) = key_diff(&stored, &ours, &rewritten, 10);
+        let no_partial: BTreeSet<Day> = BTreeSet::new();
+        let (only_stored, only_ours) = key_diff(&stored, &ours, &rewritten, &no_partial, 10);
         assert_eq!(only_stored["language"].count, 1);
         assert_eq!(only_stored["reverse"].count, 1);
         assert_eq!(only_stored["no_engine_row_for_blueprint_day"].count, 1);
@@ -1244,8 +1257,41 @@ mod tests {
         assert!(example.contains("(engine 1 "), "{example}");
         // A row the two sides agree on is in neither bucket.
         let agree = [row(1, 10, "NM", "en", false, false, false)];
-        let (both, ours_only) = key_diff(&agree, &agree, &rewritten, 10);
+        let (both, ours_only) = key_diff(&agree, &agree, &rewritten, &no_partial, 10);
         assert!(both.is_empty() && ours_only.is_empty());
+    }
+
+    /// The nights whose dump died part-way are counted apart from the ones the roll
+    /// rewrites: a row missing there is an expansion the book never held, not a rule
+    /// that lost a sale.
+    #[test]
+    fn a_partial_night_splits_its_rows_out_of_the_complete_ones() {
+        let ours = [
+            row(1, 10, "NM", "en", false, false, false),
+            row(4, 11, "NM", "en", false, false, false),
+        ];
+        let stored = [
+            row(1, 10, "NM", "en", false, false, false),
+            // The expansion the killed dump never reached, on the night it died.
+            row(2, 11, "NM", "en", false, false, false),
+            // The same shape on a night the replay saw whole.
+            row(3, 12, "NM", "en", false, false, false),
+            // A facet split, which belongs to its night's kind as much as a missing row.
+            row(4, 11, "NM", "EN", false, false, false),
+        ];
+        let rewritten: BTreeSet<Day> = [10, 12].into_iter().collect();
+        let partial: BTreeSet<Day> = [11].into_iter().collect();
+        let (only_stored, only_ours) = key_diff(&stored, &ours, &rewritten, &partial, 10);
+        assert_eq!(
+            only_stored["no_engine_row_for_blueprint_day_partial_night"].count,
+            1
+        );
+        assert_eq!(only_stored["no_engine_row_for_blueprint_day"].count, 1);
+        assert_eq!(only_stored["language_partial_night"].count, 1);
+        assert_eq!(only_ours["language_partial_night"].count, 1);
+        // A partial night is not rewritten, so it is not a `day_not_rewritten` row
+        // either: the two reasons name different things about the same book.
+        assert_eq!(only_stored.get("day_not_rewritten").map(|b| b.count), None);
     }
 
     #[test]
@@ -1253,7 +1299,8 @@ mod tests {
         let ours = [row(1, 10, "NM", "en", false, false, false)];
         let stored = [row(1, 10, "MP", "en", true, false, false)];
         let rewritten: BTreeSet<Day> = [10].into_iter().collect();
-        let (only_stored, only_ours) = key_diff(&stored, &ours, &rewritten, 10);
+        let no_partial: BTreeSet<Day> = BTreeSet::new();
+        let (only_stored, only_ours) = key_diff(&stored, &ours, &rewritten, &no_partial, 10);
         assert_eq!(only_stored["condition+reverse"].count, 1);
         assert_eq!(only_ours["condition+reverse"].count, 1);
     }
@@ -1267,7 +1314,8 @@ mod tests {
             .map(|bp| row(bp, 10, "NM", "JP", false, false, false))
             .collect();
         let rewritten: BTreeSet<Day> = [10].into_iter().collect();
-        let (only_stored, _) = key_diff(&stored, &ours, &rewritten, 3);
+        let no_partial: BTreeSet<Day> = BTreeSet::new();
+        let (only_stored, _) = key_diff(&stored, &ours, &rewritten, &no_partial, 3);
         assert_eq!(only_stored["language"].count, 12);
         assert_eq!(only_stored["language"].examples.len(), 3);
     }
