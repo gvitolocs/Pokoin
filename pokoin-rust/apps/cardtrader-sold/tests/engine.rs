@@ -9,6 +9,8 @@ use serde_json::json;
 
 const D0: i32 = 740_000;
 const EXPANSION: i64 = 10;
+/// A second expansion, so a night can have a book for one and not the other.
+const OTHER: i64 = 20;
 
 struct Book {
     shaper: Shaper,
@@ -46,9 +48,17 @@ impl Book {
 
     /// One night with one expansion book.
     fn night(&mut self, day: i32, products: &[serde_json::Value]) {
-        let rows = self.rows(products);
+        self.books(day, &[(EXPANSION, products)]);
+    }
+
+    /// One night with a book per expansion. An expansion left out is a book the dump
+    /// never wrote — a partial night — so nothing about that expansion is known.
+    fn books(&mut self, day: i32, books: &[(i64, &[serde_json::Value])]) {
         let night = Night::new(D0 + day);
-        self.engine.expansion(night, EXPANSION, rows);
+        for (expansion, products) in books {
+            let rows = self.rows(products);
+            self.engine.expansion(night, *expansion, rows);
+        }
         self.engine.finalize(night);
     }
 
@@ -222,6 +232,63 @@ fn a_missing_book_turns_the_next_vanishes_into_a_cutover() {
     }
     assert_eq!(b.episodes(1)[0].1, Reason::CompleteBookCutover);
     assert!(sold_rows(&b.engine, &b.shaper.strings, D0, D0 + 10).is_empty());
+}
+
+/// The shape of a night whose dump died: books for the expansions it reached and none
+/// for the rest. A listing in an expansion the night does not have is not observed, so
+/// it carries over to the next night that has it instead of looking sold in between.
+#[test]
+fn an_expansion_missing_from_a_partial_night_carries_its_listings_over() {
+    let mut b = Book::new();
+    let one = [product(1, 1, 7, 1, 1000), keeper()];
+    let two = [product(2, 2, 8, 1, 1000), product(3, 2, 42, 1, 1000)];
+    for day in 0..3 {
+        b.books(day, &[(EXPANSION, &one[..]), (OTHER, &two[..])]);
+    }
+    // The killed night: this game's second expansion has no book.
+    b.books(3, &[(EXPANSION, &one[..])]);
+    for day in 4..8 {
+        b.books(day, &[(EXPANSION, &one[..]), (OTHER, &two[..])]);
+    }
+    assert!(b.episodes(2).is_empty(), "{:?}", b.episodes(2));
+    assert!(b.episodes(3).is_empty(), "{:?}", b.episodes(3));
+    let rows = sold_rows(&b.engine, &b.shaper.strings, D0, D0 + 8);
+    assert!(rows.iter().all(|row| row.key.blueprint != 2), "{rows:?}");
+}
+
+/// The other half: a listing that is really gone is still judged, the way the engine
+/// judges it without any gap — the night the book comes back cannot date the absence, so
+/// it is a cutover, and one that leaves after the book has been whole again is a sale.
+#[test]
+fn a_listing_gone_around_a_partial_night_is_judged_as_ever() {
+    let mut b = Book::new();
+    let one = [product(1, 1, 7, 1, 1000), keeper()];
+    let two = [
+        product(2, 2, 8, 1, 1000),
+        product(3, 2, 9, 1, 1000),
+        product(4, 2, 42, 1, 1000),
+    ];
+    for day in 0..3 {
+        b.books(day, &[(EXPANSION, &one[..]), (OTHER, &two[..])]);
+    }
+    b.books(3, &[(EXPANSION, &one[..])]);
+    let back = [product(3, 2, 9, 1, 1000), product(4, 2, 42, 1, 1000)];
+    b.books(4, &[(EXPANSION, &one[..]), (OTHER, &back[..])]);
+    assert_eq!(b.episodes(2)[0].1, Reason::CompleteBookCutover);
+    assert_eq!(b.episodes(2)[0].0, 4);
+    // Listing 3 leaves a night later, with a whole book on the night before it.
+    let later = [product(4, 2, 42, 1, 1000)];
+    for day in 5..8 {
+        b.books(day, &[(EXPANSION, &one[..]), (OTHER, &later[..])]);
+    }
+    assert_eq!(b.episodes(3)[0].1, Reason::InferredSale);
+    assert_eq!(b.episodes(3)[0].0, 5);
+    let sold: Vec<_> = sold_rows(&b.engine, &b.shaper.strings, D0, D0 + 8)
+        .into_iter()
+        .filter(|row| row.key.blueprint == 2)
+        .map(|row| row.key.day)
+        .collect();
+    assert_eq!(sold, vec![D0 + 5]);
 }
 
 #[test]
