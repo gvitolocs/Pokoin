@@ -416,7 +416,10 @@ mod tests {
             "askLanguage": "DE",
             "offers": 12,
             "bidPkn": 500,
-            "bids": 3
+            "bids": 3,
+            "trendPct": -4,
+            "trendRecentDays": 6,
+            "trendBaselineDays": 5
         }));
         let card = react_card(&with);
         assert_eq!(card["askListingId"], "ct-9");
@@ -426,6 +429,10 @@ mod tests {
         assert_eq!(card["offers"], 12);
         assert_eq!(card["bidPkn"], 500);
         assert_eq!(card["bids"], 3);
+        // The trend ships WITH its sold-day evidence, since the chip needs both.
+        assert_eq!(card["trendPct"], -4);
+        assert_eq!(card["trendRecentDays"], 6);
+        assert_eq!(card["trendBaselineDays"], 5);
         // An unstamped row carries none of these keys.
         let bare = react_card(&row("Charizard", "4/102", 1.0));
         for key in ["askListingId", "askPricePkn", "bidPkn", "bids", "offers"] {

@@ -34,3 +34,64 @@ test('mergeHomeRail paints one rail without wiping the others', () => {
   assert.deepEqual(second.sections.bestSellerIds, ['2']);
   assert.equal(second.cards.length, 2);
 });
+
+const railCard = (overrides = {}) => ({
+  id: '1',
+  name: 'A',
+  set: 'Storm Emeralda',
+  card_number: '1/10',
+  productType: 'card',
+  itemKind: 'single',
+  ...overrides,
+});
+
+test('mergeHomeRail clears a cached trend when the fresh rail card has none', () => {
+  const cached = mergeHomeRail(null, {
+    sectionKey: 'bestSellerIds',
+    limit: 12,
+    cards: [railCard({
+      price: 100,
+      trendPct: 12.5,
+      trendRecentDays: 7,
+      trendBaselineDays: 5,
+      trendFacet: 'blend',
+    })],
+  });
+  assert.equal(cached.cards.find((card) => card.id === '1').trendPct, 12.5);
+
+  const fresh = mergeHomeRail(cached, {
+    sectionKey: 'bestSellerIds',
+    limit: 12,
+    cards: [railCard()],
+  });
+  const card = fresh.cards.find((row) => row.id === '1');
+  for (const field of ['trendPct', 'trendRecentDays', 'trendBaselineDays', 'trendFacet']) {
+    assert.equal(field in card, false);
+  }
+  assert.equal(card.price, 100);
+});
+
+test('mergeHomeRail replaces cached trend evidence with a fresh subset', () => {
+  const cached = mergeHomeRail(null, {
+    sectionKey: 'bestSellerIds',
+    limit: 12,
+    cards: [railCard({
+      trendPct: 12,
+      trendRecentDays: 7,
+      trendBaselineDays: 5,
+      trendFacet: 'blend',
+    })],
+  });
+
+  const fresh = mergeHomeRail(cached, {
+    sectionKey: 'bestSellerIds',
+    limit: 12,
+    cards: [railCard({ trendPct: -3, trendFacet: 'facet' })],
+  });
+  const card = fresh.cards.find((row) => row.id === '1');
+  assert.equal(card.name, 'A');
+  assert.equal(card.trendPct, -3);
+  assert.equal(card.trendFacet, 'facet');
+  assert.equal('trendRecentDays' in card, false);
+  assert.equal('trendBaselineDays' in card, false);
+});
