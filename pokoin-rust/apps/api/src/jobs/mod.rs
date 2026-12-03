@@ -14,6 +14,7 @@ mod referral;
 mod reprice;
 mod search;
 mod unpriced;
+mod ux_events_retention;
 
 use anyhow::{bail, Context, Result};
 use sqlx::{postgres::PgPoolOptions, PgPool};
@@ -80,6 +81,7 @@ pub async fn run(name: &str) -> Result<()> {
         "fx-rates-daily" => fx_rates::run(&options).await,
         "search-delta" => search::run(&options).await,
         "search-reindex" => search::run_reindex(&options).await,
+        "ux-events-retention" => ux_events_retention::run(&options).await,
         _ => bail!("Unknown native job: {name}"),
     }
 }
