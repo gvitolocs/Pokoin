@@ -182,6 +182,11 @@ pub struct Counts {
 
 #[derive(Default)]
 pub struct Engine {
+    /// Pokémon (`game_id` 5): the sold row's `reverse` column is a reverse holo and
+    /// nothing else, the way `cardtrader_listing_is_reverse` decides it. Every other game
+    /// keeps the mapping its stored rows were written with — any foil facet is `reverse` —
+    /// because the API reads those databases that way. See [`crate::sold::row_reverse`].
+    pub pokemon: bool,
     /// The live book by blueprint.
     pub books: FxMap<i64, FxMap<u64, Snap>>,
     expansion_blueprints: FxMap<i64, FxSet<i64>>,

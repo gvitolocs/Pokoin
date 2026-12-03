@@ -120,12 +120,23 @@ pub fn read_book(path: &Path, sellers: Option<&ctbook::Sellers>) -> Result<Value
     }
 }
 
+/// CardTrader's game id for Pokémon: the one database whose sold graph the Oracle SQL job
+/// also writes, whose listings name their printing by expansion nationality, and whose
+/// `reverse` column means a reverse holo only.
+pub const POKEMON_GAME_ID: i64 = 5;
+
 /// A game the daily job dumps (`<db>-target.json`).
 #[derive(Clone, Debug)]
 pub struct Game {
     pub slug: String,
     pub game_id: i64,
     pub database: String,
+}
+
+impl Game {
+    pub fn is_pokemon(&self) -> bool {
+        self.game_id == POKEMON_GAME_ID
+    }
 }
 
 pub fn load_targets(run: &Path) -> Result<Vec<Game>, String> {
@@ -146,7 +157,7 @@ pub fn load_targets(run: &Path) -> Result<Vec<Game>, String> {
             .and_then(json_i64)
             .ok_or_else(|| format!("{name}: missing cardtraderGameId"))?;
         let schema = value.get("schema").and_then(Value::as_str).unwrap_or("");
-        let (slug, database) = if game_id == 5 {
+        let (slug, database) = if game_id == POKEMON_GAME_ID {
             ("pokemon".to_string(), "pokoin_marketplace".to_string())
         } else {
             let slug = value

@@ -10,8 +10,9 @@
 //! Two additions for the other games, which never change a Pokémon listing:
 //! - language: when none of the Pokémon/Magic keys is set, the game's own
 //!   `<game>_language` property (`yugioh_language`, `onepiece_language`, …);
-//! - foil: the game's `<game>_foil` / `fab_foil_new` property is a stack facet
-//!   and the sold-graph "reverse" column, like Pokémon's reverse holo.
+//! - foil: the game's `<game>_foil` / `fab_foil_new` property is a stack facet, and the
+//!   sold graph's `reverse` column for every game but Pokémon — whose `reverse` column is
+//!   [`listing_is_reverse`] alone, the way `refresh_cardtrader_sold_daily` fills it.
 
 use std::collections::HashMap;
 
@@ -468,23 +469,48 @@ fn game_language(props: &Map<String, Value>) -> String {
         .unwrap_or_default()
 }
 
-/// `"reverse"` exactly when `cardtrader_listing_is_reverse` holds (Pokémon);
-/// otherwise the game's foil property, lowercased, with "not foil" as `""`.
-pub fn foil_facet(props: &Map<String, Value>) -> &'static str {
-    let lower = |key: &str| {
-        props
-            .get(key)
-            .map(|v| text(v, 80).to_lowercase())
-            .unwrap_or_default()
-    };
-    if lower("foil_state") == "reverse"
-        || lower("foilState") == "reverse"
+/// The one facet value that is a reverse holo. A game's other foil values are facets of
+/// their own and never this one.
+pub const REVERSE_FACET: &str = "reverse";
+
+/// `cardtrader_listing_is_reverse` (`scripts/sql/cardtrader-listing-qty-diff.sql:72`-`86`),
+/// clause for clause, on the same three inputs the SQL is called with:
+///
+/// ```text
+/// select coalesce(reverse, false)                                        -- the row's own flag
+///   or lower(btrim(coalesce(foil_state, ''))) = 'reverse'               -- the row's finish
+///   or lower(coalesce(properties->>'foil_state',
+///                        properties->>'foilState', '')) = 'reverse'      -- the finish property
+///   or lower(coalesce(properties->>'pokemon_reverse', ''))
+///        in ('true', '1', 'yes', 'reverse');                             -- Pokémon's own key
+/// ```
+///
+/// The live callers pass `obs.reverse` / `obs.foil_state` where the snapshot table has those
+/// columns and `false` / `properties->>'foil_state'` where it does not
+/// (`cardtrader-listing-qty-diff.sql:766`-`770`, `:842`-`846`), so the properties argument is
+/// what decides it for a CardTrader listing: `pokemon_reverse`, or a finish of `reverse`.
+/// A "Cold Foil" or "Rainbow Foil" is not a reverse holo, and this is where that is said.
+///
+/// One deliberate difference from the SQL: `text` trims, so a padded `" true "` is the same
+/// decision here as `"true"` — the same way [`truthy`] already reads the sibling flags.
+pub fn listing_is_reverse(props: &Map<String, Value>, reverse: bool, foil_state: &str) -> bool {
+    reverse
+        || foil_state.trim().eq_ignore_ascii_case(REVERSE_FACET)
+        || text(pick_map(props, &["foil_state", "foilState"]), 80)
+            .eq_ignore_ascii_case(REVERSE_FACET)
         || matches!(
-            lower("pokemon_reverse").as_str(),
+            text(props.get("pokemon_reverse").unwrap_or(&Value::Null), 80)
+                .to_lowercase()
+                .as_str(),
             "true" | "1" | "yes" | "reverse"
         )
-    {
-        return "reverse";
+}
+
+/// `"reverse"` exactly when [`listing_is_reverse`] holds; otherwise the game's foil
+/// property, lowercased, with "not foil" as `""`.
+pub fn foil_facet(props: &Map<String, Value>) -> &'static str {
+    if listing_is_reverse(props, false, "") {
+        return REVERSE_FACET;
     }
     for (key, value) in props {
         if !(key.ends_with("_foil") || key.ends_with("_foil_new")) {
@@ -600,6 +626,96 @@ mod tests {
 
     fn shaper() -> Shaper {
         Shaper::new(0.005, HashMap::from([(7, "japanese".to_string())]))
+    }
+
+    /// The table of `cardtrader_listing_is_reverse`: the same three inputs, the same four
+    /// clauses. A foil that is not a reverse holo is the row this round is about.
+    #[test]
+    fn the_reverse_rule_is_what_the_sql_decides() {
+        let props = |body: Value| body.as_object().cloned().unwrap_or_default();
+        for (properties, reverse, foil_state, wanted) in [
+            // Clause 1: the row's own flag, which the snapshot table carries.
+            (json!({}), true, "", true),
+            (json!({"pokemon_reverse": false}), true, "", true),
+            // Clause 2: the row's finish, `lower(btrim(...)) = 'reverse'`.
+            (json!({}), false, "reverse", true),
+            (json!({}), false, "  Reverse  ", true),
+            (json!({}), false, "REVERSE", true),
+            (json!({}), false, "holo", false),
+            (json!({}), false, "foil", false),
+            (json!({}), false, "", false),
+            // Clause 3: the finish property, `coalesce`d — the first key that is there
+            // answers, so a `foil_state` of "Holo" is not overridden by `foilState`.
+            (json!({"foil_state": "reverse"}), false, "", true),
+            (json!({"foilState": "Reverse"}), false, "", true),
+            (
+                json!({"foil_state": null, "foilState": "reverse"}),
+                false,
+                "",
+                true,
+            ),
+            (
+                json!({"foil_state": "Holo", "foilState": "reverse"}),
+                false,
+                "",
+                false,
+            ),
+            (json!({"foil_state": "standard"}), false, "", false),
+            // Clause 4: Pokémon's own key, the four words the SQL lists.
+            (json!({"pokemon_reverse": true}), false, "", true),
+            (json!({"pokemon_reverse": "true"}), false, "", true),
+            (json!({"pokemon_reverse": "1"}), false, "", true),
+            (json!({"pokemon_reverse": "yes"}), false, "", true),
+            (json!({"pokemon_reverse": "reverse"}), false, "", true),
+            (json!({"pokemon_reverse": false}), false, "", false),
+            (json!({"pokemon_reverse": "no"}), false, "", false),
+            (json!({"pokemon_reverse": null}), false, "", false),
+            // Every other foil, in every game's key: a facet, never a reverse holo.
+            (json!({"pokemon_cold_foil": "Cold Foil"}), false, "", false),
+            (
+                json!({"pokemon_rainbow_foil": "Rainbow Foil"}),
+                false,
+                "",
+                false,
+            ),
+            (
+                json!({"pokemon_gold_cold_foil": "Gold Cold Foil"}),
+                false,
+                "",
+                false,
+            ),
+            (json!({"mtg_foil": true}), false, "", false),
+            (json!({"fab_foil_new": "Cold Foil"}), false, "", false),
+        ] {
+            let props = props(properties);
+            assert_eq!(
+                listing_is_reverse(&props, reverse, foil_state),
+                wanted,
+                "properties {props:?} reverse {reverse} foil_state {foil_state:?}"
+            );
+        }
+        // The facet the roll reads is the same decision: only a reverse holo comes back
+        // "reverse", and a foil that is not one keeps its own name.
+        for (body, facet) in [
+            (json!({"pokemon_reverse": true}), "reverse"),
+            (json!({"foil_state": "Reverse"}), "reverse"),
+            (json!({"pokemon_cold_foil": "Cold Foil"}), "cold foil"),
+            (
+                json!({"pokemon_rainbow_foil": "Rainbow Foil"}),
+                "rainbow foil",
+            ),
+            (json!({"mtg_foil": true}), "foil"),
+            (json!({"fab_foil_new": "Gold Cold Foil"}), "gold cold foil"),
+            (json!({"mtg_foil": false}), ""),
+        ] {
+            let shape = props(body.clone());
+            assert_eq!(foil_facet(&shape), facet, "facet of {body} is not {facet}");
+            assert_eq!(
+                foil_facet(&shape) == REVERSE_FACET,
+                listing_is_reverse(&shape, false, ""),
+                "the facet and the row's reverse disagree"
+            );
+        }
     }
 
     #[test]
