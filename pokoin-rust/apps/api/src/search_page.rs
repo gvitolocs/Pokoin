@@ -439,6 +439,41 @@ mod stable_order_tests {
 
 fn rank_record(row:&serde_json::Value,weight:f64,order:usize)->SearchRow {
  use pokoin_catalog::card::{text,number};
+    // PH-C051: the batch ask / bid / offers were stamped onto the row (snake_case)
+    // by `catalog_api::cards` from the shared marketplace_tile_quote function; surface
+    // them camelCase for the tile, only when a concrete ask or bid is present.
+    let quote = {
+        let mut map = serde_json::Map::new();
+        let put_str =
+            |key: &str, snake: &str, map: &mut serde_json::Map<String, serde_json::Value>| {
+                let v = text(row, &[snake]);
+                if !v.is_empty() {
+                    map.insert(key.into(), serde_json::Value::String(v));
+                }
+            };
+        let put_num =
+            |key: &str, snake: &str, map: &mut serde_json::Map<String, serde_json::Value>| {
+                if row.get(snake).is_some_and(|v| v.is_number()) {
+                    map.insert(key.into(), row[snake].clone());
+                }
+            };
+        put_str("askListingId", "ask_listing_id", &mut map);
+        put_num("askPricePkn", "ask_price_pkn", &mut map);
+        put_str("askCondition", "ask_condition", &mut map);
+        put_str("askLanguage", "ask_language", &mut map);
+        put_num("offers", "offers", &mut map);
+        put_num("bidPkn", "bid_pkn", &mut map);
+        put_num("bids", "bids", &mut map);
+        put_str("bidCondition", "bid_condition", &mut map);
+        put_str("bidLanguage", "bid_language", &mut map);
+        put_num("trendPct", "trend_pct", &mut map);
+        put_str("trendFacet", "trend_facet", &mut map);
+        if map.is_empty() {
+            None
+        } else {
+            Some(serde_json::Value::Object(map))
+        }
+    };
  SearchRow{
   card_id:number(row,&["card_id"]) as i64,ct_id:Some(number(row,&["ct_id"]) as i64).filter(|i|*i>0),
   name:text(row,&["name"]),set_name:text(row,&["set_name"]),card_number:text(row,&["card_number"]),rarity:text(row,&["rarity"]),
@@ -446,7 +481,9 @@ fn rank_record(row:&serde_json::Value,weight:f64,order:usize)->SearchRow {
   preview_image_url:text(row,&["preview_image_url"]),homepage_image_url:text(row,&["homepage_image_url"]),
   artist:text(row,&["artist"]),illustrator:text(row,&["illustrator"]),nationality:text(row,&["nationality"]),product_variant:text(row,&["product_variant"]),emoji:text(row,&["emoji"]),
   search_weight:weight,redis_order:order,price:Some(number(row,&["lowest_price_pkn"])).filter(|p|*p>0.),stock:number(row,&["listed_quantity"]) as i64,
-  has_cardtrader:row["has_cardtrader_listing"].as_bool().unwrap_or(false),eligible_count:number(row,&["cardtrader_eligible_listing_count"]) as i64
+        has_cardtrader: row["has_cardtrader_listing"].as_bool().unwrap_or(false),
+        eligible_count: number(row, &["cardtrader_eligible_listing_count"]) as i64,
+        quote,
  }
 }
 

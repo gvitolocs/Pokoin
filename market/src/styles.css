@@ -2094,6 +2094,223 @@ html.is-card-banding * {
   border-radius: 16px 16px 0 0;
 }
 
+/* --- PH-C051 stock-quote tile ------------------------------------------- *
+ * A single card in the grid/rail is ONLY its picture, with a smoked-glass Ask
+ * (left) / Bid (right) split bar anchored to the bottom edge of the art and a
+ * trend chip top-right. The link and the two buttons are siblings inside the
+ * art frame, so a button press never bubbles into navigation. Everything sits
+ * inside `.tile-art`, so it scales with the frame on hover (the existing zoom
+ * rules already target `.tile:not(.tile-album) > .tile-art`). */
+.tile-quote > .tile-art {
+  position: relative;
+  border-radius: 16px;
+}
+
+.tile-quote > .tile-art > img,
+.tile-quote > .tile-art > .tile-ph {
+  border-radius: 16px;
+}
+
+/* Transparent link over the whole art: the picture still opens the desk. */
+.tile-quote .tile-link {
+  position: absolute;
+  inset: 0;
+  z-index: 1;
+  display: block;
+}
+
+.tile-quote .quote-bar {
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  z-index: 2;
+  display: flex;
+  align-items: stretch;
+  gap: 1px;
+  /* The strip reads as glass but must not swallow clicks meant for the art,
+     except on its two buttons. */
+  pointer-events: none;
+  border-radius: 0 0 16px 16px;
+  overflow: hidden;
+}
+
+.tile-quote .quote-ask,
+.tile-quote .quote-bid {
+  flex: 1 1 50%;
+  min-width: 0;
+  pointer-events: auto;
+  touch-action: manipulation;
+  border: 0;
+  margin: 0;
+  padding: 0.28rem 0.4rem;
+  font: inherit;
+  color: #fff;
+  background: rgb(0 0 0 / 0.55);
+  cursor: pointer;
+  display: flex;
+  flex-direction: column;
+  line-height: 1.05;
+  gap: 0.05rem;
+}
+
+@supports not ((backdrop-filter: blur(1px)) or (-webkit-backdrop-filter: blur(1px))) {
+  .tile-quote .quote-ask,
+  .tile-quote .quote-bid {
+    background: rgb(0 0 0 / 0.72);
+  }
+}
+
+@media (hover: hover) {
+  .tile-quote .quote-ask,
+  .tile-quote .quote-bid {
+    backdrop-filter: blur(6px);
+    -webkit-backdrop-filter: blur(6px);
+  }
+}
+
+.tile-quote .quote-ask { text-align: left; align-items: flex-start; }
+.tile-quote .quote-bid { text-align: right; align-items: flex-end; }
+.tile-quote .quote-bar.is-full .quote-ask { flex-basis: 100%; }
+
+.tile-quote .quote-ask:hover,
+.tile-quote .quote-ask:focus-visible,
+.tile-quote .quote-bid:hover,
+.tile-quote .quote-bid:focus-visible {
+  background: rgb(0 0 0 / 0.74);
+  color: #fff;
+}
+
+.tile-quote .quote-tag {
+  font-size: 0.6rem;
+  font-weight: 700;
+  letter-spacing: 0.02em;
+  opacity: 0.82;
+  white-space: nowrap;
+}
+
+/* Ask amount is the largest thing on the bar; Bid is one size class smaller. */
+.tile-quote .quote-amt {
+  font-size: 0.95rem;
+  font-weight: 800;
+  white-space: nowrap;
+}
+
+.tile-quote .quote-bid .quote-amt { font-size: 0.8rem; font-weight: 700; }
+
+.tile-quote .quote-cur {
+  font-size: 0.56rem;
+  font-weight: 700;
+  opacity: 0.82;
+}
+
+/* The concrete listing's condition + language under the Ask/Bid price (D1/D9). */
+.tile-quote .quote-facet {
+  font-size: 0.52rem;
+  font-weight: 700;
+  letter-spacing: 0.02em;
+  opacity: 0.7;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  max-width: 100%;
+}
+
+/* No ask listing: the half is a plain label, not a button ("Last sold"/"No offers"). */
+.tile-quote .quote-ask.is-static {
+  cursor: default;
+  background: rgb(0 0 0 / 0.4);
+}
+
+.tile-quote .quote-ask.is-busy { opacity: 0.6; cursor: progress; }
+
+/* CardTrader-cheapest ask: an anchor into the desk buy flow (adds nothing here).
+   Keeps the button look; the underlined amount marks it as a link, not an add. */
+.tile-quote .quote-ask.is-link { text-decoration: none; }
+.tile-quote .quote-ask.is-link .quote-amt { text-decoration: underline; text-underline-offset: 2px; }
+
+/* Transient D1/D2 outcome caption over the bar ("Price changed…", "No offers"). */
+.tile-quote .quote-note {
+  position: absolute;
+  left: 0.4rem;
+  right: 0.4rem;
+  bottom: calc(100% + 0.25rem);
+  z-index: 3;
+  padding: 0.15rem 0.45rem;
+  border-radius: 8px;
+  font-size: 0.6rem;
+  font-weight: 700;
+  text-align: center;
+  color: #fff;
+  background: #161d29;
+}
+
+/* D8: the quote tile is a div, so `:focus-visible` on it never fires — driving the
+   zoom off `:focus-within` makes keyboard focus on the link or either control
+   enlarge the art exactly like hover. The hover rules above are untouched. */
+.tile-quote:focus-within { z-index: 4; }
+.tile-quote:focus-within > .tile-art { overflow: visible; }
+.tile-quote:focus-within > .tile-art:has(> img) {
+  transform: scale(1.12);
+  filter: drop-shadow(0 14px 22px rgb(0 0 0 / 0.5));
+}
+.tile-quote:focus-within > .tile-art > img { border-radius: inherit; }
+
+.tile-quote .tile-link:focus-visible,
+.tile-quote .quote-ask:focus-visible,
+.tile-quote .quote-bid:focus-visible {
+  outline: 2px solid var(--yellow);
+  outline-offset: 2px;
+  border-radius: 10px;
+}
+
+.tile-quote .quote-trend {
+  position: absolute;
+  top: 0.35rem;
+  right: 0.35rem;
+  z-index: 2;
+  display: inline-flex;
+  align-items: center;
+  gap: 0.15rem;
+  padding: 0.1rem 0.4rem;
+  border-radius: 999px;
+  font-size: 0.62rem;
+  font-weight: 700;
+  color: #fff;
+  /* OPAQUE pill: the up/down greens then sit at ≥4.5:1 against the chip's own
+     background whether the card behind it is white or dark (PH-C051 D7). */
+  background: #161d29;
+}
+
+.tile-quote .quote-trend.is-up { color: #3dcf74; }
+.tile-quote .quote-trend.is-down { color: #ff7a7a; }
+.tile-quote .quote-trend-arrow { font-size: 0.55rem; }
+
+/* PH-C051 viewer price-unit toggle (Profile › Account). */
+.price-unit-toggle {
+  display: inline-flex;
+  gap: 2px;
+  border: 1px solid var(--g5);
+  border-radius: 999px;
+  overflow: hidden;
+}
+
+.price-unit-toggle button {
+  border: 0;
+  background: transparent;
+  color: var(--text);
+  padding: 0.3rem 0.75rem;
+  font: inherit;
+  font-size: 0.8rem;
+  font-weight: 700;
+  cursor: pointer;
+}
+
+.price-unit-toggle button.is-active {
+  background: var(--yellow);
+  color: #14121a;
+}
+
 .hero-art img {
   border-radius: var(--tcg-corner);
   clip-path: inset(0 round var(--tcg-corner));

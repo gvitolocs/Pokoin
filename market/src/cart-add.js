@@ -1,6 +1,54 @@
 import { fetchListings } from './api.js';
 import { cartItemFromOffer } from './cart-rows.js';
-import { pickCartOffer } from './cart-offer.js';
+import { pickCartOffer, resolveAskListing } from './cart-offer.js';
+
+function shapedTileCard(card) {
+  return {
+    id: String(card?.id || card?.cardId || ''),
+    name: card?.name || card?.cardName || 'Card',
+    canonicalPath: card?.canonicalPath || card?.path || '',
+    imageUrl: card?.imageUrl || '',
+    gridImageUrl: card?.gridImageUrl || '',
+    heroImageUrl: card?.heroImageUrl || '',
+  };
+}
+
+/**
+ * The tile's Ask controller: one fetch per click, the D1 resolve rule above,
+ * and an in-flight guard (D3) so a second click during a request is a no-op.
+ * `fetch` and `onAdd` are injectable so the behaviour is testable without a DOM.
+ */
+export function createAskFlow({ fetch = fetchListings, onAdd } = {}) {
+  let busy = false;
+  return {
+    isBusy: () => busy,
+    async run(card) {
+      if (busy) return { status: 'busy' };
+      const id = String(card?.id || card?.cardId || '');
+      if (!id) return { status: 'gone', listing: null };
+      busy = true;
+      try {
+        const listed = await fetch(id, { limit: 120 }).catch(() => null);
+        const result = resolveAskListing(card, listed?.listings || []);
+        if (result.status === 'add' && typeof onAdd === 'function') {
+          onAdd(cartItemFromOffer(shapedTileCard(card), result.listing));
+        }
+        return result;
+      } finally {
+        busy = false;
+      }
+    },
+  };
+}
+
+/**
+ * PH-C051 ask button: add this tile's shown ask listing to the cart without
+ * opening the desk. Returns the resolve result so the caller can render the
+ * outcome ("Added", a "Price changed" refresh, or no offers).
+ */
+export async function addTileToCart(card, onAdd) {
+  return createAskFlow({ onAdd }).run(card);
+}
 
 /** Same cheapest-listing cascade as dropping one card on the cart, for a selected group. */
 export async function addCatalogCards(cards, onAdd) {

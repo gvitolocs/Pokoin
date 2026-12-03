@@ -44,6 +44,10 @@ pub struct SearchRow {
     pub stock: i64,
     pub has_cardtrader: bool,
     pub eligible_count: i64,
+    /// PH-C051: the batch ask / bid / offers, camelCase, read from the stamped
+    /// `marketplace_tile_quote` row by `rank_record`. `None` (search rows without
+    /// the quote) keeps the tile Ask/Bid-free; a `Some` object is merged verbatim.
+    pub quote: Option<Value>,
 }
 
 pub fn compact_name(value: &str) -> String {
@@ -244,7 +248,7 @@ pub fn react_card(row: &SearchRow) -> Value {
     let available = row.stock > 0 || row.has_cardtrader || row.eligible_count > 0;
     let price = row.price.filter(|value| value.is_finite() && *value > 0.0);
     let id = row.card_id.to_string();
-    json!({
+    let mut card = json!({
         "id": id,
         "card_id": id,
         "name": row.name,
@@ -287,7 +291,15 @@ pub fn react_card(row: &SearchRow) -> Value {
         "isMarketAvailable": available,
         "inStock": available,
         "availabilityKnown": row.has_cardtrader || row.stock > 0 || price.is_some(),
-    })
+    });
+    // PH-C051: forward the batch quote (Ask listing, best Bid, offers) when the
+    // row carries it; a search row without it stays Ask/Bid-free.
+    if let Some(quote) = row.quote.as_ref().and_then(Value::as_object) {
+        for (key, value) in quote {
+            card[key.as_str()] = value.clone();
+        }
+    }
+    card
 }
 
 pub fn page_body(
@@ -348,6 +360,7 @@ mod tests {
             stock: 1,
             has_cardtrader: true,
             eligible_count: 1,
+            quote: None,
         }
     }
 
@@ -388,5 +401,38 @@ mod tests {
         assert_eq!(card["gridImageUrl"], "/card-images/10_charizard.jpg");
         assert_eq!(card["canonicalPath"], "/marketplace/en/cards/10/rare-charizard-4-102-base-set");
         assert_eq!(card["price"], 12.0);
+    }
+
+    #[test]
+    fn react_card_forwards_the_batch_quote_and_omits_it_when_absent() {
+        // PH-C051: a stamped search row emits the concrete ask + best bid; one
+        // without the quote stays Ask/Bid-free (never a bare picture — the client
+        // still shows its price footer because this is a search/list row).
+        let mut with = row("Charizard", "4/102", 1.0);
+        with.quote = Some(json!({
+            "askListingId": "ct-9",
+            "askPricePkn": 650,
+            "askCondition": "NM",
+            "askLanguage": "DE",
+            "offers": 12,
+            "bidPkn": 500,
+            "bids": 3
+        }));
+        let card = react_card(&with);
+        assert_eq!(card["askListingId"], "ct-9");
+        assert_eq!(card["askPricePkn"], 650);
+        assert_eq!(card["askCondition"], "NM");
+        assert_eq!(card["askLanguage"], "DE");
+        assert_eq!(card["offers"], 12);
+        assert_eq!(card["bidPkn"], 500);
+        assert_eq!(card["bids"], 3);
+        // An unstamped row carries none of these keys.
+        let bare = react_card(&row("Charizard", "4/102", 1.0));
+        for key in ["askListingId", "askPricePkn", "bidPkn", "bids", "offers"] {
+            assert!(
+                bare.get(key).is_none(),
+                "{key} must be absent without a quote"
+            );
+        }
     }
 }

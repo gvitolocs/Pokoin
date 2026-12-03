@@ -317,7 +317,26 @@ export function suggestKind(card = {}, groupName = '') {
   return 'Singles';
 }
 
+/**
+ * PH-C051 — the ONE place that decides which tiles are text-free quote tiles.
+ * A single card is the only kind that becomes a stock-quote tile; sealed
+ * products, boxes, jumbo oversized, memorabilia and bundles keep their visible
+ * name/rarity/number/set text. suggestKind separates Singles from the rest, and
+ * a POSITIVE single signal is required so an empty / identity-less row never
+ * silently drops its text: either the API's itemKind/productType stamp or a
+ * real printed collector number on a named card.
+ */
+export function isSingleKind(card = {}) {
+  if (!card || typeof card !== 'object') return false;
+  if (suggestKind(card) !== 'Singles') return false;
+  const stamp = `${card.itemKind || ''} ${card.productType || ''} ${card.item_kind || ''} ${card.product_type || ''}`.toLowerCase();
+  if (/\bsingle\b/.test(stamp) || /\bcard\b/.test(stamp)) return true;
+  const ident = printingIdentity(card);
+  return Boolean(card.name || ident.name) && PRINTED_FRACTION.test(ident.number || '');
+}
+
 const PRINTED_FRACTION = /\d{1,4}[a-z]?\s*\/\s*\d{1,4}/i;
+
 /** CardTrader sealed expansions (`Scarlet & Violet Products`). Ignore fake n/m. */
 const SEALED_EXPANSION = /\bproducts?\b/i;
 /** Sealed phrases CT files as cards. Ignore fake n/m so 001/001 cannot leak. */

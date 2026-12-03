@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 import io
+import json
 import unittest
 from contextlib import redirect_stderr
 from datetime import datetime, timedelta, timezone
@@ -347,6 +348,227 @@ class NewCardsRaritySpacingTests(unittest.TestCase):
             sorted(c["id"] for c in out),
             sorted(c["id"] for c in pool),
         )
+
+
+class StockQuoteTilePayloadTests(unittest.TestCase):
+    # PH-C051: the tile payload carries ask count, bid (highest open buy offer +
+    # count) and a 7d-vs-prior-7d sold trend. The trend math and the stamp are
+    # pure; the SQL fields are asserted as text so no database is needed.
+
+    def test_sold_trend_pct_up(self):
+        self.assertEqual(rails.sold_trend_pct([20, 22], [16, 18]), 23.53)
+
+    def test_sold_trend_pct_down(self):
+        self.assertEqual(rails.sold_trend_pct([10, 10], [20, 20]), -50.0)
+
+    def test_sold_trend_pct_flat_is_zero(self):
+        self.assertEqual(rails.sold_trend_pct([15, 15], [15, 15]), 0.0)
+
+    def test_sold_trend_pct_thin_window_is_none(self):
+        self.assertIsNone(rails.sold_trend_pct([20], [10, 10]))
+        self.assertIsNone(rails.sold_trend_pct([20, 20], [10]))
+        self.assertIsNone(rails.sold_trend_pct([], []))
+
+    def test_sold_trend_pct_filters_nonpositive_and_junk(self):
+        # 0, negatives and non-numerics drop out before the window is counted.
+        self.assertEqual(rails.sold_trend_pct([0, "x", 20, 22], [-5, 16, 18]), 23.53)
+
+    def test_sold_trend_pct_no_positive_baseline_is_none(self):
+        self.assertIsNone(rails.sold_trend_pct([20, 22], [0, 0]))
+
+    def test_sold_trend_map_buckets_by_window(self):
+        today = datetime(2026, 1, 20, tzinfo=timezone.utc).date()
+        rows = [
+            # A: three sale-days in the recent window (18-20 Jan) at 20 PKN.
+            {"card_id": "A", "day": "2026-01-18", "median_pkn": 20},
+            {"card_id": "A", "day": "2026-01-19", "median_pkn": 20},
+            {"card_id": "A", "day": "2026-01-20", "median_pkn": 20},
+            # A: two sale-days in the baseline window (8-13 Jan) at 10 PKN.
+            {"card_id": "A", "day": "2026-01-08", "median_pkn": 10},
+            {"card_id": "A", "day": "2026-01-09", "median_pkn": 10},
+            # B: a single recent day -> too thin, no entry.
+            {"card_id": "B", "day": "2026-01-20", "median_pkn": 30},
+        ]
+        self.assertEqual(rails.sold_trend_map(rows, today=today), {"A": 100.0})
+
+    def test_sold_trend_map_anchors_on_latest_day_when_today_absent(self):
+        # No explicit today: the latest observed sale day anchors the windows.
+        rows = [
+            {"card_id": "A", "day": "2026-01-14", "median_pkn": 20},
+            {"card_id": "A", "day": "2026-01-15", "median_pkn": 20},
+            {"card_id": "A", "day": "2026-01-02", "median_pkn": 10},
+            {"card_id": "A", "day": "2026-01-03", "median_pkn": 10},
+        ]
+        self.assertEqual(rails.sold_trend_map(rows), {"A": 100.0})
+
+    def test_sold_trend_map_empty_is_empty(self):
+        self.assertEqual(rails.sold_trend_map([]), {})
+
+    def test_tile_sql_carries_the_offer_count_and_median(self):
+        # The concrete ask/bid listing now comes from the shared view, not inline
+        # TILE_SQL subqueries; the tile query still carries the count + median.
+        sql = rails.TILE_SQL
+        self.assertIn('AS "cardtraderEligibleListingCount"', sql)
+        self.assertIn('w.median_sold_eur AS "medianSoldEur"', sql)
+        self.assertNotIn('AS "bidPkn"', sql)
+        self.assertNotIn("marketplace_buy_orders", sql)
+
+    def test_tile_quote_function_sql_defines_the_shared_ask_bid(self):
+        sql = Path("scripts/sql/151_marketplace_tile_quote.sql").read_text(encoding="utf-8")
+        # PH-C051 N2a/N2: a card-id-filtered FUNCTION, not a view. The filter is a BARE
+        # `card_id = any (p_card_ids)` (no `is null` disjunction — that is not an index
+        # condition in a non-inlined function and would seq-scan), applied inside the
+        # scan before any ranking/count, so it pushes into the partial index.
+        self.assertIn("create or replace function public.marketplace_tile_quote", sql)
+        self.assertNotIn("create or replace view", sql)
+        self.assertIn("p_card_ids text[]", sql)
+        self.assertNotIn("p_card_ids is null or", sql)
+        self.assertIn("where l.card_id = any (p_card_ids)", sql)
+        self.assertIn("where b.card_id = any (p_card_ids)", sql)
+        self.assertIn("card_id = any (p_card_ids)", sql)
+        # The cheapest available listing over ALL facets (the D1 rule), with its facet,
+        # matching GET /api/marketplace-listings for a buyer exactly.
+        self.assertIn("status = 'active'", sql)
+        self.assertIn("not l.graded", sql)
+        self.assertIn("l.quantity_available > 0", sql)
+        self.assertIn("l.price_pkn > 0", sql)
+        # PH-C051 N3: the SQL mirrors the client cartAddable exclusion exactly.
+        self.assertIn("not l.reserve_available", sql)
+        self.assertIn("l.source not in ('cardtrader_live', 'cardtrader')", sql)
+        # Cross-game: a card-scoped buyer read already spans every game
+        # (read_sql's game clause only applies with neither id nor cardId), so
+        # the function must NOT restrict to pokemon — a non-Pokémon tile gets a quote.
+        self.assertNotIn("marketplace_game = 'pokemon'", sql)
+        self.assertNotIn("'pokemon') = 'pokemon'", sql)
+        self.assertIn("order by l.price_pkn asc, l.updated_at desc nulls last", sql)
+        self.assertIn("ask_listing_id", sql)
+        self.assertIn("ask_condition", sql)
+        # best open buy offer + its facet + count.
+        self.assertIn("marketplace_buy_orders", sql)
+        self.assertIn("marketplace_buy_order_fills", sql)
+        self.assertIn("('active', 'sold_out')", sql)
+        self.assertIn("bid_condition", sql)
+        self.assertIn("as bids", sql)
+        self.assertIn("as offers", sql)
+        # PH-C051 N2a: the count is a window over one scan, not a second-read CTE.
+        self.assertNotIn("group by card_id", sql)
+        self.assertNotIn("from available", sql)
+        # The ask scan reuses the existing partial index; only the buy index is new.
+        self.assertIn("marketplace_user_listings_card_active_idx", sql)
+        self.assertIn("create index if not exists marketplace_tile_quote_buys_idx", sql)
+        # scripts/check-migrations.sh rule (c): the header a new migration needs.
+        head = "\n".join(sql.splitlines()[:10])
+        self.assertIn("-- db: writer", head)
+        self.assertIn("-- phase: expand", head)
+        # Rule (g): a new numbered migration is undoable — the revert drops the function.
+        revert_path = Path("scripts/sql-reverts/151_marketplace_tile_quote.revert.sql")
+        self.assertTrue(revert_path.exists())
+        revert = revert_path.read_text(encoding="utf-8")
+        self.assertIn("drop function if exists public.marketplace_tile_quote(text[])", revert)
+        self.assertNotIn("drop view", revert)
+
+    def test_rails_stamp_passes_ids_never_null(self):
+        # PH-C051 N2: the whole-catalogue NULL call is gone — the nightly stamp passes
+        # the ids it is stamping, so the read is a bounded index scan on each side.
+        src = Path("scripts/sync-marketplace-rails.py").read_text(encoding="utf-8")
+        self.assertNotIn("marketplace_tile_quote(NULL::text[])", src)
+        self.assertIn("public.marketplace_tile_quote({sql_text_array(ids)})", src)
+        # The array literal is built only from ids in the public-card-id alphabet.
+        self.assertIn("def sql_text_array", src)
+        self.assertIn("_SAFE_CARD_ID", src)
+        self.assertIn("'{}'::text[]", src)
+        # stamp_quote threads the cards' own ids into the (now id-taking) map.
+        self.assertIn("ids = [str(card.get(\"card_id\") or card.get(\"id\")", src)
+        self.assertIn("tile_quote_map(ids)", src)
+        # sql_text_array keeps a safe id and drops one carrying SQL punctuation.
+        self.assertEqual(rails.sql_text_array(["42", "mtg:9a_b"]), "ARRAY['42','mtg:9a_b']::text[]")
+        self.assertEqual(rails.sql_text_array(["42", "x'); DROP TABLE t;--"]), "ARRAY['42']::text[]")
+        self.assertEqual(rails.sql_text_array([]), "'{}'::text[]")
+
+    def test_quote_row_to_payload_maps_snake_to_camel(self):
+        row = {
+            "card_id": "42",
+            "ask_listing_id": "L1",
+            "ask_price_pkn": "6.5000",
+            "ask_condition": "ex",
+            "ask_language": "de",
+            "offers": 12,
+            "bid_pkn": "9",
+            "bid_condition": "NM",
+            "bid_language": "EN",
+            "bids": 3,
+        }
+        payload = rails.quote_row_to_payload(row)
+        self.assertEqual(payload["askListingId"], "L1")
+        self.assertEqual(payload["askPricePkn"], 6.5)
+        self.assertEqual(payload["askCondition"], "ex")
+        self.assertEqual(payload["offers"], 12)
+        self.assertEqual(payload["bidPkn"], 9.0)
+        self.assertEqual(payload["bids"], 3)
+
+    def test_quote_number_drops_zero_negative_and_junk(self):
+        self.assertIsNone(rails._quote_number(0))
+        self.assertIsNone(rails._quote_number(-3))
+        self.assertIsNone(rails._quote_number(None))
+        self.assertIsNone(rails._quote_number("x"))
+        self.assertEqual(rails._quote_number("4.006"), 4.01)
+
+    def test_apply_quote_writes_every_key_or_leaves_card_alone(self):
+        card = {"card_id": "7"}
+        rails.apply_quote(card, {"askListingId": "a", "askPricePkn": 4, "offers": 2,
+                                 "bidPkn": 9, "bids": 1, "askCondition": "NM",
+                                 "askLanguage": "EN", "bidCondition": "", "bidLanguage": ""})
+        self.assertEqual(card["askListingId"], "a")
+        self.assertEqual(card["askPricePkn"], 4)
+        self.assertEqual(card["bids"], 1)
+        untouched = {"card_id": "8"}
+        self.assertEqual(rails.apply_quote(untouched, None), {"card_id": "8"})
+
+    def test_stamp_quote_keys_on_card_id_and_tiles_carry_it(self):
+        rails._QUOTE_CACHE.clear()
+        rails._QUOTE_CACHE["map"] = {"42": {
+            "askListingId": "L1", "askPricePkn": 6.5, "askCondition": "EX",
+            "askLanguage": "DE", "offers": 12, "bidPkn": 9.0,
+            "bidCondition": "NM", "bidLanguage": "EN", "bids": 3,
+        }}
+        # "9" is already queried (no quote) so this stays hermetic — no psql subprocess.
+        rails._QUOTE_CACHE["done"] = {"42", "9"}
+        try:
+            cards = [{"card_id": "42", "id": "42"}, {"card_id": "9", "id": "9"}]
+            rails.stamp_quote(cards)
+            self.assertEqual(cards[0]["askListingId"], "L1")
+            self.assertEqual(cards[0]["askCondition"], "EX")
+            self.assertNotIn("askListingId", cards[1])
+            tiles = rails.tiles_from_cards([{"card_id": "42", "id": "42", "name": "Pikachu"}])
+            self.assertEqual(tiles[0]["payload"]["askPricePkn"], 6.5)
+            one_rail = rails.rail("spotlight", [{"card_id": "42", "id": "42"}])
+            self.assertEqual(one_rail["cards"][0]["bidPkn"], 9.0)
+        finally:
+            rails._QUOTE_CACHE.clear()
+
+    def _seed_cache(self, mapping):
+        rails._TREND_CACHE.clear()
+        rails._TREND_CACHE["map"] = dict(mapping)
+
+    def test_stamp_trend_keys_on_card_id(self):
+        self._seed_cache({"42": 5.0})
+        try:
+            cards = [{"card_id": "42", "id": "42"}, {"card_id": "9", "id": "9"}]
+            rails.stamp_trend(cards)
+            self.assertEqual(cards[0]["trendPct"], 5.0)
+            self.assertNotIn("trendPct", cards[1])
+        finally:
+            rails._TREND_CACHE.clear()
+
+    def test_tiles_from_cards_and_rail_carry_the_trend(self):
+        self._seed_cache({"7": -3.0})
+        try:
+            tiles = rails.tiles_from_cards([{"card_id": "7", "id": "7", "name": "Pikachu"}])
+            self.assertEqual(tiles[0]["payload"]["trendPct"], -3.0)
+            one_rail = rails.rail("spotlight", [{"card_id": "7", "id": "7"}])
+            self.assertEqual(one_rail["cards"][0]["trendPct"], -3.0)
+        finally:
+            rails._TREND_CACHE.clear()
 
 
 if __name__ == "__main__":

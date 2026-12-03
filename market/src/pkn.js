@@ -51,6 +51,31 @@ export function formatPkn(value) {
   return `${formatPknNumber(amount)} PKN`;
 }
 
+/**
+ * PH-C051 quote-tile label: split a PKN price into the two pieces the tile
+ * renders at different sizes — the number (largest) and the unit code (small).
+ * preferPkn swaps the whole number for PKN; otherwise it is the viewer's local
+ * currency. Returns null when there is no positive price to show.
+ */
+export function quoteLabel(pkn, { preferPkn = false, currency = 'EUR' } = {}) {
+  const amount = Number(pkn);
+  if (!Number.isFinite(amount) || amount <= 0) {
+    return null;
+  }
+  if (preferPkn) {
+    return { amount: formatPknNumber(amount), code: 'PKN', isPkn: true };
+  }
+  const money = moneyFromPkn(amount, currency);
+  if (!money?.amount) {
+    return null;
+  }
+  return {
+    amount: formatPknNumber(Number(money.amount), { maximumFractionDigits: 2 }),
+    code: money.currency,
+    isPkn: false,
+  };
+}
+
 /** Buyer display currency from ISO country. DK→DKK, US→USD, eurozone→EUR, else EUR. */
 export function currencyForCountry(countryCode = '') {
   const code = String(countryCode || '').trim().toUpperCase();

@@ -22,9 +22,31 @@ export const CONDITIONS = [
   { value: 'Poor', label: 'Poor' },
 ];
 
+// The concrete desk condition codes a deep link may name (the '' "Any" is not a facet).
+const CONDITION_CODES = CONDITIONS.map((row) => row.value).filter(Boolean);
+
 export const LIST_LANGS = [
   'EN', 'IT', 'FR', 'DE', 'ES', 'JP', 'PT', 'NL', 'PL', 'RU', 'KO', 'ZH', 'ZHT', 'ID', 'TH', 'VI',
 ];
+
+// PH-C051 N5: a card-desk deep link may carry `?condition=` / `?language=` for
+// the facet it wants. `conditionTone` / `listingLanguageCode` are LENIENT — a
+// partial word is enough ("NM ZZZ" reads as NM, "ENXYZ" slices to en) — so a
+// raw value would reach the desk unnormalised. These map a URL token to a
+// canonical desk code only on an EXACT (trimmed, case-insensitive) match
+// against the desk's own CONDITION / LIST_LANGS codes; anything else is ''.
+export function canonicalCondition(value) {
+  const want = String(value == null ? '' : value).trim().toUpperCase();
+  if (!want) return '';
+  for (const code of CONDITION_CODES) if (code.toUpperCase() === want) return code;
+  return '';
+}
+export function canonicalLanguage(value) {
+  const want = String(value == null ? '' : value).trim().toUpperCase();
+  if (!want) return '';
+  for (const code of LIST_LANGS) if (code.toUpperCase() === want) return code;
+  return '';
+}
 
 /** Listing form condition grades — display is the /conditions/*.svg chip, not emoji. */
 export const MOOD_CONDS = [
