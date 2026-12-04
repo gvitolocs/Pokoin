@@ -138,13 +138,13 @@ impl Fixture {
         let schema = self.schema.clone();
         let notes = std::fs::read_to_string(concat!(
             env!("CARGO_MANIFEST_DIR"),
-            "/../../../scripts/sql/149_newset_pipeline_notes.sql"
+            "/../../../scripts/sql/152_newset_pipeline_notes.sql"
         ))
-        .expect("149 is in the repository")
+        .expect("152 is in the repository")
         .replace("public.", &format!("\"{schema}\"."));
         self.run(&format!("create schema \"{schema}\"")).await?;
         self.run(&DDL.replace(PLACEHOLDER, &schema)).await?;
-        // After the blueprints: 149 references them, and it is the migration the
+        // After the blueprints: 152 references them, and it is the migration the
         // tool will meet in production, not a copy of it.
         self.run(&notes).await?;
         self.run(&seed(&schema)).await

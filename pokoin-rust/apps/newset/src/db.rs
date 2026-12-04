@@ -26,8 +26,8 @@ pub const DEFAULT_SCHEMA: &str = "public";
 pub const NOTE_EXPIRY_DAYS: i64 = 30;
 /// The only database `--apply` may write when it is not the test database.
 pub const PRODUCTION_DATABASE: &str = "pokoin_marketplace";
-/// Migration 149: the table this tool notes into.
-pub const NOTES_SQL_FILE: &str = "scripts/sql/149_newset_pipeline_notes.sql";
+/// Migration 152: the table this tool notes into.
+pub const NOTES_SQL_FILE: &str = "scripts/sql/152_newset_pipeline_notes.sql";
 pub const NOTES_TABLE: &str = "marketplace_card_pipeline_notes";
 /// A statement that reads the whole artist book must not be killed by an idle
 /// writer, and must not hold a connection forever either.
@@ -130,7 +130,7 @@ pub fn redact(text: &str, url: &str) -> String {
 }
 
 /// An open connection to the writer, the schema in force, and whether migration
-/// 149 has been applied.
+/// 152 has been applied.
 pub struct Db {
     pub conn: PgConnection,
     pub schema: Schema,
@@ -297,7 +297,7 @@ mod tests {
         assert_eq!(WESTERN, ["western", "american", "french"]);
         assert_eq!(PRODUCTION_DATABASE, "pokoin_marketplace");
         assert_eq!(NOTES_TABLE, "marketplace_card_pipeline_notes");
-        assert_eq!(NOTES_SQL_FILE, "scripts/sql/149_newset_pipeline_notes.sql");
+        assert_eq!(NOTES_SQL_FILE, "scripts/sql/152_newset_pipeline_notes.sql");
     }
 
     #[test]

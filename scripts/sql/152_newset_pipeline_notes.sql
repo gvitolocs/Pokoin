@@ -1,4 +1,4 @@
--- scripts/sql/149_newset_pipeline_notes.sql
+-- scripts/sql/152_newset_pipeline_notes.sql
 -- db: writer
 -- phase: expand
 --
