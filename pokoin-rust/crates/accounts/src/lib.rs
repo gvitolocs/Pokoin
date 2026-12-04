@@ -65,6 +65,8 @@ use axum::Router;
 
 /// `(method, path)` pairs this crate implements natively today.
 pub const PORTED_ROUTES: &[&str] = &[
+    "GET /api/account-me",
+    "POST /api/change-display-name",
     "POST /api/auth-login",
     "POST /api/cardrails-authorize",
     "POST /api/cardrails-token",
@@ -93,8 +95,6 @@ pub const PORTED_ROUTES: &[&str] = &[
     "POST /api/user-current-page",
     "GET /api/marketplace-associate-suggest",
     "GET /api/marketplace-associate",
-    "GET /api/marketplace-portfolio-collections",
-    "POST /api/marketplace-portfolio-collections",
     "GET /api/marketplace-portfolio-history",
     "GET /api/marketplace-portfolio-movers",
     "GET /api/marketplace-portfolio",
@@ -138,6 +138,15 @@ pub const EXTERNAL_ROUTES: &[&str] = &[
 /// carry the `/api/...` prefix, matching the live route manifest.
 pub fn router(state: DomainState) -> Router {
     Router::new()
+        .route(
+            "/api/account-me",
+            get(handlers::account_profile::account_me),
+        )
+        .route(
+            "/api/change-display-name",
+            post(handlers::account_profile::change_display_name)
+                .layer(axum::extract::DefaultBodyLimit::max(4096)),
+        )
         .route(
             "/api/auth-login",
             post(handlers::auth::auth_login).options(handlers::preflight),
@@ -233,12 +242,6 @@ pub fn router(state: DomainState) -> Router {
                 .fallback(handlers::portfolio::portfolio_other),
         )
         .route(
-            "/api/marketplace-portfolio-collections",
-            get(handlers::portfolio_collections::marketplace_portfolio_collections)
-                .post(handlers::portfolio_collections::marketplace_portfolio_collections)
-                .fallback(handlers::portfolio_collections::portfolio_collections_other),
-        )
-        .route(
             "/api/marketplace-portfolio-history",
             get(handlers::portfolio::marketplace_portfolio_history)
                 .fallback(handlers::portfolio::portfolio_history_other),
@@ -316,8 +319,8 @@ mod tests {
 
     #[test]
     fn every_assigned_route_is_accounted_for() {
-        // 46 ported + 0 unported = the 46 (method, path) pairs assigned to this
-        // worker; 9 more belong to the external photos/R2/social assistant worker.
+        // 46 account methods are mounted; nine more belong to external
+        // photos, media, social and assistant handlers.
         assert_eq!(PORTED_ROUTES.len(), 46);
         assert_eq!(UNPORTED_ROUTES.len(), 0);
         assert_eq!(EXTERNAL_ROUTES.len(), 9);

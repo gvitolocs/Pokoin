@@ -4,6 +4,7 @@ import { fetchAllSellerListings, fetchCollectionSummary } from '@market/api.js';
 import { accountHeading, accountLede } from '@market/auth-session.js';
 import { liveInventoryListings, summarizeLiveInventory } from '@market/inventory-listings.js';
 import { formatPknNumber } from '@market/pkn.js';
+import { setPriceUnit } from '@market/price-unit.js';
 import { portfolioTilesFromSummary, readPortfolioTilesCache, writePortfolioTilesCache } from '@market/portfolio-tiles-cache.js';
 import { orderActivity, sellerSetupSteps, timeAgo } from '@market/profile-overview.js';
 import { DASHBOARD_HOME } from '@market/punchouts.js';
@@ -24,6 +25,7 @@ import { allowMypokoinPreview, MYPOKOIN_PREVIEW_BANNER } from './mypokoin-previe
 import { accountAdmin, accountProfile, accountSilver, availablePkn } from '../stores/account.js';
 import { authUid, authUser, getBearer } from '../stores/auth.js';
 import { publishSellerSettings, sellerSettings as loadedSellerSettings, sellerSettingsFailed } from '../stores/buyer.js';
+import { priceUnit } from '../stores/price-unit.js';
 
 // The cropper loads only when someone edits their photo.
 const AvatarEditor = lazy(() => import('../components/profile/AvatarEditor.jsx'));
@@ -521,6 +523,27 @@ function ProfileDesk() {
             <Show when={user()?.email} fallback="Signed in">Signed in as <strong>{user().email}</strong></Show>
           </span>
           <button class="btn ghost" type="button" onClick={signOutEverywhere}>Sign out</button>
+        </div>
+        <div class="account-row">
+          <span id="price-unit-label">Card tiles show prices in</span>
+          <div class="price-unit-toggle" role="group" aria-labelledby="price-unit-label">
+            <button
+              type="button"
+              class={{ 'is-active': priceUnit() === 'local' }}
+              aria-pressed={priceUnit() === 'local' ? 'true' : 'false'}
+              onClick={() => setPriceUnit('local')}
+            >
+              Local currency
+            </button>
+            <button
+              type="button"
+              class={{ 'is-active': priceUnit() === 'pkn' }}
+              aria-pressed={priceUnit() === 'pkn' ? 'true' : 'false'}
+              onClick={() => setPriceUnit('pkn')}
+            >
+              PKN
+            </button>
+          </div>
         </div>
       </DeskPanel>
 

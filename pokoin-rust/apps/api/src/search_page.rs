@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::time::Instant;
 
 use axum::extract::State;
-use axum::http::{HeaderMap, StatusCode};
+use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use pokoin_search::{
     clean_print_language, clean_text, page_body, rank_rows,
@@ -58,12 +58,150 @@ pub async fn search_page(
     let Some(pool)=crate::catalog_api::game_pool(&state,&game).await else {
         return crate::catalog_api::response(StatusCode::SERVICE_UNAVAILABLE,json!({"error":"Marketplace database unavailable."}),"no-store")
     };
-    if game!="pokemon" || product_search_only || product_type=="jumbo" || query.is_empty() {
-        return sql_search_page(wanted,&pool,&query,&game,&product_type,product_search_only,&lang,limit,offset,include_facets).await
+    // One gate slot per request, held for the whole database section. It sits
+    // behind `read_cache`, so a Redis hit or a coalesced follower never reaches
+    // it. Satellite games are not gated: they search their own small pool
+    // (`catalog_api::game_pool`), not the catalogue pool the gate protects.
+    let params = SearchParams {
+        query: query.as_str(),
+        game: game.as_str(),
+        product_type: product_type.as_str(),
+        product_only: product_search_only,
+        lang: lang.as_str(),
+        limit,
+        offset,
+        include_facets,
+        print_language: print_language.as_str(),
+    };
+    let work = database_work(&state, &pool, wanted, &params);
+    if game != "pokemon" {
+        return work.await;
+    }
+    match state.search_page_gate.run(work).await {
+        Ok(response) => response,
+        Err(busy) => shed(busy.waited_ms, state.search_page_gate.slots()),
+    }
+}
+
+/// The peak number of statements one search-page request runs at once on
+/// `state.db`: `catalog_api::cards` fans four reads out in one `tokio::join!`
+/// (`catalog_api.rs:71-76` — `cache_prices` plus the three `optional_rows` for
+/// art shades, visual themes and language scans). `catalog_api::localize` joins
+/// three (`catalog_api.rs:395-399`), `sql_search_page`'s id list is one
+/// (`search_page.rs:390`) and `facets` is one (`search_page.rs:428-430`), so
+/// four is the most this route can hold at a time.
+pub(crate) const PARALLEL_STATEMENTS: u32 = 4;
+
+/// What the gate sizes itself with when `POKOIN_RUST_SEARCH_PAGE_SLOTS` is 0 or
+/// unset: half the catalogue pool divided by the statements one request runs at
+/// once, with a floor of one slot rather than a door that admits nothing. It is
+/// also the most the setting may ask for: a gate built from a larger number would
+/// hold the whole pool (`apps/api/src/main.rs`, `bounded_gate`).
+///
+/// The floor is what leaves the reserve exact only from a pool of 8 up. The Pi's
+/// pool of 16 gives 2 slots: two search-page requests hold 8 of its 16
+/// connections between them, and a third waits at the gate instead of opening
+/// more. An overflow pod with pool 6 gets the floor of 1 slot, and that one
+/// request holds 4 statements at once — four of six connections, more than half.
+/// So a pool of 8 or more is never more than half taken by search-page; a smaller
+/// one is bounded by "one search-page request at a time", which with pool 6 or
+/// below is a bigger share than the reserve asks. The floor stays: a gate of 0
+/// slots sheds every search.
+pub(crate) const fn default_slots(pool_max: u32) -> u32 {
+    let slots = pool_max / 2 / PARALLEL_STATEMENTS;
+    if slots == 0 {
+        1
+    } else {
+        slots
+    }
+}
+
+/// A shed request: `catalog_api::failure`'s shape, never stored anywhere, and
+/// told when to come back. `catalog query failed` is not logged here — that
+/// line means the database refused, and this request never reached it.
+fn shed(waited_ms: u64, slots: u32) -> Response {
+    tracing::warn!(
+        route = "search-page",
+        waited_ms,
+        slots,
+        "search-page shed: gate full"
+    );
+    let mut response = crate::catalog_api::response(
+        StatusCode::SERVICE_UNAVAILABLE,
+        json!({"error":"Marketplace search temporarily unavailable."}),
+        "no-store",
+    );
+    response
+        .headers_mut()
+        .insert(header::RETRY_AFTER, HeaderValue::from_static("2"));
+    response
+}
+
+/// The request's own search parameters, as the database section needs them. The
+/// gate runs that section as one function so a request holds one slot, and a
+/// function needs the whole request to do it; gathering the parameters here keeps
+/// the handover four arguments instead of a list the linter refuses.
+#[derive(Clone, Copy)]
+pub(crate) struct SearchParams<'a> {
+    pub query: &'a str,
+    pub game: &'a str,
+    pub product_type: &'a str,
+    pub product_only: bool,
+    pub lang: &'a str,
+    pub limit: i64,
+    pub offset: i64,
+    pub include_facets: bool,
+    pub print_language: &'a str,
+}
+
+/// Everything after the pool is chosen: the SQL-only path, then the Redis
+/// candidate fetch and every statement that follows it. One function so the gate
+/// takes one slot per request and two slots are never held by the same request.
+async fn database_work(
+    state: &AppState,
+    pool: &sqlx::PgPool,
+    wanted: pokoin_api_common::compact::Wanted,
+    params: &SearchParams<'_>,
+) -> Response {
+    let SearchParams {
+        query,
+        game,
+        product_type,
+        product_only,
+        lang,
+        limit,
+        offset,
+        include_facets,
+        print_language,
+    } = *params;
+    if game != "pokemon" || product_only || product_type == "jumbo" || query.is_empty() {
+        return sql_search_page(
+            wanted,
+            pool,
+            query,
+            game,
+            product_type,
+            product_only,
+            lang,
+            limit,
+            offset,
+            include_facets,
+        )
+        .await;
     }
     let started = Instant::now();
     let fetch_limit = (limit + 1).clamp(1, 101);
-    let found = match filtered_candidates(&state,&pool,&query,&print_language,&product_type,fetch_limit,offset).await {
+    let found = match filtered_candidates(
+        state,
+        pool,
+        query,
+        print_language,
+        product_type,
+        fetch_limit,
+        offset,
+    )
+    .await
+    {
         Ok(found) => found,
         Err(error) => {
             tracing::error!(%error, "redis search page failed");
@@ -75,10 +213,30 @@ pub async fn search_page(
         std::sync::atomic::Ordering::Relaxed,
     );
     let sql_started = Instant::now();
-    let ids=found.hits.iter().map(|h|h.card_id).collect::<Vec<_>>();
-    let raw=match crate::catalog_api::cards(&pool,&ids,&game).await {Ok(r)=>r,Err(e)=>return crate::catalog_api::failure(&e)};
-    let raw_map:HashMap<i64,serde_json::Value>=raw.into_iter().filter_map(|r|Some((crate::catalog_api::positive_id(&pokoin_catalog::card::text(&r,&["card_id"]))?,r))).collect();
-    let mut rows=found.hits.iter().enumerate().filter_map(|(index,hit)|raw_map.get(&hit.card_id).map(|r|rank_record(r,hit.weight,index))).collect::<Vec<_>>();
+    let ids = found.hits.iter().map(|h| h.card_id).collect::<Vec<_>>();
+    let raw = match crate::catalog_api::cards(pool, &ids, game).await {
+        Ok(r) => r,
+        Err(e) => return crate::catalog_api::failure(&e),
+    };
+    let raw_map: HashMap<i64, serde_json::Value> = raw
+        .into_iter()
+        .filter_map(|r| {
+            Some((
+                crate::catalog_api::positive_id(&pokoin_catalog::card::text(&r, &["card_id"]))?,
+                r,
+            ))
+        })
+        .collect();
+    let mut rows = found
+        .hits
+        .iter()
+        .enumerate()
+        .filter_map(|(index, hit)| {
+            raw_map
+                .get(&hit.card_id)
+                .map(|r| rank_record(r, hit.weight, index))
+        })
+        .collect::<Vec<_>>();
     state.sql_ms.fetch_add(
         sql_started.elapsed().as_millis() as u64,
         std::sync::atomic::Ordering::Relaxed,
@@ -91,23 +249,35 @@ pub async fn search_page(
     // page, and push one of this page's rows out of both.
     let fetched = rows.len();
     rows.truncate(limit as usize);
-    rank_rows(&mut rows, &query);
-    let mut page_rows=rows.into_iter().take(limit as usize).filter_map(|row|raw_map.get(&row.card_id).cloned()).collect::<Vec<_>>();
-    if let Err(error)=crate::catalog_api::localize(&pool,&mut page_rows,&lang,&game).await {return crate::catalog_api::failure(&error)}
-    let cards=page_rows.iter().map(pokoin_catalog::react_record).collect::<Vec<_>>();
+    rank_rows(&mut rows, query);
+    let mut page_rows = rows
+        .into_iter()
+        .take(limit as usize)
+        .filter_map(|row| raw_map.get(&row.card_id).cloned())
+        .collect::<Vec<_>>();
+    if let Err(error) = crate::catalog_api::localize(pool, &mut page_rows, lang, game).await {
+        return crate::catalog_api::failure(&error);
+    }
+    let cards = page_rows
+        .iter()
+        .map(pokoin_catalog::react_record)
+        .collect::<Vec<_>>();
     let mut body = page_body(
-        &query,
-        &game,
-        &product_type,
+        query,
+        game,
+        product_type,
         false,
-        &lang,
+        lang,
         limit,
         offset,
         found.total,
         cards,
     );
     if include_facets {
-        match facets(&pool,&query,&lang).await {Ok(products)=>body["facets"]["products"]=serde_json::json!(products),Err(e)=>return crate::catalog_api::failure(&e)}
+        match facets(pool, query, lang).await {
+            Ok(products) => body["facets"]["products"] = serde_json::json!(products),
+            Err(e) => return crate::catalog_api::failure(&e),
+        }
     }
     if let Some(flag) = body.get_mut("hasMore") {
         *flag = serde_json::json!(fetched as i64 > limit);
@@ -269,6 +439,43 @@ mod stable_order_tests {
 
 fn rank_record(row:&serde_json::Value,weight:f64,order:usize)->SearchRow {
  use pokoin_catalog::card::{text,number};
+    // PH-C051: the batch ask / bid / offers were stamped onto the row (snake_case)
+    // by `catalog_api::cards` from the shared marketplace_tile_quote function; surface
+    // them camelCase for the tile, only when a concrete ask or bid is present.
+    let quote = {
+        let mut map = serde_json::Map::new();
+        let put_str =
+            |key: &str, snake: &str, map: &mut serde_json::Map<String, serde_json::Value>| {
+                let v = text(row, &[snake]);
+                if !v.is_empty() {
+                    map.insert(key.into(), serde_json::Value::String(v));
+                }
+            };
+        let put_num =
+            |key: &str, snake: &str, map: &mut serde_json::Map<String, serde_json::Value>| {
+                if row.get(snake).is_some_and(|v| v.is_number()) {
+                    map.insert(key.into(), row[snake].clone());
+                }
+            };
+        put_str("askListingId", "ask_listing_id", &mut map);
+        put_num("askPricePkn", "ask_price_pkn", &mut map);
+        put_str("askCondition", "ask_condition", &mut map);
+        put_str("askLanguage", "ask_language", &mut map);
+        put_num("offers", "offers", &mut map);
+        put_num("bidPkn", "bid_pkn", &mut map);
+        put_num("bids", "bids", &mut map);
+        put_str("bidCondition", "bid_condition", &mut map);
+        put_str("bidLanguage", "bid_language", &mut map);
+        put_num("trendPct", "trend_pct", &mut map);
+        put_str("trendFacet", "trend_facet", &mut map);
+        put_num("trendRecentDays", "trend_recent_days", &mut map);
+        put_num("trendBaselineDays", "trend_baseline_days", &mut map);
+        if map.is_empty() {
+            None
+        } else {
+            Some(serde_json::Value::Object(map))
+        }
+    };
  SearchRow{
   card_id:number(row,&["card_id"]) as i64,ct_id:Some(number(row,&["ct_id"]) as i64).filter(|i|*i>0),
   name:text(row,&["name"]),set_name:text(row,&["set_name"]),card_number:text(row,&["card_number"]),rarity:text(row,&["rarity"]),
@@ -276,7 +483,9 @@ fn rank_record(row:&serde_json::Value,weight:f64,order:usize)->SearchRow {
   preview_image_url:text(row,&["preview_image_url"]),homepage_image_url:text(row,&["homepage_image_url"]),
   artist:text(row,&["artist"]),illustrator:text(row,&["illustrator"]),nationality:text(row,&["nationality"]),product_variant:text(row,&["product_variant"]),emoji:text(row,&["emoji"]),
   search_weight:weight,redis_order:order,price:Some(number(row,&["lowest_price_pkn"])).filter(|p|*p>0.),stock:number(row,&["listed_quantity"]) as i64,
-  has_cardtrader:row["has_cardtrader_listing"].as_bool().unwrap_or(false),eligible_count:number(row,&["cardtrader_eligible_listing_count"]) as i64
+        has_cardtrader: row["has_cardtrader_listing"].as_bool().unwrap_or(false),
+        eligible_count: number(row, &["cardtrader_eligible_listing_count"]) as i64,
+        quote,
  }
 }
 

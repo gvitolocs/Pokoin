@@ -58,6 +58,7 @@ pub use error::{ApiError, ApiResult};
 pub use ports::{ChainClient, Clock, FixedClock, PriceOracle, StripeClient, SystemClock};
 pub use state::DomainState;
 
+use axum::extract::DefaultBodyLimit;
 use axum::routing::{get, post};
 use axum::Router;
 
@@ -136,6 +137,15 @@ pub fn router(state: DomainState) -> Router {
         .route(
             "/api/marketplace-event",
             post(handlers::cart::marketplace_event),
+        )
+        // site journey steps: keyed but never account-linked. The body cap is the
+        // extractor's own limit, so an oversized payload is refused while it is
+        // still being read rather than after it has been buffered.
+        .route(
+            "/api/marketplace-ux-event",
+            post(handlers::ux_events::ux_event_post).layer(DefaultBodyLimit::max(
+                handlers::ux_events::UX_EVENT_BODY_LIMIT_BYTES,
+            )),
         )
         // seller shop + settings
         .route(
@@ -236,6 +246,10 @@ pub fn router(state: DomainState) -> Router {
             get(handlers::crypto::wpkn_pkn_quote).post(handlers::crypto::wpkn_pkn_quote),
         )
         // PKN wallet
+        .route(
+            "/api/marketplace-wallet-activity",
+            get(handlers::mobile_activity::wallet_activity),
+        )
         .route(
             "/api/top-up-account-balance",
             post(handlers::wallet::top_up_account_balance),
@@ -402,6 +416,7 @@ mod tests {
             ("POST", "/api/unlock-silver"),
             ("GET", "/api/extension-download"),
             ("GET", "/api/money-request"),
+            ("GET", "/api/marketplace-wallet-activity"),
             ("POST", "/api/money-request"),
             ("POST", "/api/earn-pkn"),
             ("OPTIONS", "/api/earn-pkn"),

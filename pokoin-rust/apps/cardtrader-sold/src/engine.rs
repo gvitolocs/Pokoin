@@ -199,7 +199,7 @@ pub struct Engine {
 }
 
 impl Engine {
-    fn seller_on_vacation(&self, seller: u32) -> bool {
+    pub(crate) fn seller_on_vacation(&self, seller: u32) -> bool {
         seller != EMPTY && self.vacation.get(&seller).copied().unwrap_or(false)
     }
 

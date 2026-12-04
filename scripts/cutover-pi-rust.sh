@@ -20,13 +20,14 @@ git -C "$REPO" diff --quiet HEAD -- || die "tracked changes must be committed"
 STAGE="/tmp/pokoin-rust-cutover-$$"
 ssh "$PI" "mkdir -p '$STAGE'"
 scp -q "$REPO/deploy/systemd/pokoin-rust-api.service" "$REPO/deploy/systemd/pokoin-rust-job@.service" \
-  "$REPO"/deploy/systemd/pokoin-rust-job-*.timer "$REPO/scripts/pokoin-pi-watchdog.sh" "$PI:$STAGE/"
+  "$REPO"/deploy/systemd/pokoin-rust-job-*.service "$REPO"/deploy/systemd/pokoin-rust-job-*.timer \
+  "$REPO/scripts/pokoin-pi-watchdog.sh" "$PI:$STAGE/"
 
 ssh "$PI" "MODE=$MODE STAGE=$STAGE bash -s" <<'REMOTE'
 set -euo pipefail
 NODE_UNITS="pokoin-api-edge.service pokoin-card-images.service pokoin-ct-deals.service"
 NODE_TIMERS="pokoin-eur-orders-sweep.timer pokoin-referral-reconcile.timer pokoin-cardtrader-seller-reconcile.timer pokoin-meili-marketplace-delta.timer"
-RUST_TIMERS="pokoin-rust-job-eur-orders-sweep.timer pokoin-rust-job-referral-reconcile.timer pokoin-rust-job-cardtrader-seller-reconcile.timer pokoin-rust-job-search-delta.timer pokoin-rust-job-cardtrader-facet-prices.timer pokoin-rust-job-pricing-groups-daily.timer pokoin-rust-job-price-fallback-listings.timer pokoin-rust-job-fx-rates-daily.timer"
+RUST_TIMERS="pokoin-rust-job-eur-orders-sweep.timer pokoin-rust-job-referral-reconcile.timer pokoin-rust-job-cardtrader-seller-reconcile.timer pokoin-rust-job-search-delta.timer pokoin-rust-job-cardtrader-facet-prices.timer pokoin-rust-job-pricing-groups-daily.timer pokoin-rust-job-price-fallback-listings.timer pokoin-rust-job-fx-rates-daily.timer pokoin-rust-job-account-dates.timer pokoin-rust-job-ux-events-retention.timer"
 ENV=/srv/pokoin/rust/pokoin-api.env
 BACKUP_ROOT=/srv/pokoin/rollbacks
 # The pokoin-data disk rule also wanted the Node CDN at boot. With Rust owning
@@ -98,6 +99,7 @@ log "backup $backup"
 
 install -m 0644 "$STAGE/pokoin-rust-api.service" /etc/systemd/system/pokoin-rust-api.service
 install -m 0644 "$STAGE/pokoin-rust-job@.service" /etc/systemd/system/
+install -m 0644 "$STAGE"/pokoin-rust-job-*.service /etc/systemd/system/
 install -m 0644 "$STAGE"/pokoin-rust-job-*.timer /etc/systemd/system/
 rm -f /etc/systemd/system/pokoin-rust-api.service.d/20-edge-cutover.conf
 # The Rust outbox worker owns listing sync once Node stops.

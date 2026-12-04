@@ -211,6 +211,70 @@ export function editListingBody(form = {}, editing = null) {
   return body;
 }
 
+/** The most copies one listing may hold: the sell form's own quantity ceiling. */
+export const LISTING_MAX_COPIES = 99;
+
+/**
+ * '' when this price and copy count can be listed, else the sentence every sell
+ * surface shows. `amount` is PKN already, from the caller's own conversion.
+ */
+export function listingAskProblem(amount, quantity) {
+  const copies = Number.parseInt(quantity, 10);
+  if (!Number.isFinite(amount) || amount <= 0) return 'Enter a valid price and quantity.';
+  if (!Number.isSafeInteger(copies) || copies < 1 || copies > LISTING_MAX_COPIES) return 'Enter a valid price and quantity.';
+  return '';
+}
+
+/**
+ * The POST body of a new listing, as the sell form's `createListing` call wants
+ * it. The desk's "List yours" form and the Quick Sell dialog both list through
+ * this, so the checks, the unit conversion and the body have one owner.
+ *
+ * What a surface has no control for takes the desk form's own default: no
+ * `signed`, no sealed / graded / photos, `reserveAvailable` and `nftAvailable`
+ * off, the Pokoin target on and CardTrader off unless the seller says otherwise.
+ * `sellerComment` is the public line under a listing and never a private note: a
+ * Quick Sell note to a buyer goes on the order, not here.
+ */
+export function listingCreateBody(form = {}) {
+  const flags = form.flags || {};
+  const graded = flags.graded === true;
+  return {
+    cardId: text(form.cardId),
+    sellerName: text(form.sellerName),
+    sellerCountry: text(form.sellerCountry),
+    shipFromCountry: text(form.sellerCountry),
+    sellerReputationLabel: 'New',
+    targets: {
+      pokoin: form.targets?.pokoin !== false,
+      cardtrader: form.targets?.cardtrader === true,
+    },
+    condition: text(form.condition),
+    language: text(form.language),
+    pricePkn: form.amount,
+    quantityAvailable: Number.parseInt(form.quantity, 10),
+    signed: false,
+    reverse: form.foil === 'reverse',
+    firstEdition: flags.firstEd === true,
+    foilState: text(form.foil) || 'standard',
+    sealed: flags.sealed === true,
+    graded,
+    gradingCompany: graded ? text(form.company) : null,
+    grade: graded ? text(form.grade) : null,
+    certificationId: graded ? text(form.cert) : null,
+    shippingAvailable: flags.shipping !== false,
+    reserveAvailable: false,
+    nftAvailable: false,
+    sellerComment: text(form.comment),
+    location: text(form.location),
+    source: 'pokoin_user_listing',
+    cardName: text(form.cardName),
+    cardImageUrl: text(form.cardImageUrl),
+    setName: text(form.setName),
+    collectorNumber: text(form.collectorNumber),
+  };
+}
+
 /** The group id of one listing; `memberships` is the store's Map or the server's pairs. */
 export function pricingGroupOf(memberships, listingId) {
   const id = text(listingId);

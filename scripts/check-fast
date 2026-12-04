@@ -46,7 +46,12 @@ base=$(git merge-base "$ref" HEAD 2>/dev/null) || die "no merge base between $re
 
 tmp=$(mktemp -d "${TMPDIR:-/tmp}/pokoin-check-fast.XXXXXX")
 pg_name=""
+lockfd=""
+release_target_lock() {
+    if [ -n "$lockfd" ]; then exec {lockfd}>&-; lockfd=""; fi
+}
 cleanup() {
+    release_target_lock
     # Only the container this run started, by the name it gave it.
     if [ -n "$pg_name" ]; then docker rm -f "$pg_name" >/dev/null 2>&1 || true; fi
     rm -rf "$tmp"
@@ -253,7 +258,8 @@ run_step() {
     local name=$1 fn=$2 rc=0 t0=$SECONDS log=$tmp/step.log
     REASON=""
     echo "check-fast: $name ..." >&2
-    "$fn" >"$log" 2>&1 || rc=$?
+    # The step runs without the target lock descriptor, so nothing it leaves running can keep the lock.
+    if [ -n "$lockfd" ]; then "$fn" >"$log" 2>&1 {lockfd}>&- || rc=$?; else "$fn" >"$log" 2>&1 || rc=$?; fi
     local st=PASS
     case $rc in
         0) st=PASS ;;
@@ -274,12 +280,67 @@ min_free=${POKOIN_CHECK_MIN_FREE_GB:-50}
 need_cargo=0
 if [ "$no_build" = 0 ] && [ "${#crates[@]}" -gt 0 ]; then need_cargo=1; fi
 if [ "$need_cargo" = 1 ]; then
-    mkdir -p "$CARGO_TARGET_DIR"
+    mkdir -p "$CARGO_TARGET_DIR" || die "cannot create the cargo target $CARGO_TARGET_DIR"
     free=$(df -BG --output=avail "$CARGO_TARGET_DIR" | tail -1 | tr -dc 0-9)
     if [ "$free" -lt "$min_free" ]; then
         die "only ${free} GB free where the cargo target lives ($CARGO_TARGET_DIR), the floor is ${min_free} GB (POKOIN_CHECK_MIN_FREE_GB): refusing to build. nezopt also holds production; see docs/RUST_RUNTIME.md, Build disk on nezopt."
     fi
 fi
+
+# The touch closes the sequential case: a run after another run on the same target rebuilds its own crates. It does not
+# close the overlapping case, because cargo takes and releases the target lock once per invocation and a later invocation
+# of one run could see the other run's newer artifacts. So hold one lock on the target from just before the first cargo
+# step to the end of the last one; a second run waits for it. The lock file names the worktree that holds it.
+acquire_target_lock() {
+    local lock=$CARGO_TARGET_DIR/.check-fast.lock wait=${POKOIN_CHECK_LOCK_WAIT:-3600} holder
+    if ! command -v flock >/dev/null 2>&1; then
+        echo "check-fast: flock is not installed; overlapping runs on this target are not serialized" >&2
+        return 0
+    fi
+    if ! { exec {lockfd}>>"$lock"; } 2>/dev/null; then
+        lockfd=""
+        echo "check-fast: cannot open $lock; overlapping runs on this target are not serialized" >&2
+        return 0
+    fi
+    if ! flock -n "$lockfd"; then
+        holder=$(head -n1 "$lock" 2>/dev/null || true)
+        echo "check-fast: waiting for the target lock ($lock), held by ${holder:-another run}" >&2
+        if ! flock -w "$wait" "$lockfd"; then
+            holder=$(head -n1 "$lock" 2>/dev/null || true)
+            die "gave up after ${wait}s waiting for the target lock ($lock), held by ${holder:-another run}; re-run later"
+        fi
+    fi
+    { printf '%s\n' "$root" >"$lock"; } 2>/dev/null || true
+}
+
+# The target is shared by every worktree, and cargo judges a crate fresh from file mtimes. Touch this tree's crate roots
+# (tracked src/lib.rs, src/main.rs and build.rs of every crate under the Rust workspace) so cargo rebuilds this tree's
+# own crates whatever the target last saw, and note which worktree used the target last. Content is never edited. This
+# is best effort: a failed touch or marker write never stops the run.
+touch_crate_roots() {
+    local marker=$CARGO_TARGET_DIR/.check-fast-last-worktree last f d
+    local -a roots=()
+    while IFS= read -r -d '' f; do
+        case "$f" in
+            */src/lib.rs | */src/main.rs) d=${f%/src/*} ;;
+            */build.rs) d=${f%/build.rs} ;;
+            *) continue ;;
+        esac
+        if [ -f "$d/Cargo.toml" ] && [ -f "$f" ]; then roots+=("$f"); fi
+    done < <(git ls-files -z -- "$rust_dir")
+    if [ "${#roots[@]}" -gt 0 ]; then
+        touch -- "${roots[@]}" 2>/dev/null || true
+    else
+        echo "check-fast: no crate roots found under $rust_dir; the shared-target staleness protection is off" >&2
+    fi
+    if [ -f "$marker" ]; then
+        last=$(head -n1 "$marker" 2>/dev/null || true)
+        if [ -n "$last" ] && [ "$last" != "$root" ]; then
+            echo "check-fast: the target was last used by $last; rebuilding this tree's crates" >&2
+        fi
+    fi
+    { printf '%s\n' "$root" >"$marker"; } 2>/dev/null || true
+}
 
 use_scope=0
 if command -v systemd-run >/dev/null 2>&1 && systemd-run --user --scope --quiet true >/dev/null 2>&1; then use_scope=1; fi
@@ -396,7 +457,22 @@ step_gitleaks() {
     local scan=$tmp/scan
     mkdir -p "$scan"
     printf '%s\0' "${live[@]}" | tar --null -T - -cf - | tar -xf - -C "$scan"
-    gitleaks detect --no-git --no-banner --redact -s "$scan"
+    # gitleaks looks for its config inside the scanned directory, so the copy would never find the
+    # repository's allowlists and reports its test fixtures as leaks. Name the config explicitly, and take it
+    # from the base commit: a branch that plants a key and allowlists it in its own .gitleaks.toml must not pass.
+    # The copy goes outside $scan so the scanned files never hold a configuration.
+    local -a cfg=()
+    if git show "$base:.gitleaks.toml" >"$tmp/gitleaks-base.toml" 2>/dev/null; then
+        cfg=(-c "$tmp/gitleaks-base.toml")
+    else
+        # Named explicitly too: gitleaks reads -c, then GITLEAKS_CONFIG and GITLEAKS_CONFIG_TOML, then
+        # <target path>/.gitleaks.toml. A changed .gitleaks.toml is copied into $scan, so without -c the
+        # branch's own copy would be found there.
+        printf '[extend]\nuseDefault = true\n' >"$tmp/gitleaks-base.toml"
+        cfg=(-c "$tmp/gitleaks-base.toml")
+        REASON="the base commit has no .gitleaks.toml, the gitleaks default rules were used"
+    fi
+    gitleaks detect --no-git --no-banner --redact --ignore-gitleaks-allow "${cfg[@]}" -s "$scan"
 }
 
 # ---- run -----------------------------------------------------------------------------------------
@@ -412,8 +488,13 @@ if [ "$do_db" = 1 ]; then
         run_step postgres step_postgres
     fi
 fi
+if [ "$need_cargo" = 1 ] && command -v cargo >/dev/null 2>&1; then
+    acquire_target_lock
+    touch_crate_roots || true
+fi
 run_step clippy step_clippy
 run_step test step_test
+release_target_lock
 run_step shellcheck step_shellcheck
 run_step actionlint step_actionlint
 run_step gitleaks step_gitleaks

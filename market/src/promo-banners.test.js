@@ -1,8 +1,10 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { GAMES } from './game.js';
+import featuredSet from './data/featured-set.json' with { type: 'json' };
 import {
   PROMO_BANNERS,
+  featuredPromoBanner,
   promoLogoIsName,
   promoLogoSrc,
   readStoredPromoBanners,
@@ -100,4 +102,36 @@ test('pokemon promo logos use the set wordmark path', () => {
 test('featured banner follows the configured set', () => {
   assert.equal(PROMO_BANNERS[0].title, 'Delta Reign');
   assert.equal(PROMO_BANNERS[0].slug, 'delta-reign');
+  assert.equal(PROMO_BANNERS[0].lede, featuredSet.lede);
+});
+
+test('featured slide shows its wordmark and one sentence, not the set name twice', () => {
+  const featured = PROMO_BANNERS[0];
+  assert.equal(promoLogoIsName(featured), true, 'the wordmark already writes the set name');
+  const lede = featured.lede.toLowerCase();
+  assert.notEqual(lede, featured.cta.toLowerCase());
+  assert.notEqual(lede, `${featured.cta.toLowerCase()}.`);
+  assert.ok(!lede.includes(featured.title.toLowerCase()), `${featured.lede} repeats ${featured.title}`);
+});
+
+test('featured lede falls back instead of reusing the button text', () => {
+  assert.equal(featuredPromoBanner({ newCardsSet: 'Delta Reign' }).lede, 'Every card from the newest set, priced and ready to trade.');
+  assert.equal(featuredPromoBanner({ newCardsSet: 'Delta Reign', lede: '   ' }).lede, 'Every card from the newest set, priced and ready to trade.');
+  assert.equal(featuredPromoBanner({ newCardsSet: 'Storm Emeralda', lede: ' Curated. ' }).lede, 'Curated.');
+  assert.equal(featuredPromoBanner({ newCardsSet: 'Storm Emeralda', lede: 'Curated.' }).western, false);
+  assert.equal(featuredPromoBanner({ newCardsSet: 'Storm Emeralda', lede: 'Curated.', western: true }).western, true);
+  assert.equal(featuredPromoBanner({ newCardsSet: 'Delta Reign', lede: 'Curated.' }).cta, 'Explore cards from this expansion');
+});
+
+test('every home slide leads with a sentence of its own', () => {
+  for (const slide of PROMO_BANNERS) {
+    const lede = String(slide.lede || '').trim();
+    assert.ok(lede, slide.slug);
+    assert.notEqual(lede.toLowerCase(), slide.cta.toLowerCase(), `${slide.title}: the lede is the button text`);
+    assert.ok(
+      !lede.toLowerCase().includes(slide.title.toLowerCase()),
+      `${slide.title}: "${lede}" repeats the title`,
+    );
+    assert.ok(lede.length <= 90, `${slide.title}: the lede is ${lede.length} characters`);
+  }
 });

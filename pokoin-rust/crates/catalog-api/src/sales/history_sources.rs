@@ -694,6 +694,179 @@ fn cm_offer_graph_day(day: &Value) -> Option<Value> {
     Some(json!({ "day": day_of(day.get("day")), "lowestPkn": price }))
 }
 
+/// The grade words the desk's condition chip holds — `CONDITIONS` without its
+/// "Any condition" row (`market/src/card-desk.js:16`) — in the spelling the desk
+/// stores them in. `Poor` is a grade of its own, not a code, and both spellings
+/// are accepted on the way in.
+pub const PK_CONDITIONS: [&str; 5] = ["NM", "SP", "MP", "PL", "Poor"];
+
+/// The language codes the desk lists its cards in — `LIST_LANGS`
+/// (`market/src/card-desk.js:25`). It is wider than the Cardmarket facet: Pokoin
+/// sells in every one of these, so every one filters a Pokoin line.
+pub const PK_LANGUAGES: [&str; 16] = [
+    "EN", "IT", "FR", "DE", "ES", "JP", "PT", "NL", "PL", "RU", "KO", "ZH", "ZHT", "ID", "TH", "VI",
+];
+
+/// `value` as one of the desk's grades, case-insensitively; `None` for a word no
+/// chip holds.
+pub fn pk_condition(value: &str) -> Option<&'static str> {
+    PK_CONDITIONS
+        .iter()
+        .find(|grade| grade.eq_ignore_ascii_case(value.trim()))
+        .copied()
+}
+
+/// `value` as one of the desk's language codes, case-insensitively; `None` for a
+/// code no chip holds.
+pub fn pk_language(value: &str) -> Option<&'static str> {
+    PK_LANGUAGES
+        .iter()
+        .find(|code| code.eq_ignore_ascii_case(value.trim()))
+        .copied()
+}
+
+/// The selection the `pokoin` line is read for: the desk's own chips, and whether
+/// it sells a reverse copy. A part that is `None` filters nothing, and `reverse`
+/// is the desk's chip — on filters to reverse listings, off says every finish,
+/// because a plain pick of the desk is every listing of that grade and language.
+///
+/// The default is the ask of today: no part selected, so the line is the cheapest
+/// live listing of the card in any grade and any language.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PokoinFacet {
+    pub condition: Option<String>,
+    pub language: Option<String>,
+    pub reverse: bool,
+}
+
+impl PokoinFacet {
+    /// The desk named no part of the selection: the leg answers as it always did.
+    pub fn any() -> Self {
+        Self::default()
+    }
+
+    /// Whether at least one part filters, which is what makes the line faceted and
+    /// what makes `reverse` a filter rather than a word about the ask.
+    pub fn is_asked(&self) -> bool {
+        self.condition.is_some() || self.language.is_some() || self.reverse
+    }
+}
+
+/// `CONDITION_TONE` (`market/src/listing-meta.js:4`): every grade word the desk
+/// recognizes, in the key spelling of `conditionKey`, and the tone it stands for.
+const CONDITION_TONE: [(&str, &str); 26] = [
+    ("NM", "nm"),
+    ("M", "nm"),
+    ("MINT", "nm"),
+    ("NEARMINT", "nm"),
+    ("NEAR MINT", "nm"),
+    ("EX", "ex"),
+    ("EXCELLENT", "ex"),
+    ("SP", "sp"),
+    ("LP", "sp"),
+    ("SLIGHTLYPLAYED", "sp"),
+    ("SLIGHTLY PLAYED", "sp"),
+    ("LIGHTLYPLAYED", "sp"),
+    ("LIGHTLY PLAYED", "sp"),
+    ("MP", "mp"),
+    ("MODERATELYPLAYED", "mp"),
+    ("MODERATELY PLAYED", "mp"),
+    ("PL", "pl"),
+    ("PLAYED", "pl"),
+    ("HP", "pl"),
+    ("HEAVILYPLAYED", "pl"),
+    ("HEAVILY PLAYED", "pl"),
+    ("PO", "poor"),
+    ("POOR", "poor"),
+    ("D", "poor"),
+    ("DMG", "poor"),
+    ("DAMAGED", "poor"),
+];
+
+/// `conditionKey` (`market/src/listing-meta.js:163`): the word with every run of
+/// non-letters turned into one space, trimmed and uppercased.
+fn condition_key(raw: &str) -> String {
+    let mut key = String::new();
+    let mut gap = false;
+    for letter in raw.chars() {
+        if !letter.is_ascii_alphanumeric() {
+            gap = true;
+            continue;
+        }
+        if gap && !key.is_empty() {
+            key.push(' ');
+        }
+        gap = false;
+        key.push(letter.to_ascii_uppercase());
+    }
+    key
+}
+
+/// `conditionTone` (`market/src/listing-meta.js:170`): the whole word, then the
+/// same without its space, then only its first word.
+fn condition_tone(raw: &str) -> Option<&'static str> {
+    let key = condition_key(raw);
+    if key.is_empty() {
+        return None;
+    }
+    let compact = key.replace(' ', "");
+    let first = key.split(' ').next().unwrap_or("");
+    CONDITION_TONE
+        .iter()
+        .find(|(word, _)| *word == key)
+        .or_else(|| CONDITION_TONE.iter().find(|(word, _)| *word == compact))
+        .or_else(|| CONDITION_TONE.iter().find(|(word, _)| *word == first))
+        .map(|(_, tone)| *tone)
+}
+
+/// `conditionShort` (`market/src/listing-meta.js:178`): the tone's letter, or the
+/// word itself when no tone claims it, or Near Mint when nothing was said.
+fn condition_short(raw: &str) -> &str {
+    let text = raw.trim();
+    match condition_tone(text) {
+        Some("nm") => "NM",
+        Some("ex") => "EX",
+        Some("sp") => "SP",
+        Some("mp") => "MP",
+        Some("pl") => "PL",
+        Some("poor") => "PO",
+        _ if text.is_empty() => "NM",
+        _ => text,
+    }
+}
+
+/// A stored listing condition as the desk's chip sees it: `moodCondition`
+/// (`market/src/card-desk.js:159`). Poor is the one word it spells out, and a
+/// grade the desk does not list — `EX`, `Like New`, nothing at all — is Near Mint,
+/// because Near Mint is the row the desk prices it as.
+pub fn desk_condition(raw: &str) -> &'static str {
+    let short = condition_short(raw);
+    if short == "PO" {
+        return "Poor";
+    }
+    PK_CONDITIONS
+        .iter()
+        .copied()
+        .find(|grade| *grade == short)
+        .unwrap_or("NM")
+}
+
+/// A stored listing language as the desk's chip sees it: `offerLanguage`
+/// (`market/src/card-desk.js:166`) — uppercased, with the spellings a listing row
+/// carries folded onto the code a chip holds. `None` when the row names none: the
+/// desk then reads the printing's nationality, which this read cannot see, so a
+/// language-less row is an unknown facet rather than a claim of English.
+pub fn desk_language(raw: &str) -> Option<String> {
+    let code = raw.trim().to_uppercase();
+    match code.as_str() {
+        "" => None,
+        "JA" | "JPN" => Some("JP".to_owned()),
+        "CN" | "ZHS" => Some("ZH".to_owned()),
+        "TW" => Some("ZHT".to_owned()),
+        other => Some(other.to_owned()),
+    }
+}
+
 /// The listing events that decide the `pokoin` line of one card: the last change
 /// of every listing before the start of the range — the state its first day
 /// begins in — and every change up to the end of the range. Each half is a
@@ -707,23 +880,35 @@ fn cm_offer_graph_day(day: &Value) -> Option<Value> {
 /// changes of one listing inside one transaction — a decrement per order line —
 /// share an instant exactly, and only the id says which of them is the listing's
 /// last state (`scripts/sql/listing-pipeline.sql`).
+///
+/// The events table records no grade, no language and no finish, so the read joins
+/// the listing itself for the three columns the desk picks its headline price
+/// from: `marketplace_user_listings.condition`, `.language` and `.reverse`. The
+/// join is on the listings primary key of one event row, so the events side of the
+/// plan is the same index read as before, and `has_listing` says whether the row
+/// is still there — a deleted listing has an unknown facet, and `pokoin_source`
+/// leaves it out of a faceted line while an un-faceted one still counts it.
 pub const POKOIN_EVENTS_SQL: &str = "with before_start as ( \
      select distinct on (e.listing_id) e.listing_id::text as listing_id, e.id, e.occurred_at, \
-            e.status_after, e.quantity_after, e.price_pkn::float8 as price_pkn \
+            e.status_after, e.quantity_after, e.price_pkn::float8 as price_pkn, \
+            l.id is not null as has_listing, l.condition, l.language, l.reverse \
        from public.marketplace_user_listing_events e \
+       left join public.marketplace_user_listings l on l.id = e.listing_id \
       where e.card_id = $1::text and e.occurred_at < $2::timestamptz \
       order by e.listing_id, e.occurred_at desc, e.id desc \
    ), in_range as ( \
      select e.listing_id::text as listing_id, e.id, e.occurred_at, e.status_after, \
-            e.quantity_after, e.price_pkn::float8 as price_pkn \
+            e.quantity_after, e.price_pkn::float8 as price_pkn, \
+            l.id is not null as has_listing, l.condition, l.language, l.reverse \
        from public.marketplace_user_listing_events e \
+       left join public.marketplace_user_listings l on l.id = e.listing_id \
       where e.card_id = $1::text and e.occurred_at >= $2::timestamptz \
         and e.occurred_at < $3::timestamptz \
    ) \
    select listing_id, id, \
           to_char(occurred_at at time zone 'utc', 'YYYY-MM-DD') as day, \
           to_char(occurred_at at time zone 'utc', 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"Z\"') as at_utc, \
-          status_after, quantity_after, price_pkn \
+          status_after, quantity_after, price_pkn, has_listing, condition, language, reverse \
      from (select * from before_start union all select * from in_range) asked \
     order by occurred_at, id";
 
@@ -765,6 +950,30 @@ fn event_id(value: Option<&Value>) -> Option<i64> {
     }
 }
 
+/// The facet of the listing row one event belongs to: the three columns the desk
+/// picks its headline price from. `ListingEvent` holds `None` when the row is no
+/// longer in `marketplace_user_listings`, which is an unknown facet rather than a
+/// facet of any particular grade.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ListingFacet {
+    pub condition: String,
+    pub language: String,
+    pub reverse: bool,
+}
+
+/// The listing row of one `POKOIN_EVENTS_SQL` row, as the join carried it.
+fn listing_facet(row: &Value) -> Option<ListingFacet> {
+    let listed = row
+        .get("has_listing")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    listed.then(|| ListingFacet {
+        condition: js::string_or_empty(row.get("condition")),
+        language: js::string_or_empty(row.get("language")),
+        reverse: row.get("reverse").and_then(Value::as_bool).unwrap_or(false),
+    })
+}
+
 /// One row of `POKOIN_EVENTS_SQL`: a listing as it stands from `at` on.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ListingEvent {
@@ -780,6 +989,8 @@ pub struct ListingEvent {
     pub status: String,
     pub quantity: Option<i64>,
     pub price: Option<f64>,
+    /// The listing's grade, language and finish, or `None` when its row is gone.
+    pub listing_facet: Option<ListingFacet>,
 }
 
 impl ListingEvent {
@@ -800,6 +1011,7 @@ impl ListingEvent {
             status: js::string_or_empty(row.get("status_after")),
             quantity: number_of(row.get("quantity_after")).map(|quantity| quantity as i64),
             price: number_of(row.get("price_pkn")),
+            listing_facet: listing_facet(row),
         })
     }
 
@@ -823,6 +1035,41 @@ pub fn listing_events(rows: &[Value]) -> Vec<ListingEvent> {
             .then_with(|| a.listing.cmp(&b.listing))
     });
     events
+}
+
+/// Whether one event belongs on the line of `facet`: its listing row is still
+/// there and carries the grade, the language and the finish the desk picked, read
+/// exactly as the desk reads its headline listing (`matchDeal` and `shownCond`,
+/// `market/src/card-desk.js:91` — a grade is the chip's own grade, not that grade
+/// or a better one). An unasked part filters nothing, so an ask of no part keeps
+/// every event and the line is the one of today.
+fn pokoin_keeps(event: &ListingEvent, facet: &PokoinFacet) -> bool {
+    if !facet.is_asked() {
+        return true;
+    }
+    let Some(listing) = event.listing_facet.as_ref() else {
+        return false;
+    };
+    facet
+        .condition
+        .as_deref()
+        .is_none_or(|grade| desk_condition(&listing.condition) == grade)
+        && facet
+            .language
+            .as_deref()
+            .is_none_or(|code| desk_language(&listing.language).as_deref() == Some(code))
+        && (!facet.reverse || listing.reverse)
+}
+
+/// The events of the selection, in the order they happened: `listing_events`
+/// without the changes of another grade, language or finish, and without the
+/// changes of a listing that is no longer on Pokoin.
+pub fn pokoin_selection(events: &[ListingEvent], facet: &PokoinFacet) -> Vec<ListingEvent> {
+    events
+        .iter()
+        .filter(|event| pokoin_keeps(event, facet))
+        .cloned()
+        .collect()
 }
 
 /// The `pokoin` line's days: for every UTC day of `from`..=`to`, the cheapest
@@ -870,10 +1117,24 @@ pub fn pokoin_price_days(events: &[ListingEvent], from: &str, to: &str) -> Vec<V
 
 /// The `pokoin` block of the days in `rows`. `status` overrides the derived one
 /// (a failed query is `unavailable`).
-pub fn pokoin_source(rows: &[Value], status: Option<&str>, from: &str, to: &str) -> Value {
-    let days = pokoin_price_days(&listing_events(rows), from, to);
+///
+/// The block names the selection it answered, because a line of one grade is not a
+/// line of any: `condition` and `language` are the words the desk's chips hold and
+/// `reverse` is said only when the leg filtered on it. An unasked part is `null`,
+/// which is what the desk reads as "the server did not filter, so this is the
+/// any-facet line" — the answer an older shell gets, unchanged field for field.
+pub fn pokoin_source(
+    rows: &[Value],
+    facet: &PokoinFacet,
+    status: Option<&str>,
+    from: &str,
+    to: &str,
+) -> Value {
+    let days = pokoin_price_days(&pokoin_selection(&listing_events(rows), facet), from, to);
     json!({
         "source": "pokoin_listings", "currency": "PKN", "metric": "lowestAsk",
+        "condition": facet.condition, "language": facet.language,
+        "reverse": facet.reverse.then_some(true),
         "status": status.unwrap_or(if days.is_empty() { "empty" } else { "available" }),
         "days": days,
     })
@@ -900,8 +1161,16 @@ pub async fn pokoin_event_rows(
 
 /// The `pokoin` block with the probe already answered. `read` queries the events
 /// table and is reached only when `presence` says it is there, so a database
-/// without it answers `empty` and logs no Postgres error (PH-02).
-pub async fn pokoin_leg<R, Fut>(presence: Presence, from: &str, to: &str, read: R) -> Value
+/// without it answers `empty` and logs no Postgres error (PH-02). A block that
+/// never reached the table still names the selection it was asked for, so the desk
+/// reads the same three fields whatever the status.
+pub async fn pokoin_leg<R, Fut>(
+    presence: Presence,
+    facet: &PokoinFacet,
+    from: &str,
+    to: &str,
+    read: R,
+) -> Value
 where
     R: FnOnce() -> Fut,
     Fut: Future<Output = Value>,
@@ -909,18 +1178,24 @@ where
     table_presence::guarded(
         presence,
         read,
-        || pokoin_source(&[], None, from, to),
-        || pokoin_source(&[], Some("unavailable"), from, to),
+        || pokoin_source(&[], facet, None, from, to),
+        || pokoin_source(&[], facet, Some("unavailable"), from, to),
     )
     .await
 }
 
-async fn pokoin_block(pool: &PgPool, card_id: &str, from: &str, to: &str) -> Value {
+async fn pokoin_block(
+    pool: &PgPool,
+    card_id: &str,
+    facet: &PokoinFacet,
+    from: &str,
+    to: &str,
+) -> Value {
     match pokoin_event_rows(pool, card_id, from, to).await {
-        Ok(rows) => pokoin_source(&rows, None, from, to),
+        Ok(rows) => pokoin_source(&rows, facet, None, from, to),
         Err(error) => {
             warn_query(POKOIN_EVENTS_TABLE, &error);
-            pokoin_source(&[], Some("unavailable"), from, to)
+            pokoin_source(&[], facet, Some("unavailable"), from, to)
         }
     }
 }
@@ -930,9 +1205,22 @@ async fn pokoin_block(pool: &PgPool, card_id: &str, from: &str, to: &str) -> Val
 /// is the pool a Pokémon request reads and which the listings of every game are
 /// tagged in; a satellite game's own database does not have it and is answered
 /// `empty` from the probe without a query.
-pub async fn pokoin_history(pool: &PgPool, card_id: &str, from: &str, to: &str) -> Value {
+///
+/// `facet` is the desk's selection — its condition chip, its language chip and the
+/// reverse chip — and an ask of none is the line of today: the cheapest live
+/// listing of the card whatever its grade or language.
+pub async fn pokoin_history(
+    pool: &PgPool,
+    card_id: &str,
+    facet: &PokoinFacet,
+    from: &str,
+    to: &str,
+) -> Value {
     let presence = table_presence::presence(pool, POKOIN_EVENTS_TABLE).await;
-    pokoin_leg(presence, from, to, || pokoin_block(pool, card_id, from, to)).await
+    pokoin_leg(presence, facet, from, to, || {
+        pokoin_block(pool, card_id, facet, from, to)
+    })
+    .await
 }
 
 /// The rates of `FX_RATES_SQL`; a failed query is no rates, exactly as before.
@@ -1088,18 +1376,33 @@ where
     }
 }
 
-/// The row with the most days among those `within` accepts, the first when
-/// several tie; `None` when none is accepted.
+/// The days of a series the graph can draw: TCGplayer keeps answering a product
+/// whose market price has gone, and those days are not a line.
+fn tcg_priced_days(row: &Value) -> usize {
+    row.get("days")
+        .and_then(Value::as_array)
+        .map(|days| {
+            days.iter()
+                .filter(|day| day.get("marketPkn").is_some_and(|price| !price.is_null()))
+                .count()
+        })
+        .unwrap_or(0)
+}
+
+/// The row with the most priced days among those `within` accepts, the most rows
+/// when several tie, and the first of those that tie on both; `None` when none is
+/// accepted.
 fn most_days(series: &[Value], within: impl Fn(&Value) -> bool) -> Option<&Value> {
-    let mut best: Option<(&Value, usize)> = None;
+    let mut best: Option<(&Value, (usize, usize))> = None;
     for row in series.iter().filter(|row| within(row)) {
         let seen = row
             .get("days")
             .and_then(Value::as_array)
             .map(Vec::len)
             .unwrap_or(0);
-        if best.is_none_or(|(_, previous)| seen > previous) {
-            best = Some((row, seen));
+        let rank = (tcg_priced_days(row), seen);
+        if best.is_none_or(|(_, best_rank)| rank > best_rank) {
+            best = Some((row, rank));
         }
     }
     best.map(|(row, _)| row)
@@ -1112,11 +1415,54 @@ fn is_reverse_series(series: &Value) -> bool {
 }
 
 /// The TCGplayer series the graph plots: a reverse-holo one when `reverse`, a
-/// non-reverse one otherwise; among those the one with the most days, and of all
-/// of them when none is in the preferred group.
+/// non-reverse one otherwise; among those the one with the most priced days, and
+/// of all of them when none is in the preferred group.
 pub fn chosen_series(series: &[Value], reverse: bool) -> Option<&Value> {
     most_days(series, |row| is_reverse_series(row) == reverse)
         .or_else(|| most_days(series, |_| true))
+}
+
+/// Where a series stopped being priced, as the two fields of its graph entry.
+/// TCGplayer goes on answering the days of a product that has no market price,
+/// and a line that simply ends cannot tell that apart from a source that stopped;
+/// `last_observed_day` is the last day it answered at all, when that is later than
+/// its last priced day, and `last_listing` the newest such later day whose ask
+/// reaches a PKN amount — an ask of zero or one the rates cannot convert is passed
+/// over for the older day that is neither, so one dead quote does not silence the
+/// source. Nothing for a series priced through its last day, and nothing for one
+/// with no priced day at all: a series the graph cannot draw has no line to carry.
+fn tcg_tail_fields(days: &[Value], rates: &FxRates) -> Vec<(String, Value)> {
+    let day = |row: &Value| day_of(row.get("day"));
+    let is_priced = |row: &&Value| row.get("marketPkn").is_some_and(|price| !price.is_null());
+    let Some(priced_until) = days.iter().filter(is_priced).map(day).max() else {
+        return Vec::new();
+    };
+    let Some(observed) = days.iter().map(day).filter(|row| !row.is_empty()).max() else {
+        return Vec::new();
+    };
+    if observed == priced_until {
+        return Vec::new();
+    }
+    let listing = days
+        .iter()
+        .filter(|row| day(row).as_str() > priced_until.as_str())
+        .filter_map(|row| {
+            let low_day = day(row);
+            let low_pkn = pkn_of_usd(
+                number_of(row.get("lowPrice")),
+                Some(rates.rate_for(&low_day)?.rate),
+            )?;
+            Some((low_day, low_pkn))
+        })
+        .max_by_key(|(low_day, _)| low_day.clone());
+    let mut out = vec![("lastObservedDay".to_owned(), json!(observed))];
+    if let Some((low_day, low_pkn)) = listing {
+        out.push((
+            "lastListing".to_owned(),
+            json!({ "day": low_day, "lowPkn": pg::js_number(low_pkn) }),
+        ));
+    }
+    out
 }
 
 /// The `cardtrader` and `pokoin` blocks of the graph answer: the cheapest ask of
@@ -1133,21 +1479,31 @@ fn ask_graph(block: &Value, weekly: bool) -> Value {
     )
 }
 
-/// The `tcgplayer` block of the graph answer: the one plotted series.
-fn tcgplayer_graph(block: &Value, reverse: bool, weekly: bool) -> Value {
+/// The `tcgplayer` block of the graph answer: the one plotted series, told where
+/// its price stopped.
+pub(crate) fn tcgplayer_graph(
+    block: &Value,
+    reverse: bool,
+    weekly: bool,
+    rates: &FxRates,
+) -> Value {
     let series = block.get("series").and_then(Value::as_array);
     let kept: Vec<Value> = series
         .and_then(|rows| chosen_series(rows, reverse))
         .map(|row| {
-            with_field(
+            let days = row.get("days").and_then(Value::as_array);
+            let mut graphed = with_field(
                 row,
                 "days",
-                Value::Array(graph_day_rows(
-                    row.get("days").and_then(Value::as_array),
-                    weekly,
-                    tcg_graph_day,
-                )),
-            )
+                Value::Array(graph_day_rows(days, weekly, tcg_graph_day)),
+            );
+            let tail = days.map(|days| tcg_tail_fields(days, rates));
+            if let (Some(object), Some(tail)) = (graphed.as_object_mut(), tail) {
+                for (field, value) in tail {
+                    object.insert(field, value);
+                }
+            }
+            graphed
         })
         .into_iter()
         .collect();
@@ -1217,7 +1573,15 @@ fn cardmarket_offers_graph(block: &Value, condition: &str, weekly: bool) -> Valu
 /// the numbers the desk graph draws and thinned per ISO week over a long span
 /// (PH-06). `cm_condition` is the `cmCondition` the request asked, which is the
 /// one floor the offers line plots.
-pub fn graph_answer(body: &Value, reverse: bool, cm_condition: &str) -> Value {
+/// `rates` is the same EUR→USD table the answer's PKN prices were read with: a
+/// TCGplayer series that stopped being priced is only quoted in PKN, so the tail
+/// needs them too.
+pub fn graph_answer_with_fx(
+    body: &Value,
+    reverse: bool,
+    cm_condition: &str,
+    rates: &FxRates,
+) -> Value {
     let Some(object) = body.as_object() else {
         return body.clone();
     };
@@ -1226,7 +1590,7 @@ pub fn graph_answer(body: &Value, reverse: bool, cm_condition: &str) -> Value {
     for (key, block) in object {
         let block = match key.as_str() {
             "cardtrader" | "pokoin" => ask_graph(block, weekly),
-            "tcgplayer" => tcgplayer_graph(block, reverse, weekly),
+            "tcgplayer" => tcgplayer_graph(block, reverse, weekly, rates),
             "cardmarket" => cardmarket_graph(block, weekly),
             "cardmarketOffers" => cardmarket_offers_graph(block, cm_condition, weekly),
             _ => block.clone(),
@@ -1240,6 +1604,12 @@ pub fn graph_answer(body: &Value, reverse: bool, cm_condition: &str) -> Value {
         }
     }
     Value::Object(out)
+}
+
+/// `graph_answer_with_fx` without rates: the shape of a body whose tail cannot be
+/// converted, which is every body that has no `fx` to read.
+pub fn graph_answer(body: &Value, reverse: bool, cm_condition: &str) -> Value {
+    graph_answer_with_fx(body, reverse, cm_condition, &FxRates::default())
 }
 
 fn failed_cardmarket(error: &sqlx::Error) -> Value {
@@ -1621,6 +1991,64 @@ mod tests {
         row
     }
 
+    /// An ask that says no chip at all: the line of today, every listing counted.
+    fn any() -> PokoinFacet {
+        PokoinFacet::any()
+    }
+
+    /// The selection the desk sends: a grade and a language, each absent when its
+    /// chip is released, and whether the reverse-holo pick is on.
+    fn asked(condition: Option<&str>, language: Option<&str>, reverse: bool) -> PokoinFacet {
+        PokoinFacet {
+            condition: condition.map(str::to_owned),
+            language: language.map(str::to_owned),
+            reverse,
+        }
+    }
+
+    /// The joined listing row of `facet_row`: the grade, the language and the finish
+    /// the seller chose, in the words a `marketplace_user_listings` row carries.
+    fn listing_of(condition: &str, language: &str, reverse: bool) -> ListingFacet {
+        ListingFacet {
+            condition: condition.to_owned(),
+            language: language.to_owned(),
+            reverse,
+        }
+    }
+
+    /// `event_row` with the joined listing row, as the left join answers it.
+    fn facet_row(
+        listing: &str,
+        at: &str,
+        status: &str,
+        quantity: Value,
+        price: Value,
+        of: ListingFacet,
+    ) -> Value {
+        let mut row = event_row(listing, at, status, quantity, price);
+        row["has_listing"] = json!(true);
+        row["condition"] = json!(of.condition);
+        row["language"] = json!(of.language);
+        row["reverse"] = json!(of.reverse);
+        row
+    }
+
+    /// The days the block of `rows` plots for the selection `facet`.
+    fn facet_days(rows: &[Value], facet: &PokoinFacet) -> Vec<Value> {
+        pokoin_source(rows, facet, None, "2026-10-01", "2026-10-03")["days"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    /// The listings whose events the selection keeps, in row order.
+    fn kept(rows: &[Value], facet: &PokoinFacet) -> Vec<String> {
+        pokoin_selection(&listing_events(rows), facet)
+            .into_iter()
+            .map(|event| event.listing)
+            .collect()
+    }
+
     /// The days of `rows` folded over the range, the way the block builder does.
     fn pokoin_days(rows: &[Value], from: &str, to: &str) -> Vec<Value> {
         pokoin_price_days(&listing_events(rows), from, to)
@@ -1798,7 +2226,7 @@ mod tests {
             json!(1),
             json!(183),
         )];
-        let block = pokoin_source(&rows, None, "2026-10-01", "2026-10-03");
+        let block = pokoin_source(&rows, &any(), None, "2026-10-01", "2026-10-03");
         assert_eq!(block["source"], "pokoin_listings");
         assert_eq!(block["currency"], "PKN");
         assert_eq!(block["metric"], "lowestAsk");
@@ -1810,12 +2238,16 @@ mod tests {
                 { "day": "2026-10-03", "lowestAskPkn": 183, "listingCount": 1 },
             ])
         );
+        // An ask of no chip names no facet: the line of today, said so.
+        assert_eq!(block["condition"], Value::Null);
+        assert_eq!(block["language"], Value::Null);
+        assert_eq!(block["reverse"], Value::Null);
         // No events, and a query that failed, are different answers.
         assert_eq!(
-            pokoin_source(&[], None, "2026-10-01", "2026-10-03")["status"],
+            pokoin_source(&[], &any(), None, "2026-10-01", "2026-10-03")["status"],
             "empty"
         );
-        let failed = pokoin_source(&[], Some("unavailable"), "2026-10-01", "2026-10-03");
+        let failed = pokoin_source(&[], &any(), Some("unavailable"), "2026-10-01", "2026-10-03");
         assert_eq!(failed["status"], "unavailable");
         assert!(failed["days"].as_array().expect("days").is_empty());
         // A day the events say nothing about, and a card with one event only.
@@ -1828,6 +2260,7 @@ mod tests {
                     json!(1),
                     json!(300.5)
                 )],
+                &any(),
                 None,
                 "2026-10-02",
                 "2026-10-02"
@@ -1835,6 +2268,393 @@ mod tests {
             json!(300.5),
             "a fractional price stays as it is"
         );
+    }
+
+    /// The events table records no grade, so the read takes the facet off the
+    /// listing row itself. The events side is untouched: a `card_id` equality and
+    /// the two instant bounds are still all that narrows the events, so the same
+    /// `(card_id, occurred_at desc)` index serves it, and the facet arrives through
+    /// the join rather than as a fourth bind.
+    #[test]
+    fn pokoin_events_sql_joins_the_listing_row() {
+        let joined = "left join public.marketplace_user_listings l on l.id = e.listing_id";
+        let facet = "l.id is not null as has_listing, l.condition, l.language, l.reverse";
+        // Both halves carry it: a day's state comes from the last change before the
+        // range as much as from one inside it.
+        assert_eq!(
+            POKOIN_EVENTS_SQL.matches(joined).count(),
+            2,
+            "{POKOIN_EVENTS_SQL}"
+        );
+        assert_eq!(
+            POKOIN_EVENTS_SQL.matches(facet).count(),
+            2,
+            "{POKOIN_EVENTS_SQL}"
+        );
+        assert!(
+            POKOIN_EVENTS_SQL
+                .contains("status_after, quantity_after, price_pkn, has_listing, condition, language, reverse"),
+            "the outer select hands the facet to the fold: {POKOIN_EVENTS_SQL}"
+        );
+        assert_eq!(POKOIN_EVENTS_SQL.matches("e.card_id = $1::text").count(), 2);
+        assert!(POKOIN_EVENTS_SQL.contains("e.occurred_at < $2::timestamptz"));
+        assert!(POKOIN_EVENTS_SQL.contains("e.occurred_at >= $2::timestamptz"));
+        assert!(POKOIN_EVENTS_SQL.contains("e.occurred_at < $3::timestamptz"));
+        assert!(
+            !POKOIN_EVENTS_SQL.contains("$4"),
+            "the facet filters in Rust, so it adds no bind: {POKOIN_EVENTS_SQL}"
+        );
+    }
+
+    /// The reported card: a cheap moderately-played Indonesian copy sits under a
+    /// dear near-mint English one. Un-faceted the line quotes the cheapest listing,
+    /// exactly as it did before the chips; asked for NM · EN it quotes the number
+    /// the desk prints as the headline.
+    #[test]
+    fn a_facet_prices_the_line_the_desk_shows() {
+        let rows = [
+            facet_row(
+                "a",
+                "2026-10-02T09:00:00.000Z",
+                "active",
+                json!(1),
+                json!(2.7),
+                listing_of("MP", "IT", false),
+            ),
+            facet_row(
+                "b",
+                "2026-10-02T09:30:00.000Z",
+                "active",
+                json!(1),
+                json!(112.8),
+                listing_of("Near Mint", "EN", false),
+            ),
+        ];
+        let days = |facet: &PokoinFacet| facet_days(&rows, facet);
+        let priced = |facet: &PokoinFacet| {
+            days(facet)
+                .iter()
+                .map(|day| (day["lowestAskPkn"].clone(), day["listingCount"].clone()))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            priced(&any()),
+            vec![(json!(2.7), json!(2)), (json!(2.7), json!(2))],
+            "no chip named is the line of today: every listing counts"
+        );
+        assert_eq!(
+            priced(&asked(Some("NM"), Some("EN"), false)),
+            vec![(json!(112.8), json!(1)), (json!(112.8), json!(1))],
+            "NM · EN quotes the headline, not the cheap playwear below it"
+        );
+        // Each part filters on its own, so a one-chip ask is not the other's line.
+        let both = |price: f64| vec![(json!(price), json!(1)), (json!(price), json!(1))];
+        assert_eq!(priced(&asked(Some("NM"), None, false)), both(112.8));
+        assert_eq!(priced(&asked(Some("MP"), None, false)), both(2.7));
+        assert_eq!(priced(&asked(None, Some("EN"), false)), both(112.8));
+        assert_eq!(priced(&asked(None, Some("IT"), false)), both(2.7));
+        // A grade this card has nothing in is no line at all.
+        assert!(days(&asked(Some("PL"), Some("EN"), false)).is_empty());
+    }
+
+    /// The desk matches the chip's grade exactly (`market/src/card-desk.js:99`), so
+    /// a faceted line is that grade and not that grade or better; the stored word is
+    /// read the way the chip reads it.
+    #[test]
+    fn the_facet_rule_is_the_desk_matching_rule() {
+        let rows = [
+            facet_row(
+                "a",
+                "2026-10-02T09:00:00.000Z",
+                "active",
+                json!(1),
+                json!(10),
+                listing_of("NM", "EN", false),
+            ),
+            facet_row(
+                "b",
+                "2026-10-02T09:10:00.000Z",
+                "active",
+                json!(1),
+                json!(20),
+                listing_of("SP", "EN", false),
+            ),
+            facet_row(
+                "c",
+                "2026-10-02T09:20:00.000Z",
+                "active",
+                json!(1),
+                json!(30),
+                listing_of("MP", "EN", false),
+            ),
+            facet_row(
+                "d",
+                "2026-10-02T09:30:00.000Z",
+                "active",
+                json!(1),
+                json!(40),
+                listing_of("PL", "EN", false),
+            ),
+            facet_row(
+                "e",
+                "2026-10-02T09:40:00.000Z",
+                "active",
+                json!(1),
+                json!(50),
+                listing_of("Poor", "EN", false),
+            ),
+        ];
+        for (grade, price) in [
+            ("NM", json!(10)),
+            ("SP", json!(20)),
+            ("MP", json!(30)),
+            ("PL", json!(40)),
+            ("Poor", json!(50)),
+        ] {
+            let asked_days = facet_days(&rows, &asked(Some(grade), None, false));
+            assert_eq!(
+                asked_days[0]["lowestAskPkn"], price,
+                "{grade} quotes its own listing and no better one"
+            );
+            assert_eq!(
+                asked_days[0]["listingCount"],
+                json!(1),
+                "{grade} counts its own"
+            );
+        }
+        // Words a listing row really carries, folded the way `moodCondition`
+        // (`market/src/card-desk.js:159`) folds them before the comparison.
+        assert_eq!(desk_condition("Near Mint"), "NM");
+        assert_eq!(desk_condition("near-mint"), "NM");
+        assert_eq!(desk_condition("Mint"), "NM");
+        assert_eq!(
+            desk_condition(""),
+            "NM",
+            "an ungraded listing is priced as NM"
+        );
+        assert_eq!(desk_condition("LP"), "SP", "LP / Lightly Played is SP");
+        assert_eq!(desk_condition("Lightly Played"), "SP");
+        assert_eq!(desk_condition("slightlyplayed"), "SP");
+        assert_eq!(desk_condition("HP"), "PL");
+        assert_eq!(desk_condition("Heavily Played"), "PL");
+        assert_eq!(desk_condition("PO"), "Poor");
+        assert_eq!(desk_condition("damaged"), "Poor");
+        assert_eq!(
+            desk_condition("EX"),
+            "NM",
+            "a grade the desk does not list is NM"
+        );
+        assert_eq!(desk_condition("Like New"), "NM");
+        // `offerLanguage` (`market/src/card-desk.js:166`) folds the spellings a row
+        // carries onto the code a chip holds. A row with none is the desk's
+        // nationality default, which this read cannot see, so it is unknown.
+        for (stored, code) in [
+            ("EN", "EN"),
+            ("en", "EN"),
+            (" jp ", "JP"),
+            ("JA", "JP"),
+            ("JPN", "JP"),
+            ("CN", "ZH"),
+            ("ZHS", "ZH"),
+            ("TW", "ZHT"),
+            ("zht", "ZHT"),
+            ("ko", "KO"),
+        ] {
+            assert_eq!(desk_language(stored).as_deref(), Some(code), "{stored}");
+        }
+        assert_eq!(desk_language(""), None);
+        assert_eq!(desk_language("   "), None);
+    }
+
+    /// `reverse` on the desk is a chip of its own: it narrows the line to the
+    /// reverse copies, and says nothing when it is off, because a plain pick is not
+    /// a claim that the card has no reverse listing.
+    #[test]
+    fn reverse_narrows_the_line_to_reverse_copies() {
+        let rows = [
+            facet_row(
+                "a",
+                "2026-10-02T09:00:00.000Z",
+                "active",
+                json!(1),
+                json!(100),
+                listing_of("NM", "EN", false),
+            ),
+            facet_row(
+                "b",
+                "2026-10-02T09:30:00.000Z",
+                "active",
+                json!(1),
+                json!(250),
+                listing_of("NM", "EN", true),
+            ),
+        ];
+        assert_eq!(
+            facet_days(&rows, &asked(Some("NM"), Some("EN"), false))[0]["lowestAskPkn"],
+            json!(100),
+            "off is every finish"
+        );
+        assert_eq!(
+            facet_days(&rows, &asked(Some("NM"), Some("EN"), true))[0]["lowestAskPkn"],
+            json!(250),
+            "on quotes the reverse copy alone"
+        );
+        assert_eq!(kept(&rows, &asked(None, None, true)), vec!["b".to_owned()]);
+        assert_eq!(
+            kept(&rows, &any()),
+            vec!["a".to_owned(), "b".to_owned()],
+            "an ask of nothing keeps both, however the desk was picked"
+        );
+    }
+
+    /// A listing deleted since its last event has no row to join: its facet is
+    /// unknown rather than assumed, so a faceted line leaves it out while the
+    /// un-faceted one still counts the ask it left behind.
+    #[test]
+    fn a_listing_with_no_row_is_left_out_of_a_faceted_line() {
+        let mut gone = event_row(
+            "gone",
+            "2026-10-02T08:00:00.000Z",
+            "active",
+            json!(1),
+            json!(5),
+        );
+        gone["has_listing"] = json!(false);
+        let rows = [
+            gone.clone(),
+            facet_row(
+                "kept",
+                "2026-10-02T09:00:00.000Z",
+                "active",
+                json!(1),
+                json!(112.8),
+                listing_of("NM", "EN", false),
+            ),
+        ];
+        // A row the join found is a facet; one it did not, and one that never said,
+        // are both unknown.
+        assert_eq!(listing_facet(&gone), None);
+        assert_eq!(
+            listing_facet(&event_row(
+                "x",
+                "2026-10-02T08:00:00.000Z",
+                "active",
+                json!(1),
+                json!(5)
+            )),
+            None
+        );
+        assert_eq!(
+            kept(&rows, &any()),
+            vec!["gone".to_owned(), "kept".to_owned()],
+            "the line of today counts every listing, row or no row"
+        );
+        assert_eq!(facet_days(&rows, &any())[0]["lowestAskPkn"], json!(5));
+        assert_eq!(
+            kept(&rows, &asked(Some("NM"), None, false)),
+            vec!["kept".to_owned()]
+        );
+        assert_eq!(
+            facet_days(&rows, &asked(Some("NM"), Some("EN"), false))[0]["lowestAskPkn"],
+            json!(112.8),
+            "an ask of NM · EN prices the listing it can verify, not the deleted one"
+        );
+        assert_eq!(
+            facet_days(&rows, &asked(Some("NM"), Some("EN"), false))[0]["listingCount"],
+            json!(1)
+        );
+    }
+
+    /// The block says which facet it answered, whatever its status: the page draws
+    /// the line only when these agree with the chips it sent.
+    #[test]
+    fn every_pokoin_block_names_the_facet_it_answered() {
+        let facet = asked(Some("NM"), Some("EN"), true);
+        for status in [None, Some("empty"), Some("unavailable"), Some("available")] {
+            let block = pokoin_source(&[], &facet, status, "2026-10-01", "2026-10-03");
+            assert_eq!(block["condition"], json!("NM"), "{status:?}");
+            assert_eq!(block["language"], json!("EN"), "{status:?}");
+            assert_eq!(block["reverse"], json!(true), "{status:?}");
+        }
+        // A part that was not asked stays null, so a released chip is readable and
+        // a one-chip ask does not claim the other.
+        let one = pokoin_source(
+            &[],
+            &asked(Some("MP"), None, false),
+            None,
+            "2026-10-01",
+            "2026-10-03",
+        );
+        assert_eq!(one["condition"], json!("MP"));
+        assert_eq!(one["language"], Value::Null);
+        assert_eq!(
+            one["reverse"],
+            Value::Null,
+            "off says nothing, so it is not a facet"
+        );
+    }
+
+    /// A leg that never reached the events table still answers with the facet it
+    /// was asked for and with no days, so the page reads one shape whatever happened.
+    #[tokio::test]
+    async fn a_leg_that_asked_nothing_still_names_its_facet() {
+        let facet = asked(None, Some("JP"), false);
+        for (presence, expected_status) in [
+            (Presence::Missing, "empty"),
+            (Presence::ProbeFailed, "unavailable"),
+        ] {
+            let block = pokoin_leg(presence, &facet, "2026-10-01", "2026-10-03", || async {
+                // Reaching the read at all would answer with these days, not none.
+                pokoin_source(
+                    &[facet_row(
+                        "a",
+                        "2026-10-02T09:00:00.000Z",
+                        "active",
+                        json!(1),
+                        json!(100),
+                        listing_of("NM", "JP", false),
+                    )],
+                    &facet,
+                    None,
+                    "2026-10-01",
+                    "2026-10-03",
+                )
+            })
+            .await;
+            assert_eq!(block["status"], expected_status, "{presence:?}");
+            assert_eq!(block["language"], json!("JP"), "{presence:?}");
+            assert_eq!(block["condition"], Value::Null, "{presence:?}");
+            assert!(
+                block["days"].as_array().expect("days").is_empty(),
+                "{presence:?}"
+            );
+        }
+    }
+
+    /// The vocabulary is the desk's chips, accepted however the desk spells them,
+    /// and nothing else: a made-up grade is a parameter error, not a wider line.
+    #[test]
+    fn the_pk_vocabulary_is_the_desk_chips() {
+        assert_eq!(pk_condition("nm"), Some("NM"));
+        assert_eq!(pk_condition(" Poor "), Some("Poor"));
+        assert_eq!(pk_condition("POOR"), Some("Poor"));
+        assert_eq!(
+            pk_condition("Mint"),
+            None,
+            "the chip holds NM, not its label"
+        );
+        assert_eq!(pk_condition("GEM"), None);
+        assert_eq!(pk_condition(""), None);
+        assert_eq!(pk_language("en"), Some("EN"));
+        assert_eq!(
+            pk_language("ja"),
+            None,
+            "the desk lists JP; the row folds JA on read"
+        );
+        for code in PK_LANGUAGES {
+            assert_eq!(pk_language(&code.to_lowercase()), Some(code), "{code}");
+        }
+        assert_eq!(PK_CONDITIONS, ["NM", "SP", "MP", "PL", "Poor"]);
     }
 
     /// The rows of `event_row` reach the fold in the order they happened, and a
@@ -2091,7 +2911,7 @@ mod tests {
         ] {
             let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
             let counted = std::sync::Arc::clone(&calls);
-            let block = pokoin_leg(presence, "2026-10-01", "2026-10-03", move || {
+            let block = pokoin_leg(presence, &any(), "2026-10-01", "2026-10-03", move || {
                 counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 async move {
                     pokoin_source(
@@ -2102,6 +2922,7 @@ mod tests {
                             json!(1),
                             json!(300),
                         )],
+                        &any(),
                         None,
                         "2026-10-01",
                         "2026-10-03",
@@ -2133,7 +2954,14 @@ mod tests {
             .acquire_timeout(std::time::Duration::from_millis(50))
             .connect_lazy("postgres://pokoin_test@127.0.0.1:1/pokoin_magic")
             .expect("lazy pool");
-        let block = pokoin_history(&pool, "239324", "2026-10-01", "2026-11-01").await;
+        let block = pokoin_history(
+            &pool,
+            "239324",
+            &PokoinFacet::any(),
+            "2026-10-01",
+            "2026-11-01",
+        )
+        .await;
         assert_eq!(block["status"], "unavailable");
         assert_eq!(block["source"], "pokoin_listings");
         assert!(block["days"].as_array().expect("days").is_empty());
@@ -2289,7 +3117,7 @@ mod tests {
 
         // A block that has nothing to plot stays as empty as it was.
         let empty = graph_answer(
-            &json!({ "from": "2026-10-01", "to": "2026-11-01", "pokoin": pokoin_source(&[], None, "2026-10-01", "2026-11-01") }),
+            &json!({ "from": "2026-10-01", "to": "2026-11-01", "pokoin": pokoin_source(&[], &any(), None, "2026-10-01", "2026-11-01") }),
             false,
             CM_OFFER_DEFAULT_CONDITION,
         );
@@ -2411,6 +3239,184 @@ mod tests {
             chosen_series(&[json!({ "subtype": "Normal" })], false).expect("one")["subtype"],
             json!("Normal"),
             "a series without days is still the only one to plot"
+        );
+    }
+
+    /// TCGplayer keeps publishing a series after its market price stops, so a
+    /// count of its rows is not a count of the days the graph can draw.
+    #[test]
+    fn tcgplayer_series_choice_counts_priced_days() {
+        let priced = |day: &str, pkn: f64| json!({ "day": day, "marketPkn": pkn });
+        let unpriced = |day: &str| json!({ "day": day, "marketPkn": Value::Null });
+        let rows = vec![
+            json!({
+                "subtype": "Holofoil",
+                "days": [
+                    priced("2026-10-20", 154.35),
+                    unpriced("2026-11-10"),
+                    unpriced("2026-11-11"),
+                    unpriced("2026-11-12"),
+                ],
+            }),
+            json!({
+                "subtype": "Normal",
+                "days": [priced("2026-11-05", 36.0), priced("2026-11-06", 37.0)],
+            }),
+        ];
+        assert_eq!(
+            chosen_series(&rows, false).expect("one")["subtype"],
+            json!("Normal"),
+            "four days of which one is priced is less series than two priced days"
+        );
+        // A day that carries no `marketPkn` at all is as unpriced as a null one.
+        let holes = vec![
+            json!({ "subtype": "Holofoil", "days": [unpriced("2026-11-01"), { "day": "2026-11-02" }, { "day": "2026-11-03" }] }),
+            json!({ "subtype": "Normal", "days": [unpriced("2026-11-04"), priced("2026-11-05", 36.0)] }),
+        ];
+        assert_eq!(
+            chosen_series(&holes, false).expect("one")["subtype"],
+            json!("Normal"),
+            "the group's one priced day beats three days without any price field"
+        );
+    }
+
+    /// TCGplayer keeps a series alive after its market price stops: the graph
+    /// answer says where the observation really ended, and quotes the newest
+    /// listing that had a price to stand under it.
+    #[test]
+    fn graph_answer_reports_where_a_series_stopped_being_priced() {
+        let body = {
+            let mut body = graph_body();
+            body["tcgplayer"]["series"] = json!([
+                {
+                    "productId": "589965",
+                    "categoryId": "1",
+                    "groupId": "2",
+                    "subtype": "Unlimited Holofoil",
+                    "days": [
+                        { "day": "2026-11-14", "marketPrice": "0.9200", "marketPkn": 154.35,
+                          "lowPrice": "0.7900", "fxApprox": true },
+                        { "day": "2026-11-15", "marketPrice": null, "lowPrice": "0.8100" },
+                        { "day": "2026-11-16", "marketPrice": null, "lowPrice": "0.8000" },
+                    ],
+                },
+            ]);
+            body
+        };
+        let answer = graph_answer_with_fx(&body, false, "NM", &rates());
+        let chosen = &answer["tcgplayer"]["series"][0];
+        // The days the graph draws are unchanged: only priced days, as before.
+        assert_eq!(
+            chosen["days"],
+            json!([{ "day": "2026-11-14", "marketPkn": 154.35, "fxApprox": true }]),
+        );
+        assert_eq!(
+            chosen["lastObservedDay"],
+            json!("2026-11-16"),
+            "the last day TCGplayer answered, priced or not"
+        );
+        let fields = chosen.as_object().expect("object");
+        let keys: Vec<&str> = fields.keys().map(String::as_str).collect();
+        assert_eq!(
+            keys.join(","),
+            "productId,categoryId,groupId,subtype,days,lastObservedDay,lastListing",
+            "the two fields ride at the end of the series they belong to",
+        );
+        assert_eq!(
+            chosen["lastListing"],
+            json!({ "day": "2026-11-16", "lowPkn": 133.33 }),
+            "0.80 USD at the 2026-11-16 rate of 1.2",
+        );
+        // A tail day with no listing price of its own falls back to the newest one.
+        let mut stale = body.clone();
+        stale["tcgplayer"]["series"][0]["days"] = json!([
+            { "day": "2026-11-14", "marketPkn": 154.35, "lowPrice": "0.7900" },
+            { "day": "2026-11-15", "lowPrice": "0.8100" },
+            { "day": "2026-11-16" },
+        ]);
+        let ended = graph_answer_with_fx(&stale, false, "NM", &rates());
+        assert_eq!(
+            ended["tcgplayer"]["series"][0]["lastListing"],
+            json!({ "day": "2026-11-15", "lowPkn": 140.87 }),
+            "0.81 USD at the 2026-11-15 rate of 1.15",
+        );
+        // No rates: the low price cannot be converted, so nothing is quoted.
+        let blind = graph_answer_with_fx(&body, false, "NM", &FxRates::default());
+        let blind_chosen = &blind["tcgplayer"]["series"][0];
+        assert_eq!(blind_chosen["lastObservedDay"], json!("2026-11-16"));
+        assert!(
+            blind_chosen.get("lastListing").is_none(),
+            "an unconvertible listing price is not sent as a bare source number"
+        );
+        // A series priced through its last day carries neither field.
+        let healthy = graph_answer(&graph_body(), false, "NM");
+        let kept = healthy["tcgplayer"]["series"].as_array().expect("series");
+        for row in kept {
+            assert!(row.get("lastObservedDay").is_none(), "{row}");
+            assert!(row.get("lastListing").is_none(), "{row}");
+        }
+    }
+
+    /// TCGplayer writes `0.0000` for a day it has no ask for, which is not the
+    /// source going quiet: the newest tail day that reaches a PKN amount is the one
+    /// quoted, and only a tail with nothing to quote sends no listing at all.
+    #[test]
+    fn graph_answer_quotes_the_newest_usable_tail_listing() {
+        let tail = |older: &str, newer: &str| {
+            let mut body = graph_body();
+            body["tcgplayer"]["series"] = json!([
+                {
+                    "subtype": "Unlimited Holofoil",
+                    "days": [
+                        { "day": "2026-11-14", "marketPkn": 154.35, "lowPrice": "0.7900" },
+                        { "day": "2026-11-15", "marketPrice": null, "lowPrice": older },
+                        { "day": "2026-11-16", "marketPrice": null, "lowPrice": newer },
+                    ],
+                },
+            ]);
+            graph_answer_with_fx(&body, false, "NM", &rates())
+        };
+        assert_eq!(
+            tail("0.8100", "0.0000")["tcgplayer"]["series"][0]["lastListing"],
+            json!({ "day": "2026-11-15", "lowPkn": 140.87 }),
+            "a zero ask passes the quote to the older day that has one"
+        );
+        let answer = tail("0.0000", "0.0000");
+        let chosen = &answer["tcgplayer"]["series"][0];
+        assert_eq!(chosen["lastObservedDay"], json!("2026-11-16"));
+        assert!(
+            chosen.get("lastListing").is_none(),
+            "a tail of nothing but zero asks quotes nothing: {chosen}"
+        );
+    }
+
+    /// A window in which the series was answered but never priced draws no line,
+    /// so it sends no tail either: there is no carried price to quote under.
+    #[test]
+    fn graph_answer_sends_no_tail_for_a_series_that_was_never_priced() {
+        let mut body = graph_body();
+        body["tcgplayer"]["series"] = json!([
+            {
+                "subtype": "Unlimited Holofoil",
+                "days": [
+                    { "day": "2026-11-15", "marketPrice": null, "lowPrice": "0.8100" },
+                    { "day": "2026-11-16", "marketPrice": null, "lowPrice": "0.8000" },
+                ],
+            },
+        ]);
+        let answer = graph_answer_with_fx(&body, false, "NM", &rates());
+        let chosen = &answer["tcgplayer"]["series"][0];
+        assert_eq!(
+            chosen["days"],
+            json!([]),
+            "no priced day, so no point to draw"
+        );
+        let fields = chosen.as_object().expect("object");
+        let keys: Vec<&str> = fields.keys().map(String::as_str).collect();
+        assert_eq!(
+            keys.join(","),
+            "subtype,days",
+            "a series the graph cannot draw carries neither tail field"
         );
     }
 

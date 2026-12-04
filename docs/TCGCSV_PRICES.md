@@ -168,6 +168,19 @@ that same facet — and thins a span over 400 days to one point per ISO week,
 marked `"bucket": "week"`. Without the parameter the full shape above is
 unchanged.
 
+That one TCGplayer entry gains two fields when its market price stopped before
+the source did: `lastObservedDay`, the last day TCGplayer answered the series at
+all, and `lastListing` — `{day, lowPkn}` — the ask of the newest such later day
+whose `lowPrice` is above zero and converts through the same rate its
+`marketPkn` used: a dead quote on the last of them passes the word to the older
+day that has one, and no other part of that day is sent, because the desk plots
+PKN alone. A series priced through its last day carries neither field, and so
+does one with no priced day at all: a line the graph cannot draw has nothing to
+carry. `days` is what it always was: only the priced days. The desk draws the
+line flat to `lastObservedDay` and quotes `lastListing` under it, naming the day
+of the quote whenever the hover is on another, so an ended price and an ended
+source are not the same picture.
+
 Deploy through `scripts/deploy-pokoin-rust.sh` from the exact integrated
 `origin/main` commit. TCGCSV reader configuration is optional to the CardTrader feed.
 
@@ -185,3 +198,24 @@ for condition-matched live offers or sold medians. Missing analytics leave those
 existing comps unchanged; automated pricing must never silently use USD quotes
 (a TCGplayer strategy is the seller's explicit choice, converted at a dated
 ECB rate) or treat aggregate dump asks as condition-specific realized sales.
+
+## The graph series table
+
+The card page's "All" graph — `fields=graph` on
+`/api/marketplace-card-price-history` — reads the TCGplayer line from
+`tcg_graph_series` instead of `all_daily_prices`. One row per
+`(product_id, category_id, subtype)` carries every observed day up to
+`built_through` (the single row of `tcg_graph_series_state`) as a
+`market_cents` array starting at `first_day`: a null element is a day the view
+has no row for, `-1` is a day whose market price is null, any other value is
+the price in cents. A series row may carry no subtype, because 834,980 source
+rows have none, and the merged order sorts that null last the way `ORDER BY`
+does. Days after `built_through` still come from the view. The
+API keeps `built_through` in process memory for 10 minutes and falls back to
+the view for the whole range — one warning at most per minute — when the state
+row or either table is missing or the series query fails, so a request never
+fails because of the new table. `build_graph_series.py` in the `tcgprices` repo
+rebuilds it whole (built beside, swapped by rename in one transaction); it is
+never updated in place. Every other reader — the full price-history response,
+the authenticated TCGplayer history route and the accounts price reads — keeps
+reading `all_daily_prices`.

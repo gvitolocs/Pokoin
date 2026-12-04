@@ -159,6 +159,12 @@ then Best Deal.
    eight units). Y-axis is 0–50 by tens, then 0–500, 0–2500, 0–5000, 0–50k,
    then 0–125k by 25k (2.5–5–10) — labels stay put
    while the line stretches to the panel. Not Collectr ungraded/graded SVG.
+   The **Pokoin** line beside the sold median is Pokoin's own listings for the
+   selected condition, language and **Reverse**: the history read carries
+   `pkCondition`, `pkLanguage` and `reverse`, and an answer that names another
+   facet is not drawn. Its last point is the **Best Deal** headline — the
+   cheapest live listing of that same pick — and a pick with no live listing has
+   no last point. A listing deleted on Pokoin is left out of the filtered line.
    **Inline List your card** form (Price, Currency PKN/EUR/USD/DKK, Qty, Condition, Language, Foil, chips
    1st Ed. / Sealed / Graded / Shipping, seller comment). **List card**
    POSTs `POST /api/marketplace-listings` with the Firebase ID token when the
@@ -166,6 +172,16 @@ then Best Deal.
    `DefaultFirebaseOptions.web`). Unsigned: button stays off, **Sign in**
    punches `/auth`. Do not send `listingId` in events. Reserve copy stays
    informational until a reserve API exists.
+   **Quick Sell** (`solid/src/components/buysell/QuickSellDialog.jsx`) lists through
+   this same body: its **Your price** row prefills with the offer it sells into, in
+   the unit that dialog shows. At or under that offer the press sells into the offer
+   exactly as before; above it the press is a normal listing at the typed price, the
+   offer stands unfilled and its buyer is told nothing. `listingCreateBody` and
+   `listingAskProblem` in `market/src/listing-row-edit.js` are the one owner of that
+   POST body and of the `Enter a valid price and quantity.` sentence, so the two
+   surfaces share them instead of each keeping a copy; each surface converts its
+   typed amount with the unit helper it already had (`listingPriceToPkn` in the form,
+   `offerPricePkn` in the dialog).
 4. Right: Best Deal (Silver CT/CM/VT, language/condition,
    Add to cart only with a native listing else Unavailable)
    + POKOIN CARD RESERVE copy

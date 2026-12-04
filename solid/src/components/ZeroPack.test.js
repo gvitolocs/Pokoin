@@ -125,8 +125,15 @@ test('Apply sort: local, save on Pokoin, PT dry run then confirmed write with ex
   assert.match(page, /saveCardTraderZeroSort\(token, \{ fields: sortFields\(\), smartLocations: on \}\)/);
 });
 
-test('smart locations off: every candidate box is a choice; choosing one is the swap pick', () => {
-  assert.match(tile, /props\.smartLocations === false && copies\(\)\.length > 0/);
+test('box choice does not depend on smart locations: interactive, not done, another box exists; choosing one is the swap pick', () => {
+  // The chooser's options come from pickChoices, enabled only for an interactive
+  // line that is not done; no smart-locations term reaches the tile.
+  const chooser = tile.match(/const chooser = [^\n]*/)?.[0] || '';
+  const choose = tile.match(/const choose = [^\n]*/)?.[0] || '';
+  assert.match(choose, /const choose = \(\) => chooser\(\)\.offers\.length > 0;/);
+  assert.match(chooser, /pickChoices\(item\(\), \{ enabled: interactive\(\) && !done\(\) \}\)/);
+  assert.doesNotMatch(choose, /smartLocations/);
+  assert.doesNotMatch(chooser, /smartLocations/);
   assert.match(tile, /props\.onPick\(item\(\), copy\.listingId\)/);
   assert.match(list, /props\.onPick\(line\(\), copy\.listingId\)/);
   assert.match(dialogs, /props\.onChoose\(copy\.listingId\)/);
@@ -194,4 +201,182 @@ test('foil is a rainbow mark, not a Foil text pill, on tiles and facet badges', 
   assert.match(css, /\.zero-foil-text \{[^}]*font-weight: 800/);
   assert.match(css, /\.zero-foil-text \{ color: #000 !important; font-size: 9pt; \}/);
   assert.match(css, /@media \(prefers-reduced-motion: reduce\) \{\s*\.zero-foil \{ animation: none; \}/);
+});
+
+test('the chooser shows in every interactive view and never gates on smart locations', () => {
+  assert.doesNotMatch(tile, /smartLocations/);
+  assert.doesNotMatch(list, /smartLocations/);
+  assert.doesNotMatch(picking, /smartLocations/);
+  // Images (both layouts) and the list ask the one chooser for the other
+  // copies; the own box the Pick button already is never repeats in the group.
+  assert.match(tile, /pickChoices\(item\(\), \{ enabled: interactive\(\) && !done\(\) \}\)/);
+  assert.match(tile, /<For each=\{chooser\(\)\.choices\}>/);
+  assert.doesNotMatch(tile, /lineChoices/);
+  assert.match(list, /const chooser = \(\) => pickChoices\(line\(\), \{ enabled: true \}\);/);
+  assert.match(list, /!props\.printOnly && !props\.readOnly && !done\(\) && chooser\(\)\.choices\.length/);
+  // Single image: the same buttons, wired to the same pick-from-a-box call.
+  assert.match(picking, /const chooser = \(\) => pickChoices\(line\(\), \{ enabled: true \}\);/);
+  assert.match(picking, /props\.onPick\(line\(\), copy\.listingId\)/);
+  assert.match(pack, /<PickingMode\s+inline[\s\S]*?onPick=\{onPick\}/);
+});
+
+test('the suggested Pick stays one tap next to the chooser; the swap link stays too', () => {
+  assert.match(tile, /: props\.onPick\(item\(\)\)\)/);
+  assert.match(tile, /'zero-pick-main'/);
+  assert.doesNotMatch(tile, /<Show when=\{!choose\(\)\}>\s*<button\s+class=\{\['btn', 'zero-pick-main'/);
+  assert.match(tile, /Picked from another box…/);
+  assert.match(tile, /!done\(\) && choose\(\)\}/);
+  assert.match(list, /Other box…/);
+  assert.match(pack, /onChoose=\{\(listingId\) => \{ setSwapKey\(''\); onPick\(line\(\), listingId\); \}\}/);
+});
+
+test('another box shows its available count; the own box Pick button does not', () => {
+  assert.match(tile, /\{choice\.quantityAvailable\} available|\(\{[a-z().]*quantityAvailable[a-z().]*\} available\)/);
+  assert.doesNotMatch(tile, /item\(\)\.quantityAvailable/);
+  assert.match(list, /available\)/);
+  assert.match(picking, /available\)/);
+  assert.match(dialogs, /available/);
+});
+
+test('a copy that cannot cover the line is never a pick action, and a taken default disables Pick too', () => {
+  // Only an eligible copy is a button; a taken or short one reads struck through
+  // beside it, so no button of the group can be clicked for nothing.
+  assert.match(tile, /<Show\s+when=\{copy\.eligible\}/);
+  assert.match(tile, /disabled=\{props\.busy\} onClick=\{\(\) => props\.onPick\(item\(\), copy\.listingId\)\}/);
+  assert.match(tile, /class="zero-box-off is-out"/);
+  assert.match(tile, /· taken/);
+  assert.match(tile, /· too few/);
+  assert.match(tile, /const ownTaken = \(\) => Boolean\(item\(\)\.ownTaken\);/);
+  assert.match(tile, /disabled=\{props\.busy \|\| \(ownTaken\(\) && !done\(\)\)\}/);
+  assert.match(list, /copy\.eligible/);
+  assert.match(list, /ownTaken/);
+  assert.match(picking, /copy\.eligible/);
+  assert.match(picking, /ownTaken/);
+  assert.match(dialogs, /disabled=\{props\.busy \|\| !copy\.eligible\}/);
+  assert.match(pack, /copy_already_picked: /);
+  assert.match(pack, /That box's copy was already picked for another line; choose another box/);
+  assert.match(pack, /pick_changed: /);
+  assert.match(pack, /That pick changed meanwhile; reload and try again\./);
+});
+
+test('read-only tiles and single boxes have no chooser', () => {
+  assert.match(tile, /const interactive = \(\) => Boolean\(props\.onPick\);/);
+  // A read-only or already picked line enables nothing, and a line the list
+  // named no other box for has no options at all (pickChoices, tested in
+  // market/src/zero-pick.test.js).
+  assert.match(tile, /const chooser = \(\) => pickChoices\(item\(\), \{ enabled: interactive\(\) && !done\(\) \}\);/);
+  assert.match(tile, /const choose = \(\) => chooser\(\)\.offers\.length > 0;/);
+  assert.match(pack, /return <ZeroTile item=\{props\.item\} horizontal=\{props\.horizontal\} \/>;/);
+  assert.match(list, /readOnly/);
+});
+
+test('picked from another box is named on tiles, list rows and the single image, at once and after reload', () => {
+  assert.match(pack, /pickedFromText\(line, boxes\(\)\[lineKeyOf\(line\)\] \|\| null\)/);
+  assert.match(pack, /pickedFromOf/);
+  assert.match(tile, /props\.pickedFrom/);
+  assert.match(list, /props\.pickedFromOf/);
+  assert.match(picking, /props\.pickedFromOf/);
+});
+
+test('undo reverses the copies physically picked (stored picks), also after a reload', () => {
+  assert.match(pack, /undoListingIds\(line, /);
+  assert.match(pack, /pickActionBody\(untrack\(order\), line, 'undo', id\)/);
+});
+
+test('a taken box is refused before sending, whatever started the pick (button, drag, keyboard)', () => {
+  const run = pack.slice(pack.indexOf('async function runPick('), pack.indexOf('const onPick = '));
+  assert.match(run, /if \(action === 'pick' && pickTaken\(line, listingId\)\) \{\s*setError\(key, `Not saved: \$\{pickRefusalMessage\(line\)\}`\);\s*return;\s*\}/);
+  assert.ok(run.indexOf('pickTaken(line, listingId)') < run.indexOf('saveCardTraderZeroPick('), 'guard before the request');
+  // "choose another box" is said only while a box is offered; otherwise the
+  // refusal repeats why there is none.
+  const refusal = pack.slice(pack.indexOf('function pickRefusalMessage('), pack.indexOf('function DropRow('));
+  assert.match(refusal, /if \(chooser\.offers\.length\) return PICK_ERRORS\.copy_already_picked;/);
+  assert.match(refusal, /return chooser\.notice \|\| PICK_ERRORS\.copy_already_picked;/);
+  // Drag and the single image go through setPicked -> onPick -> runPick.
+  assert.match(pack, /const setPicked = \(line, picked\) => \{\s*if \(picked > 0 && !isDone\(line\)\) onPick\(line\);/);
+  assert.match(pack, /if \(line\) setPicked\(line, action\.to === 'picked' \? lineQuantity\(line\) : 0\);/);
+});
+
+test('after a pick, an undo, a taken refusal or a partial undo the server list is read again', () => {
+  const run = pack.slice(pack.indexOf('async function runPick('), pack.indexOf('const onPick = '));
+  assert.match(run, /confirm\(data\?\.inventory[^\n]*\n(\s*\/\/[^\n]*\n)?\s*props\.onChanged\?\.\(\);/);
+  assert.match(run, /if \(PICK_STALE_CODES\.has\(err\?\.body\?\.code\) \|\| sent > 0\) props\.onChanged\?\.\(\);/);
+  // A shortage the list did not know about is stale data too: same reload, so the
+  // taken flags and the copy counts the chooser reads are the server's again.
+  for (const code of ['copy_already_picked', 'insufficient_quantity', 'line_already_picked']) {
+    assert.match(pack, new RegExp(`PICK_STALE_CODES = new Set\\(\\[([^\\]]*?'${code}')`));
+  }
+  assert.match(pack, /const refusal = err\?\.body\?\.code === 'copy_already_picked' \? pickRefusalMessage\(line\) : pickErrorMessage\(err\);/);
+  assert.match(page, /onChanged=\{refreshLines\}/);
+  const refresh = page.slice(page.indexOf('function refreshLines('), page.indexOf('createEffect(signedIn'));
+  assert.match(refresh, /if \(props\.preview\) return null;/);
+  assert.match(refresh, /fetchCardTraderZero\(token, overlay \? \{\} : \{ powerTools: false \}\)/);
+  assert.doesNotMatch(refresh, /refresh: true/);
+  assert.match(refresh, /while \(again\)/);
+});
+
+test('"picked from" is gone as soon as the line is no longer picked', () => {
+  assert.match(pack, /pickedFromOf: \(line\) => \(pickOf\(line\)\.picked > 0 \? pickedFromText\(line, boxes\(\)\[lineKeyOf\(line\)\] \|\| null\) : ''\)/);
+});
+
+test('a failed picked-boxes read is said on the page, and the server stays the guard', () => {
+  assert.match(page, /<Show when=\{data\(\)\?\.picksUnavailable === true\}>/);
+  assert.match(page, /Picked boxes could not be read, so boxes other lines took are not marked taken\. A pick from one is still refused when you save it\./);
+  // A failed listing read says so too: the taken flags and the picked-box
+  // location are then absent, never invented.
+  assert.match(page, /<Show when=\{data\(\)\?\.listingsUnavailable === true\}>/);
+  assert.match(page, /Your inventory could not be read, so no box is marked taken and a picked box shows no location\./);
+});
+
+test('REGRESSION: a blocked line says no other copy is available instead of naming a box to choose', () => {
+  // The screenshot: "Pick · taken", 0/1 and "choose another box" while no other
+  // copy of the card exists. Every view now reads the chooser's `blocked` and
+  // says what is in the way (market/src/zero-pick.test.js proves the rule).
+  for (const [name, source] of [['tile', tile], ['list', list], ['single image', picking]]) {
+    assert.match(source, /zero-no-other/, `${name} says the line has no other copy`);
+    assert.match(source, /\{chooser\(\)\.notice\}/, `${name} reads it from the chooser`);
+    assert.match(source, /Mark unavailable/, `${name} offers the missing report`);
+    assert.match(source, /props\.onUnavailable/, `${name} wires it to the issue save`);
+  }
+  assert.match(tile, /const blocked = \(\) => chooser\(\)\.blocked;/);
+  assert.match(tile, /\{blocked\(\) \? ' · no copy left' : ' · taken'\}/);
+  assert.match(tile, /title=\{mainTitle\(\)\}/);
+  assert.match(tile, /chooser\(\)\.notice \|\| 'That box has no copy left for this line\.'/);
+  // An alternate action exists only for a copy that can cover the whole line.
+  assert.match(tile, /!done\(\) && choose\(\)/, 'the swap link needs an eligible copy');
+  assert.match(list, /!done\(\) && chooser\(\)\.offers\.length/);
+  assert.match(picking, /const blocked = \(\) => pickLine\(\) && chooser\(\)\.blocked;/);
+  assert.match(picking, /setIndex\(\(current \+ 1\) % props\.lines\.length\)/, 'guided mode walks past a blocked line');
+  assert.doesNotMatch(picking.slice(picking.indexOf('if (blocked()) {'), picking.indexOf('if (entry.ownTaken')), /onSetPicked/, 'and credits no pick while doing it');
+  assert.match(picking, /blocked\(\) \? 'Skip, next' : 'Picked, next'/);
+  assert.match(picking, /disabled=\{!line\(\) \|\| props\.isBusy\?\.\(line\(\)\)\}/, 'the blocked line never disables the way forward');
+  // The report itself: the existing `missing` issue through the existing issue
+  // save, never a pick call.
+  assert.match(pack, /UNAVAILABLE_ISSUE,/);
+  const markStart = pack.indexOf('const markUnavailable =');
+  const mark = pack.slice(markStart, pack.indexOf('};', markStart) + 2);
+  assert.match(mark, /setIssue\(line, \{ \.\.\.UNAVAILABLE_ISSUE \}\)/);
+  assert.doesNotMatch(mark, /runPick|onPick|pickActionBody/, 'marking unavailable cannot move inventory');
+  assert.match(pack, /onUnavailable: markUnavailable,/);
+  assert.match(pack, /onUnavailable=\{props\.onUnavailable\}/);
+  assert.match(pack, /onUnavailable=\{markUnavailable\}/);
+  // Edit and clear stay available wherever the mark was made.
+  assert.match(tile, /Edit issue/);
+  assert.match(tile, /Clear issue/);
+  assert.match(list, /Edit issue/);
+  assert.match(list, /Clear issue/);
+  assert.match(picking, />Edit<\/button>/);
+  assert.match(picking, />Clear<\/button>/);
+  // The swap dialog is opened with the offers only, and says so when there are none.
+  assert.match(pack, /copies=\{chooser\(\)\.offers\}/);
+  assert.match(pack, /notice=\{chooser\(\)\.notice\}/);
+  assert.match(dialogs, /when=\{props\.copies\.length\}/);
+  assert.match(dialogs, /\{props\.notice \|\| 'No other copy of this card is available for this line\.'\}/);
+  for (const rule of [
+    /\.zero-no-other \{[^}]*#f0b86e/,
+    /\.zero-box-off \{[^}]*line-through/,
+    /\.btn\.zero-unavailable/,
+  ]) {
+    assert.match(css, new RegExp(rule), rule);
+  }
 });

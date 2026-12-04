@@ -36,6 +36,7 @@ import {
   selectedAddressCountry,
   stripeSessionError,
 } from '@market/checkout-model.js';
+import { trackJourney } from '@market/ux-journey.js';
 import { estimatedDeliveryDate, optInFields, showReviewsOptIn } from '@market/google-reviews.js';
 import {
   currencyForCountry,
@@ -348,6 +349,7 @@ function CheckoutDesk() {
     }
     setBusy(true);
     setError('');
+    trackJourney('checkout_started', { type: 'pkn' });
     try {
       const token = await getBearer();
       const rows = items();
@@ -363,6 +365,10 @@ function CheckoutDesk() {
       }, token);
       const id = data?.order?.id || data?.id || '';
       setOrderId(id);
+      // The order came back paid: the server debited the PKN as it wrote it. One
+      // row per order id, so a re-run of this call cannot pay it twice (market/
+      // src/ux-journey.js keeps the reported keys in this tab's session storage).
+      trackJourney('checkout_completed', { type: 'pkn' }, { reportKey: id ? `pkn:${id}` : '' });
       // Google Customer Reviews opt-in for a physical order (never NFT-only).
       if (!nft()) {
         showReviewsOptIn(optInFields({
@@ -380,6 +386,10 @@ function CheckoutDesk() {
       setCartGift(false);
       setConfirm(false);
     } catch (err) {
+      trackJourney('error_shown', {
+        type: 'checkout_pkn',
+        code: String(err?.body?.code || err?.code || 'checkout_failed'),
+      });
       setError(err.message || 'Checkout failed.');
       if (err?.body?.code === 'seller_no_pkn') {
         setConfirm(false);
@@ -405,6 +415,7 @@ function CheckoutDesk() {
     }
     setBusy(true);
     setError('');
+    trackJourney('checkout_started', { type: 'stripe' });
     try {
       const token = await getBearer();
       const rows = items();
@@ -428,6 +439,10 @@ function CheckoutDesk() {
       markCheckoutPending(rows.map((row) => row.id));
       window.location.assign(data.checkoutUrl);
     } catch (err) {
+      trackJourney('error_shown', {
+        type: 'checkout_stripe',
+        code: String(err?.body?.code || err?.code || 'checkout_failed'),
+      });
       setError(stripeSessionError(err));
       setBusy(false);
     }

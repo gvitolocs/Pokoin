@@ -320,7 +320,7 @@ struct RouteLimit {
     class: LimitClass,
 }
 
-fn route_limits() -> [RouteLimit; 7] {
+fn route_limits() -> [RouteLimit; 8] {
     use LimitClass::{BestEffort, Global};
     [
         RouteLimit { method: Method::POST, path: "/api/register-email", scope: "register-email-ip", limit: 10, window_seconds: 3600, class: Global },
@@ -331,6 +331,17 @@ fn route_limits() -> [RouteLimit; 7] {
         RouteLimit { method: Method::POST, path: "/api/scan/identify-album", scope: "scan-identify-album-ip", limit: 30, window_seconds: 60, class: BestEffort },
         RouteLimit { method: Method::GET, path: "/api/scan/print", scope: "scan-print-ip", limit: 240, window_seconds: 60, class: BestEffort },
         RouteLimit { method: Method::GET, path: "/api/scan/catalogs", scope: "scan-catalogs-ip", limit: 60, window_seconds: 60, class: BestEffort },
+        // Journey steps: a page emits a couple of dozen, so the ceiling is roomy
+        // and the class is the fail-open one — a reporting route must never be the
+        // reason a write queue emptied.
+        RouteLimit {
+            method: Method::POST,
+            path: "/api/marketplace-ux-event",
+            scope: "ux-event-ip",
+            limit: 240,
+            window_seconds: 60,
+            class: BestEffort,
+        },
     ]
 }
 

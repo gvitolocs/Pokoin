@@ -841,6 +841,10 @@ a.binder-slot:focus-visible {
   justify-content: space-between;
   gap: 24px;
   margin-bottom: 36px;
+  /* The rail below rises into this row for its hover room; the heading and its
+     link stay clickable. */
+  position: relative;
+  z-index: 1;
 }
 
 .kicker {
@@ -930,7 +934,10 @@ html:not(.js) .home-rail {
 
 .landing-rail .rail-wrap {
   --rail-art-pad: 1.9rem;
-  --rail-hover-bleed: 1.25rem;
+  /* The hovered art grows 11% of its height upward, out of the tile box, and
+     the rail's scroll container clips at its own padding edge: this is the
+     room it needs above the tiles so nothing of the enlargement is sliced. */
+  --rail-hover-bleed: calc(var(--rail-tile) * 88 / 63 * 0.11 + 0.5rem);
   --rail-gutter: 52px;
   --rail-gutter-gap: 0.4rem;
   --rail-tile: 13.5rem;
@@ -1021,11 +1028,23 @@ html:not(.js) .home-rail {
   background: #222128;
 }
 
+/* A keyboard-focused tile enlarges like a hovered one and must stack over its
+   neighbours, not be sliced by the next tile in the rail. */
+.landing-rail .tile:focus-visible {
+  z-index: 4;
+}
+
 .landing-rail .tile-art {
   display: block;
   width: 100%;
   padding: 0.55rem;
   line-height: 0;
+  overflow: hidden;
+  border-radius: 18px 18px 0 0;
+  transform-origin: 50% 100%;
+  transition:
+    transform 0.14s ease-out,
+    filter 0.14s ease-out;
 }
 
 .landing-rail .tile-art img,
@@ -1044,15 +1063,244 @@ html:not(.js) .home-rail {
     filter 0.14s ease-out;
 }
 
-.landing-rail .tile:hover img {
-  transform: scale(1.1);
-  filter: drop-shadow(0 14px 22px rgb(0 0 0 / 0.5));
+/* The hovered tile grows its own image frame, so the tile's edge crop travels
+   with the enlargement; a skeleton or an empty frame stays put, and the first
+   and last tile of the rail grow inward. */
+@media (hover: hover) {
+  .landing-rail .tile:not(.tile-skel):hover > .tile-art:has(> img),
+  .landing-rail .tile:not(.tile-skel):focus-visible > .tile-art:has(> img) {
+    transform: scale(1.1);
+    filter: drop-shadow(0 14px 22px rgb(0 0 0 / 0.5));
+  }
+
+  .landing-rail .carousel-track > .tile:first-child > .tile-art {
+    transform-origin: 0 100%;
+  }
+
+  .landing-rail .carousel-track > .tile:last-child > .tile-art {
+    transform-origin: 100% 100%;
+  }
+}
+
+/* Touch devices keep today's behaviour exactly: the bare scan pop-out. */
+@media (hover: none) {
+  .landing-rail .tile:hover img {
+    transform: scale(1.1);
+    filter: drop-shadow(0 14px 22px rgb(0 0 0 / 0.5));
+  }
 }
 
 .landing-rail .tile-ph {
   border-radius: var(--tcg-corner);
   background: var(--g3) url("/home/missing-card.webp") center / contain no-repeat;
 }
+
+/* --- PH-C051 stock-quote tile (landing rails) ---------------------------- *
+ * Same picture-only treatment as the marketplace CardTile, scoped to the
+ * landing's own rail tokens. The art goes full-bleed (no 0.55rem frame pad) so
+ * the Ask/Bid bar can ride the bottom edge of the picture. */
+.landing-rail .tile-quote > .tile-art {
+  position: relative;
+  padding: 0;
+  border-radius: 18px;
+  overflow: hidden;
+}
+
+.landing-rail .tile-quote > .tile-art > img,
+.landing-rail .tile-quote > .tile-art > .tile-ph {
+  border-radius: 18px;
+}
+
+.landing-rail .tile-quote .tile-link {
+  position: absolute;
+  inset: 0;
+  z-index: 1;
+  display: block;
+}
+
+.landing-rail .tile-quote .quote-bar {
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  z-index: 2;
+  display: flex;
+  align-items: flex-end;
+  justify-content: space-between;
+  gap: 0.3rem;
+  /* A row of controls inside the art's inset, never a strip over the picture. */
+  padding: 0 0.45rem 0.45rem;
+  pointer-events: none;
+}
+
+.landing-rail .tile-quote .quote-ask,
+.landing-rail .tile-quote .quote-bid {
+  flex: 0 1 auto;
+  min-width: 0;
+  pointer-events: auto;
+  touch-action: manipulation;
+  border: 0;
+  margin: 0;
+  padding: 0.3rem 0.45rem;
+  font: inherit;
+  color: #fff;
+  background: rgb(0 0 0 / 0.55);
+  cursor: pointer;
+  display: flex;
+  flex-direction: column;
+  line-height: 1.05;
+  gap: 0.05rem;
+}
+
+@supports not ((backdrop-filter: blur(1px)) or (-webkit-backdrop-filter: blur(1px))) {
+  .landing-rail .tile-quote .quote-ask,
+  .landing-rail .tile-quote .quote-bid {
+    background: rgb(0 0 0 / 0.72);
+  }
+}
+
+/* The Buy pill: label + price + currency on ONE line, hugging its own content.
+   Explicit line-height because `.landing-rail .tile-art` zeroes it for the image
+   gap, which used to slice the pill's text. */
+.landing-rail .tile-quote .quote-ask {
+  flex-direction: row;
+  align-items: baseline;
+  gap: 0.28rem;
+  padding: 0.26rem 0.56rem;
+  border-radius: 999px;
+  line-height: 1.2;
+  white-space: nowrap;
+  text-align: left;
+  /* White on this red is 5.4:1, 6.9:1 hovered — AA on any artwork (D7). */
+  background: #d0202a;
+  box-shadow: 0 2px 10px rgb(0 0 0 / 0.35);
+}
+
+.landing-rail .tile-quote .quote-bid {
+  text-align: right;
+  align-items: flex-end;
+  border-radius: 10px;
+  backdrop-filter: blur(6px);
+  -webkit-backdrop-filter: blur(6px);
+}
+
+.landing-rail .tile-quote .quote-ask.is-static {
+  backdrop-filter: blur(6px);
+  -webkit-backdrop-filter: blur(6px);
+}
+
+.landing-rail .tile-quote .quote-bar.is-full .quote-ask { flex: 0 0 auto; }
+
+.landing-rail .tile-quote .quote-ask:hover,
+.landing-rail .tile-quote .quote-ask:focus-visible {
+  background: #b3161f;
+  color: #fff;
+}
+
+.landing-rail .tile-quote .quote-bid:hover,
+.landing-rail .tile-quote .quote-bid:focus-visible {
+  background: rgb(0 0 0 / 0.74);
+  color: #fff;
+}
+
+.landing-rail .tile-quote .quote-tag {
+  font-size: 0.62rem;
+  font-weight: 700;
+  opacity: 0.82;
+  white-space: nowrap;
+}
+
+.landing-rail .tile-quote .quote-amt {
+  font-size: 0.98rem;
+  font-weight: 800;
+  white-space: nowrap;
+}
+
+.landing-rail .tile-quote .quote-bid .quote-amt { font-size: 0.82rem; font-weight: 700; }
+
+.landing-rail .tile-quote .quote-cur {
+  font-size: 0.58rem;
+  font-weight: 700;
+  opacity: 0.82;
+}
+
+/* The Buy label and currency sit directly on the red pill, so they stay full
+   opacity there; the muted weights remain on the dark static caption. */
+.landing-rail .tile-quote .quote-ask:not(.is-static) .quote-tag,
+.landing-rail .tile-quote .quote-ask:not(.is-static) .quote-cur { opacity: 1; }
+
+.landing-rail .tile-quote .quote-facet {
+  font-size: 0.54rem;
+  font-weight: 700;
+  letter-spacing: 0.02em;
+  opacity: 0.7;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  max-width: 100%;
+}
+
+/* Nothing buyable: a caption, not a red action ("Last sold" / "No offers"). */
+.landing-rail .tile-quote .quote-ask.is-static {
+  cursor: default;
+  background: rgb(0 0 0 / 0.55);
+}
+
+.landing-rail .tile-quote .quote-ask.is-static:hover { background: rgb(0 0 0 / 0.74); }
+
+.landing-rail .tile-quote .quote-ask.is-busy { opacity: 0.6; cursor: progress; }
+
+.landing-rail .tile-quote .quote-note {
+  position: absolute;
+  left: 0.4rem;
+  right: 0.4rem;
+  bottom: calc(100% + 0.25rem);
+  z-index: 3;
+  padding: 0.15rem 0.45rem;
+  border-radius: 8px;
+  font-size: 0.6rem;
+  font-weight: 700;
+  line-height: 1.25;
+  text-align: center;
+  color: #fff;
+  background: #161d29;
+}
+
+.landing-rail .tile-quote .tile-link:focus-visible,
+.landing-rail .tile-quote .quote-ask:focus-visible,
+.landing-rail .tile-quote .quote-bid:focus-visible {
+  outline: 2px solid var(--yellow, #ffd33d);
+  outline-offset: 2px;
+  border-radius: 10px;
+}
+
+.landing-rail .tile-quote .quote-trend {
+  position: absolute;
+  top: 0.5rem;
+  right: 0.5rem;
+  z-index: 2;
+  display: inline-flex;
+  align-items: center;
+  gap: 0.18rem;
+  padding: 0.13rem 0.44rem;
+  border-radius: 999px;
+  font-size: 0.64rem;
+  font-weight: 700;
+  /* `.landing-rail .tile-art` line-height: 0 reached into the chip and sliced the
+     digits; a real line box, one nowrap line, so a large figure ellipsises inside
+     the pill instead of overflowing the art. */
+  line-height: 1.25;
+  white-space: nowrap;
+  max-width: calc(100% - 1rem);
+  color: #fff;
+  /* Opaque pill so up/down green clear 4.5:1 against the chip itself (D7). */
+  background: #161d29;
+}
+
+.landing-rail .tile-quote .quote-trend.is-up { color: #3dcf74; }
+.landing-rail .tile-quote .quote-trend.is-down { color: #ff7a7a; }
+.landing-rail .tile-quote .quote-trend-arrow { font-size: 0.55rem; flex: none; }
+.landing-rail .tile-quote .quote-trend-value { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
 
 .landing-rail .tile-meta {
   position: relative;
@@ -1917,5 +2165,18 @@ a:hover > .tool-arrow {
   .hero-marquee-track,
   [data-reveal] {
     animation: none !important;
+  }
+
+  .landing-rail .tile-art,
+  .landing-rail .tile img {
+    transition: none;
+  }
+
+  .landing-rail .tile:not(.tile-skel):hover > .tile-art:has(> img),
+  .landing-rail .tile:not(.tile-skel):focus-visible > .tile-art:has(> img),
+  .landing-rail .tile:hover img,
+  .landing-rail .tile:focus-visible img {
+    transform: none;
+    filter: none;
   }
 }

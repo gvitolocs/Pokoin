@@ -1158,6 +1158,19 @@ main { flex: 1; padding: 1.25rem; }
    html:has(.page.home) is the pan lock; do not clip html/body on artist desks. */
 .page.home {
   overflow: clip;
+  /* The clip is the pan lock, and it is also what slices a zoomed tile in the
+     browse grid's outer column. Nothing is asked to hang past it: 1.12 grows the
+     art (1.12 - 1) / 2 = 6% of its own width sideways, and the widest a .grid
+     tile ever gets is a half column right before auto-fill adds a third track,
+     ((3 * 10.5rem) + 0.85rem) / 2 = 258.8px, so the reach is 6% of that = 15.5px.
+     Below 480px the grid is two fixed columns of a narrower track, less reach. */
+  --tile-zoom-reach: calc((1.12 - 1) / 2 * ((3 * 10.5rem + 0.85rem) / 2));
+}
+/* The grid buys that room as an inset of its own, which keeps the column and its
+   centre line untouched and needs no overflow-clip-margin support: an outer tile
+   now sits further from the clip than it grows. Track rounding gets some slack. */
+.page.home .grid {
+  padding-inline: calc(var(--tile-zoom-reach) + 0.25rem);
 }
 html:has(.page.home) {
   overflow-x: clip;
@@ -1766,6 +1779,10 @@ html:has(.mobile-panel.on) .cookie-banner { display: none; }
   align-items: baseline;
   margin-bottom: 0.75rem;
   gap: 1rem;
+  /* The rail's hover bleed reaches up into the head row, and that transparent
+     scroll box must not swallow its See-more click. */
+  position: relative;
+  z-index: 1;
 }
 .carousel-title { min-width: 0; }
 .carousel-title h2 { margin: 0; }
@@ -1778,7 +1795,10 @@ html:has(.mobile-panel.on) .cookie-banner { display: none; }
 .see-all { color: var(--muted); font-weight: 800; font-size: 0.85rem; }
 .rail-wrap {
   --rail-art-pad: 1.9rem;
-  --rail-hover-bleed: 1.25rem;
+  /* The hovered art grows 12% of its height upward, out of the tile box, and
+     the rail's scroll container clips at its own padding edge: this is the
+     room it needs above the tiles so nothing of the enlargement is sliced. */
+  --rail-hover-bleed: calc(var(--rail-tile) * 88 / 63 * 0.12 + 0.5rem);
   --rail-gutter: 52px;
   --rail-gutter-gap: 0.4rem;
   --rail-tile: 13.5rem;
@@ -1920,6 +1940,12 @@ html:has(.mobile-panel.on) .cookie-banner { display: none; }
   z-index: 4;
 }
 
+/* A keyboard-focused tile enlarges like a hovered one, so it must stack over
+   its neighbours instead of being sliced by the next tile in the row. */
+.tile:focus-visible {
+  z-index: 4;
+}
+
 .tile.is-selected {
   outline: 2px solid var(--yellow);
   outline-offset: 2px;
@@ -1993,12 +2019,42 @@ html.is-card-banding * {
   padding: 0;
   overflow: hidden;
   border-radius: 16px 16px 0 0;
+  transform-origin: 50% 100%;
+  transition: transform 0.12s ease-out, filter 0.12s ease-out;
 }
 
-/* The hover preview still pops out of the frame, so the rail gutters reserved for it keep their purpose. */
+/* Touch keeps the scan popping out of the frame; the pointer zoom grows the
+   frame itself, so the tile's edge crop travels with the enlargement. */
 .tile:not(.tile-album):hover > .tile-art,
 .tile:not(.tile-album):focus-visible > .tile-art {
   overflow: visible;
+}
+
+@media (hover: hover) {
+  .tile:not(.tile-album):not(.tile-row):not(.tile-skel):hover > .tile-art:has(> img),
+  .tile:not(.tile-album):not(.tile-row):not(.tile-skel):focus-visible > .tile-art:has(> img) {
+    transform: scale(1.12);
+    filter: drop-shadow(0 14px 22px rgb(0 0 0 / 0.5));
+  }
+
+  /* The scan leaves the frame with the tile's own rounding, and the cover crop
+     keeps showing the same region at the bigger size. */
+  .tile:not(.tile-album):not(.tile-row):not(.tile-skel):hover > .tile-art > img,
+  .tile:not(.tile-album):not(.tile-row):not(.tile-skel):focus-visible > .tile-art > img {
+    border-radius: inherit;
+  }
+
+  /* A tile at the start or end of a rail or grid has nothing beside it, so it
+     grows inward instead of toward the container edge. */
+  .carousel-track > .tile:first-child:not(.tile-album):not(.tile-row) > .tile-art,
+  .grid > .tile:first-child:not(.tile-album):not(.tile-row) > .tile-art {
+    transform-origin: 0 100%;
+  }
+
+  .carousel-track > .tile:last-child:not(.tile-album):not(.tile-row) > .tile-art,
+  .grid > .tile:last-child:not(.tile-album):not(.tile-row) > .tile-art {
+    transform-origin: 100% 100%;
+  }
 }
 
 .prod-art.hero-art {
@@ -2036,6 +2092,269 @@ html.is-card-banding * {
 /* The loading shimmer fills the same flush slot, not a smaller card inside it. */
 .tile:not(.tile-album):not(.tile-row) .tile-art > .tile-ph {
   border-radius: 16px 16px 0 0;
+}
+
+/* --- PH-C051 stock-quote tile ------------------------------------------- *
+ * A single card in the grid/rail is ONLY its picture, with a smoked-glass Ask
+ * (left) / Bid (right) split bar anchored to the bottom edge of the art and a
+ * trend chip top-right. The link and the two buttons are siblings inside the
+ * art frame, so a button press never bubbles into navigation. Everything sits
+ * inside `.tile-art`, so it scales with the frame on hover (the existing zoom
+ * rules already target `.tile:not(.tile-album) > .tile-art`). */
+.tile-quote > .tile-art {
+  position: relative;
+  border-radius: 16px;
+}
+
+.tile-quote > .tile-art > img,
+.tile-quote > .tile-art > .tile-ph {
+  border-radius: 16px;
+}
+
+/* Transparent link over the whole art: the picture still opens the desk. */
+.tile-quote .tile-link {
+  position: absolute;
+  inset: 0;
+  z-index: 1;
+  display: block;
+}
+
+.tile-quote .quote-bar {
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  z-index: 2;
+  display: flex;
+  align-items: flex-end;
+  justify-content: space-between;
+  gap: 0.3rem;
+  /* A ROW OF CONTROLS, not a strip: the bar itself paints nothing and sits inside
+     the art's corner inset, so the picture still reads as a card. */
+  padding: 0 0.4rem 0.4rem;
+  pointer-events: none;
+}
+
+.tile-quote .quote-ask,
+.tile-quote .quote-bid {
+  flex: 0 1 auto;
+  min-width: 0;
+  pointer-events: auto;
+  touch-action: manipulation;
+  border: 0;
+  margin: 0;
+  padding: 0.28rem 0.4rem;
+  font: inherit;
+  color: #fff;
+  background: rgb(0 0 0 / 0.55);
+  cursor: pointer;
+  display: flex;
+  flex-direction: column;
+  line-height: 1.05;
+  gap: 0.05rem;
+}
+
+@supports not ((backdrop-filter: blur(1px)) or (-webkit-backdrop-filter: blur(1px))) {
+  .tile-quote .quote-ask,
+  .tile-quote .quote-bid {
+    background: rgb(0 0 0 / 0.72);
+  }
+}
+
+/* The Buy pill: ONE line — label, price, currency — hugging its own content, so
+   it never spans the card. `line-height` is explicit because `.tile-art` zeroes
+   it to kill the inline-image gap, which used to squash the label into the pill. */
+.tile-quote .quote-ask {
+  flex-direction: row;
+  align-items: baseline;
+  gap: 0.26rem;
+  padding: 0.24rem 0.52rem;
+  border-radius: 999px;
+  line-height: 1.2;
+  white-space: nowrap;
+  text-align: left;
+  /* Dark enough that the white label + price reach 4.5:1 (5.4:1 here, 6.9:1 on
+     hover), whatever the artwork behind the pill. */
+  background: #d0202a;
+  box-shadow: 0 2px 10px rgb(0 0 0 / 0.35);
+}
+
+@media (hover: hover) {
+  /* The glass caption keeps its blur; the red Buy pill is opaque and needs none. */
+  .tile-quote .quote-bid,
+  .tile-quote .quote-ask.is-static {
+    backdrop-filter: blur(6px);
+    -webkit-backdrop-filter: blur(6px);
+  }
+}
+
+.tile-quote .quote-bid {
+  text-align: right;
+  align-items: flex-end;
+  border-radius: 10px;
+}
+
+.tile-quote .quote-bar.is-full .quote-ask { flex: 0 0 auto; }
+
+.tile-quote .quote-ask:hover,
+.tile-quote .quote-ask:focus-visible {
+  background: #b3161f;
+  color: #fff;
+}
+
+.tile-quote .quote-bid:hover,
+.tile-quote .quote-bid:focus-visible {
+  background: rgb(0 0 0 / 0.74);
+  color: #fff;
+}
+
+.tile-quote .quote-tag {
+  font-size: 0.6rem;
+  font-weight: 700;
+  letter-spacing: 0.02em;
+  opacity: 0.82;
+  white-space: nowrap;
+}
+
+/* Ask amount is the largest thing on the bar; Bid is one size class smaller. */
+.tile-quote .quote-amt {
+  font-size: 0.95rem;
+  font-weight: 800;
+  white-space: nowrap;
+}
+
+.tile-quote .quote-bid .quote-amt { font-size: 0.8rem; font-weight: 700; }
+
+.tile-quote .quote-cur {
+  font-size: 0.56rem;
+  font-weight: 700;
+  opacity: 0.82;
+}
+
+/* The Buy label and currency sit directly on the red pill, so they stay full
+   opacity there; the muted weights remain on the dark static caption. */
+.tile-quote .quote-ask:not(.is-static) .quote-tag,
+.tile-quote .quote-ask:not(.is-static) .quote-cur { opacity: 1; }
+
+/* The concrete listing's condition + language, under the Bid price only (D9). The
+   Buy pill leaves it to its accessible name, so this stays a caption line. */
+.tile-quote .quote-facet {
+  font-size: 0.52rem;
+  font-weight: 700;
+  letter-spacing: 0.02em;
+  opacity: 0.7;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  max-width: 100%;
+}
+
+/* No buyable listing: the side is a plain caption, not a red action ("Last
+   sold" / "No offers" / a CardTrader price with no facet to carry). */
+.tile-quote .quote-ask.is-static {
+  cursor: default;
+  background: rgb(0 0 0 / 0.55);
+}
+
+.tile-quote .quote-ask.is-static:hover { background: rgb(0 0 0 / 0.74); }
+
+.tile-quote .quote-ask.is-busy { opacity: 0.6; cursor: progress; }
+
+/* CardTrader-cheapest ask: an anchor into the desk buy flow (adds nothing here).
+   Keeps the Buy-pill look; the underlined amount marks it as a link, not an add. */
+.tile-quote .quote-ask.is-link { text-decoration: none; }
+.tile-quote .quote-ask.is-link .quote-amt { text-decoration: underline; text-underline-offset: 2px; }
+
+/* Transient D1/D2 outcome caption over the bar ("Price changed…", "No offers"). */
+.tile-quote .quote-note {
+  position: absolute;
+  left: 0.4rem;
+  right: 0.4rem;
+  bottom: calc(100% + 0.25rem);
+  z-index: 3;
+  padding: 0.15rem 0.45rem;
+  border-radius: 8px;
+  font-size: 0.6rem;
+  font-weight: 700;
+  /* Not the art's zero line-height either: the caption has to be readable. */
+  line-height: 1.25;
+  text-align: center;
+  color: #fff;
+  background: #161d29;
+}
+
+/* D8: the quote tile is a div, so `:focus-visible` on it never fires — driving the
+   zoom off `:focus-within` makes keyboard focus on the link or either control
+   enlarge the art exactly like hover. The hover rules above are untouched. */
+.tile-quote:focus-within { z-index: 4; }
+.tile-quote:focus-within > .tile-art { overflow: visible; }
+.tile-quote:focus-within > .tile-art:has(> img) {
+  transform: scale(1.12);
+  filter: drop-shadow(0 14px 22px rgb(0 0 0 / 0.5));
+}
+.tile-quote:focus-within > .tile-art > img { border-radius: inherit; }
+
+.tile-quote .tile-link:focus-visible,
+.tile-quote .quote-ask:focus-visible,
+.tile-quote .quote-bid:focus-visible {
+  outline: 2px solid var(--yellow);
+  outline-offset: 2px;
+  border-radius: 10px;
+}
+
+.tile-quote .quote-trend {
+  position: absolute;
+  top: 0.45rem;
+  right: 0.45rem;
+  z-index: 2;
+  display: inline-flex;
+  align-items: center;
+  gap: 0.18rem;
+  padding: 0.12rem 0.42rem;
+  border-radius: 999px;
+  font-size: 0.62rem;
+  font-weight: 700;
+  /* `.tile-art` sets line-height: 0 to drop the inline-image gap, and the chip
+     inherited it — the arrow and digits were sliced to a sliver. A real line box
+     and one line only, so even a huge figure (-1048.5%) reads and stays inside
+     the art instead of squashing or overflowing. */
+  line-height: 1.25;
+  white-space: nowrap;
+  max-width: calc(100% - 0.9rem);
+  color: #fff;
+  /* OPAQUE pill: the up/down greens then sit at ≥4.5:1 against the chip's own
+     background whether the card behind it is white or dark (PH-C051 D7). */
+  background: #161d29;
+}
+
+.tile-quote .quote-trend.is-up { color: #3dcf74; }
+.tile-quote .quote-trend.is-down { color: #ff7a7a; }
+.tile-quote .quote-trend-arrow { font-size: 0.55rem; flex: none; }
+.tile-quote .quote-trend-value { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+
+/* PH-C051 viewer price-unit toggle (Profile › Account). */
+.price-unit-toggle {
+  display: inline-flex;
+  gap: 2px;
+  border: 1px solid var(--g5);
+  border-radius: 999px;
+  overflow: hidden;
+}
+
+.price-unit-toggle button {
+  border: 0;
+  background: transparent;
+  color: var(--text);
+  padding: 0.3rem 0.75rem;
+  font: inherit;
+  font-size: 0.8rem;
+  font-weight: 700;
+  cursor: pointer;
+}
+
+.price-unit-toggle button.is-active {
+  background: var(--yellow);
+  color: #14121a;
 }
 
 .hero-art img {
@@ -2335,9 +2654,14 @@ html.is-card-banding * {
   top: 0;
 }
 
-.tile:hover img {
-  transform: scale(1.12);
-  filter: drop-shadow(0 14px 22px rgb(0 0 0 / 0.5));
+/* A tap surface has no hover frame to grow, so the bare scan enlarges as it
+   always did. List thumbs keep their own transform: none further down, so rows
+   stay flat here exactly as they were before the tile itself ever grew. */
+@media (hover: none) {
+  .tile:not(.tile-album):hover img {
+    transform: scale(1.12);
+    filter: drop-shadow(0 14px 22px rgb(0 0 0 / 0.5));
+  }
 }
 
 .tile.tile-album,
@@ -2637,7 +2961,18 @@ html.is-card-banding * {
     transition: none;
   }
 
-  .tile:hover img {
+  .tile-art {
+    transition: none;
+  }
+
+  .tile:not(.tile-album):not(.tile-row):not(.tile-skel):hover > .tile-art:has(> img),
+  .tile:not(.tile-album):not(.tile-row):not(.tile-skel):focus-visible > .tile-art:has(> img) {
+    transform: none;
+    filter: none;
+  }
+
+  .tile:not(.tile-album):hover img,
+  .tile:not(.tile-album):focus-visible img {
     transform: none;
     filter: none;
   }
@@ -4880,6 +5215,18 @@ html:root:root .card-page.flutter-page .card-desk .desk-cell {
 }
 
 .sold-graph-dot.is-active {
+  fill: #fff;
+  stroke: var(--sold-line, var(--yellow));
+  stroke-width: 1.6;
+}
+
+/* A sold day priced above the axis: an arrow at its top edge, because a dot
+   clamped there would read as a day that sold for exactly the ceiling. */
+.sold-graph-off {
+  fill: var(--sold-line, var(--yellow));
+}
+
+.sold-graph-off.is-active {
   fill: #fff;
   stroke: var(--sold-line, var(--yellow));
   stroke-width: 1.6;
@@ -12080,6 +12427,13 @@ html:has(.wallet-page) .brand span {
   contain-intrinsic-size: auto 360px;
 }
 
+/* content-visibility carries paint containment, which would slice the hovered
+   enlargement off at the tile box. */
+.set-desk .grid > .tile:hover,
+.set-desk .grid > .tile:focus-visible {
+  content-visibility: visible;
+}
+
 /* Card scan in the picked card language (market/src/lang-scans.js). TCGdex
    scans are 600×825 (0.727) with transparent rounded corners: cover the
    63:88 frame (a ~1.5% side crop) and paint the corners dark, as on a
@@ -12317,6 +12671,7 @@ img.is-lang-scan {
   padding: 0 0.7rem;
   color: #fff;
   border: 0;
+  border-radius: 11px 8px 8px 11px;
   background: transparent;
   font: inherit;
   text-align: left;
@@ -13451,6 +13806,7 @@ button.sold-graph-key.is-source:hover { color: var(--text); }
 .sold-graph-tip.is-rows .sold-graph-tip-row {
   display: flex;
   align-items: center;
+  flex-wrap: wrap;
   gap: 0.34rem;
   margin-top: 0.1rem;
   color: var(--muted);
@@ -13484,6 +13840,16 @@ button.sold-graph-key.is-source:hover { color: var(--text); }
   font-weight: 800;
 }
 .sold-graph-tip.is-rows .sold-graph-tip-value.is-none { color: var(--muted); font-weight: 600; }
+/* A row's own second line, under its price column: what the source has for a day
+   it priced no more. */
+.sold-graph-tip.is-rows .sold-graph-tip-sub {
+  flex: 0 0 100%;
+  padding-left: 0.5rem;
+  text-align: right;
+  color: var(--muted);
+  font-size: 11px;
+  font-weight: 600;
+}
 .sold-graph-tip.is-rows .sold-graph-tip-more {
   margin-top: 0.12rem;
   color: var(--muted);

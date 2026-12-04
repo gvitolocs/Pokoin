@@ -396,10 +396,23 @@ test('every price source is a line inside the graph the desk already had', () =>
   // marker: the plot draws no dot for it and no stub pointing at one.
   assert.match(graph, /soldGraphGapSegments\(row\.days, row\.gapDays\)/);
   assert.match(graph, /class="sold-graph-gap"/);
+  // A series that stopped being priced while TCGplayer went on answering is
+  // carried flat to the day it was last seen, on that same dotted bridge, and the
+  // range it is drawn for holds the day.
+  assert.match(graph, /soldGraphTailBridge\(row\.days, row\.lastObservedDay, bounds\(\)\)/);
+  assert.ok(graph.includes('if (pair) every.push(pair[1]);'),
+    'the day a line is carried to is inside the range every series shares');
   assert.doesNotMatch(graph, /sold-graph-now/);
   assert.doesNotMatch(graph, /now: nowPt|geo\(\)\.now/);
   // The hover lists every visible line, and the helper caps the rows.
   assert.match(graph, /soldGraphHoverRows\(tipLines\(\), hoverDay\(\)/);
+  // The hover answers for the window that is drawn: it is handed the same bounds
+  // the bridge is clipped to, so it never explains a day the picture leaves out.
+  assert.match(graph, /soldGraphHoverRows\(tipLines\(\), hoverDay\(\), \{[\s\S]*?bounds: bounds\(\),\s*\}\)/);
+  // A carried day answers with the listing the source still has, as a second line
+  // of its own row: the helper needs the tail to decide, and nothing else does.
+  assert.match(graph, /lastObservedDay: row\.lastObservedDay,\s*lastListing: row\.lastListing,/);
+  assert.match(graph, /class="sold-graph-tip-sub"/);
 });
 
 test('the desk reads the other sources with the sales, one window at a time', () => {
@@ -413,16 +426,18 @@ test('the desk reads the other sources with the sales, one window at a time', ()
   // answer holds the TCGplayer series, the Cardmarket trend and the Cardmarket
   // grade floor of the facet it was read for.
   assert.match(page, /const graphAskKey = \(range, reverse, facet\) => `\$\{cardId\}\|\$\{range\}\|\$\{reverse \? 'r' : 'n'\}\|\$\{facet\.condition\}\.\$\{facet\.language\}`;/);
-  assert.match(history, /const graphHistoryKey = \(\) => graphAskKey\(graphRange\(\), salesReverse\(\), cmGraphFacet\(\)\);/);
-  assert.match(history, /const bounds = \{\n\s*\.\.\.priceHistoryRange\(range, new Date\(\)\.toISOString\(\)\.slice\(0, 10\)\),\n\s*reverse,\n\s*cmCondition: options\.condition,\n\s*cmLanguage: options\.language,\n\s*\};/);
+  assert.match(page, /const graphHistoryKey = \(\) => graphAskKey\(graphRange\(\), salesReverse\(\), graphFacet\(\)\);/);
+  assert.match(history, /const bounds = \{\n\s*\.\.\.priceHistoryRange\(range, new Date\(\)\.toISOString\(\)\.slice\(0, 10\)\),\n\s*reverse,\n\s*cmCondition: options\.condition,\n\s*cmLanguage: options\.language,\n\s*pkCondition: options\.condition,\n\s*pkLanguage: options\.language,\n\s*\};/);
   assert.match(history, /saveCardPriceHistory\(cardId, range, entry, options\);/);
   // A late answer for a card or window nobody asked for anymore is dropped, and
   // what is already drawn stays until the new window answers.
   assert.match(history, /if \(disposed \|\| untrack\(graphHistoryKey\) !== askedFor\) return;/);
   assert.match(page, /const entry = priceHistory\(\);\s*return entry \? \{ key: entry\.range/);
   assert.match(page, /sources=\{graphSources\(\)\}\s*nowPoint=\{graphNowPoint\(\)\}\s*range=\{graphRangeProps\(\)\}\s*onRange=\{accountSilver\(\) \? setGraphRange : undefined\}/);
-  // Pokoin's price right now is the cheapest live listing this desk already has.
-  assert.match(page, /const graphNowPoint = \(\) => \(graphDrawn\(\) && accountSilver\(\) \? Number\(nativeLive\(\)\[0\]\?\.pricePkn\) \|\| 0 : 0\);/);
+  // Pokoin's price right now is the listing the desk sells at: the cheapest live
+  // one of the picked grade, language and finish, not the cheapest of any of them.
+  assert.match(page, /const graphNowPoint = \(\) => \(graphDrawn\(\) && accountSilver\(\) \? Number\(dealPick\(\)\?\.pricePkn\) \|\| 0 : 0\);/);
+  assert.doesNotMatch(page, /const graphNowPoint[\s\S]{0,160}nativeLive\(\)\[0\]/);
   // Cardmarket quotes foil and normal in one product: the graph's own Reverse decides.
   assert.match(page, /priceSourceSeries\(priceHistory\(\)\?\.history, \{\n\s*reverse: salesReverse\(\),/);
   // and every grade in one table: the line is named from the facet that was asked.
@@ -499,9 +514,9 @@ test('the desk peeks the persisted history cache, stale included, and redraws on
   const history = page.slice(page.indexOf('const graphHistoryKey'), page.indexOf('const graphRangeProps'));
   assert.match(page, /import \{ peekCardPriceHistory, rememberStaleCardPriceHistory, saveCardPriceHistory \} from '@market\/price-history-cache\.js';/);
   // The window is read for the facet the desk plots: a `fields=graph` answer
-  // holds the TCGplayer series, the Cardmarket trend and the Cardmarket grade
-  // floor of that facet only.
-  assert.match(history, /const readGraphHistory = \(range\) => \{\n\s*const reverse = untrack\(salesReverse\);\n\s*const facet = untrack\(cmGraphFacet\);\n\s*const options = \{ reverse, condition: facet\.condition, language: facet\.language \};\n\s*return peekCardPriceHistory\(cardId, range, options\)\n\s*\|\| rememberStaleCardPriceHistory\(cardId, range, options\);\n\s*\};/);
+  // holds the TCGplayer series, the Cardmarket trend, the Cardmarket grade floor
+  // and the Pokoin listings of that facet only.
+  assert.match(history, /const readGraphHistory = \(range\) => \{\n\s*const reverse = untrack\(salesReverse\);\n\s*const facet = untrack\(graphFacet\);\n\s*const options = \{ reverse, condition: facet\.condition, language: facet\.language \};\n\s*return peekCardPriceHistory\(cardId, range, options\)\n\s*\|\| rememberStaleCardPriceHistory\(cardId, range, options\);\n\s*\};/);
   assert.match(page, /const \[priceHistory, setPriceHistory\] = createSignal\(\n\s*untrack\(accountSilver\) \? readGraphHistory\(PRICE_HISTORY_DEFAULT_RANGE\) : null,\n\s*\);/);
   assert.match(history, /const known = readGraphHistory\(range\);/);
   // A range button or the Reverse chip is the same read: cached paints at once,
@@ -512,27 +527,30 @@ test('the desk peeks the persisted history cache, stale included, and redraws on
   assert.match(page, /setPriceHistory\(\(prev\) => \(prev && JSON\.stringify\(prev\) === JSON\.stringify\(entry\) \? prev : entry\)\);/);
 });
 
-test('the Cardmarket floor line is asked for, keyed and named by the desk facet', () => {
+test('the desk facet is asked for, keyed and named by one selection', () => {
   const block = page.slice(
-    page.indexOf('const cmGraphFacet'),
+    page.indexOf('const graphFacet'),
     page.indexOf('askGraphHistory(PRICE_HISTORY_DEFAULT_RANGE);'),
   );
   // The chips decide what is asked. `salesCondition`/`salesLanguage` are the two
   // signals the desk keeps in step with `pickedCond()`/`pickedLang()` — read
   // here because the history is drawn above the chips, where declaring the pick
   // would put it after the effect that must read it.
-  assert.match(page, /const cmGraphFacet = \(\) => cmOfferFacet\(salesCondition\(\), salesLanguage\(\)\);/);
+  assert.match(page, /const graphFacet = \(\) => pkOfferFacet\(\n\s*\(condAny\(\) \|\| salesCondition\(\)\) \? salesCondition\(\) : undefined,\n\s*\(langAny\(\) \|\| salesLanguage\(\)\) \? salesLanguage\(\) : undefined,\n\s*\);/);
+  // An empty mirror is the desk before its chip effect has run, not a released
+  // chip: the first frame is the default selection, the window the warm stored.
+  assert.match(page, /const \[condAny, setCondAny\] = createSignal\(false\);/);
   assert.match(page, /setSalesCondition\(cond\);\n\s*setSalesLanguage\(code\);/);
-  assert.match(page, /import \{\n\s*PRICE_HISTORY_DEFAULT_RANGE,\n\s*cmOfferFacet,/);
+  assert.match(page, /import \{\n\s*PRICE_HISTORY_DEFAULT_RANGE,\n\s*fetchCardPriceHistory,\n\s*pkOfferFacet,/);
   assert.ok(
-    page.indexOf('const cmGraphFacet') < page.indexOf('createEffect(graphHistoryKey'),
+    page.indexOf('const graphFacet') < page.indexOf('createEffect(graphHistoryKey'),
     'the facet is declared before the effect that reads it (Solid 2: TDZ)',
   );
   assert.doesNotMatch(block, /pickedCond\(\)|pickedLang\(\)/);
   // One facet through the read: the key, the request, the cache and the entry.
   assert.match(block, /const graphAskKey = \(range, reverse, facet\) => `\$\{cardId\}\|\$\{range\}\|\$\{reverse \? 'r' : 'n'\}\|\$\{facet\.condition\}\.\$\{facet\.language\}`;/);
   assert.match(block, /const options = \{ reverse, condition: facet\.condition, language: facet\.language \};/);
-  assert.match(block, /const bounds = \{\n\s*\.\.\.priceHistoryRange\(range, new Date\(\)\.toISOString\(\)\.slice\(0, 10\)\),\n\s*reverse,\n\s*cmCondition: options\.condition,\n\s*cmLanguage: options\.language,\n\s*\};/);
+  assert.match(block, /const bounds = \{\n\s*\.\.\.priceHistoryRange\(range, new Date\(\)\.toISOString\(\)\.slice\(0, 10\)\),\n\s*reverse,\n\s*cmCondition: options\.condition,\n\s*cmLanguage: options\.language,\n\s*pkCondition: options\.condition,\n\s*pkLanguage: options\.language,\n\s*\};/);
   assert.match(block, /saveCardPriceHistory\(cardId, range, entry, options\);/);
   assert.match(block, /condition: options\.condition,\n\s*language: options\.language,/);
   // Pressing a grade or a language chip is another window on the one path the
@@ -630,7 +648,7 @@ test('Pokoin is one line: its own history, with today as the last point', () => 
   const history = fs.readFileSync(new URL('../../../market/src/price-history.js', import.meta.url), 'utf8');
   // One key, labelled Pokoin, drawn from pokoin.days like every other source.
   assert.match(history, /export const POKOIN_SOURCE = \{\n\s*key: 'pokoin',\n\s*label: 'Pokoin',\n\s*short: 'PK',\n\s*color: 'var\(--yellow\)',\n\s*dashed: false,\n\s*gapDays: 3,/);
-  assert.match(history, /pokoin: pokoinAskDays\(history\?\.pokoin\),/);
+  assert.match(history, /pokoin: pokoinFacetMatches\(history\?\.pokoin, mine, foil\) \? pokoinAskDays\(history\?\.pokoin\) : \[\],/);
   assert.deepEqual(
     (history.match(/key: 'pokoin'/g) || []).length,
     1,
@@ -655,6 +673,38 @@ test('Pokoin is one line: its own history, with today as the last point', () => 
   // plot never reads the history, the cache or the live listings of its own, so
   // without Silver there is no Pokoin line, key or row either.
   assert.doesNotMatch(graph, /fetchCardPriceHistory|peekCardPriceHistory|priceSourceSeries|nativeLive/);
+});
+
+/**
+ * PK-C056: the yellow line follows the desk's own selection. One pair of words —
+ * the grade and the language the chips hold, which is what the headline price is
+ * the cheapest listing of — is the key, the request, the cache entry and the facet
+ * the drawn line is checked against. The labels stay `Pokoin`: the chips above the
+ * plot already say what is picked.
+ */
+test('the Pokoin line is read for, keyed by and checked against the desk selection', () => {
+  const graph = fs.readFileSync(new URL('../components/desk/SoldPriceGraph.jsx', import.meta.url), 'utf8');
+  const block = page.slice(page.indexOf('const graphFacet'), page.indexOf('askGraphHistory(PRICE_HISTORY_DEFAULT_RANGE);'));
+  const sources = page.slice(page.indexOf('const graphSources'), page.indexOf('const graphNowPoint'));
+  // One selection through the read: the window key, the Pokoin params of the ask,
+  // the entry it is stored under and the facet the entry is written with.
+  assert.match(block, /const options = \{ reverse, condition: facet\.condition, language: facet\.language \};/);
+  assert.match(block, /pkCondition: options\.condition,\n\s*pkLanguage: options\.language,\n\s*\};/);
+  assert.match(block, /saveCardPriceHistory\(cardId, range, entry, options\);/);
+  assert.match(block, /condition: options\.condition,\n\s*language: options\.language,/);
+  // Pressing a chip is another window on the one path the range buttons use, so
+  // the graph refetches exactly the way the Cardmarket offers line already does.
+  assert.match(page, /createEffect\(graphHistoryKey, \(key\) => \{/);
+  // The line is drawn from the answer's own facet, not from wherever the chips
+  // moved while it loaded: a stale window keeps its other lines and is no Pokoin
+  // line, and the words beside it are still the one word `Pokoin`.
+  assert.match(sources, /pkCondition: priceHistory\(\)\?\.condition,\n\s*pkLanguage: priceHistory\(\)\?\.language,/);
+  assert.match(graph, /label: String\(row\.label \|\| row\.key\)/);
+  // The last point is the headline listing of the pick, and no listing of the
+  // pick is no last point — the 0 the plot already draws nothing for.
+  assert.match(page, /const dealPick = createMemo\(\(\) => \(offersReady\(\) \? matchDeal\(dealRows\(\), pickedLang\(\), pickedCond\(\), card\(\)\) : null\)\);/);
+  assert.match(page, /const graphNowPoint = \(\) => \(graphDrawn\(\) && accountSilver\(\) \? Number\(dealPick\(\)\?\.pricePkn\) \|\| 0 : 0\);/);
+  assert.match(graph, /const nowValue = createMemo\(\(\) => \(Number\(props\.nowPoint\) > 0 \? Number\(props\.nowPoint\) : 0\)\);/);
 });
 
 test('on a narrow panel the keys span it and drop the picked key without overlays', () => {
@@ -787,4 +837,43 @@ test('what the graph creates at mount reads only what it declared above', () => 
     [],
     'these functions run when they are created, so every value they call is declared first',
   );
+});
+
+test('a sold day over the axis is an arrow that quotes its own price', () => {
+  const graph = fs.readFileSync(new URL('../components/desk/SoldPriceGraph.jsx', import.meta.url), 'utf8');
+  const rows = fs.readFileSync(new URL('../../../market/src/sold-graph.js', import.meta.url), 'utf8');
+  const sheet = fs.readFileSync(new URL('../../../market/src/styles.css', import.meta.url), 'utf8');
+  // The axis ignores a lone day over three times the median of its own line, so that
+  // day draws clamped to the top edge — the same pixel as a day that sold for exactly
+  // the ceiling. The graph asks the helper which points the axis cannot hold.
+  assert.match(rows, /offScale: value > ceiling/);
+  assert.match(graph, /^ {2}soldGraphOffScale,$/m);
+  assert.match(graph, /soldGraphOffScale\(values, scale\.max\)\.forEach\(\(point, index\) => \{/);
+  assert.match(graph, /Boolean\(offScale\.get\(row\)\)/);
+  // An off-scale row gets the arrow; every other row keeps the dot it always had.
+  assert.match(graph, /when=\{point\(\)\[2\]\}[\s\S]{0,120}fallback=\{\([\s\S]{0,400}'sold-graph-dot'/);
+  const at = graph.indexOf('when={point()[2]}');
+  const arrow = graph.slice(at, graph.indexOf('sold-graph-tip', at));
+  assert.match(arrow, /<path/);
+  assert.match(arrow, /'sold-graph-off is-active' : 'sold-graph-off'/);
+  assert.match(sheet, /\.sold-graph-off \{/);
+  assert.match(sheet, /\.sold-graph-off\.is-active \{/);
+  // The tooltip quotes the row's own median, never the height it was pinned to.
+  assert.match(graph, /const price = \(\) => \(active\(\) \? formatValue\(active\(\)\.medianPkn\) : ''\);/);
+});
+
+test('a deep link honours only a known URL condition / language (PH-C051 N5)', () => {
+  // The URL facet goes through the EXACT canonical desk-code matchers, not the
+  // lenient conditionTone / listingLanguageCode (which let "NM ZZZ" / "ENXYZ" pass).
+  assert.match(page, /canonicalCondition,[\s\S]*?canonicalLanguage,[\s\S]*?\} from '@market\/card-desk\.js'/);
+  assert.doesNotMatch(page, /import \{ conditionChipSrc, conditionTone, listingLanguageCode, publicListingSellerName, sellerHref \} from '@market\/listing-meta\.js'/);
+  // Both the sell and the buy effect map searchParams straight through the matcher.
+  assert.match(page, /const cond = canonicalCondition\(searchParams\.condition\);/);
+  assert.match(page, /const lang = canonicalLanguage\(searchParams\.language\);/);
+  assert.equal((page.match(/const cond = canonicalCondition\(searchParams\.condition\);/g) || []).length, 2);
+  assert.equal((page.match(/const lang = canonicalLanguage\(searchParams\.language\);/g) || []).length, 2);
+  // No raw / lenient URL read survives on either side.
+  assert.doesNotMatch(page, /conditionTone\(raw/);
+  assert.doesNotMatch(page, /listingLanguageCode\(raw/);
+  assert.doesNotMatch(page, /const cond = String\(searchParams\.condition \|\| ''\)\.toUpperCase\(\);/);
 });

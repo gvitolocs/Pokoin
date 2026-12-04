@@ -624,6 +624,23 @@ fn graph_request(q: &http::Query) -> (bool, bool) {
     (graph, SoldSlice::from_query(q).reverse.unwrap_or(false))
 }
 
+/// The TCGplayer history of a price-history request: a graph ask reads the
+/// pre-expanded `tcg_graph_series` days with only the view tail beside them
+/// (PK-C054); every other ask reads `all_daily_prices` as today.
+async fn tcg_history(
+    graph: bool,
+    game_id: &str,
+    card_id: &str,
+    from: &str,
+    to: &str,
+) -> Result<Value, TcgError> {
+    if graph {
+        tcgcsv::read_tcgplayer_graph_history(game_id, card_id, from, to).await
+    } else {
+        tcgcsv::read_tcgplayer_history(game_id, card_id, from, to).await
+    }
+}
+
 /// The `cmLanguage`/`cmCondition` facet of the `cardmarketOffers` leg: what the
 /// desk's condition chip and language chip asked, as the stored keys. Absent is
 /// the leg's default facet; anything else is the 400 this handler gives every
@@ -644,6 +661,51 @@ fn cm_offer_facet(q: &http::Query) -> Result<(String, String), String> {
             )
         })?;
     Ok((language.to_owned(), condition.to_owned()))
+}
+
+/// A parameter that was actually said: an absent one and an empty one are both the
+/// desk releasing its chip, which names no facet rather than a bad one.
+fn asked_word(value: Option<&str>) -> Option<&str> {
+    value.map(str::trim).filter(|word| !word.is_empty())
+}
+
+/// The `pkCondition`/`pkLanguage` selection of the `pokoin` leg: the desk's own
+/// condition chip and language chip, in the words the chips hold. An unsaid part
+/// filters nothing, and anything else is the 400 this handler gives every other bad
+/// parameter, with the vocabulary it accepts.
+///
+/// `reverse` rides along only with a said part: an ask of neither chip is the
+/// answer of the shells and the cached windows that never heard of a Pokoin facet,
+/// and for them the leg stays the cheapest listing of the card in any grade.
+fn pokoin_facet(q: &http::Query, reverse: bool) -> Result<history_sources::PokoinFacet, String> {
+    let condition = asked_word(q.search_param("pkCondition"))
+        .map(|word| {
+            history_sources::pk_condition(word).ok_or_else(|| {
+                format!(
+                    "pkCondition must be one of {}.",
+                    history_sources::PK_CONDITIONS.join(", ")
+                )
+            })
+        })
+        .transpose()?
+        .map(str::to_owned);
+    let language = asked_word(q.search_param("pkLanguage"))
+        .map(|word| {
+            history_sources::pk_language(word).ok_or_else(|| {
+                format!(
+                    "pkLanguage must be one of {}.",
+                    history_sources::PK_LANGUAGES.join(", ")
+                )
+            })
+        })
+        .transpose()?
+        .map(str::to_owned);
+    let faceted = condition.is_some() || language.is_some();
+    Ok(history_sources::PokoinFacet {
+        condition,
+        language,
+        reverse: reverse && faceted,
+    })
 }
 
 fn day_of(v: &Value) -> String {
@@ -811,6 +873,17 @@ pub async fn card_price_history(State(state): State<RouteState>, method: Method,
             );
         }
     };
+    let selection = match pokoin_facet(&q, reverse) {
+        Ok(facet) => facet,
+        Err(message) => {
+            return with_headers(
+                StatusCode::BAD_REQUEST,
+                json!({ "error": message }),
+                &cors,
+                &[],
+            );
+        }
+    };
     let Some(pool) = state.api.game_pool(&game_id).await else {
         return with_headers(StatusCode::SERVICE_UNAVAILABLE, json!({ "error": "Card price history unavailable." }), &cors, &[]);
     };
@@ -836,7 +909,7 @@ pub async fn card_price_history(State(state): State<RouteState>, method: Method,
     };
     let (cardtrader, tcg, cardmarket, cardmarket_offers, pokoin, rates) = tokio::join!(
         cardtrader_history(&pool, ct.as_deref(), &from, &to),
-        tcgcsv::read_tcgplayer_history(&game_id, &card_id, &from, &to),
+        tcg_history(graph, &game_id, &card_id, &from, &to),
         history_sources::cardmarket_history(&pool, &game_id, ct.as_deref(), &from, &to),
         history_sources::cardmarket_offers_history(
             &pool,
@@ -846,7 +919,7 @@ pub async fn card_price_history(State(state): State<RouteState>, method: Method,
             &to,
             offers_printing,
         ),
-        history_sources::pokoin_history(&pool, &card_id, &from, &to),
+        history_sources::pokoin_history(&pool, &card_id, &selection, &from, &to),
         history_sources::read_fx_rates(fx_pool, &to),
     );
     let tcgplayer = match &tcg {
@@ -870,7 +943,7 @@ pub async fn card_price_history(State(state): State<RouteState>, method: Method,
     // `fields=graph` answers the same blocks thinned to what the desk graph draws
     // (PH-06); without it the response is the full one above.
     let body = if graph {
-        history_sources::graph_answer(&body, reverse, &cm_condition)
+        history_sources::graph_answer_with_fx(&body, reverse, &cm_condition, &rates)
     } else {
         body
     };
@@ -965,6 +1038,93 @@ mod tests {
         assert_eq!(asked("cardId=239324&reverse=true"), (false, true));
     }
 
+    /// The `pkCondition`/`pkLanguage` selection: the desk's own chips, each sent
+    /// only while it is picked, and a bad word is the 400 the other parameters get.
+    #[test]
+    fn pokoin_facet_reads_the_two_new_parameters() {
+        use history_sources::PokoinFacet;
+        let asked = |query| pokoin_facet(&http::Query::parse(query), false);
+        // No part said is the answer of today, whatever else the request carries.
+        assert_eq!(
+            asked("cardId=239324&fields=graph").unwrap(),
+            PokoinFacet::any()
+        );
+        // An empty or blank chip is a released chip, not a bad word.
+        assert_eq!(asked("cardId=1&pkCondition=").unwrap(), PokoinFacet::any());
+        assert_eq!(
+            asked("cardId=1&pkCondition=%20&pkLanguage=").unwrap(),
+            PokoinFacet::any()
+        );
+        // Both chips, in the desk's own words, case-insensitive and trimmed.
+        assert_eq!(
+            asked("cardId=1&pkCondition=NM&pkLanguage=EN").unwrap(),
+            PokoinFacet {
+                condition: Some("NM".into()),
+                language: Some("EN".into()),
+                reverse: false,
+            }
+        );
+        assert_eq!(
+            asked("cardId=1&pkCondition=%20nm%20&pkLanguage=en").unwrap(),
+            PokoinFacet {
+                condition: Some("NM".into()),
+                language: Some("EN".into()),
+                reverse: false,
+            }
+        );
+        // `Poor` is the one grade the desk spells out, and the only one whose case
+        // the answer has to keep.
+        assert_eq!(
+            asked("cardId=1&pkCondition=poor").unwrap().condition,
+            Some("Poor".into())
+        );
+        // Each part filters on its own: the other stays a released chip.
+        assert_eq!(
+            asked("cardId=1&pkCondition=MP").unwrap().condition,
+            Some("MP".into())
+        );
+        assert_eq!(asked("cardId=1&pkCondition=MP").unwrap().language, None);
+        assert_eq!(
+            asked("cardId=1&pkLanguage=IT").unwrap().language,
+            Some("IT".into())
+        );
+        assert_eq!(asked("cardId=1&pkLanguage=IT").unwrap().condition, None);
+        // A word no chip holds is refused with the vocabulary the leg accepts, the
+        // way `cmCondition` and `cmLanguage` are.
+        let badge = asked("cardId=1&pkCondition=Mint").unwrap_err();
+        assert!(badge.starts_with("pkCondition must be one of "), "{badge}");
+        assert!(badge.contains("NM, SP, MP, PL, Poor"), "{badge}");
+        let langbad = asked("cardId=1&pkLanguage=XX").unwrap_err();
+        assert!(
+            langbad.starts_with("pkLanguage must be one of "),
+            "{langbad}"
+        );
+        assert!(langbad.contains("ID, TH, VI"), "{langbad}");
+    }
+
+    /// `reverse` is the desk's chip, so it rides with a said part and not alone: a
+    /// reverse ask of neither chip is still the unfaceted line of the shells.
+    #[test]
+    fn pokoin_reverse_rides_only_with_a_said_chip() {
+        let asked = |query| pokoin_facet(&http::Query::parse(query), true);
+        assert_eq!(
+            asked("cardId=1").unwrap(),
+            history_sources::PokoinFacet::any(),
+            "reverse=1 with no pk part must not change the line of today"
+        );
+        assert_eq!(
+            asked("cardId=1&pkCondition=NM").unwrap(),
+            history_sources::PokoinFacet {
+                condition: Some("NM".into()),
+                language: None,
+                reverse: true,
+            }
+        );
+        assert!(asked("cardId=1&pkLanguage=EN").unwrap().reverse);
+        // The part said is still validated even when only `reverse` would filter.
+        assert!(asked("cardId=1&pkLanguage=yy").is_err());
+    }
+
     #[test]
     fn ranges() {
         let q = http::Query::parse("cardId=239324&from=2025-01-01&to=2025-06-01");
@@ -990,5 +1150,91 @@ mod tests {
         let q = http::Query::from_uri(&"/api/marketplace-card-sales?cardId=1".parse().unwrap());
         assert_eq!(current_game(&headers, &q), "magic");
         assert_eq!(current_game(&HeaderMap::new(), &http::Query::parse("cardId=1")), "pokemon");
+    }
+
+    /// A view row for one day and price, as `pool_rows` returns it (`INT8` as a
+    /// string, `INT4` as a number, `DATE` as the ISO midnight string).
+    fn view_row(day: &str, market: Option<&str>) -> Value {
+        json!({
+            "product_id": "589965", "category_id": 1, "group_id": 7,
+            "observed_on": format!("{day}T00:00:00.000Z"), "subtype": "Holofoil",
+            "market_price": market.map(|v| json!(v)).unwrap_or(Value::Null),
+            "low_price": Value::Null, "mid_price": Value::Null, "high_price": Value::Null,
+            "direct_low_price": Value::Null, "snapshot_timestamp": Value::Null,
+        })
+    }
+
+    /// Parity (PK-C054): the expansion of a `tcg_graph_series` row and the view
+    /// rows it stands for are interchangeable — the same `tcgplayer_source` and
+    /// the same `tcgplayer_graph` answer, byte for byte.
+    #[test]
+    fn expanded_series_answers_exactly_like_view_rows() {
+        let series = json!({
+            "product_id": "589965", "category_id": 1, "group_id": 7, "subtype": "Holofoil",
+            "first_day": "2026-08-10T00:00:00.000Z", "market_cents": [85, 150, null, -1, 1200],
+        });
+        let day = |text: &str| chrono::NaiveDate::parse_from_str(text, "%Y-%m-%d").expect("day");
+        let expanded = tcgcsv::expand_series_row(&series, day("2026-08-10"), day("2026-08-14"));
+        let view = vec![
+            view_row("2026-08-10", Some("0.8500")),
+            view_row("2026-08-11", Some("1.5000")),
+            view_row("2026-08-13", None),
+            view_row("2026-08-14", Some("12")),
+        ];
+        assert_eq!(expanded.len(), 4);
+        let rates = history_sources::FxRates::from_rows(&[
+            json!({ "day": "2026-08-10", "rate": 1.1 }),
+            json!({ "day": "2026-08-14", "rate": 1.2 }),
+        ]);
+        let from_expanded = tcgplayer_source(&expanded, &rates, None);
+        let from_view = tcgplayer_source(&view, &rates, None);
+        assert_eq!(
+            serde_json::to_string(&from_expanded).expect("json"),
+            serde_json::to_string(&from_view).expect("json"),
+            "tcgplayer_source"
+        );
+        let graph_expanded = history_sources::tcgplayer_graph(&from_expanded, false, false, &rates);
+        let graph_view = history_sources::tcgplayer_graph(&from_view, false, false, &rates);
+        assert_eq!(
+            serde_json::to_string(&graph_expanded).expect("json"),
+            serde_json::to_string(&graph_view).expect("json"),
+            "tcgplayer_graph"
+        );
+        assert!(
+            serde_json::to_string(&graph_expanded)
+                .unwrap()
+                .contains("2026-08-14"),
+            "the graph day of the last price survives"
+        );
+    }
+
+    /// A series row may carry no subtype (834,980 source rows have none): the
+    /// expansion keeps the null, and `tcgplayer_source` answers it byte for byte
+    /// as it answers the view row it stands for.
+    #[test]
+    fn a_null_subtype_series_answers_exactly_like_the_view_row() {
+        let series = json!({
+            "product_id": "900001", "category_id": 3, "group_id": Value::Null,
+            "subtype": Value::Null, "first_day": "2026-08-10T00:00:00.000Z",
+            "market_cents": [250, null],
+        });
+        let day = |text: &str| chrono::NaiveDate::parse_from_str(text, "%Y-%m-%d").expect("day");
+        let expanded = tcgcsv::expand_series_row(&series, day("2026-08-10"), day("2026-08-11"));
+        assert_eq!(expanded.len(), 1);
+        assert_eq!(expanded[0]["subtype"], Value::Null);
+        let view = json!({
+            "product_id": "900001", "category_id": 3, "group_id": Value::Null,
+            "subtype": Value::Null, "observed_on": "2026-08-10T00:00:00.000Z",
+            "market_price": json!("2.5000"), "low_price": Value::Null, "mid_price": Value::Null,
+            "high_price": Value::Null, "direct_low_price": Value::Null,
+            "snapshot_timestamp": Value::Null,
+        });
+        let rates =
+            history_sources::FxRates::from_rows(&[json!({ "day": "2026-08-10", "rate": 1.1 })]);
+        assert_eq!(
+            serde_json::to_string(&tcgplayer_source(&expanded, &rates, None)).expect("json"),
+            serde_json::to_string(&tcgplayer_source(&[view], &rates, None)).expect("json"),
+            "null subtype parity"
+        );
     }
 }

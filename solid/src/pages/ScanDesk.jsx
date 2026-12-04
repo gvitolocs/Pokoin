@@ -53,6 +53,7 @@ import {
 import { shortcutFor } from '@market/scan-shortcuts.js';
 import { facetSignature } from '@market/scan-pricing.js';
 import { connectScanStream } from '@market/scan-stream.js';
+import { trackJourney } from '@market/ux-journey.js';
 import { gameIdFromHost } from '@market/game.js';
 import { currencyContext } from '@market/pricer.js';
 import { marketUrl } from '@market/punchouts.js';
@@ -215,6 +216,7 @@ function ScanDeskDesk(props) {
   let followTail = true;
   let intentionalDisconnect = false;
   let wasPhoneConnected = false;
+  let firstScanSeen = false;
 
   const dispatch = (action) => {
     setRows((state) => (action.type === 'reset' ? applyItems({}, action.items) : applyItems(state, action.items)));
@@ -234,6 +236,9 @@ function ScanDeskDesk(props) {
       const t1 = performance.now();
       const data = await scanApi.start(t, batchId);
       const startMs = Math.round(performance.now() - t1);
+      // A new batch is a new first card.
+      firstScanSeen = false;
+      trackJourney('scan_started', { type: batchId ? 'batch_resume' : 'new_batch' });
       // Paint the PIN/QR tile before the items snapshot fetch (React flushSync).
       setSession(() => data.session);
       setBatch(() => data.batch);
@@ -252,6 +257,7 @@ function ScanDeskDesk(props) {
         at: Date.now(),
       });
     } catch (err) {
+      trackJourney('error_shown', { type: 'scan_start', code: String(err?.code || 'scan_start_failed') });
       setError(err.message || 'Scan could not start.');
       perf.push({ kind: 'desk-start-error', message: err.message || '', at: Date.now() });
     }
@@ -322,6 +328,10 @@ function ScanDeskDesk(props) {
               void flushLocationDraft();
             }
             if (event.type === 'added' && item) {
+              if (!firstScanSeen) {
+                firstScanSeen = true;
+                trackJourney('scan_first_item', { type: 'scan_connect' });
+              }
               console.info('[scan-desk] dashboard-row', {
                 itemId: item.id,
                 recognitionState: item.recognitionState,
@@ -364,6 +374,7 @@ function ScanDeskDesk(props) {
             setIdleDisconnectNote(true);
           }
           if (next?.status === 'connected') {
+            if (!wasPhoneConnected) trackJourney('scan_phone_connected', { type: 'scan_connect' });
             setIdleDisconnectNote(false);
             intentionalDisconnect = false;
           }

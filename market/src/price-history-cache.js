@@ -1,33 +1,48 @@
 /**
- * The desk's other price sources, per card, window and facet, kept beside
+ * The desk's other price sources, per card, window and selection, kept beside
  * the sold slices (market/src/sold-sales-cache.js): a card seen before draws its
  * graph complete at once, instead of the sold line first and the rest a second
  * later. v2 because a `fields=graph` answer holds the series of one facet, so the
- * facet is part of the key — the foil facet, and since PH-C025 the Cardmarket
- * grade floor and language the desk asked for; what v1 left behind is dropped,
- * never read. A key of the default facet is the one without those two, so a
- * window written before them is still read; every other facet writes both words
- * in one form, `.FLOOR-LANGUAGE`, because a key that left one out would be the
- * key of another facet too.
+ * facet is part of the key — the foil facet, and since PH-C025 the grade floor and
+ * language the desk asked for; what v1 left behind is dropped, never read. v3
+ * because a TCGplayer series now says where it stopped being priced, and a v2
+ * answer cannot: what it left behind is dropped too.
+ *
+ * Since PH-C056 the two words of that facet are the desk's own selection — the
+ * grade and the language its chips hold, which is what the Pokoin line is read
+ * for and what the Cardmarket floor is normalised from. A released chip is
+ * `ANY`, the word no grade and no language has, so an answer kept for NM · EN is
+ * never the first frame of the desk with the chips released. A key of the default
+ * facet is the one without those two, so a window written before them is still
+ * read; every other facet writes both words in one form, `.FLOOR-LANGUAGE`,
+ * because a key that left one out would be the key of another facet too.
  */
 
 import { CARD_SALES_TTL_MS } from './sold-sales-cache.js';
 
-const PREFIX = 'pokoin.cardPriceHistory.v2.';
-/** v1 keys hold an answer of the other facet's series: unreadable, so removed. */
-const LEGACY_PREFIX = 'pokoin.cardPriceHistory.v1.';
+const PREFIX = 'pokoin.cardPriceHistory.v3.';
+/**
+ * v1 keys hold an answer of the other facet's series and v2 one whose TCGplayer
+ * line could not say where it stopped being priced: both are unreadable shapes
+ * for v3, so they are dropped rather than read.
+ */
+const LEGACY_PREFIXES = ['pokoin.cardPriceHistory.v1.', 'pokoin.cardPriceHistory.v2.'];
 /** As fresh as the sold slices it is drawn with. */
 export const CARD_PRICE_HISTORY_TTL_MS = CARD_SALES_TTL_MS;
 const MEMORY_CAP = 32;
 /** One copy per card, window and facet: the oldest of these keys goes first. */
 const STORE_CAP = 40;
 /**
- * The facet the server answers for nobody asked: what a `fields=graph` window
- * of no `cmCondition`/`cmLanguage` holds. A key with no facet in it is exactly
- * this one, so what is already stored is read as the default facet, never lost.
+ * The selection the server answers for nobody named one: what a `fields=graph`
+ * window of no `cmCondition`/`cmLanguage` and no `pkCondition`/`pkLanguage`
+ * holds, which is the desk's own first selection. A key with no facet in it is
+ * exactly this one, so what is already stored is read as the default facet, never
+ * lost.
  */
 const DEFAULT_CONDITION = 'NM';
 const DEFAULT_LANGUAGE = 'EN';
+/** A released chip: the grade or language the desk says "any" for. */
+const ANY_FACET = 'ANY';
 const memory = new Map();
 
 function store() {
@@ -58,10 +73,17 @@ function keyOf(cardId, rangeKey, { reverse, condition, language } = {}) {
 
 /** The key's two facet words, uppercased: an absent one is the default. */
 function facetOf(condition, language) {
-  return [
-    String(condition || DEFAULT_CONDITION).trim().toUpperCase(),
-    String(language || DEFAULT_LANGUAGE).trim().toUpperCase(),
-  ];
+  return [facetWord(condition, DEFAULT_CONDITION), facetWord(language, DEFAULT_LANGUAGE)];
+}
+
+/**
+ * One facet word as the key spells it. Nothing said is the desk's default; the
+ * empty word it holds for a released chip is `ANY`, which is another selection and
+ * never the default one — an answer of every grade is not an answer of Near Mint.
+ */
+function facetWord(value, fallback) {
+  if (value === undefined || value === null) return fallback;
+  return String(value).trim().toUpperCase() || ANY_FACET;
 }
 
 /**
@@ -71,7 +93,8 @@ function facetOf(condition, language) {
  */
 function entryFacetMatches(entry, condition, language) {
   const [floor, code] = facetOf(condition, language);
-  const stored = (value) => (value == null || value === '' ? null : String(value).trim().toUpperCase());
+  const stored = (value) => (value === undefined || value === null
+    ? null : String(value).trim().toUpperCase() || ANY_FACET);
   const storedFloor = stored(entry.condition);
   const storedCode = stored(entry.language);
   return (storedFloor === null || storedFloor === floor) && (storedCode === null || storedCode === code);
@@ -144,9 +167,9 @@ function peek(cardId, rangeKey, freshOnly, options = {}) {
 
 /**
  * `{ reverse: true }` is the reverse-holo window: another key, another answer.
- * `{ condition, language }` is the Cardmarket facet of the same read: an answer
- * of another floor or another language is not this window, neither under its key
- * nor under this one, and the default facet keeps the key it always had.
+ * `{ condition, language }` is the desk selection the window was read for: an
+ * answer of another floor or another language is not this window, neither under its
+ * key nor under this one, and the default selection keeps the key it always had.
  */
 export function peekCardPriceHistory(cardId, rangeKey, options) {
   return peek(cardId, rangeKey, true, options);
@@ -202,7 +225,7 @@ function pruneStoredPriceHistory(keep = STORE_CAP) {
       if (!key) {
         continue;
       }
-      if (key.startsWith(LEGACY_PREFIX)) {
+      if (LEGACY_PREFIXES.some((prefix) => key.startsWith(prefix))) {
         legacy.push(key);
       } else if (key.startsWith(PREFIX)) {
         rows.push([key, savedAtOf(local.getItem(key))]);

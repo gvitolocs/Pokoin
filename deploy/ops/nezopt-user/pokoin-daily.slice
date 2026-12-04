@@ -1,0 +1,9 @@
+# ~/.config/systemd/user/pokoin-daily.slice
+# Joint ceiling for the scopes of scripts/run-all-cardtrader-daily.sh: each stage has its own MemoryMax,
+# this caps them together. The dump is always finished before the sold stages start (the script checks it),
+# so the largest moment is the 14G Magic stage alone, or the dump next to cards or artwork.
+[Unit]
+Description=Pokoin nightly CardTrader stages (joint memory ceiling)
+[Slice]
+MemoryMax=18G
+MemorySwapMax=0

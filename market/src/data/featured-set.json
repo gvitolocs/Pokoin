@@ -1,1 +1,7 @@
-{ "newCardsSet": "Delta Reign", "aliases": ["delta reign"], "updated": "2026-11-13" }
+{
+  "newCardsSet": "Delta Reign",
+  "aliases": ["delta reign"],
+  "updated": "2026-11-13",
+  "lede": "Mega Rayquaza ex is back for the first time since Ancient Origins.",
+  "western": true
+}

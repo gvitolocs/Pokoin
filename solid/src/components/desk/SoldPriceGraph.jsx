@@ -13,14 +13,17 @@ import {
   soldDateLocale,
   soldFilterShowsAll,
   soldFilterValue,
+  soldGraphAxisExtent,
   soldGraphDateWindow,
   soldGraphGapSegments,
   soldGraphHoverRows,
   soldGraphNearDay,
+  soldGraphOffScale,
   soldGraphRangeBounds,
   soldGraphRangeDays,
   soldGraphScale,
   soldGraphSpansYears,
+  soldGraphTailBridge,
   soldGraphTipMods,
   soldGraphTone,
   soldGraphY,
@@ -30,6 +33,11 @@ import {
 
 function stopSoldPointer(event) {
   event.stopPropagation();
+}
+
+/** The arrow a clamped point is drawn with: its tip points at the axis edge. */
+function soldGraphOffMark(x, y) {
+  return `M ${x - 4} ${y + 8.5} L ${x} ${y + 1.5} L ${x + 4} ${y + 8.5} Z`;
 }
 
 /** Where this browser remembers which source keys are turned off. */
@@ -171,10 +179,11 @@ export default function SoldPriceGraph(props) {
   // the visitor picked, drawn under the current one on the same scale and dates.
   // props.onRemoveOverlay(key) takes one off, props.color paints the current one.
   const overlays = () => (Array.isArray(props.overlays) ? props.overlays : []).filter((row) => Array.isArray(row?.days) && row.days.length);
-  // props.sources = [{ key, label, short, color, dashed, gapDays, carry, days }]:
-  // one line per other price source, Pokoin's own listings among them.
-  // props.nowPoint is the cheapest live Pokoin listing today, props.range the
-  // window the history was read for, and props.onRange(key) asks for another one.
+  // props.sources = [{ key, label, short, color, dashed, gapDays, carry, days,
+  // lastObservedDay, lastListing }]: one line per other price source, Pokoin's own
+  // listings among them.
+  // props.nowPoint is the cheapest live Pokoin listing of the pick today, props.range
+  // the window the history was read for, and props.onRange(key) asks for another one.
   // Without them the chart is the one that has always been here: the sold median
   // and its overlays.
   const bounds = createMemo(() => soldGraphRangeBounds(props.range));
@@ -191,6 +200,8 @@ export default function SoldPriceGraph(props) {
       dashed: Boolean(row.dashed),
       gapDays: Number(row.gapDays) || 0,
       carry: ['onOrBefore', 'none'].includes(row.carry) ? row.carry : 'near',
+      lastObservedDay: String(row.lastObservedDay || ''),
+      lastListing: row.lastListing || null,
       isSource: true,
       days: soldGraphRangeDays(row.days, bounds())
         .map((day) => ({ day: String(day.day), value: Number(day.pkn ?? day.value) || 0 }))
@@ -240,7 +251,16 @@ export default function SoldPriceGraph(props) {
     const box = size();
     // Sold days and source days together: every series shares one scale and one
     // date range, so the lines can be read against each other.
+    const tailOf = new Map(others
+      .filter((row) => row.isSource)
+      .map((row) => [row.key, soldGraphTailBridge(row.days, row.lastObservedDay, bounds())]));
     const every = [...rows, ...others.flatMap((row) => row.days)];
+    // A source whose price stopped while it kept answering is carried to the day
+    // it was last observed, and the range holds that day too even though no price
+    // is quoted for it.
+    for (const pair of tailOf.values()) {
+      if (pair) every.push(pair[1]);
+    }
     if (!every.length || !box) return null;
     const width = box.w;
     const height = box.h;
@@ -256,10 +276,29 @@ export default function SoldPriceGraph(props) {
     // A sold day prices in `medianPkn`, a source day in `value`.
     const price = (row) => Number(row.value ?? row.medianPkn) || 0;
     const dayMs = (row) => Date.parse(`${row.day}T00:00:00Z`);
+    // Which series each plotted row belongs to: the axis compares a day only with
+    // the line it is drawn on. Tail-carried and today's point have no line of their
+    // own, so they always hold the scale.
+    const lineOf = new Map();
+    for (const [index, line] of [rows, ...others.map((row) => row.days)].entries()) {
+      for (const row of line) lineOf.set(row, index);
+    }
     const values = every.map((row) => price(row) * factor);
     // Today's Pokoin price is a plotted point like any other, so the scale holds it.
     if (nowOn()) values.push(nowValue() * factor);
-    const scale = soldGraphScale(Math.max(0, ...values), { minStep: factor === 1 ? 10 : 0.01 });
+    const axis = values.map((value, index) => ({
+      value,
+      sampleCount: every[index]?.sampleCount,
+      line: lineOf.get(every[index]),
+    }));
+    const scale = soldGraphScale(soldGraphAxisExtent(axis), { minStep: factor === 1 ? 10 : 0.01 });
+    // A day the axis cannot hold is pinned to its top edge so it stays in the
+    // picture. The flag is what keeps it honest: a different marker at the edge,
+    // and a tooltip that still quotes the price it really sold at.
+    const offScale = new Map();
+    soldGraphOffScale(values, scale.max).forEach((point, index) => {
+      if (point.offScale && every[index]) offScale.set(every[index], true);
+    });
     // The selected range, clipped to the first and last day anything has.
     const window = soldGraphDateWindow(every, bounds());
     if (!window) return null;
@@ -275,6 +314,7 @@ export default function SoldPriceGraph(props) {
     const place = (row) => [
       pad.l + (single ? plotW / 2 : ((dayMs(row) - start) / range) * plotW),
       soldGraphY(price(row) * factor, scale.max, pad.t, plotH),
+      Boolean(offScale.get(row)),
     ];
     const join = (pts) => pts.map(([x, y]) => `${x},${y}`).join(' ');
     // A sold series only has a point on a day it sold. Between two sales the line
@@ -311,9 +351,9 @@ export default function SoldPriceGraph(props) {
     const atDay = others.reduce((map, row) => {
       const marksOfRow = new Map();
       row.days.forEach((day) => {
-        const [x, y] = place(day);
+        const [x, y, off] = place(day);
         const list = marksOfRow.get(String(day.day)) || [];
-        list.push({ day: String(day.day), x, y, color: row.color || '', dashed: Boolean(row.dashed), isSource: Boolean(row.isSource) });
+        list.push({ day: String(day.day), x, y, off, color: row.color || '', dashed: Boolean(row.dashed), isSource: Boolean(row.isSource) });
         marksOfRow.set(String(day.day), list);
       });
       marksOfRow.forEach((list, day) => map.set(day, (map.get(day) || []).concat(list)));
@@ -349,8 +389,12 @@ export default function SoldPriceGraph(props) {
         if (row.isSource) {
           // A source starts at its own first day and ends at its own last one.
           // Where its quotes are further apart than its gap the line breaks and a
-          // faint dotted segment bridges the hole.
+          // faint dotted segment bridges the hole. A series that stopped being
+          // priced while the source went on answering is carried flat to the day
+          // it was last observed, on the same dotted line: the source did not end,
+          // only its market price did.
           const split = soldGraphGapSegments(row.days, row.gapDays);
+          const tail = tailOf.get(row.key);
           return {
             key: row.key,
             color: row.color,
@@ -358,7 +402,7 @@ export default function SoldPriceGraph(props) {
             isSource: true,
             join: row.key === POKOIN_SOURCE.key ? nowJoin : '',
             segments: split.segments.map((run) => join(run.map(place))),
-            bridges: split.bridges.map((pair) => join(pair.map(place))),
+            bridges: [...split.bridges, ...(tail ? [tail] : [])].map((pair) => join(pair.map(place))),
           };
         }
         const pts = row.days.map(place);
@@ -440,7 +484,18 @@ export default function SoldPriceGraph(props) {
     };
     const sources = underLines()
       .filter((row) => row.isSource)
-      .map((row) => ({ key: row.key, label: row.label, kind: 'source', color: row.color, dashed: row.dashed, gapDays: row.gapDays, carry: row.carry, days: row.days }));
+      .map((row) => ({
+        key: row.key,
+        label: row.label,
+        kind: 'source',
+        color: row.color,
+        dashed: row.dashed,
+        gapDays: row.gapDays,
+        carry: row.carry,
+        lastObservedDay: row.lastObservedDay,
+        lastListing: row.lastListing,
+        days: row.days,
+      }));
     // Pokoin with a line of its own is one of the source rows above. With none it
     // is one value, today: its row joins the list only when the guide stands on
     // the last day of the range, and is left out before that.
@@ -465,6 +520,9 @@ export default function SoldPriceGraph(props) {
       formatValue: rowValue,
       formatDay: (iso) => formatSoldDayWithYear(iso, soldDateLocale(), geo?.withYear),
       endDay: tipEndDay(),
+      // The same window the plot carries the line across, so a day the picture
+      // leaves out is not one the hover explains.
+      bounds: bounds(),
     });
   });
 
@@ -701,7 +759,24 @@ export default function SoldPriceGraph(props) {
                       <Show when={row.lead}><polyline points={row.lead} class="sold-graph-carry" /></Show>
                       <polyline points={row.line} />
                       <Show when={row.tail}><polyline points={row.tail} class="sold-graph-carry" /></Show>
-                      <Show when={row.solo}><circle cx={row.solo[0]} cy={row.solo[1]} r="3" class="sold-graph-under-dot" /></Show>
+                      {/* A series this range plots once is a dot, and when the axis
+                          ignores its only day that dot sits on the top edge: the
+                          arrow is what says the price is above it, not at it. */}
+                      <Show when={row.solo}>
+                        <Show
+                          when={!row.solo[2]}
+                          fallback={(
+                            <path
+                              d={soldGraphOffMark(row.solo[0], row.solo[1])}
+                              class="sold-graph-off"
+                              stroke="none"
+                              style={{ '--sold-line': row.color }}
+                            />
+                          )}
+                        >
+                          <circle cx={row.solo[0]} cy={row.solo[1]} r="3" class="sold-graph-under-dot" />
+                        </Show>
+                      </Show>
                     </Show>
                   </g>
                 )}
@@ -722,20 +797,41 @@ export default function SoldPriceGraph(props) {
                   class="sold-graph-guide"
                 />
               </Show>
-              {/* Where the guide stands, every other visible line gets a dot for that day. */}
+              {/* Where the guide stands, every other visible line gets a dot for that
+                  day. A day the axis ignores sits on its top edge, so it gets the
+                  arrow instead: a dot there would read as that ceiling price. */}
               <For each={hoverDots()}>
                 {(dot) => (
-                  <circle cx={dot.x} cy={dot.y} r="2.6" class="sold-graph-hover-dot" style={{ '--dot-fill': dot.color }} />
+                  <Show
+                    when={!dot.off}
+                    fallback={(
+                      <path d={soldGraphOffMark(dot.x, dot.y)} class="sold-graph-off" style={{ '--sold-line': dot.color }} />
+                    )}
+                  >
+                    <circle cx={dot.x} cy={dot.y} r="2.6" class="sold-graph-hover-dot" style={{ '--dot-fill': dot.color }} />
+                  </Show>
                 )}
               </For>
               <For each={geo().points} keyed={false}>
                 {(point, index) => (
-                  <circle
-                    cx={point()[0]}
-                    cy={point()[1]}
-                    r={index === hoverIndex() ? 4.4 : (geo().points.length === 1 ? 3.5 : 2.4)}
-                    class={index === hoverIndex() ? 'sold-graph-dot is-active' : 'sold-graph-dot'}
-                  />
+                  <Show
+                    when={point()[2]}
+                    fallback={(
+                      <circle
+                        cx={point()[0]}
+                        cy={point()[1]}
+                        r={index === hoverIndex() ? 4.4 : (geo().points.length === 1 ? 3.5 : 2.4)}
+                        class={index === hoverIndex() ? 'sold-graph-dot is-active' : 'sold-graph-dot'}
+                      />
+                    )}
+                  >
+                    {/* Over the axis top: an arrow pinned to that edge, so a clamped
+                        day never reads as a day that sold for the ceiling. */}
+                    <path
+                      d={soldGraphOffMark(point()[0], point()[1])}
+                      class={index === hoverIndex() ? 'sold-graph-off is-active' : 'sold-graph-off'}
+                    />
+                  </Show>
                 )}
               </For>
               <text x={geo().pad.l} y={geo().height - 7} class="sold-graph-axis">{geo().firstLabel}</text>
@@ -781,6 +877,10 @@ export default function SoldPriceGraph(props) {
                         <i class={['sold-graph-tip-swatch', { 'is-dashed': row.dashed }]} />
                         <span class="sold-graph-tip-label">{row.label}</span>
                         <em class={['sold-graph-tip-value', { 'is-none': row.value == null }]}>{row.text}</em>
+                        {/* What the source has for a day it priced no more, never in place of a price. */}
+                        <Show when={row.sub}>
+                          <em class="sold-graph-tip-sub">{row.sub}</em>
+                        </Show>
                       </span>
                     )}
                   </For>

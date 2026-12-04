@@ -1,6 +1,6 @@
 import { For, Show } from 'solid-js';
 import { inventoryListingHref } from '@market/inventory-listings.js';
-import { lineCopies, lineKeyOf, lineLocation, lineQuantity } from '@market/zero-pick.js';
+import { lineKeyOf, lineLocation, lineQuantity, pickChoices } from '@market/zero-pick.js';
 import { FacetBadges, IssueBadge, linePrice, LocationText, lineWhere, PtPlace, TakeBits } from './zero-bits.jsx';
 
 /**
@@ -38,6 +38,11 @@ export default function ZeroList(props) {
                   const quantity = () => lineQuantity(line());
                   const busy = () => Boolean(props.isBusy?.(line()));
                   const done = () => props.isDone(line());
+                  const chooser = () => pickChoices(line(), { enabled: true });
+                  const pickTitle = () => {
+                    if (done() || !line().ownTaken) return chooser().ownBox.label || 'the box this line names';
+                    return chooser().notice || "That box's copy was already picked for another line; choose another box";
+                  };
                   return (
                     <li
                       class={['zero-row', {
@@ -45,6 +50,7 @@ export default function ZeroList(props) {
                         'has-issue': Boolean(pick().issue),
                         'is-match': props.matches?.has(key()),
                         'is-current': props.current === key(),
+                        'is-blocked': !done() && chooser().blocked,
                       }]}
                       data-zero-line={props.printOnly ? undefined : key()}
                     >
@@ -53,16 +59,35 @@ export default function ZeroList(props) {
                         <span class="zero-row-place">{props.places.get(key())}</span>
                         <strong class={{ 'is-empty': !lineLocation(line()) }}><LocationText item={line()} /></strong>
                         <TakeBits item={line()} />
-                        <Show when={!props.printOnly && !props.readOnly && props.smartLocations === false && !done() && lineCopies(line()).length}>
-                          <span class="zero-box-choice" role="group" aria-label="Picked from another box">
-                            <For each={lineCopies(line())}>
+                        <Show when={!props.printOnly && !props.readOnly && !done() && chooser().choices.length}>
+                          <span class="zero-box-choice" role="group" aria-label="Pick from another box">
+                            <For each={chooser().choices}>
                               {(copy) => (
-                                <button class="btn ghost" type="button" disabled={busy()} onClick={() => props.onPick(line(), copy.listingId)}>
-                                  Pick from {copy.location || 'No location'}
-                                </button>
+                                <Show
+                                  when={copy.eligible}
+                                  fallback={(
+                                    <span
+                                      class="zero-box-off is-out"
+                                      title={copy.taken ? 'Already picked for another line' : 'This box holds fewer copies than this line'}
+                                    >
+                                      from {copy.label}
+                                      <Show when={copy.quantityAvailable != null}> ({copy.quantityAvailable} available)</Show>
+                                      <Show when={copy.taken}> · taken</Show>
+                                      <Show when={!copy.taken && copy.short}> · too few</Show>
+                                    </span>
+                                  )}
+                                >
+                                  <button class="btn ghost" type="button" disabled={busy()} onClick={() => props.onPick(line(), copy.listingId)}>
+                                    Pick from {copy.label}
+                                    <Show when={copy.quantityAvailable != null}> ({copy.quantityAvailable} available)</Show>
+                                  </button>
+                                </Show>
                               )}
                             </For>
                           </span>
+                        </Show>
+                        <Show when={!props.printOnly && !props.readOnly && !done() && chooser().notice}>
+                          <span class="zero-no-other" role="status">{chooser().notice}</span>
                         </Show>
                       </span>
                       <span class="zero-row-name">
@@ -70,6 +95,7 @@ export default function ZeroList(props) {
                           <a href={inventoryListingHref(line())}><strong>{line().name}</strong></a>
                         </Show>
                         <Show when={line().nameEn}><small>{line().nameEn}</small></Show>
+                        <Show when={props.pickedFromOf?.(line())}><span class="zero-picked-from">{props.pickedFromOf(line())}</span></Show>
                         <Show when={!props.printOnly && props.notes?.[key()]}>
                           <span class="zero-inventory-note" role="status">{props.notes[key()]}</span>
                         </Show>
@@ -91,19 +117,26 @@ export default function ZeroList(props) {
                           <button
                             class={['btn', 'zero-pick-btn', { ghost: done(), on: done() }]}
                             type="button"
-                            disabled={busy()}
+                            disabled={busy() || (Boolean(line().ownTaken) && !done())}
+                            title={pickTitle()}
                             aria-pressed={done() ? 'true' : 'false'}
                             onClick={() => (done() ? props.onUndo(line()) : props.onPick(line()))}
                           >
                             {busy() ? 'Saving…' : done() ? 'Undo' : 'Pick'}
                           </button>
-                          <Show when={!done() && lineCopies(line()).length}>
+                          <Show when={!done() && chooser().offers.length}>
                             <button class="btn ghost" type="button" disabled={busy()} onClick={() => props.onSwap(line())}>Other box…</button>
+                          </Show>
+                          <Show when={!done() && chooser().blocked && props.onUnavailable}>
+                            <button class="btn zero-unavailable" type="button" disabled={busy()} onClick={() => props.onUnavailable(line())}>
+                              Mark unavailable
+                            </button>
                           </Show>
                           <Show
                             when={pick().issue}
                             fallback={<button class="btn ghost" type="button" onClick={() => props.onIssue(line())}>Report issue</button>}
                           >
+                            <button class="btn ghost" type="button" onClick={() => props.onIssue(line())}>Edit issue</button>
                             <button class="btn ghost" type="button" onClick={() => props.onClearIssue(line())}>Clear issue</button>
                           </Show>
                         </span>

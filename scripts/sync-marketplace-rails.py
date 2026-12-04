@@ -3,7 +3,7 @@
 """
 from __future__ import annotations
 
-from datetime import datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 import json
 import os
 from pathlib import Path
@@ -116,7 +116,8 @@ TILE_SQL = r"""
     coalesce(w.sold_7d, 0) AS "sold7d",
     coalesce(w.new_7d, 0) AS "new7d",
     coalesce(w.sold_value_eur_7d, 0) AS "soldGmvEur",
-    w.median_sold_eur AS "medianSoldEur"
+    w.median_sold_eur AS "medianSoldEur",
+    coalesce(cache.eligible_listing_count, 0) AS "cardtraderEligibleListingCount"
 """
 
 
@@ -185,6 +186,8 @@ def now_iso() -> str:
 
 
 def tiles_from_cards(cards: list[dict]) -> list[dict]:
+    stamp_trend(cards)
+    stamp_quote(cards)
     out = []
     seen = set()
     for card in cards or []:
@@ -197,6 +200,8 @@ def tiles_from_cards(cards: list[dict]) -> list[dict]:
 
 
 def rail(rail_id: str, cards: list, meta: dict | None = None) -> dict:
+    stamp_trend(cards)
+    stamp_quote(cards)
     return {"id": rail_id, "cards": cards or [], "meta": meta or {}, "updated_at": now_iso()}
 
 
@@ -303,6 +308,313 @@ def has_tile_price(card: dict) -> bool:
     except (TypeError, ValueError):
         amount = 0
     return amount > 0
+
+
+TREND_WINDOW_DAYS = 7
+# A chip needs this many DISTINCT positive sold-data days in EACH 7-day window (the
+# last week and the week before it). Two days was one lucky trade against one unlucky
+# trade, so a quiet market changed colour every few days; five says the median moved
+# across a real stretch of both weeks. TREND_MIN_DAYS is the ONE definition — the
+# tile re-checks the counts it ships with, so a payload stamped by an older, looser
+# rule cannot draw a badge either.
+TREND_MIN_DAYS = 5
+
+
+def _median(values: list[float]) -> float:
+    ordered = sorted(values)
+    n = len(ordered)
+    if not n:
+        return 0.0
+    mid = n // 2
+    if n % 2:
+        return ordered[mid]
+    return (ordered[mid - 1] + ordered[mid]) / 2.0
+
+
+def _as_date(value) -> date | None:
+    if isinstance(value, datetime):
+        return value.date()
+    if isinstance(value, date):
+        return value
+    text = str(value or "").strip()[:10]
+    try:
+        return date.fromisoformat(text)
+    except ValueError:
+        return None
+
+
+def sold_trend(recent, baseline):
+    """The weekly sold-median move WITH THE EVIDENCE BEHIND IT, or None when thin.
+
+    Returns {"pct", "recentDays", "baselineDays"}; the day counts are how many
+    positive sale-day medians actually went into each window, so a consumer can
+    re-check TREND_MIN_DAYS itself instead of trusting a figure stamped by an older
+    release. None when either window is missing, thin (fewer than TREND_MIN_DAYS
+    such days) or has no positive baseline — so a card that barely traded draws no
+    chip instead of a fabricated move. A market that held flat is exactly 0.0.
+    """
+    def positives(values):
+        out = []
+        for raw in values or []:
+            try:
+                value = float(raw)
+            except (TypeError, ValueError):
+                continue
+            if value > 0:
+                out.append(value)
+        return out
+
+    recent_vals = positives(recent)
+    baseline_vals = positives(baseline)
+    if len(recent_vals) < TREND_MIN_DAYS or len(baseline_vals) < TREND_MIN_DAYS:
+        return None
+    was = _median(baseline_vals)
+    if was <= 0:
+        return None
+    return {
+        "pct": round((_median(recent_vals) / was - 1.0) * 100.0, 2),
+        "recentDays": len(recent_vals),
+        "baselineDays": len(baseline_vals),
+    }
+
+
+def sold_trend_pct(recent, baseline):
+    """Percent change of the median sold price: the recent window vs the baseline.
+
+    None when `sold_trend` finds the move too thin to show — see it for the rule.
+    """
+    trend = sold_trend(recent, baseline)
+    return None if trend is None else trend["pct"]
+
+
+def sold_trend_map(rows, *, today=None):
+    """Bucket batched (card_id, day, median_pkn) rows into {card_id: evidence}.
+
+    The recent window is the last TREND_WINDOW_DAYS calendar days ending `today`
+    (the latest observed sale day when not given, so a market that lags real
+    time still trends on its own data); the baseline is the equal window before
+    it. Days are keyed, so the counts are DISTINCT sale days and a duplicated row
+    cannot inflate them. A card with too few such days in either window yields no
+    entry.
+    """
+    parsed = []
+    latest = None
+    for row in rows or []:
+        cid = str(row.get("card_id") or "").strip()
+        day = _as_date(row.get("day"))
+        pkn = row.get("median_pkn")
+        if not cid or day is None or pkn is None:
+            continue
+        try:
+            value = float(pkn)
+        except (TypeError, ValueError):
+            continue
+        if value <= 0:
+            continue
+        parsed.append((cid, day, value))
+        if latest is None or day > latest:
+            latest = day
+    anchor = _as_date(today) if today is not None else latest
+    if anchor is None:
+        return {}
+    recent_from = anchor - timedelta(days=TREND_WINDOW_DAYS - 1)
+    baseline_to = recent_from - timedelta(days=1)
+    baseline_from = baseline_to - timedelta(days=TREND_WINDOW_DAYS - 1)
+    buckets: dict[str, dict[str, dict]] = {}
+    for cid, day, value in parsed:
+        if recent_from <= day <= anchor:
+            side = "recent"
+        elif baseline_from <= day <= baseline_to:
+            side = "baseline"
+        else:
+            continue
+        buckets.setdefault(cid, {"recent": {}, "baseline": {}})[side][day] = value
+    out: dict[str, dict] = {}
+    for cid, bucket in buckets.items():
+        trend = sold_trend(list(bucket["recent"].values()), list(bucket["baseline"].values()))
+        if trend is not None:
+            out[cid] = trend
+    return out
+
+
+def psql_sold_median_windows(days: int = 21) -> list[dict]:
+    """Per single card per sale day, the median sold PKN over the last `days`.
+
+    One scan of cardtrader_sold_daily joined to the candidate, keyed to the
+    public card_id so the stamp survives publish_card's ct_id strip. Anchored to
+    the latest observed day so a market that lags still trends on its own window.
+    """
+    sql = f"""
+{session_sql("40s")}
+SELECT row_to_json(t)
+FROM (
+  SELECT
+    c.card_id::text AS card_id,
+    d.observed_day::text AS day,
+    percentile_cont(0.5) WITHIN GROUP (ORDER BY d.median_pkn) AS median_pkn
+  FROM public.cardtrader_sold_daily d
+  JOIN public.marketplace_search_candidates c
+    ON c.ct_id = d.blueprint_id
+  WHERE c.item_kind = 'single'
+    AND c.product_type = 'card'
+    AND d.median_pkn > 0
+    AND d.observed_day >= (SELECT max(observed_day) FROM public.cardtrader_sold_daily) - ({int(days)} - 1)
+  GROUP BY c.card_id, d.observed_day
+) t;
+"""
+    return psql_json_lines(sql, timeout=60)
+
+
+_TREND_CACHE: dict = {}
+
+
+def tile_trend_map() -> dict:
+    if "map" not in _TREND_CACHE:
+        try:
+            _TREND_CACHE["map"] = sold_trend_map(psql_sold_median_windows())
+        except Exception as error:  # noqa: BLE001 - trend is a nicety, never fatal
+            print(f"tile trend skipped: {error}", file=sys.stderr)
+            _TREND_CACHE["map"] = {}
+    return _TREND_CACHE["map"]
+
+
+TREND_PAYLOAD_KEYS = (
+    "trendPct", "trendRecentDays", "trendBaselineDays", "trendFacet",
+    "trend_pct", "trend_recent_days", "trend_baseline_days", "trend_facet",
+)
+
+
+def stamp_trend(cards: list[dict]) -> list[dict]:
+    """Stamp each card with this run's trend and its evidence (in place).
+
+    The obsolete keys are CLEARED when this run found no qualifying trend, so a
+    payload can never keep last release's percentage: what the tile receives is
+    either this run's figure with its day counts, or nothing at all.
+    """
+    trend = tile_trend_map()
+    for card in cards or []:
+        entry = trend.get(str(card.get("card_id") or card.get("id") or ""))
+        for key in TREND_PAYLOAD_KEYS:
+            card.pop(key, None)
+        if entry is None:
+            continue
+        card["trendPct"] = entry["pct"]
+        card["trendRecentDays"] = entry["recentDays"]
+        card["trendBaselineDays"] = entry["baselineDays"]
+    return cards
+
+
+# PH-C051: the Ask/Bid quote comes from the SAME function the Rust tile builders
+# call (public.marketplace_tile_quote), so "cheapest listing / best buy offer" is
+# one definition. One batched fetch per build (NULL = the whole catalogue), cached,
+# degrades to {} if the function is not applied yet.
+QUOTE_PAYLOAD_KEYS = (
+    "askListingId", "askPricePkn", "askCondition", "askLanguage", "offers",
+    "bidPkn", "bidCondition", "bidLanguage", "bids",
+)
+
+
+def _quote_number(value):
+    try:
+        amount = float(value)
+    except (TypeError, ValueError):
+        return None
+    return round(amount, 2) if amount > 0 else None
+
+
+def quote_row_to_payload(row: dict) -> dict:
+    """Map one marketplace_tile_quote row to the payload's camelCase keys (pure)."""
+    return {
+        "askListingId": str(row.get("ask_listing_id") or ""),
+        "askPricePkn": _quote_number(row.get("ask_price_pkn")),
+        "askCondition": str(row.get("ask_condition") or ""),
+        "askLanguage": str(row.get("ask_language") or ""),
+        "offers": int(row.get("offers") or 0),
+        "bidPkn": _quote_number(row.get("bid_pkn")),
+        "bidCondition": str(row.get("bid_condition") or ""),
+        "bidLanguage": str(row.get("bid_language") or ""),
+        "bids": int(row.get("bids") or 0),
+    }
+
+
+def apply_quote(card: dict, quote: dict | None) -> dict:
+    """Copy the quote fields onto a tile dict in place; no quote leaves it alone."""
+    if quote:
+        for key in QUOTE_PAYLOAD_KEYS:
+            card[key] = quote.get(key)
+    return card
+
+
+_SAFE_CARD_ID = re.compile(r"[A-Za-z0-9:_-]{1,80}")
+
+
+def sql_text_array(values: list[str]) -> str:
+    """Inline a validated text[] literal for psql (no bind parameters here). Any id
+    outside the public-card-id alphabet is dropped, so a catalogue row can never
+    break the SQL string."""
+    parts: list[str] = []
+    for value in values:
+        text = str(value)
+        if _SAFE_CARD_ID.fullmatch(text):
+            parts.append("'" + text + "'")
+    return "ARRAY[" + ",".join(parts) + "]::text[]" if parts else "'{}'::text[]"
+
+
+def psql_tile_quote_map(ids: list[str]) -> dict:
+    # PH-C051 N2: the function REQUIRES the ids — no NULL whole-catalogue call. The
+    # nightly stamp passes exactly the cards it is building, so every read is a bounded
+    # `card_id = any(...)` index/bitmap scan, never a seq-scan of the listings book.
+    if not ids:
+        return {}
+    sql = f"""
+{session_sql("40s")}
+SELECT row_to_json(t)
+FROM (
+  SELECT card_id, ask_listing_id, ask_price_pkn, ask_condition, ask_language,
+         offers, bid_pkn, bid_condition, bid_language, bids
+  FROM public.marketplace_tile_quote({sql_text_array(ids)})
+) t;
+"""
+    rows = psql_json_lines(sql, timeout=60)
+    out: dict[str, dict] = {}
+    for row in rows or []:
+        cid = str(row.get("card_id") or "").strip()
+        if cid:
+            out[cid] = quote_row_to_payload(row)
+    return out
+
+
+_QUOTE_CACHE: dict = {"map": {}, "done": set()}
+
+
+def tile_quote_map(ids: list[str]) -> dict:
+    # Incremental: fetch only the ids this build has not queried yet, so many rails
+    # each stamping a page of cards stay bounded index reads rather than one giant
+    # array. An id with no quote is remembered in `done` so it is not re-queried.
+    cache = _QUOTE_CACHE
+    cache.setdefault("map", {})
+    cache.setdefault("done", set())
+    wanted = [str(i) for i in ids if i not in (None, "")]
+    missing = [i for i in wanted if i not in cache["done"]]
+    if missing:
+        try:
+            cache["map"].update(psql_tile_quote_map(missing))
+        except Exception as error:  # noqa: BLE001 - quote is a nicety, never fatal
+            print(f"tile quote skipped: {error}", file=sys.stderr)
+        cache["done"].update(missing)
+    return cache["map"]
+
+
+def stamp_quote(cards: list[dict]) -> list[dict]:
+    """Attach the Ask/Bid quote to each card dict from the batched function (in place)."""
+    ids = [str(card.get("card_id") or card.get("id") or "") for card in cards or []]
+    quotes = tile_quote_map(ids)
+    if not quotes:
+        return cards
+    for card in cards or []:
+        apply_quote(card, quotes.get(str(card.get("card_id") or card.get("id") or "")))
+    return cards
+
 
 
 BASIC_ENERGY_RE = re.compile(

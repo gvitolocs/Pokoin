@@ -919,6 +919,12 @@ const ALLOWED_METADATA_KEYS: &[&str] = &[
     "ctId",
 ];
 
+/// A search string that is an email address, typed or percent-escaped.
+fn query_is_an_account(value: &Value) -> bool {
+    let text = value.as_str().unwrap_or_default().to_lowercase();
+    text.contains('@') || text.contains("%40")
+}
+
 fn event_weight(event_type: &str) -> Option<i64> {
     WEIGHTS
         .iter()
@@ -932,7 +938,34 @@ pub fn clean_metadata(value: &Value) -> Value {
         return Value::Object(out);
     };
     for (key, raw) in object {
-        if !ALLOWED_METADATA_KEYS.contains(&key.as_str()) || raw.is_null() {
+        if raw.is_null() {
+            continue;
+        }
+        // The three journey keys are not free text and not this route's own
+        // fields: they are the same two browser ids and the same route pattern
+        // `POST /api/marketplace-ux-event` stores, cleaned by that route's
+        // rules, so a printing gesture can be read in journey order next to the
+        // steps around it. A value that fails the rule is dropped here too.
+        match key.as_str() {
+            "sessionId" | "visitorId" => {
+                if let Some(id) = raw.as_str().and_then(super::ux_events::clean_id) {
+                    out.insert(key.clone(), Value::String(id));
+                }
+                continue;
+            }
+            "path" => {
+                if let Some(route) = super::ux_events::clean_path(Some(raw)) {
+                    out.insert(key.clone(), Value::String(route));
+                }
+                continue;
+            }
+            // A query that is an address is not a search for a card. The journey
+            // endpoint refuses these too, and `query` is on this allowlist only for
+            // the search gesture, so the same text would land in one table alone.
+            "query" if query_is_an_account(raw) => continue,
+            _ => {}
+        }
+        if !ALLOWED_METADATA_KEYS.contains(&key.as_str()) {
             continue;
         }
         match raw {
@@ -997,7 +1030,11 @@ pub async fn marketplace_event(
             .collect();
         object.insert("source".into(), Value::String(source));
     }
-    let metadata = clean_metadata(&metadata_source);
+    let mut metadata = clean_metadata(&metadata_source);
+    // The three journey keys are the journey route's keys and they ride its switch:
+    // while no steps are stored there is nothing to read a card gesture next to, so
+    // a card event carries its own metadata only.
+    super::ux_events::drop_journey_keys(&mut metadata, super::ux_events::ux_events_enabled());
     let weight = event_weight(&event_type).unwrap_or(0);
     let uid = claims.map(|claims| claims.uid);
 
@@ -1183,6 +1220,84 @@ mod tests {
         assert_eq!(cleaned["tags"], json!(["a", "b"]));
         assert!(cleaned.get("secretField").is_none());
         assert!(cleaned.get("ctId").is_none());
+    }
+
+    /// The pairing this change exists for: the three keys `journeyContext` puts
+    /// on every card event are the values the journey route stores, so they ride
+    /// the same two rules and reach the row.
+    #[test]
+    fn a_card_event_keeps_the_journey_keys_that_pair_it_with_a_step() {
+        let session = "0f2c".repeat(8);
+        let visitor = "ab12".repeat(8);
+        let kept = clean_metadata(&json!({
+            "sessionId": session,
+            "visitorId": visitor,
+            "path": "/marketplace/:lang/cards/:cardId",
+            "query": "charizard",
+        }));
+        assert_eq!(kept["sessionId"], json!(session));
+        assert_eq!(kept["visitorId"], json!(visitor));
+        assert_eq!(kept["path"], json!("/marketplace/:lang/cards/:cardId"));
+        assert_eq!(kept["query"], json!("charizard"));
+
+        // A pathname that names a person is not a route and a near-miss id is not
+        // an id: those keys are dropped, the event and its other keys are not.
+        let refused = clean_metadata(&json!({
+            "sessionId": "short",
+            "visitorId": "alice@example.com",
+            "path": "/marketplace/en/users/alice",
+            "name": "Mewtwo ex",
+        }));
+        assert!(refused.get("sessionId").is_none(), "{refused}");
+        assert!(refused.get("visitorId").is_none(), "{refused}");
+        assert!(refused.get("path").is_none(), "{refused}");
+        assert_eq!(refused["name"], json!("Mewtwo ex"));
+    }
+
+    /// The switch's half of the same pairing: `clean_metadata` is the rule and
+    /// stays the rule, and what the route composes with it is the journey switch.
+    /// A card event built while no steps are stored keeps its own keys only.
+    #[test]
+    fn a_card_event_without_journey_storage_loses_the_three_borrowed_keys() {
+        let pair = "0f2c".repeat(8);
+        let mut stored = clean_metadata(&json!({
+            "sessionId": pair,
+            "visitorId": pair,
+            "path": "/marketplace/:lang/cards/:cardId",
+            "name": "Mewtwo ex",
+            "query": "mewtwo",
+        }));
+        crate::handlers::ux_events::drop_journey_keys(&mut stored, false);
+        for field in crate::handlers::ux_events::UX_JOURNEY_FIELDS {
+            assert!(stored.get(*field).is_none(), "{field} outlived the switch");
+        }
+        assert_eq!(stored["name"], json!("Mewtwo ex"), "the event survives");
+        assert_eq!(stored["query"], json!("mewtwo"));
+
+        let mut paired = clean_metadata(&json!({ "sessionId": pair, "name": "Mewtwo ex" }));
+        crate::handlers::ux_events::drop_journey_keys(&mut paired, true);
+        assert_eq!(
+            paired["sessionId"],
+            json!(pair),
+            "steps are stored to pair with"
+        );
+    }
+
+    /// The journey route refuses an address as a search query; this allowlist kept
+    /// it, so the same text landed in one table and not the other.
+    #[test]
+    fn a_card_event_query_keeps_a_name_and_loses_an_address() {
+        let kept = clean_metadata(&json!({ "query": "charizard ex" }));
+        assert_eq!(kept["query"], json!("charizard ex"));
+        for address in [
+            "alice@example.com",
+            "alice%40example.com",
+            "ALICE%40pokoin.com",
+        ] {
+            let cleaned = clean_metadata(&json!({ "query": address, "name": "Charizard ex" }));
+            assert!(cleaned.get("query").is_none(), "{address}: {cleaned}");
+            assert_eq!(cleaned["name"], json!("Charizard ex"), "the event survives");
+        }
     }
 
     #[test]

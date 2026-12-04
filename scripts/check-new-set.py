@@ -113,6 +113,46 @@ def is_single(card):
     return card.get('itemKind') == 'single' and card.get('productType') == 'card'
 
 
+def coverage_step(singles, keys, present, absent):
+    """(ok, detail): a single counts when any of `keys` is non-empty after trimming."""
+    missing = [c for c in singles if not any(str(c.get(key) or '').strip() for key in keys)]
+    if not missing:
+        return True, f'{len(singles)} of {len(singles)} singles {present}'
+    shown = '; '.join(f"{c.get('number', '')} {c.get('name', '')}".strip() for c in missing[:10])
+    extra = len(missing) - len(missing[:10])
+    return False, f'{len(missing)} of {len(singles)} singles {absent}: {shown}' + (f' (+{extra} more)' if extra else '')
+
+
+def sample_singles(singles):
+    """First, middle and last single in the order the page returns them, no repeats."""
+    if not singles:
+        return []
+    indices = []
+    for index in (0, (len(singles) - 1) // 2, len(singles) - 1):
+        if index not in indices:
+            indices.append(index)
+    return [singles[index] for index in indices]
+
+
+def is_cardmarket_product(url):
+    """True only for a product page: /Products/Singles/<set>/<product>, or /Products?idProduct=<id>."""
+    parsed = urllib.parse.urlsplit(url or '')
+    host = (parsed.hostname or '').lower()
+    if host != 'cardmarket.com' and not host.endswith('.cardmarket.com'):
+        return False
+    params = urllib.parse.parse_qs(parsed.query)
+    if 'searchString' in params:
+        return False
+    segments = [segment for segment in parsed.path.split('/') if segment]
+    for index in range(len(segments) - 1):
+        if segments[index:index + 2] == ['Products', 'Singles']:
+            return len(segments) - index >= 4
+    if segments and segments[-1] == 'Products':
+        id_product = params.get('idProduct', [''])[0]
+        return bool(re.fullmatch(r'[0-9]+', id_product)) and int(id_product) > 0
+    return False
+
+
 def cdn_url(path):
     return urllib.parse.urljoin(CDN, (path or '').replace('/card-images/', '', 1))
 
@@ -204,6 +244,31 @@ def run(name, game='pokemon'):
     elif ok:
         members = {card_key(p) for p in version.get('printings') or []}
         report(card_id in members, 'version set (name groups)', f'{card_id}: {version.get("version") or "absent"}, {len(members)} printings; CLIP artwork groups are Pokémon-only')
+    if pokemon:
+        ok, detail = coverage_step(singles, ('artist', 'illustrator'), 'have an artist', 'have no artist')
+        report(ok, 'artist', detail)
+    else:
+        skip('artist', 'artists are Pokémon-only; the API returns none for this game')
+    if pokemon:
+        ok, detail = coverage_step(singles, ('artLayout', 'art_layout'), 'have an artwork layout', 'have no artwork layout')
+        report(ok, 'artwork layout', detail)
+    else:
+        skip('artwork layout', 'Pokémon-only')
+    samples = sample_singles(singles)
+    product_links, cardmarket_missing = 0, False
+    for sample in samples:
+        match, ok = attempt('cardmarket link', lambda picked=sample: request(query('/api/cardmarket-matches', game, id=card_key(picked), format='json')))
+        if not ok:
+            cardmarket_missing = True
+            continue
+        link = (match or {}).get('primary') or ''
+        if is_cardmarket_product(link):
+            product_links += 1
+        else:
+            cardmarket_missing = True
+            report(False, 'cardmarket link', f'{card_key(sample)} {sample.get("name", "")} opens a search: {link or "no link returned"}')
+    if not cardmarket_missing:
+        report(True, 'cardmarket link', f'{product_links} of {len(samples)} sampled singles open a product page')
     by_name, ok = attempt('search index', lambda: request(query('/api/marketplace-suggest', game, q=card.get('name', ''), limit=24)))
     if ok:
         report(card_id in suggest_ids(by_name), 'search index (one sample)', f'{card_id} by card name')

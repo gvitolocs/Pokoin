@@ -32,6 +32,8 @@ Run it before you commit a `pokoin-rust/` change. The change is everything from 
 - `cargo test -p <crate>` on each touched crate. The `*_flow` tests skip themselves without `POKOIN_TEST_DATABASE_URL`; `--db` starts `postgres:17-alpine` as `pokoin-check-pg-<pid>` on a free port, as in the header of `crates/commerce/tests/zero_picks_flow.rs`, and removes that container on exit
 - `shellcheck` on changed shell scripts, `actionlint` on changed workflows, `gitleaks` on the changed files
 
+The `gitleaks` step scans with `.gitleaks.toml` as it is on the base commit, not the branch's copy, so a branch cannot allowlist its own leak, and it passes `--ignore-gitleaks-allow`, so an inline `gitleaks:allow` marker on an added line does not hide a finding; `.diffgate-oracle` makes diffgate refuse a change to that file unless the lead waives `oracle-changed`. CI's secret scan (`scripts/ci-secret-scan.sh`) also refuses an added marker or a `.gitleaksignore`.
+
 A step whose tool is missing, or that has nothing to look at, is printed as `SKIPPED` with its reason. It is never counted as passed. The run ends with one table (step, result, seconds) and exits 1 if any step failed, 2 if it refused to start.
 
 A change to `pokoin-rust/Cargo.toml`, `Cargo.lock`, the toolchain file or `.cargo/` has a workspace-wide effect. The check says so and leaves it to the GitHub `test` job.
@@ -45,7 +47,7 @@ A change to `pokoin-rust/Cargo.toml`, `Cargo.lock`, the toolchain file or `.carg
 - **shellcheck:** the same line rule as rustfmt.
 - **actionlint, gitleaks, diffgate:** the whole changed file (or, for diffgate, the whole diff).
 
-`scripts/check-fast.test.sh` proves these rules on a throwaway repo and needs no network.
+`scripts/check-fast.test.sh` proves these rules on a throwaway repo and needs no network. `scripts/check-fast-gitleaks.test.sh` proves the gitleaks step on throwaway repos with real gitleaks: it takes the policy from the base commit, so a branch that allowlists its own key still fails, and it ignores inline `gitleaks:allow` markers.
 
 ### Disk
 
@@ -54,6 +56,12 @@ nezopt's disk also holds production (`docs/RUST_RUNTIME.md`, "Build disk on nezo
 - builds in one shared target, `$POKOIN_CHECK_TARGET` (default `~/.cache/pokoin-check-target`), never `pokoin-rust/target` in the worktree
 - refuses to start (exit 2) with less than `POKOIN_CHECK_MIN_FREE_GB` (default 50) free where that target lives
 - runs each cargo step in `systemd-run --user --scope -p MemoryMax=8G -p CPUQuota=400%` when systemd is available
+- shares that target between worktrees without mixing their builds: before the cargo steps it touches the tracked crate roots
+  (`src/lib.rs`, `src/main.rs`, `build.rs`) of this tree, so cargo rebuilds this tree's workspace crates whatever the target last
+  saw (a warm run is slower than a run that reused another tree's build). The worktree that used the target last is recorded in
+  `.check-fast-last-worktree` inside it, and one line is printed when that was another worktree. A lock file, `.check-fast.lock`,
+  held from just before the first cargo step to the end of the last one (and recording the holder's worktree) makes an overlapping run
+  wait (`POKOIN_CHECK_LOCK_WAIT` seconds, default 3600, then exit 2 naming the holder)
 
 Delete the shared target when it grows past about 40 GB. Do not run `cargo test --workspace` on nezopt by hand; check single crates.
 

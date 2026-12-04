@@ -9,6 +9,7 @@ import { legacyDashboardHref } from '@market/punchouts.js';
 import { warmRecentsRail } from '@market/recents-rail.js';
 import { isDashboardHost } from '@market/scan-api.js';
 import { subscribeOriginDown } from '@market/working-page.js';
+import { trackJourney, trackPageView } from '@market/ux-journey.js';
 import { getChatDock, openChatList, subscribeChatDock } from '@market/chat-dock-store.js';
 import '@market/chat-dock.css';
 import Chrome from './components/Chrome.jsx';
@@ -33,11 +34,23 @@ function RoutePending() {
   return <div class="page desk" style={{ 'min-height': '100vh' }} role="status" aria-busy="true" />;
 }
 
+// The placeholder can repaint on the same failure; a route error is one step.
+let routeErrorTracked = null;
+
 function RouteError(props) {
   // A route chunk from an older release that this version no longer has:
   // public/chunk-reload.js reloads once the file or a newer shell is live.
   const updating = Boolean(window.__pokoinChunkReload?.(props.error));
   if (!updating) reportClientError(props.error, signedIn());
+  // The step says a route failed to render and names the error class: the
+  // message itself is a stack of internals and belongs in the journal, not here.
+  if (routeErrorTracked !== props.error) {
+    routeErrorTracked = props.error;
+    trackJourney('error_shown', {
+      type: 'route_error',
+      code: String(props.error?.code || props.error?.name || 'route_error'),
+    });
+  }
   const detail = String(props.error?.message || props.error || '').slice(0, 200);
   if (updating) {
     return (
@@ -152,10 +165,12 @@ export default function App(props) {
   // marketplace home keeps today's full document load. Crossing into the
   // marketplace home stays in this shell.
   let seenPath = untrack(() => location.pathname);
+  trackPageView(seenPath);
   createEffect(() => location.pathname, (pathname) => {
     if (pathname === seenPath) return;
     const prev = seenPath;
     seenPath = pathname;
+    trackPageView(pathname);
     if (gameSwitchReloads(prev, pathname)) window.location.reload();
   }, { defer: true });
   const route = () => (

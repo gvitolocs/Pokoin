@@ -105,20 +105,30 @@ export function promoLogoSrc(banner, { pokemon = false } = {}) {
   return '';
 }
 
+/**
+ * The featured-set slide. A missing lede never falls back to the CTA text:
+ * the hero would print the button sentence twice.
+ */
+export function featuredPromoBanner(config) {
+  const title = String(config?.newCardsSet || '').trim();
+  return {
+    slug: title.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, ''),
+    series: 'Pokémon',
+    title,
+    lede: String(config?.lede || '').trim() || 'Every card from the newest set, priced and ready to trade.',
+    cta: 'Explore cards from this expansion',
+    western: config?.western === true,
+  };
+}
+
 /** Current expansions on the home promo carousel (five slides). */
 export const PROMO_BANNERS = [
-  {
-    slug: featuredSet.newCardsSet.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, ''),
-    series: 'Pokémon',
-    title: featuredSet.newCardsSet,
-    lede: 'Explore cards from this expansion.',
-    cta: 'Explore cards from this expansion',
-  },
+  featuredPromoBanner(featuredSet),
   {
     slug: 'mega-evolution',
     series: 'Mega Evolution',
     title: 'Mega Evolution',
-    lede: 'The first Mega Evolution set is on the floor. Chase Mega Lucario ex.',
+    lede: 'Megas are back: Mega Gardevoir ex and Mega Lucario ex, worth three Prizes each.',
     cta: 'Explore cards from this expansion',
     western: true,
   },
@@ -126,7 +136,7 @@ export const PROMO_BANNERS = [
     slug: 'phantasmal-flames',
     series: 'Mega Evolution',
     title: 'Phantasmal Flames',
-    lede: 'The second Mega Evolution set is on the floor. Chase Mega Charizard X ex.',
+    lede: 'Mega Charizard X ex burns blue: 90 damage for every Fire Energy it throws.',
     cta: 'Explore cards from this expansion',
     western: true,
   },
@@ -134,7 +144,7 @@ export const PROMO_BANNERS = [
     slug: 'black-bolt',
     series: 'Black & White',
     title: 'Black Bolt',
-    lede: 'Unova returns in black. Zekrom ex and the chase holos.',
+    lede: 'All of Unova, split in two. Zekrom ex is the only Black White Rare on this side.',
     cta: 'Explore cards from this expansion',
     western: true,
   },
@@ -142,7 +152,7 @@ export const PROMO_BANNERS = [
     slug: 'white-flare',
     series: 'Black & White',
     title: 'White Flare',
-    lede: 'Unova in white. Reshiram ex and the set’s secret rares.',
+    lede: 'The white half of Unova, crowned by Reshiram ex and its Black White Rare.',
     cta: 'Explore cards from this expansion',
     western: true,
   },

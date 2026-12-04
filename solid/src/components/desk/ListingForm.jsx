@@ -24,6 +24,8 @@ import {
   CUSTOM_PRICING,
   drawerChipSplit,
   editListingBody,
+  listingAskProblem,
+  listingCreateBody,
   listingFormEdited,
   listingFormState,
   listingSaveOutcome,
@@ -55,6 +57,7 @@ import { suggestPriceFromSlices } from '@market/scan-pricing.js';
 import { priceInputFromPkn } from '@market/seller-currency.js';
 import { Action, track } from '@market/track.js';
 import { MAX_LISTING_PHOTOS, photoFileToJpeg } from '@market/user-photos.js';
+import { trackJourney } from '@market/ux-journey.js';
 import { authReady, authUser, getBearer, signedIn } from '../../stores/auth.js';
 import { sellerCurrency, sellerSettings } from '../../stores/buyer.js';
 import { authSession, profile } from '../../stores/session.js';
@@ -157,6 +160,7 @@ export default function ListingForm(props) {
   let priceFocused = false;
   let currencyManual = false;
   let boxTouched = false;
+  let listingStarted = false;
   let formEl;
   let errorEl;
   const [currency, setCurrency] = createSignal(untrack(sellerCurrency));
@@ -484,6 +488,7 @@ export default function ListingForm(props) {
     const fresh = rowEditorReset(editing);
     priceTyped = fresh.priceTyped;
     boxTouched = fresh.boxTouched;
+    listingStarted = false;
     setOwnLocation(fresh.ownLocation);
     setStockBoxes(fresh.stockBoxes);
     setStockReady(fresh.stockReady);
@@ -511,6 +516,14 @@ export default function ListingForm(props) {
   // The drawer asks "Discard your changes?" before it opens another row.
   createEffect(edited, (dirty) => {
     if (drawer()) props.onFieldEdit?.(dirty);
+    // This form is mounted on every card desk, so it appearing is not a step.
+    // The first field the seller changes is a listing begun.
+    if (dirty && !isEditing() && !listingStarted) {
+      listingStarted = true;
+      trackJourney('listing_started', { type: drawer() ? 'drawer' : 'desk' }, {
+        cardId: Number(publicCardId(untrack(card))),
+      });
+    }
   });
 
   // [preferredLanguage, langKey, editingId]
@@ -710,8 +723,9 @@ export default function ListingForm(props) {
   function editDraft() {
     const amount = amountPkn();
     const quantity = Number.parseInt(qty(), 10);
-    if (!Number.isFinite(amount) || amount <= 0 || !Number.isSafeInteger(quantity) || quantity < 1 || quantity > 99) {
-      setError('Enter a valid price and quantity.');
+    const problem = listingAskProblem(amount, quantity);
+    if (problem) {
+      setError(problem);
       return null;
     }
     const flags = chips();
@@ -808,8 +822,9 @@ export default function ListingForm(props) {
     if (editing && !edit) return;
     const amount = amountPkn();
     const quantity = Number.parseInt(qty(), 10);
-    if (!Number.isFinite(amount) || amount <= 0 || !Number.isSafeInteger(quantity) || quantity < 1 || quantity > 99) {
-      setError('Enter a valid price and quantity.');
+    const problem = listingAskProblem(amount, quantity);
+    if (problem) {
+      setError(problem);
       return;
     }
     const flags = chips();
@@ -847,46 +862,35 @@ export default function ListingForm(props) {
           graded: flags.graded,
         });
       }
-      const fields = {
-        condition: condition(),
-        language: language(),
-        pricePkn: amount,
-        quantityAvailable: quantity,
-        signed: false,
-        reverse: foil() === 'reverse',
-        firstEdition: flags.firstEd,
-        foilState: foil(),
-        sealed: flags.sealed,
-        graded: flags.graded,
-        gradingCompany: flags.graded ? company().trim() : null,
-        grade: flags.graded ? grade().trim() : null,
-        certificationId: flags.graded ? cert().trim() : null,
-        shippingAvailable: flags.shipping,
-        reserveAvailable: false,
-        nftAvailable: false,
-        sellerComment: comment().trim(),
-        ...(!editing || (stockReady() && ownLocation() !== null) ? { location: locationValue() } : {}),
-        source: 'pokoin_user_listing',
-        cardName: row.name,
-        cardImageUrl: row.heroImageUrl || row.imageUrl || '',
-        setName: props.identity.set,
-        collectorNumber: props.identity.number,
-      };
       const saved = editing
         ? await updateListing(id, edit, token)
-        : await createListing({
+        : await createListing(listingCreateBody({
           cardId: publicCardId(row),
           sellerName: sellerName(),
           sellerCountry: shipFromCountry(),
-          shipFromCountry: shipFromCountry(),
-          sellerReputationLabel: 'New',
-          targets: {
-            pokoin: targets?.pokoin !== false,
-            cardtrader: targets?.cardtrader === true,
-          },
-          ...fields,
-        }, token);
+          targets,
+          amount,
+          quantity,
+          condition: condition(),
+          language: language(),
+          foil: foil(),
+          flags,
+          comment: comment(),
+          company: company(),
+          grade: grade(),
+          cert: cert(),
+          location: locationValue(),
+          cardName: row.name,
+          cardImageUrl: row.heroImageUrl || row.imageUrl || '',
+          setName: props.identity.set,
+          collectorNumber: props.identity.number,
+        }), token);
       track(Action.sell, row);
+      if (!editing) {
+        trackJourney('listing_published', {
+          type: targets?.cardtrader ? 'pokoin_and_cardtrader' : 'pokoin',
+        }, { cardId: Number(publicCardId(row)) });
+      }
       // One click, one order: the listing first, then the pricing it follows.
       const pricing = pricingPick();
       let pricedPkn = null;
@@ -940,6 +944,10 @@ export default function ListingForm(props) {
         props.onListed?.({ remove: true, id: pendingId });
       }
     } catch (err) {
+      trackJourney('error_shown', {
+        type: 'listing_save',
+        code: String(err?.code || (err?.status ? `http_${err.status}` : 'listing_failed')),
+      });
       if (pendingId) props.onListed?.({ remove: true, id: pendingId });
       if (err.status === 401) {
         navigate(authFrom(props.fromPath));

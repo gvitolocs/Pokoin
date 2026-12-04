@@ -64,19 +64,21 @@ pub async fn cards(pool:&PgPool,ids:&[i64],game:&str)->Result<Vec<Value>,sqlx::E
  where c.card_id=any($1::bigint[])"#).bind(ids).fetch_all(pool).await?;
  let mut rows=rows.into_iter().map(|r|r.0).collect::<Vec<_>>();
  // The pool is already this game's database. Every game reads its own cache;
- // a database without the view is "no prices", not a failed request.
+    // a database without the quote function is "no prices", not a failed request.
  let ct_ids=rows.iter().filter_map(|r|positive_id(&text(r,&["ct_id"]))).collect::<Vec<_>>();
  let public_ids=ids.iter().map(i64::to_string).collect::<Vec<_>>();
  let prices=if game=="pokemon"{
-  let (prices,shades,themes,scans)=tokio::join!(
+        let (prices,shades,themes,scans,quotes)=tokio::join!(
    cache_prices(pool,&ct_ids,&public_ids),
    optional_rows(pool,"marketplace_leftover_art_shades","select to_jsonb(s) from public.marketplace_leftover_art_shades s where ct_id=any($1::bigint[])",&ct_ids),
    optional_rows(pool,"marketplace_leftover_visual_themes","select to_jsonb(t) from public.marketplace_leftover_visual_themes t where ct_id=any($1::bigint[])",&ct_ids),
-   optional_rows(pool,"marketplace_leftover_lang_scans",LANG_SCANS_SQL,&ct_ids)
+   optional_rows(pool,"marketplace_leftover_lang_scans",LANG_SCANS_SQL,&ct_ids),
+   tile_quote(pool,&public_ids)
   );
   let shades:HashMap<_,_>=shades?.into_iter().map(|r|(text(&r,&["ct_id"]),r)).collect();
   let themes:HashMap<_,_>=themes?.into_iter().map(|r|(text(&r,&["ct_id"]),r)).collect();
   let scans:HashMap<_,_>=scans?.into_iter().map(|r|(text(&r,&["ct_id"]),text(&r,&["scans"]))).collect();
+        let quotes = quotes;
   for row in &mut rows{
    let ct=text(row,&["ct_id"]);
    if let Some(scans)=scans.get(&ct){row["lang_scans"]=json!(scans)}
@@ -86,6 +88,7 @@ pub async fn cards(pool:&PgPool,ids:&[i64],game:&str)->Result<Vec<Value>,sqlx::E
    }
    row["visual_theme_row"]=themes.get(&ct).cloned().unwrap_or(Value::Null);
   }
+        apply_tile_quote(&mut rows, &quotes);
   prices?
  }else{
   cache_prices(pool,&ct_ids,&public_ids).await?
@@ -135,8 +138,86 @@ pub(crate) fn apply_cache_prices(rows:&mut [Value],prices:&[Value]){
   }
  }
 }
-async fn optional_rows(pool:&PgPool,table:&str,sql:&str,ids:&[i64])->Result<Vec<Value>,sqlx::Error>{
- use std::{sync::{Mutex,OnceLock},time::{Duration,Instant}};
+/// PH-C051 N2b: the per-response batch quote read. One call of the shared
+/// `marketplace_tile_quote(card_ids)` function for the whole page (keyed by
+/// public card id, no per-tile lookup). The quote is a nicety, never a reason to
+/// fail the response: a database without the function, a read past a 300 ms cap,
+/// or any other error leaves the tiles WITHOUT quote fields, and warns at most
+/// once (never to the client).
+async fn tile_quote(pool: &PgPool, public_ids: &[String]) -> Vec<Value> {
+    if public_ids.is_empty() {
+        return vec![];
+    }
+    match fetch_tile_quote(pool, public_ids).await {
+        Ok(rows) => rows,
+        Err(error) => {
+            if !missing_relation(&error) {
+                static WARNED: std::sync::atomic::AtomicBool =
+                    std::sync::atomic::AtomicBool::new(false);
+                if !WARNED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                    tracing::warn!(error=%error,"tile quote read skipped")
+                }
+            }
+            vec![]
+        }
+    }
+}
+async fn fetch_tile_quote(pool: &PgPool, public_ids: &[String]) -> Result<Vec<Value>, sqlx::Error> {
+    // The 300 ms cap is server-side for this one statement: `set local` inside a
+    // transaction, so a slow scan is cancelled rather than held past the response.
+    let mut tx = pool.begin().await?;
+    sqlx::query("set local statement_timeout='300ms'")
+        .execute(&mut *tx)
+        .await?;
+    let rows = sqlx::query_scalar::<_, sqlx::types::Json<Value>>(
+        r#"select to_jsonb(q) from public.marketplace_tile_quote($1::text[]) q"#,
+    )
+    .bind(public_ids)
+    .fetch_all(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(rows.into_iter().map(|r| r.0).collect())
+}
+/// Stamp the batch ask / bid / offers onto each candidate row (snake_case, the
+/// form `react_record` forwards as the quote). A column that is null/absent in
+/// the quote row is left off, so a card with no listing gets no ask key and the
+/// tile falls to "Last sold" / "No offers". Pure and testable.
+pub(crate) fn apply_tile_quote(rows: &mut [Value], quotes: &[Value]) {
+    let by: HashMap<String, Value> = quotes
+        .iter()
+        .map(|q| (text(q, &["card_id"]), q.clone()))
+        .collect();
+    for row in rows {
+        let Some(q) = by.get(&text(row, &["card_id"])) else {
+            continue;
+        };
+        for key in [
+            "ask_listing_id",
+            "ask_price_pkn",
+            "ask_condition",
+            "ask_language",
+            "offers",
+            "bid_pkn",
+            "bids",
+            "bid_condition",
+            "bid_language",
+        ] {
+            if matches!(q.get(key), Some(value) if !value.is_null()) {
+                row[key] = q[key].clone();
+            }
+        }
+    }
+}
+async fn optional_rows(
+    pool: &PgPool,
+    table: &str,
+    sql: &str,
+    ids: &[i64],
+) -> Result<Vec<Value>, sqlx::Error> {
+    use std::{
+        sync::{Mutex, OnceLock},
+        time::{Duration, Instant},
+    };
  type Tables=HashMap<String,(Instant,bool)>;
  static TABLES:OnceLock<Mutex<Tables>>=OnceLock::new();
  let options=pool.connect_options();
@@ -370,6 +451,48 @@ async fn neighbors(pool:&PgPool,set:&str,id:i64,radius:i64)->Result<Vec<(i64,i64
   let decoded=compact::decode::decode(&serde_json::from_slice(&packed).unwrap()).unwrap();
   assert_eq!(decoded,body);
  }
+    #[test]
+    fn cards_get_the_batch_tile_quote_stamped_once() {
+        // PH-C051 D6: one shared batch view read stamps ask/bid/offers onto the row,
+        // which `react_record` then forwards so the tile renders a concrete listing.
+        let mut rows = vec![
+            json!({"card_id":"668126","ct_id":"334063","name":"Levincia"}),
+            json!({"card_id":"111","ct_id":"222","name":"Unlisted"}),
+        ];
+        apply_tile_quote(
+            &mut rows,
+            &[json!({
+              "card_id":"668126","ask_listing_id":"ct-9","ask_price_pkn":650,
+              "ask_condition":"NM","ask_language":"DE","offers":12,
+              "bid_pkn":500,"bid_condition":"EX","bid_language":"EN","bids":3
+            })],
+        );
+        let card = pokoin_catalog::react_record(&rows[0]);
+        assert_eq!(card["askListingId"], json!("ct-9"));
+        assert_eq!(card["askPricePkn"], json!(650));
+        assert_eq!(card["askCondition"], json!("NM"));
+        assert_eq!(card["askLanguage"], json!("DE"));
+        assert_eq!(card["offers"], json!(12));
+        assert_eq!(card["bidPkn"], json!(500));
+        assert_eq!(card["bidCondition"], json!("EX"));
+        assert_eq!(card["bidLanguage"], json!("EN"));
+        assert_eq!(card["bids"], json!(3));
+        // A card with no quote row keeps no ask keys → the client renders the sold form.
+        let bare = pokoin_catalog::react_record(&rows[1]);
+        assert!(bare.get("askListingId").is_none() && bare.get("bidPkn").is_none());
+        // A null bid_pkn (no open buy) is not stamped, so the Bid half stays hidden.
+        let mut only_ask = vec![json!({"card_id":"7"})];
+        apply_tile_quote(
+            &mut only_ask,
+            &[
+                json!({"card_id":"7","ask_listing_id":"a","ask_price_pkn":10,"bid_pkn":null,"bids":0}),
+            ],
+        );
+        let card = pokoin_catalog::react_record(&only_ask[0]);
+        assert_eq!(card["askPricePkn"], json!(10));
+        assert_eq!(card["bids"], json!(0));
+        assert!(card.get("bidPkn").is_none());
+    }
  #[test]fn non_pokemon_cards_take_cache_prices(){
   let mut rows=vec![json!({"card_id":"822658","ct_id":"9001","name":"Sol Ring"})];
   apply_cache_prices(&mut rows,&[json!({
@@ -384,6 +507,21 @@ async fn neighbors(pool:&PgPool,set:&str,id:i64,radius:i64)->Result<Vec<(i64,i64
   assert_eq!(card["hasCardTraderListing"],json!(true));
   assert_eq!(card["inStock"],json!(true));
  }
+    #[test]
+    fn a_failed_quote_read_leaves_tiles_unquoted() {
+        // PH-C051 N2b: tile_quote returns an empty Vec (never Err) when the quote
+        // function is missing or the read is capped, and apply_tile_quote with no
+        // quotes is a no-op — the cards still render, they simply carry no ask / bid.
+        let mut rows = vec![
+            json!({"card_id":"668126","name":"Levincia"}),
+            json!({"card_id":"999","name":"Other"}),
+        ];
+        apply_tile_quote(&mut rows, &[]);
+        let card = pokoin_catalog::react_record(&rows[0]);
+        assert!(card.get("askListingId").is_none() && card.get("bidPkn").is_none());
+        assert_eq!(card["id"], json!("668126"));
+        assert_eq!(card["name"], json!("Levincia"));
+    }
 }
 
 pub async fn localize(pool:&PgPool,rows:&mut [Value],lang:&str,game:&str)->Result<(),sqlx::Error>{

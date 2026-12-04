@@ -172,6 +172,117 @@ export function activeSoldIndex(hover, dayCount) {
 }
 
 /**
+ * A day has to be this far over the median it is measured against before the axis
+ * stops holding it: the other days of its own line, or — when its line is too
+ * short to have a median — the points of every other line on the plot. One pulled
+ * overpriced listing is a seller leaving, not a market day, and it used to flatten
+ * every line that shares the plot.
+ */
+export const SOLD_GRAPH_OUTLIER_FACTOR = 3;
+
+function soldGraphMedian(values) {
+  if (!values.length) {
+    return 0;
+  }
+  const sorted = [...values].sort((left, right) => left - right);
+  const mid = sorted.length >> 1;
+  return sorted.length % 2 ? sorted[mid] : (sorted[mid - 1] + sorted[mid]) / 2;
+}
+
+/**
+ * A line of one or two plotted days has no median of its own to be measured
+ * against: the rest of its line is a single value or nothing at all, so a lone
+ * listing reads as that line's own market.
+ */
+const SOLD_GRAPH_SHORT_LINE_DAYS = 2;
+
+/**
+ * How many points the rest of the plot has to hold to judge such a line at all.
+ * One day against one day, or one day against two, cannot say which side is the
+ * lone listing: below this the plot judges nothing and every point sizes the axis.
+ */
+const SOLD_GRAPH_PLOT_JUDGE_POINTS = 3;
+
+/**
+ * The value the sold axis is sized to, over every plotted point of one graph. A
+ * point is a number or `{ value, sampleCount, line }`, where `line` names the
+ * series it is drawn on; a point quoting no line (today's Pokoin offer) is a
+ * series of one. A point sizes the axis unless it stands alone at its price:
+ *
+ * - Of a line with three or more points, a day whose `sampleCount` is 1 and whose
+ *   price is over `SOLD_GRAPH_OUTLIER_FACTOR` times the median of the other days
+ *   of its own line is ignored for the extent.
+ * - A line with one or two plotted days is measured against the median of all the
+ *   other visible lines' points instead: any of its points over
+ *   `SOLD_GRAPH_OUTLIER_FACTOR` times that median is ignored for the extent, and
+ *   one within it is not. Its sample count plays no part in that — a source that
+ *   answered on a single day is the one listing that is not a market, whether it
+ *   counts the sale or quotes a live price. The rest of the plot has to hold
+ *   `SOLD_GRAPH_PLOT_JUDGE_POINTS` points to be that measure: a short line judged
+ *   by one or two days of somewhere else only says which of two lone days is
+ *   higher, so with fewer both of them size the axis. A short line the plot has
+ *   nothing else to compare with keeps its points for the same reason.
+ *
+ * An ignored point sizes no axis and is still drawn: `soldGraphY` pins it to the
+ * axis top and `soldGraphOffScale` says which points those are, so the marker and
+ * the tooltip carry the price they really are. Only the axis top is decided here —
+ * a low point is never ignored, since the axis starts at zero.
+ */
+export function soldGraphAxisExtent(points) {
+  const list = Array.isArray(points) ? points : [];
+  const valueOf = (point) => Math.max(0, Number(point?.value ?? point) || 0);
+  const lineOf = (point, index) => {
+    const line = point?.line;
+    return line === undefined || line === null ? `#point ${index}` : String(line);
+  };
+  const keys = list.map(lineOf);
+  const values = list.map(valueOf);
+  const lines = new Map();
+  keys.forEach((key, index) => {
+    const group = lines.get(key) || [];
+    group.push(index);
+    lines.set(key, group);
+  });
+  // What the rest of the plot says a line's price is like, and how many points said
+  // it: fewer than a judge's share and the plot measures a short line not at all.
+  const restPoints = new Map();
+  lines.forEach((group, key) => {
+    const rest = [];
+    keys.forEach((other, index) => {
+      if (other !== key) rest.push(values[index]);
+    });
+    restPoints.set(key, rest);
+  });
+  const overFactor = (value, median) => median > 0 && value > median * SOLD_GRAPH_OUTLIER_FACTOR;
+  const ignored = (index) => {
+    const key = keys[index];
+    const group = lines.get(key) || [];
+    const rest = restPoints.get(key) || [];
+    if (group.length <= SOLD_GRAPH_SHORT_LINE_DAYS
+      && rest.length >= SOLD_GRAPH_PLOT_JUDGE_POINTS) {
+      // The plot is the only judge a line this short has, and it is used whole.
+      return overFactor(values[index], soldGraphMedian(rest));
+    }
+    if (Number(list[index]?.sampleCount) !== 1) {
+      return false;
+    }
+    return overFactor(values[index], soldGraphMedian(
+      group.filter((peer) => peer !== index).map((peer) => values[peer]),
+    ));
+  };
+  let max = 0;
+  list.forEach((point, index) => {
+    if (ignored(index)) {
+      return;
+    }
+    if (values[index] > max) {
+      max = values[index];
+    }
+  });
+  return max;
+}
+
+/**
  * Five steps from zero, sized to the data: the smallest 1–2–2.5–5 step (times a
  * power of ten, never under 10) whose fifth tick reaches the highest value. The
  * line always uses at least half the plot's height, so 7,000 PKN reads on a
@@ -204,6 +315,21 @@ export function soldGraphY(value, top, padT, plotH) {
   const v = Math.max(0, Number(value) || 0);
   const ceiling = Number(top) > 0 ? Number(top) : 1;
   return padT + (1 - Math.min(v, ceiling) / ceiling) * plotH;
+}
+
+/**
+ * Which of the plotted points the settled axis cannot hold. A point is a number or
+ * `{ value }`, and the result keeps each one's value with an `offScale` flag: over
+ * the axis top it is `true`, because `soldGraphY` draws such a point pinned to the
+ * edge rather than off the picture. A marker has to say so, or a day that sold for
+ * ten times the axis reads as a day that sold for exactly its ceiling.
+ */
+export function soldGraphOffScale(points, top) {
+  const ceiling = Number(top) > 0 ? Number(top) : 1;
+  return (Array.isArray(points) ? points : []).map((point) => {
+    const value = Math.max(0, Number(point?.value ?? point) || 0);
+    return { value, offScale: value > ceiling };
+  });
 }
 
 export function formatSoldAxisTick(value) {
@@ -342,6 +468,55 @@ export function soldGraphGapSegments(days, gapDays) {
   return { segments, bridges };
 }
 
+/**
+ * The continuation of a source line whose price stopped while the source itself
+ * kept answering: its last drawn point carried flat to `lastObservedDay`, as the
+ * pair a dotted bridge is drawn from. `bounds` is the range the graph draws, so a
+ * day outside it is not reached for. Nothing when the series is empty, when the
+ * day is not one, when it is not after the last point, or when it is outside the
+ * range.
+ */
+export function soldGraphTailBridge(days, lastObservedDay, bounds) {
+  const tail = soldGraphDayMs(lastObservedDay);
+  if (!Number.isFinite(tail)) {
+    return null;
+  }
+  const lo = soldGraphDayMs(bounds?.from);
+  const hi = soldGraphDayMs(bounds?.to);
+  if ((Number.isFinite(lo) && tail < lo) || (Number.isFinite(hi) && tail > hi)) {
+    return null;
+  }
+  const rows = (Array.isArray(days) ? days : []).filter((row) => Number.isFinite(soldGraphDayMs(row?.day)));
+  if (!rows.length) {
+    return null;
+  }
+  const last = rows.reduce((a, b) => (soldGraphDayMs(b.day) > soldGraphDayMs(a.day) ? b : a));
+  return tail > soldGraphDayMs(last.day) ? [last, { ...last, day: String(lastObservedDay) }] : null;
+}
+
+/**
+ * Where a day sits on a line that stopped being priced while its source kept
+ * answering: `'carried'` over the hole the graph draws it across — the very pair
+ * `soldGraphTailBridge` returns, under the same bounds the renderer passes, so a
+ * day the picture leaves out is not one the hover explains — `'ended'` past the
+ * day the source last answered, and `''` when the day is the line's own business:
+ * one it priced, one before it started, or a hole inside its run.
+ */
+function soldGraphTailState(days, day, lastObservedDay, bounds) {
+  const target = soldGraphDayMs(day);
+  const priced = (Array.isArray(days) ? days : [])
+    .map((row) => soldGraphDayMs(row?.day))
+    .filter((ms) => Number.isFinite(ms));
+  if (!priced.length || !Number.isFinite(target) || target <= Math.max(...priced)) {
+    return '';
+  }
+  const tail = soldGraphTailBridge(days, lastObservedDay, bounds);
+  const carried = tail
+    && target > soldGraphDayMs(tail[0].day)
+    && target <= soldGraphDayMs(tail[1].day);
+  return carried ? 'carried' : 'ended';
+}
+
 /** The series day nearest `day`, when it is within `toleranceDays` of it. */
 export function soldGraphNearDay(days, day, toleranceDays = 0) {
   const target = soldGraphDayMs(day);
@@ -446,13 +621,19 @@ export function soldGraphRowPrice(pkn, parts, currency = '') {
  * gap, says which day it starts from when the hover is earlier than that, and
  * otherwise has no data. A source with `carry: 'none'` is read only on a day it
  * quoted itself — a daily offer series has no price to stand for a day it did
- * not reach. The list is capped and the rest is counted.
+ * not reach. A source that reports where it stopped being priced — the
+ * `lastObservedDay` the graph carries its line to — answers every day past its
+ * last price by itself: one the line is carried over says its price is old rather
+ * than that there is no data, and quotes its `lastListing` under that, dated when
+ * the hover is not on the day of the quote; a day past the carry is no data, and
+ * never the stale price. The list is capped and the rest is counted.
  */
 export function soldGraphHoverRows(series, day, {
   cap = SOLD_GRAPH_TIP_ROWS,
   formatValue = (value) => String(value),
   formatDay = (iso) => iso,
   endDay = '',
+  bounds = null,
 } = {}) {
   const rows = [];
   for (const line of (Array.isArray(series) ? series : [])) {
@@ -471,6 +652,11 @@ export function soldGraphHoverRows(series, day, {
     }
     let hit = null;
     let note = '';
+    let sub = '';
+    // A line that says where it stopped being priced answers its own unpriced days.
+    const tail = line.lastObservedDay
+      ? soldGraphTailState(days, day, line.lastObservedDay, bounds)
+      : '';
     if (line.kind === 'sold') {
       hit = days.find((row) => String(row?.day) === String(day)) || null;
       if (!hit) {
@@ -481,6 +667,24 @@ export function soldGraphHoverRows(series, day, {
       if (!hit) {
         note = 'no data';
       }
+    } else if (tail === 'carried') {
+      // The line is drawn over these days at its last price, and nothing was
+      // priced on them: the listing under the row is what the source has.
+      note = 'no recent sale';
+      const listed = line.lastListing;
+      const low = Number(listed?.lowPkn);
+      const askMs = soldGraphDayMs(listed?.day);
+      // One day's ask, so one day's date: the hover that is not on it says which
+      // day it came from, and an earlier day has no quote of its own to show.
+      if (Number.isFinite(low) && low > 0 && Number.isFinite(askMs)
+        && soldGraphDayMs(day) >= askMs) {
+        sub = `lowest listing ${formatValue(low)}`;
+        if (String(listed.day) !== String(day)) {
+          sub += ` (${formatDay(String(listed.day))})`;
+        }
+      }
+    } else if (tail === 'ended') {
+      note = 'no data';
     } else {
       hit = line.carry === 'onOrBefore'
         ? soldGraphDayOnOrBefore(days, day)
@@ -501,6 +705,7 @@ export function soldGraphHoverRows(series, day, {
       picked: Boolean(line.picked),
       value: hit ? Number(hit.value) : null,
       text: hit ? formatValue(Number(hit.value)) : note,
+      sub,
     });
   }
   const shown = rows.slice(0, Math.max(1, Math.trunc(Number(cap)) || SOLD_GRAPH_TIP_ROWS));
