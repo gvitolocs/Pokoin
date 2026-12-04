@@ -379,15 +379,21 @@ slot from the four someone else was waiting for. Standing behind such
 a line is what a client stopped waiting for anyway. The slot is held until the arithmetic
 itself ends, so a valuation that runs past its twelve seconds gives up on the request without
 handing its slot to the next one, which would turn a slow computation into as many concurrent
-copies of itself as there are reloads; a deadline that fires during the reads returns the slot
-with them, because no arithmetic was started to pay for — and ends the game reads it had
-started with them, because a dropped task handle detaches a task instead of stopping it, and a
-valuation that gave its admission back while three card servers were still answering it is a
-way of running more valuations than the process allows. The seller's claim travels with the
-slot, so a valuation refused a slot, refused by its own in-flight one, or cut off while it was
-reading the market gives that seller back with the rest and does not lock them out of the next
-request. Cut off while it was computing is the other half of that sentence, and the sixth
-limit below names it: the claim goes back only when the computation really ends, so that
+copies of itself as there are reloads. A deadline that fires during the market reads hands the
+slot to those reads instead of returning it with the call: a dropped task handle only detaches
+a task, the runtime destroys each read future the next time it polls it, and until it has done
+that for the last of them the rows those reads were inside are still being read on this
+seller's behalf. So the slot and the seller's claim come back when the last reader is destroyed
+rather than when the twelve seconds are up — which is the same rule as the arithmetic, reached
+from the other half of the valuation, and the reason a request that was cut off does not lock
+its seller out of the next one. What no abort reaches is the database: a query already sent is
+not stopped by the application ceasing to wait for it, it runs to its end there, and the pooled
+connection it holds is given back when the driver has cleaned up. That is the seventh limit
+below. The seller's claim travels with the slot, so a valuation refused a slot, refused by its
+own in-flight one, or cut off while it was reading the market gives that seller back once its
+readers are gone and does not lock them out of the next request. Cut off while it was computing
+is the other half of that sentence, and the sixth limit below names it: the claim goes back only
+when the computation really ends, so that
 seller's next request — and, while four such computations hold the four slots, up to three
 other sellers' — answer prices-unavailable until it does. The ceiling is a bound on the *work*,
 not on the input a read accepts: a stored document that holds more than 300 cards — one
@@ -402,7 +408,7 @@ on the rows read. Trimming it to the window would need a different query from th
 rest of the platform prices from, so it stays; it is the remaining cost of this route that
 rises with the sold history rather than with what a seller holds.
 
-**Six limits stay, knowingly.** The first is in the client these writes inherited: it
+**Seven limits stay, knowingly.** The first is in the client these writes inherited: it
 retries a commit the transport lost or that came back retryable, and reruns the whole
 transaction on a conflict, but it never asks whether a write whose acknowledgement went
 missing had landed. A save Firestore stored and could not answer — or answered with a body
@@ -456,3 +462,13 @@ computations overlap so is everyone else who asks. Nothing configures a maximum 
 time, and nothing leaks in it — every one of those computations ends — but how long one takes
 is set by the size of the sold book it was handed, which is the paragraph above this list
 about the read having no lower date bound, not by a bound of its own.
+
+The seventh is what an end of waiting is not. The application stops waiting for a read and the
+runtime destroys the future that was waiting; a query that had already been sent is not
+un-sent by that, it runs to its end in the server that took it, and the connection it was
+carried on returns to the pool when the driver has cleaned up rather than when the request was
+answered. This route sets no statement timeout to cut the server-side half short: the eight and
+four seconds and the twelve are deadlines the application holds itself to, and the rows a game
+database is on its way back with are rows it will send whoever stopped asking. What that costs
+is a connection and that server's time, for as long as one query of that game takes, and it is
+paid whether the request that started it is still waiting or not.
