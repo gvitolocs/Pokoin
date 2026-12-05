@@ -82,6 +82,9 @@ alerts() {
     vinstall -m 644 "$ops/expected-active.txt.example" "$cfg/expected-active.txt"
     say "wrote $cfg/expected-active.txt (units/containers the sentinel expects to be running)"
   fi
+  # The writer record is the repo's file, so a host copy is always replaced, never kept.
+  vinstall -m 644 "$ops/writer-postgres.expected.json" "$cfg/writer-postgres.expected.json"
+  say "wrote $cfg/writer-postgres.expected.json (the recorded docker run of the writer container)"
   for u in pokoin-all-cardtrader-daily.service pokoin-site-map-refresh.service pokoin-overflow-sync.service \
            pokoin-shipping-rates-sync.service pokoin-uptime-mail.service; do
     dropin "$u"

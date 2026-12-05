@@ -234,7 +234,7 @@ spec:
         - name: MARKETPLACE_WRITER_DATABASE_SSL_VERIFY
           value: '1'
         # Every URL here (reads, writes, all satellite games) is the one nezopt
-        # writer (max_connections 120). Per pod: catalog 6 + domain 3 (read and
+        # writer (max_connections 200). Per pod: catalog 6 + domain 3 (read and
         # write share it) + commerce 3 + accounts 4+2 = 18, plus at most one
         # connection per satellite game in use, idle-closed after 30 s.
         # At HPA maxReplicas 4 that is 72; see docs/RUST_RUNTIME.md.

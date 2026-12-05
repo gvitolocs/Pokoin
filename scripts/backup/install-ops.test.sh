@@ -313,6 +313,22 @@ t_sites_pi "$sd"
 t_sites_oracle "$sd"
 t_sites_nezopt "$sd"
 
+# The writer record is the repo's file: alerts installs it over a host copy that already exists,
+# from the verified staging copy of the repo record (install writes nothing, so the call is the proof).
+good_cfg
+mkdir -p "$home/.config/pokoin"
+printf 'a stale host record\n' >"$home/.config/pokoin/writer-postgres.expected.json"
+run "$sd/install-ops-nezopt.sh" alerts
+[[ "$rc_out" == 0 ]] || fail "writer record: alerts install failed ($(cat "$tmp/out"))"
+record_re='writer-postgres\.expected\.json'
+grep -Eq "^install -m 644 $stage_re/[0-9]+/$record_re $home/\.config/pokoin/$record_re\$" "$LOG" \
+  || fail "writer record: the repo record was not installed over the host's copy"
+record_sha="$(sha256sum "$repo/deploy/ops/nezopt-user/writer-postgres.expected.json" | cut -d' ' -f1)"
+grep -Eq "^installsrc $record_sha $stage_re/[0-9]+/$record_re\$" "$LOG" \
+  || fail "writer record: the installed record is not the verified copy"
+no_values "writer record"
+no_stage_left "writer record"
+
 # A newly created alerts.env names the two mail keys only in comments, so it defines neither key (key names only,
 # never an address) and cannot shadow a later file. The template is captured from the ssh stub's stdin.
 mkdir -p "$home/.config/pokoin"

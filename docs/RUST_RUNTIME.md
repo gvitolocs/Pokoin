@@ -52,7 +52,7 @@ New native orders include seller membership for the indexed query. Older seller 
 
 ## Postgres connection budget
 
-The nezopt writer (`pokoin-marketplace-postgres-15t`) has `max_connections` 120 and also hosts all 24 satellite game databases (`pokoin_magic`, `pokoin_one_piece`, …). Every client shares that limit: the Pi, the k3s overflow pods and CronJobs, host scripts, and `docker exec psql`. On 2026-10-14 between 21:10 and 21:18 UTC it refused 1193 connections ("too many clients already"). Idle per-game pools of 4 connections each had piled up: 91 from nezopt itself (192.168.178.55 is nezopt's LAN IP; the Pi is .46), held by ad hoc SSH sessions, plus 27 idle overflow connections.
+The nezopt writer (`pokoin-marketplace-postgres-15t`) has `max_connections` 200 (on the container's command line since it was created on 2026-10-15; also in `postgresql.auto.conf` since 2026-12-05) and also hosts all 24 satellite game databases (`pokoin_magic`, `pokoin_one_piece`, …). Every client shares that limit: the Pi, the k3s overflow pods and CronJobs, host scripts, and `docker exec psql`. On 2026-10-14 between 21:10 and 21:18 UTC the container that ran before this one — `max_connections` 120 — refused 1193 connections ("too many clients already"). Idle per-game pools of 4 connections each had piled up: 91 from nezopt itself (192.168.178.55 is nezopt's LAN IP; the Pi is .46), held by ad hoc SSH sessions, plus 27 idle overflow connections.
 
 How the API sizes its pools:
 
@@ -81,7 +81,7 @@ Ceilings on the writer (sums of caps, not typical use):
 | `search-delta`, `search-reindex` | 2 | Fixed job pools in `jobs/mod.rs` (the writer pool reuses the read pool when the URLs are equal). Explicit caps in the manifest so they never inherit 16/12 from the secret. |
 | Host scripts, `docker exec psql`, ad hoc SSH sessions | unbudgeted | On 2026-10-14, the 91 idle connections from 192.168.178.55 belonged to commands in three SSH sessions from the Mac (opened 20:54:59, 21:00:44, 21:02:27). All three ended at 21:18:39, the same second those connections reset. |
 
-At HPA 4 with two list jobs running, the ceilings add up to about 124, so the limit is still reachable in the worst case. If the overflow has to grow, put PgBouncer in front of the writer (transaction pooling) or raise `max_connections`; don't raise the per-pod caps. To see who holds connections: `docker exec pokoin-marketplace-postgres-15t psql -U pokoin_marketplace -d postgres -c "select client_addr, datname, state, count(*) from pg_stat_activity where backend_type='client backend' group by 1,2,3 order by 4 desc"`. `log_connections` is on, so `docker logs` shows who opened each connection.
+At HPA 4 with two list jobs running, the ceilings add up to about 124 of the writer's 200, so the worst case stays under the limit; it did not when the writer ran at 120, which is the container the 2026-10-14 refusal above was on. If the overflow has to grow, put PgBouncer in front of the writer (transaction pooling) or raise `max_connections`; don't raise the per-pod caps. To see who holds connections: `docker exec pokoin-marketplace-postgres-15t psql -U pokoin_marketplace -d postgres -c "select client_addr, datname, state, count(*) from pg_stat_activity where backend_type='client backend' group by 1,2,3 order by 4 desc"`. `log_connections` is on, so `docker logs` shows who opened each connection.
 
 ## Code map
 
