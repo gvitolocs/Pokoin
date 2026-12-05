@@ -215,7 +215,12 @@ test('PH-C051: a single-card grid tile becomes a stock quote (ask / bid / trend)
 
   // The bar is a ROW OF CONTROLS at the bottom inset, never a full-width strip.
   assert.match(css, /\.tile-quote \.quote-bar \{[^}]*position: absolute;[^}]*bottom: 0/);
-  assert.match(css, /\.tile-quote \.quote-bar \{[^}]*justify-content: space-between/);
+  // A chip keeps its own text: the bar wraps to a second line instead of
+  // shrinking the pill, and the pill clips rather than painting over the Bid.
+  assert.match(css, /\.tile-quote \.quote-bar \{[^}]*flex-wrap: wrap/);
+  assert.doesNotMatch(css, /\.tile-quote \.quote-bar \{[^}]*justify-content: space-between/);
+  assert.match(css, /\.tile-quote \.quote-bid \{[^}]*margin-left: auto/);
+  assert.match(css, /\.tile-quote \.quote-ask,[\s\S]*?overflow: hidden/);
   assert.doesNotMatch(css, /\.tile-quote \.quote-bar\.is-full \.quote-ask \{ flex-basis: 100%; \}/);
   assert.match(css, /\.tile-quote \.quote-bar\.is-full \.quote-ask \{ flex: 0 0 auto; \}/);
   assert.match(css, /\.tile-quote \.quote-ask,[\s\S]*?background: rgb\(0 0 0 \/ 0\.55\)/);
@@ -245,6 +250,10 @@ test('PH-C051: a single-card grid tile becomes a stock quote (ask / bid / trend)
   // The landing rails use the same quote DOM, so home.css carries the mirror.
   assert.match(landing, /\.landing-rail \.tile-quote > \.tile-art \{/);
   assert.match(landing, /\.landing-rail \.tile-quote \.quote-bar \{/);
+  assert.match(landing, /\.landing-rail \.tile-quote \.quote-bar \{[^}]*flex-wrap: wrap/);
+  assert.doesNotMatch(landing, /\.landing-rail \.tile-quote \.quote-bar \{[^}]*justify-content: space-between/);
+  assert.match(landing, /\.landing-rail \.tile-quote \.quote-bid \{[^}]*margin-left: auto/);
+  assert.match(landing, /\.landing-rail \.tile-quote \.quote-ask,[\s\S]*?overflow: hidden/);
   assert.match(landing, /\.landing-rail \.tile-quote \.quote-ask \{[^}]*white-space: nowrap;[^}]*background: #d0202a/);
   assert.match(landing, /\.landing-rail \.tile-quote \.quote-bar\.is-full \.quote-ask \{ flex: 0 0 auto; \}/);
   assert.match(landing, /\.landing-rail \.tile-quote \.quote-trend \{[\s\S]*?background: #161d29;/);

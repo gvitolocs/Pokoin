@@ -1125,10 +1125,11 @@ html:not(.js) .home-rail {
   bottom: 0;
   z-index: 2;
   display: flex;
+  flex-wrap: wrap;
   align-items: flex-end;
-  justify-content: space-between;
   gap: 0.3rem;
-  /* A row of controls inside the art's inset, never a strip over the picture. */
+  /* A row of controls inside the art's inset, never a strip over the picture.
+     Wrapping (not shrinking) keeps a long price inside its own pill. */
   padding: 0 0.45rem 0.45rem;
   pointer-events: none;
 }
@@ -1137,6 +1138,7 @@ html:not(.js) .home-rail {
 .landing-rail .tile-quote .quote-bid {
   flex: 0 1 auto;
   min-width: 0;
+  overflow: hidden;
   pointer-events: auto;
   touch-action: manipulation;
   border: 0;
@@ -1177,6 +1179,9 @@ html:not(.js) .home-rail {
 }
 
 .landing-rail .tile-quote .quote-bid {
+  /* Auto margin (not `justify-content`) holds the Bid right, so a wrapped Bid
+     keeps its side instead of dropping under the Buy pill. */
+  margin-left: auto;
   text-align: right;
   align-items: flex-end;
   border-radius: 10px;
