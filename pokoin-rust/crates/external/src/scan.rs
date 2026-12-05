@@ -85,6 +85,24 @@ impl WorkerRole {
     }
 }
 
+/// Drop a top-level `host` key from a JSON object reply. Any other body,
+/// including JSON without that key, keeps its exact bytes.
+fn without_host_key(content_type: &str, body: Bytes) -> Bytes {
+    if !content_type.trim_start().to_ascii_lowercase().starts_with("application/json") {
+        return body;
+    }
+    let Ok(mut object) = serde_json::from_slice::<serde_json::Map<String, Value>>(&body) else {
+        return body;
+    };
+    if object.shift_remove("host").is_none() {
+        return body;
+    }
+    match serde_json::to_vec(&object) {
+        Ok(bytes) => Bytes::from(bytes),
+        Err(_) => body,
+    }
+}
+
 /// One worker reply, passed through by the route.
 pub struct WorkerReply {
     pub status: u16,
@@ -232,6 +250,7 @@ impl RecognitionClient {
                     if *role == WorkerRole::Primary {
                         self.primary_down_until.store(0, Ordering::Relaxed);
                     }
+                    let bytes = without_host_key(&content_type, bytes);
                     return Ok(WorkerReply {
                         status,
                         content_type,
@@ -322,5 +341,142 @@ mod tests {
         let client = RecognitionClient::disabled();
         assert!(!client.primary_available());
         assert!(client.fallback.is_empty());
+    }
+
+    /// A local worker on port 0. Dropping it stops the server, also when a
+    /// test panics.
+    struct FakeWorker {
+        base: String,
+        task: tokio::task::JoinHandle<()>,
+    }
+
+    impl Drop for FakeWorker {
+        fn drop(&mut self) {
+            self.task.abort();
+        }
+    }
+
+    async fn fake_worker(status: u16, content_type: &'static str, body: &'static str) -> FakeWorker {
+        let app = axum::Router::new().fallback(move || async move {
+            axum::http::Response::builder()
+                .status(status)
+                .header("Content-Type", content_type)
+                .body(axum::body::Body::from(body))
+                .unwrap()
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let task = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        FakeWorker { base: format!("http://{address}"), task }
+    }
+
+    /// A base URL whose port refuses connections: bound, then released.
+    async fn refused_base() -> String {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        drop(listener);
+        format!("http://{address}")
+    }
+
+    fn strings_in(value: &Value, out: &mut Vec<String>) {
+        match value {
+            Value::String(text) => out.push(text.clone()),
+            Value::Array(items) => items.iter().for_each(|item| strings_in(item, out)),
+            Value::Object(map) => map.iter().for_each(|(key, item)| {
+                out.push(key.clone());
+                strings_in(item, out);
+            }),
+            _ => {}
+        }
+    }
+
+    #[tokio::test]
+    async fn health_uses_neutral_keys_and_coarse_errors() {
+        let up = fake_worker(200, "application/json", "{\"ok\":true}").await;
+        let client = RecognitionClient::new(up.base.clone(), refused_base().await);
+        let (ok, payload) = client.health().await;
+        println!("health payload: {payload}");
+        assert!(ok);
+        let workers = payload["workers"].as_object().unwrap();
+        let keys: Vec<&str> = workers.keys().map(String::as_str).collect();
+        assert_eq!(keys, ["primary", "fallback"]);
+        assert_eq!(workers["primary"]["ok"], json!(true));
+        assert!(workers["primary"]["ms"].is_u64());
+        assert_eq!(workers["fallback"], json!({ "ok": false, "error": "unreachable" }));
+        let mut texts = Vec::new();
+        strings_in(&payload, &mut texts);
+        for text in texts {
+            assert!(!text.contains("127.0.0.1") && !text.contains("http"), "{text}");
+        }
+    }
+
+    #[tokio::test]
+    async fn health_reports_a_non_200_status_code() {
+        let down = fake_worker(503, "application/json", "{}").await;
+        let client = RecognitionClient::new(down.base.clone(), String::new());
+        let (ok, payload) = client.health().await;
+        assert!(!ok);
+        let primary = &payload["workers"]["primary"];
+        assert_eq!(primary["ok"], json!(false));
+        assert_eq!(primary["status"], json!(503));
+        assert!(primary["ms"].is_u64());
+        assert_eq!(payload["workers"]["fallback"], json!({ "ok": false, "error": "not_configured" }));
+    }
+
+    #[tokio::test]
+    async fn forward_failure_has_only_the_fixed_message() {
+        let client = RecognitionClient::new(refused_base().await, refused_base().await);
+        let error = client.forward("/catalogs", "GET", &[], None, None, "203.0.113.9").await.err().unwrap();
+        assert_eq!(error.status, 503);
+        assert_eq!(error.message, "Card recognition is unavailable right now. Try again in a moment.");
+    }
+
+    #[tokio::test]
+    async fn forward_drops_a_top_level_host_key() {
+        let worker = fake_worker(200, "application/json", "{\"ok\":true,\"host\":\"x\",\"hits\":[]}").await;
+        let client = RecognitionClient::new(worker.base.clone(), String::new());
+        let reply = client.forward("/identify", "GET", &[], None, None, "203.0.113.9").await.unwrap();
+        assert_eq!(reply.status, 200);
+        assert_eq!(reply.content_type, "application/json");
+        let body: Value = serde_json::from_slice(&reply.body).unwrap();
+        assert!(body.get("host").is_none());
+        assert_eq!(body, json!({ "ok": true, "hits": [] }));
+    }
+
+    #[tokio::test]
+    async fn forward_keeps_bytes_without_a_host_key() {
+        const RAW: &str = "{ \"ok\": true,\n  \"hits\": [ {\"host\": \"nested\"} ] }";
+        let worker = fake_worker(200, "application/json; charset=utf-8", RAW).await;
+        let client = RecognitionClient::new(worker.base.clone(), String::new());
+        let reply = client.forward("/identify", "GET", &[], None, None, "203.0.113.9").await.unwrap();
+        assert_eq!(&reply.body[..], RAW.as_bytes());
+        assert_eq!(reply.content_type, "application/json; charset=utf-8");
+    }
+
+    #[tokio::test]
+    async fn forward_does_not_touch_non_json_bodies() {
+        const RAW: &str = "{\"host\":\"x\"}";
+        let worker = fake_worker(200, "text/plain", RAW).await;
+        let client = RecognitionClient::new(worker.base.clone(), String::new());
+        let reply = client.forward("/identify", "GET", &[], None, None, "203.0.113.9").await.unwrap();
+        assert_eq!(&reply.body[..], RAW.as_bytes());
+    }
+
+    #[tokio::test]
+    async fn forward_labels_the_answering_worker() {
+        let primary = fake_worker(200, "application/json", "{\"ok\":true}").await;
+        let fallback = fake_worker(200, "application/json", "{\"ok\":true}").await;
+        let client = RecognitionClient::new(primary.base.clone(), fallback.base.clone());
+        let reply = client.forward("/catalogs", "GET", &[], None, None, "203.0.113.9").await.unwrap();
+        assert_eq!(reply.worker, WorkerRole::Primary);
+        assert_eq!(reply.worker.as_str(), "primary");
+
+        let broken = fake_worker(502, "application/json", "{}").await;
+        let client = RecognitionClient::new(broken.base.clone(), fallback.base.clone());
+        let reply = client.forward("/catalogs", "GET", &[], None, None, "203.0.113.9").await.unwrap();
+        assert_eq!(reply.worker, WorkerRole::Fallback);
+        assert_eq!(reply.worker.as_str(), "fallback");
     }
 }
