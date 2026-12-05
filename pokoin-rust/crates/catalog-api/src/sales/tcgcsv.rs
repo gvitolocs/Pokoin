@@ -54,6 +54,38 @@ fn pool(history: bool) -> Option<PgPool> {
     .clone()
 }
 
+/// The `tcgplayerConditions` leg's own pool, built the same lazy way as `pool` and
+/// from the same `TCGCSV_DATABASE_URL` and `TCGCSV_DATABASE_SSL` (no variable of
+/// its own: a database that is not configured is not configured for either leg).
+/// The history pool holds one connection, so the two TCGplayer legs of one request
+/// would queue on it, and a slow condition statement could cost the `tcgplayer` leg
+/// its 5 s acquire — a line missing for the price of a sibling's query.
+fn condition_pool() -> Option<PgPool> {
+    static CONDITIONS: OnceLock<Option<PgPool>> = OnceLock::new();
+    CONDITIONS
+        .get_or_init(|| {
+            let url = std::env::var("TCGCSV_DATABASE_URL")
+                .ok()
+                .filter(|v| !v.trim().is_empty())?;
+            let mut options = PgConnectOptions::from_str(&url).ok()?;
+            options = if std::env::var("TCGCSV_DATABASE_SSL").as_deref() == Ok("0") {
+                options.ssl_mode(PgSslMode::Disable)
+            } else {
+                options.ssl_mode(PgSslMode::VerifyFull)
+            };
+            options = options
+                .options([("statement_timeout", "5000")])
+                .application_name("pokoin-tcgcsv-conditions");
+            Some(
+                PgPoolOptions::new()
+                    .max_connections(1)
+                    .acquire_timeout(Duration::from_secs(5))
+                    .connect_lazy_with(options),
+            )
+        })
+        .clone()
+}
+
 /// The products and categories the card maps to, defaults included.
 async fn mapped_products_categories(
     pool: &PgPool,
@@ -469,7 +501,7 @@ async fn condition_rows(
 /// products the `tcgplayer` leg reads, in the grade and language the desk's
 /// `cmCondition`/`cmLanguage` chips name, over the asked range. Nothing is read
 /// before the leg knows it can answer: a game that is not Pokémon, a chip it has
-/// no name for, no history pool, a card that maps to no product and a database
+/// no name for, no condition pool, a card that maps to no product and a database
 /// without `tcg_condition_daily` are each an error the caller turns into the
 /// block's status, and none of them reaches Postgres (PH-02).
 ///
@@ -493,7 +525,7 @@ pub async fn read_tcgplayer_conditions(
     let Some(condition) = history_sources::tcg_condition_of(cm_condition) else {
         return Err(TcgConditionFailure::UnsupportedCondition);
     };
-    let Some(pool) = pool(true) else {
+    let Some(pool) = condition_pool() else {
         return Err(TcgConditionFailure::Unconfigured);
     };
     let (products, _) = mapped_products_categories(&pool, game, card_id)
