@@ -858,3 +858,129 @@ test('a listing quote nobody can date is not carried to the tooltip', () => {
   assert.equal(series({ lowPkn: 140.87 }).lastListing, null, 'an answer that names no day');
   assert.equal(series({ day: 'later', lowPkn: 140.87 }).lastListing, null, 'an answer whose day is not one');
 });
+
+/**
+ * The `fields=graph` answer of one grade: TCGplayer's market price of the desk's
+ * picked condition, beside the all-conditions series the line used before.
+ */
+const TP_CONDITIONS = {
+  source: 'tcgplayer/conditions',
+  status: 'ok',
+  productId: 662185,
+  variant: 'Holofoil',
+  language: 'EN',
+  condition: 'SP',
+  conditionIsFloor: false,
+  soldLast30Days: 3,
+  days: [
+    { day: '2026-12-01', marketPkn: 1234.5, quantitySold: 1 },
+    { day: '2026-11-30', marketPkn: 1180, quantitySold: 2 },
+    { day: '2026-11-29', marketPkn: null, quantitySold: 0 },
+  ],
+};
+
+/** The TCGplayer line of one answer: the first key of `HISTORY`, today and then. */
+const tpLineOf = (leg, facet) => priceSourceSeries(
+  leg === undefined ? HISTORY : { ...HISTORY, tcgplayerConditions: leg },
+  facet,
+)[0];
+
+test('a picked condition makes the TCGplayer line that grade’s own', () => {
+  const tp = tpLineOf(TP_CONDITIONS, { tpCondition: 'SP' });
+  assert.equal(tp.key, 'tcgplayer', 'the same line, not one added beside it');
+  assert.deepEqual({ label: tp.label, short: tp.short }, { label: 'TCGplayer · SP', short: 'TP·SP' });
+  // The leg's days, oldest first, the day it did not price left out.
+  assert.deepEqual(tp.days, [{ day: '2026-11-30', pkn: 1180 }, { day: '2026-12-01', pkn: 1234.5 }]);
+  // Colour, line style, gap and carry stay TCGplayer's, and the weekly answer
+  // still moves the gap with the week it is thinned into.
+  assert.deepEqual(
+    { color: tp.color, dashed: tp.dashed, gapDays: tp.gapDays, carry: tp.carry },
+    { color: '#8ab4ff', dashed: false, gapDays: 10, carry: 'near' },
+  );
+  assert.equal(priceSourceSeries({ ...HISTORY, bucket: 'week', tcgplayerConditions: TP_CONDITIONS },
+    { tpCondition: 'SP' })[0].gapDays, 17);
+  // One TCGplayer line and no new legend entry: the keys are exactly the ones the
+  // same answer without the leg draws.
+  assert.deepEqual(
+    priceSourceSeries({ ...HISTORY, tcgplayerConditions: TP_CONDITIONS }, { tpCondition: 'SP' })
+      .map((row) => row.key),
+    priceSourceSeries(HISTORY).map((row) => row.key),
+  );
+});
+
+test('the grade the line is named for is the desk chip, in the desk spelling', () => {
+  // The chips hold `sp` and `Poor`; the words on the line are the desk's five
+  // grades, `Poor` as the desk lists it, exactly as the offers line says it.
+  const sp = tpLineOf(TP_CONDITIONS, { tpCondition: 'sp' });
+  assert.deepEqual({ label: sp.label, short: sp.short }, { label: 'TCGplayer · SP', short: 'TP·SP' });
+  // The word is the pick's, never the leg's own spelling.
+  assert.equal(tpLineOf({ ...TP_CONDITIONS, condition: 'poor' }, { tpCondition: 'Poor' }).label, 'TCGplayer · Poor');
+  assert.equal(tpLineOf({ ...TP_CONDITIONS, condition: 'Poor' }, { tpCondition: 'Poor' }).short, 'TP·Poor');
+  // A word that is not one of the desk's grades is nobody's pick: no renaming of a
+  // line the answer did not narrow.
+  for (const word of ['EX', 'Mint', 'any']) {
+    assert.equal(tpLineOf(TP_CONDITIONS, { tpCondition: word }).label, 'TCGplayer', word);
+  }
+});
+
+test('the all-conditions line stays when the grade was not picked or not priced', () => {
+  const today = priceSourceSeries(HISTORY)[0];
+  const stayed = (leg, facet, why) => {
+    const tp = tpLineOf(leg, facet);
+    assert.deepEqual(
+      { label: tp.label, short: tp.short, days: tp.days },
+      { label: 'TCGplayer', short: 'TP', days: today.days },
+      why,
+    );
+  };
+  // "Any condition" is the released chip: the ask sends the default floor for it,
+  // so the leg beside this answer is a grade nobody pressed.
+  stayed(TP_CONDITIONS, { tpCondition: '' }, 'any condition');
+  stayed(TP_CONDITIONS, {}, 'nothing said');
+  // A status that is not `ok` is no answer, whatever days it carries with it.
+  for (const status of ['empty', 'no_condition_data', 'unavailable', 'unsupported_language', 'unsupported_game', 'unconfigured']) {
+    stayed({ ...TP_CONDITIONS, status }, { tpCondition: 'SP' }, status);
+  }
+  // An older API never answers the leg.
+  stayed(undefined, { tpCondition: 'SP' }, 'no leg at all');
+  stayed(null, { tpCondition: 'SP' }, 'a leg that is not there');
+  stayed({ ...TP_CONDITIONS, days: [] }, { tpCondition: 'SP' }, 'a leg with no days');
+  // Nothing sold in the window is not a priced grade either, and a leg of days
+  // without a single market price has no line to draw.
+  for (const sold of [0, null, undefined, '0']) {
+    stayed({ ...TP_CONDITIONS, soldLast30Days: sold }, { tpCondition: 'SP' }, `soldLast30Days ${sold}`);
+  }
+  stayed({ ...TP_CONDITIONS, days: [{ day: '2026-12-01', marketPkn: null }] }, { tpCondition: 'SP' }, 'no priced day');
+  stayed({ ...TP_CONDITIONS, days: [{ day: '2026-12-01', marketPkn: 0 }] }, { tpCondition: 'SP' }, 'a zero price');
+});
+
+test('the narrowed line keeps the tail, the tooltip word and the other lines', () => {
+  const stopped = stoppedSeries({
+    priced: [{ day: '2026-10-20', marketPkn: 154.35 }],
+    tail: ['2026-11-20', '2026-11-21'],
+    withNormal: false,
+  });
+  const history = { ...stopped, cardtrader: HISTORY.cardtrader, tcgplayerConditions: TP_CONDITIONS };
+  const [tp] = priceSourceSeries(history, { tpCondition: 'SP' });
+  assert.equal(tp.label, 'TCGplayer · SP');
+  assert.deepEqual(tp.days, [{ day: '2026-11-30', pkn: 1180 }, { day: '2026-12-01', pkn: 1234.5 }]);
+  // The answer stops being priced on the 21st for every grade of the shop: the
+  // narrowed line is still carried to the day it last answered.
+  assert.equal(tp.lastObservedDay, '2026-11-21');
+  assert.deepEqual(tp.lastListing, { day: '2026-11-21', lowPkn: 133.33 });
+  // The plot takes its words from the line it was handed, tooltip included.
+  const row = soldGraphHoverRows(
+    [{ ...tp, kind: 'source', days: [{ day: '2026-12-01', value: 1234.5 }] }],
+    '2026-12-01',
+    { formatValue: (value) => `${value} PKN` },
+  ).rows[0];
+  assert.deepEqual({ key: row.key, label: row.label, text: row.text }, {
+    key: 'tcgplayer', label: 'TCGplayer · SP', text: '1234.5 PKN',
+  });
+  // The other sources read the answer exactly as they did without the leg.
+  const plain = priceSourceSeries(history);
+  assert.deepEqual(plain.slice(1).map((row2) => row2.key), ['cardtrader_ask']);
+  assert.deepEqual({ label: plain[0].label, days: plain[0].days },
+    { label: 'TCGplayer', days: [{ day: '2026-10-20', pkn: 154.35 }] },
+    'with no grade picked the series is the one that was always drawn');
+});

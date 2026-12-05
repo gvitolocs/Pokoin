@@ -1090,6 +1090,9 @@ function CardDesk(props) {
       // yellow one. The word beside it stays `Pokoin` — the chips say the rest.
       pkCondition: priceHistory()?.condition,
       pkLanguage: priceHistory()?.language,
+      // The TCGplayer line follows the same grade, and says so when the answer
+      // has that grade's own days: the released chip is no grade to name.
+      tpCondition: priceHistory()?.condition,
     })
     : []));
   // Pokoin's own price right now: the cheapest live listing of the picked grade,
