@@ -64,12 +64,14 @@ Cursor’s browser on the Mac cannot use `127.0.0.1` on this host. Use Tailscale
 ### Step 2 — Build and deploy this repo
 
 **Live (Cloudflare Workers Static Assets, since 2026-10-04):** build from an exact
-`origin/main` archive and publish with `wrangler versions upload` + `versions deploy`;
-full procedure and rollback in [DEPLOY.md](DEPLOY.md). Quick form:
+`origin/main` archive and publish with `scripts/with-cf-env wrangler versions upload` +
+`versions deploy`; full procedure and rollback in [DEPLOY.md](DEPLOY.md). Quick form
+(a shell on nezopt does not carry the Cloudflare variables; `scripts/with-cf-env` loads
+`~/.config/pokoin/cloudflare.env` for the one command):
 ```bash
 scripts/build-web.sh
 node scripts/write-cloudflare-web-routing.mjs dist-web
-npx wrangler deploy -c wrangler.pokoin-web.jsonc
+scripts/with-cf-env npx wrangler deploy -c wrangler.pokoin-web.jsonc
 ```
 
 **Legacy Vercel path (rollback only):**

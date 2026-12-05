@@ -118,7 +118,9 @@ depend on Hypemeter.
 - Data: `~/services/pokoin-newsroom/data` (article records, revisions, media,
   site stories, publisher state, reporter memory).
 - Secrets come from Infisical (project Pokoin, env dev): `DEEPSEEK_KEY`,
-  `FIREBASE_*`. Cloudflare deploys use the login-shell wrangler credentials.
+  `FIREBASE_*`. Cloudflare credentials are not in the nezopt shell any more:
+  `scripts/publish-news.sh` loads `~/.config/pokoin/cloudflare.env` itself, and a hand-run
+  wrangler command needs `scripts/with-cf-env wrangler …`.
 - Every 60 min: scout all games → cadence slots → generate → gate → publish
   READY articles → `scripts/publish-news.sh --deploy`. Every 60 s: comment
   moderation.
