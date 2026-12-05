@@ -460,7 +460,7 @@ function SetDesk(props) {
         <CardSelectGrid class={view() === 'list' ? 'grid is-list' : 'grid'} cards={loading() ? [] : shown()}>
           <Show
             when={!loading()}
-            fallback={<Repeat count={walkSkeletons()}>{() => <SkeletonTile layout={view()} />}</Repeat>}
+            fallback={<Repeat count={walkSkeletons()}>{() => <SkeletonTile layout={view()} quote={view() !== 'list'} />}</Repeat>}
           >
             <For each={shown()} keyed={(card) => card.id}>
               {(card, index) => <CardTile card={card()} rank={index()} layout={view()} eagerLimit={14} />}
