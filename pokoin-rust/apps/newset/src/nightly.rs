@@ -154,6 +154,12 @@ pub fn worklist_ocr_step(options: &Options) -> Step {
 /// between two runs of it. A nightly is one run over a list that was just built,
 /// so the default would quietly OCR half of it every single night and the odd
 /// ct_ids would never be asked about again.
+///
+/// `--also-done` is the run's own jsonl, not the file the script falls back to when
+/// it is not given one: that fallback is a hard-coded path in another checkout, and
+/// a nightly that resumed from it would skip cards because some other tree had
+/// already read them. The script's `latest_ocr_rows` skips a file that is not there,
+/// so the first night needs no empty jsonl made ahead of it.
 pub fn ocr_step(options: &Options) -> Step {
     let mut args = vec![
         options.script("western-gpu-ocr.py"),
@@ -165,6 +171,8 @@ pub fn ocr_step(options: &Options) -> Step {
         options.device.clone(),
         "--parity".to_string(),
         "all".to_string(),
+        "--also-done".to_string(),
+        string(&options.jsonl()),
     ];
     options.push_limit(&mut args);
     Step {
@@ -591,11 +599,30 @@ async fn execute(options: &Options, summary: &mut Summary) -> Vec<String> {
     // b: the OCR run over that list. An empty list is not a failure and opens
     // nothing, so the chain after it has nothing to read either.
     if !ocr_dead && !listed.is_empty() {
-        if let Err(error) = run_child(&ocr_step(options), &options.repo) {
-            failures.push(format!("step {STEP_OCR}: {error}"));
-            ocr_dead = true;
+        let before = count_records(&options.jsonl()).unwrap_or(0);
+        match run_child(&ocr_step(options), &options.repo) {
+            Ok(()) => {
+                summary.ocr_rows = count_records(&options.jsonl());
+                if summary.ocr_rows.unwrap_or(0) <= before {
+                    // The script returns before opening `--out` when its resume book
+                    // already holds every card on the list: a step that exited 0 and
+                    // read nothing. Silent, until the night's report says so.
+                    let why = format!(
+                        "newset {STEP_OCR}: {} card(s) listed, {before} record(s) already \
+                         in {} and none added, so the import and the names have nothing new \
+                         to read",
+                        listed.len(),
+                        string(&options.jsonl()),
+                    );
+                    eprintln!("{why}");
+                    let _ = append_log(&options.log(STEP_OCR), &why);
+                }
+            }
+            Err(error) => {
+                failures.push(format!("step {STEP_OCR}: {error}"));
+                ocr_dead = true;
+            }
         }
-        summary.ocr_rows = count_records(&options.jsonl());
     }
     // c and d: the import feeds the artist book, and both read the same jsonl. A
     // run that produced no record has nothing for either of them to read.
@@ -730,6 +757,12 @@ mod tests {
         // The script's own default is `even`, which would OCR half the list a
         // night and never look at the other half again.
         assert!(ocr.args.windows(2).any(|pair| pair == ["--parity", "all"]));
+        // The run's own jsonl is its resume book: left out, the script falls back to
+        // a hard-coded file in another checkout and skips cards this night never read.
+        assert!(ocr
+            .args
+            .windows(2)
+            .any(|pair| pair == ["--also-done", "/run/nightly/ocr.jsonl"]));
         let import = step_for(&steps, STEP_IMPORT);
         assert_eq!(
             import.args[0],
