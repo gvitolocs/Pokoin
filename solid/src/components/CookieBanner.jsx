@@ -1,5 +1,6 @@
 import { createEffect, createSignal, Show } from 'solid-js';
 import { COOKIE_BANNER_COPY, COOKIE_CONSENT_ESSENTIAL, acceptCookieConsent, shouldShowCookieBanner } from '@market/cookie-consent.js';
+import { dropJourneyIds } from '@market/ux-journey.js';
 import AppLink from './AppLink.jsx';
 
 /**
@@ -48,6 +49,9 @@ export default function CookieBanner() {
             class="cookie-essential"
             onClick={() => {
               acceptCookieConsent(undefined, COOKIE_CONSENT_ESSENTIAL);
+              // Essential pays for sign-in and cart, not for a persistent id:
+              // the pair an accepted visit minted is deleted here, not hidden.
+              dropJourneyIds();
               setOpen(false);
             }}
           >
