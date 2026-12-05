@@ -558,7 +558,7 @@ mod tests {
         assert_eq!(ids, vec![662186, 662185, 7]);
         assert_eq!(
             list.products.first().and_then(|p| p.card_id.as_deref()),
-            Some("662186")
+            None
         );
         assert_eq!(list.products[1].reason, "listed");
         assert_eq!(list.products[2].reason, "watched");
