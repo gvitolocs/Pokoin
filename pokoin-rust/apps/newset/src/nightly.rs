@@ -49,8 +49,9 @@ pub const CHAIN_LAYOUT: &str = "layout";
 pub struct Options {
     /// Where every file this run writes goes: lists, jsonl, logs.
     pub run_root: PathBuf,
-    /// The checkout `scripts/` lives in, and the children's working directory —
-    /// `artwork-layout.py` writes its proposals under `scripts/out`.
+    /// The checkout `scripts/` lives in, and the children's working directory. Every
+    /// file a child writes is either passed an explicit run-root path or stays inside
+    /// the run root; nothing here writes into the checkout.
     pub repo: PathBuf,
     pub python: PathBuf,
     /// `cpu` or `gpu`, the two `western-gpu-ocr.py --device` accepts.
@@ -70,6 +71,12 @@ impl Options {
 
     pub fn layout_file(&self) -> PathBuf {
         self.run_root.join("worklist-layout.txt")
+    }
+
+    /// Where the layout dry run dumps the verdicts it proposes. The script's own
+    /// default is a path inside the checkout, and a nightly writes nothing there.
+    pub fn proposals_file(&self) -> PathBuf {
+        self.run_root.join("artwork-repair-proposals.csv")
     }
 
     pub fn log(&self, step: &str) -> PathBuf {
@@ -243,12 +250,15 @@ pub fn worklist_layout_step(options: &Options) -> Step {
 
 /// `artwork-layout.py --ct-id-file <one ct_id per line>`: the layout list is
 /// exactly the file shape that flag reads, so no id is passed on the command line.
-/// A run that was not told `gpu` also gets that script's own `--no-gpu`.
+/// The dry run's proposals CSV goes under the run root too — its default is a path
+/// inside the checkout. A run that was not told `gpu` also gets `--no-gpu`.
 pub fn layout_step(options: &Options) -> Step {
     let mut args = vec![
         options.script("artwork-layout.py"),
         "--ct-id-file".to_string(),
         string(&options.layout_file()),
+        "--proposals-out".to_string(),
+        string(&options.proposals_file()),
     ];
     // `--gpu` is that script's own default, and a nightly must not want the card the
     // Qwen load holds: the artwork stage of the nightly runner learned that the hard
@@ -781,6 +791,15 @@ mod tests {
             layout.args[1..3],
             ["--ct-id-file", "/run/nightly/worklist-layout.txt"]
         );
+        // The dry run's proposals CSV is a file the night writes, so it is asked for
+        // by name: the script's own default would land inside the checkout.
+        assert_eq!(
+            layout.args[3..5],
+            [
+                "--proposals-out",
+                "/run/nightly/artwork-repair-proposals.csv"
+            ]
+        );
         // Each step its own log, under the run root and nowhere else.
         assert_eq!(ocr.log, PathBuf::from("/run/nightly/ocr.log"));
         assert_eq!(import.log, PathBuf::from("/run/nightly/import.log"));
@@ -791,6 +810,15 @@ mod tests {
                 "{} logs outside the run root",
                 step.label()
             );
+            // Every path argument is either the script being run or a file under the
+            // run root: a nightly that writes into a checkout is not an isolated run.
+            for arg in &step.args {
+                assert!(
+                    !arg.starts_with("/repo/") || arg.ends_with(".py"),
+                    "{} writes into the repository: {arg}",
+                    step.label()
+                );
+            }
         }
     }
 

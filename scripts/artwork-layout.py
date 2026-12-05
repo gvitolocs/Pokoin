@@ -1316,6 +1316,13 @@ def main() -> int:
         metavar="PATH",
         help="Blueprint ids, one per line, blank lines and # comments ignored; union with --ct-ids.",
     )
+    parser.add_argument(
+        "--proposals-out",
+        type=Path,
+        default=Path("scripts/out/artwork-repair-proposals.csv"),
+        metavar="PATH",
+        help="Where a dry run writes the proposal CSV. Default: scripts/out/artwork-repair-proposals.csv.",
+    )
     parser.add_argument("--workers", type=int, default=os.cpu_count() or 8)
     parser.add_argument("--batch", type=int, default=128)
     parser.add_argument("--gpu", action="store_true", default=True)
@@ -1396,7 +1403,7 @@ def main() -> int:
         # against the database before --apply.
         import csv as _csv
 
-        dump = Path("scripts/out/artwork-repair-proposals.csv")
+        dump = args.proposals_out
         dump.parent.mkdir(parents=True, exist_ok=True)
         with dump.open("w", newline="", encoding="utf-8") as fh:
             writer = _csv.writer(fh)
