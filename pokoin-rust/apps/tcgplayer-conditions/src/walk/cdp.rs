@@ -314,6 +314,12 @@ impl Cdp {
         }
     }
 
+    /// One pass over what the page has already reported, without waiting: the
+    /// document's own response is there the moment the load is done.
+    pub async fn events_now(&self, matcher: Matcher) -> Vec<Value> {
+        self.drain(matcher).await.unwrap_or_default()
+    }
+
     /// One pass over the queue: the events the matcher accepts, removed from it.
     async fn drain(&self, matcher: Matcher) -> anyhow::Result<Vec<Value>> {
         let (reply_tx, reply_rx) = oneshot::channel();
