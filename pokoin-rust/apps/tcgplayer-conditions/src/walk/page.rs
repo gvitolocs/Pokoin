@@ -250,7 +250,7 @@ pub fn document_matcher() -> Matcher {
 }
 
 fn response_status(event: &Value) -> Option<u16> {
-    Some(u16::try_from(event["params"]["response"]["status"].as_u64()?).ok()?)
+    u16::try_from(event["params"]["response"]["status"].as_u64()?).ok()
 }
 
 fn request_id(event: &Value) -> Option<&str> {
@@ -389,12 +389,11 @@ fn probe_of(value: &Value) -> Probe {
 async fn find_button(desk: &Desk<'_>, label: &str, timeout: Duration) -> anyhow::Result<Probe> {
     let script = button_script(SECTION, label);
     let deadline = tokio::time::Instant::now() + timeout;
-    let mut last = anyhow::anyhow!("the page never answered");
     loop {
         if desk.stop.load(Ordering::Relaxed) {
             return Err(anyhow::anyhow!("stopped before pressing {label}"));
         }
-        match desk.cdp.evaluate(&script).await {
+        let failure = match desk.cdp.evaluate(&script).await {
             Ok(value) => {
                 let probe = probe_of(&value);
                 if classify(&probe.title, None).is_some()
@@ -402,12 +401,12 @@ async fn find_button(desk: &Desk<'_>, label: &str, timeout: Duration) -> anyhow:
                 {
                     return Ok(probe);
                 }
-                last = anyhow::anyhow!("the page has no {SECTION} section");
+                anyhow::anyhow!("the page has no {SECTION} section")
             }
-            Err(error) => last = error,
-        }
+            Err(error) => error,
+        };
         if tokio::time::Instant::now() >= deadline {
-            return Err(last);
+            return Err(failure);
         }
         tokio::time::sleep(Duration::from_millis(500)).await;
     }
