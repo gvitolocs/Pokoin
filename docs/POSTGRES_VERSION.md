@@ -55,6 +55,19 @@ as an explicit host operation.
 | Cluster | 27 databases, 29 GB total, data checksums **off**, `jit` on (measured 2026-11-22) |
 | Work root | 112 GB free of 1.8 TB where the rehearsal root lives |
 
+**Changed since (2026-12-05).** The Runtime row above is the 2026-11-22
+measurement; the writer now runs with a **4 GiB memory limit**
+(`--memory 4294967296`, and `--memory-swap` equal to it, so nothing of it
+goes to disk) on the same 64 MB of `shm`. `max_connections=200` and
+`shared_buffers=256MB` are in `postgresql.auto.conf` as well as in the run's
+flags since 2026-12-05, so a container started without those flags still
+gets them. Everything the row and the rows above it measure is now a file:
+`deploy/ops/nezopt-user/writer-postgres.expected.json` is the recorded
+`docker run`, `scripts/run-pokoin-writer-postgres.sh` prints it as commands,
+the nezopt sentinel compares the live container with it every 5 minutes (one
+critical `writer-run` finding per difference), and
+`~/.local/bin/pokoin-ops writer-check` is the same comparison on demand.
+
 Two of these decide cutover mechanics. Checksums off means the new 19 cluster
 must be initialised with `--no-data-checksums`, which
 `infra/postgres-upgrade/upgrade-cluster.sh:55-69` already does from
@@ -146,13 +159,19 @@ major and a moved PGDATA. Without `--apply` it only prints the plan.
    scripts/postgres-recreate.py pokoin-marketplace-postgres-15t postgres:17.11-alpine --apply
    docker exec pokoin-marketplace-postgres-15t psql -U pokoin_marketplace -d pokoin_marketplace \
      -Atc "select application_name, state, replay_lag from pg_stat_replication"           # the Pi, streaming
+   ~/.local/bin/pokoin-ops writer-check                                                   # writer run matches the record
    ```
 
    While the writer restarts (typically 10–30 s), writes fail: listing POSTs,
    the Oracle dump persist tunnel, and the overflow pods. The replica
    reconnects on its own through its slot. The script reattaches
    `pokoin-overflow` at `172.31.250.10`; if that step was skipped,
-   `scripts/nezopt-k3s.sh up` reattaches it as well.
+   `scripts/nezopt-k3s.sh up` reattaches it as well. `writer-check` exits 1
+   on any difference from the record, so run it after every recreate.
+
+   An image change is a record change: `image_id` and `image_ref` in
+   `deploy/ops/nezopt-user/writer-postgres.expected.json` move in the same PR
+   as the tag pin, or the sentinel mails the difference within five minutes.
 
 4. **After a day without problems**, remove the kept containers on both hosts:
    `docker rm <name>-pre-17.11-alpine`.
