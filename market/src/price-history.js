@@ -427,10 +427,11 @@ function cardmarketOffersLine(facet) {
  *
  * `tpCondition` is the desk's condition chip as it was pressed, and it is the one
  * word the TCGplayer line can be narrowed by: with a real grade picked and a
- * `tcgplayerConditions` leg that priced it, the line is drawn from that leg. A
- * released chip, an answer that has no such leg or never priced it, and a grade
- * nobody sold in the window all leave the all-conditions line. It is still the one
- * TCGplayer line either way.
+ * `tcgplayerConditions` leg that priced it, the line is drawn from that leg and
+ * named `TCGplayer · SP`, because these days are one grade's and not the product's.
+ * A released chip, an answer that has no such leg or never priced it, and a grade
+ * nobody sold in the window all leave the all-conditions line, with the name it has
+ * always had. It is still the one TCGplayer line either way.
  */
 export function priceSourceSeries(history, {
   reverse, cmCondition, cmLanguage, pkCondition, pkLanguage, tpCondition,
@@ -456,6 +457,10 @@ export function priceSourceSeries(history, {
     gapDays: graphGapDays(source, bucket),
     days: daysByKey[source.key] || [],
     ...tailByKey[source.key],
+    ...(source.key === 'tcgplayer' && followsCondition ? {
+      label: `TCGplayer · ${picked}`,
+      short: `TP·${picked}`,
+    } : null),
   }));
   const offers = {
     ...cardmarketOffersLine(facet),
