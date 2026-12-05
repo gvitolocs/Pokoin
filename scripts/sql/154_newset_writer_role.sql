@@ -17,35 +17,40 @@
 --     line it read off the scan (scripts/import-marketplace-card-ocr.py, 093).
 --   INSERT on public.marketplace_blueprint_artists — the artists step, `on conflict
 --     (blueprint_id) do nothing`.
---   EXECUTE on the two trigger functions of that table. Firing a trigger requires
---     EXECUTE on its function, and both are SECURITY DEFINER with
---     `set search_path = public` (068, 073), so the writes they make run as their
---     owner: this role gains no rights on marketplace_search_candidates or on the
---     blueprints, only the right to cause those two functions to run at insert.
---   Nothing else: no DELETE, no TRUNCATE, no TEMP, no DDL. Neither table draws a
---     sequence in a column default (093 and the artists schema have none); the file
---     checks the catalog anyway and grants usage if that is ever wrong.
+--   INSERT, UPDATE, DELETE on public.marketplace_card_pipeline_notes — notes.rs
+--     records why a card is not ready yet and deletes the note once the condition is
+--     gone (152). That one table: no other table gains a delete.
+--   EXECUTE on public.refresh_marketplace_artist_card_counts(), which the artists step
+--     calls — granted when it is here and SECURITY DEFINER, which is what the live
+--     writer has. An invoker body would write as this role and need DML rights this
+--     file must not hand out, so then it warns and grants nothing.
+--   Nothing else: no DELETE elsewhere, no TRUNCATE, no TEMP, no DDL. None of the three
+--     tables draws a sequence in a column default (093, the artists schema and 152
+--     have none); the file checks the catalog anyway and grants usage if that is
+--     ever wrong.
 --
--- Two things the nightly does are deliberately NOT covered, and are the lead's to
--- decide, not this file's to widen around:
---   public.marketplace_card_pipeline_notes (152) — notes.rs upserts and deletes rows
---     through this same connection, so the note-recording path needs insert, update
---     and delete on that one table, which is not in the rights above.
---   public.refresh_marketplace_artist_card_counts() — called by the artists step, not
---     defined in this repository, so whether it is SECURITY DEFINER is not knowable
---     here; 124 revoked PUBLIC EXECUTE on every definer function, and this function is
---     on no allow-list, so the call fails for this role until it is granted or the
---     step moves to pokoin_jobs.
+-- Nothing is granted for the two SECURITY DEFINER trigger functions of the artists table
+--   (068, 073): firing a trigger needs no EXECUTE on its function — PostgreSQL checks that
+--   right when the trigger is created, not when it fires — and both bodies run as their
+--   owner with `set search_path = public`, so their writes (the candidate's artist and
+--   illustrator of 073, the same-artwork artist rows of 068) happen without this role
+--   holding any right on those tables. It gains the ability to cause them, which is what
+--   inserting an artist row means.
+--
 -- The nightly's Python helpers (scripts/artwork-layout.py, scripts/fill-missing-artists-*)
 -- are unaffected: they still shell into the container as pokoin_marketplace.
 --
 -- No password is set here, as in 124: pg_hba is scram-sha-256, so a role without one
 -- cannot log in over the network until the lead sets it (runbook, rollout step 4) from
--- $HOME/.config/pokoin/newset-writer.env, mode 0600, on nezopt.
+-- $HOME/.config/pokoin/newset-writer.env, mode 0600, on nezopt. The log below says
+-- nothing about it: pg_roles.rolpassword is always the mask '********' and never NULL,
+-- and only pg_authid shows "no password set" — which the migrator that runs this file
+-- cannot read.
 --
 -- psql only (\if): run as pokoin_marketplace, once, on the nezopt writer database
 -- pokoin_marketplace. Any other database prints the skip line and changes nothing.
--- Idempotent; rerun it after a new table or a new trigger on those two tables.
+-- Idempotent; rerun it after a new table the nightly writes, or a new SECURITY DEFINER
+-- function it calls.
 --
 --   docker exec -i pokoin-marketplace-postgres-15t psql -U pokoin_marketplace -d pokoin_marketplace \
 --     -v ON_ERROR_STOP=1 < scripts/sql/154_newset_writer_role.sql
@@ -72,29 +77,32 @@ do $$
 declare
   t text;
   s record;
-  f record;
+  tabs text[] := array['marketplace_card_ocr', 'marketplace_blueprint_artists',
+                       'marketplace_card_pipeline_notes'];
   seqs int := 0;
-  fired int := 0;
+  is_definer boolean;
 begin
   execute format('grant connect on database %I to pokoin_newset_writer', current_database());
   grant usage on schema public to pokoin_newset_writer;
   grant select on all tables in schema public to pokoin_newset_writer;
 
-  foreach t in array array['marketplace_card_ocr', 'marketplace_blueprint_artists'] loop
+  -- The three tables the nightly writes, each with exactly the write it makes. A table that is not
+  -- here yet — 152 on a catalog that has not run it — is reported and skipped.
+  foreach t in array tabs loop
     if to_regclass(format('public.%I', t)) is null then
       raise notice 'public.% is not here, skipped', t;
       continue;
     end if;
-    if t = 'marketplace_card_ocr' then
-      grant insert, update on table public.marketplace_card_ocr to pokoin_newset_writer;
-    else
-      grant insert on table public.marketplace_blueprint_artists to pokoin_newset_writer;
-    end if;
+    execute format('grant %s on table public.%I to pokoin_newset_writer',
+                   case t when 'marketplace_card_ocr' then 'insert, update'
+                          when 'marketplace_card_pipeline_notes' then 'insert, update, delete'
+                          else 'insert' end,
+                   t);
     raise notice 'public.%: select, and the write the nightly makes', t;
   end loop;
 
-  -- Column defaults only: a generated always as identity or a serial on either table
-  -- would need usage on its sequence, and neither has one today.
+  -- Column defaults only: an identity or a serial on one of those three would need usage on its
+  -- sequence, and none has one today.
   for s in
     select distinct pg_get_serial_sequence(format('%I.%I', n.nspname, c.relname), a.attname) as seq
       from pg_class c
@@ -102,7 +110,7 @@ begin
       join pg_attrdef d on d.adrelid = c.oid
       join pg_attribute a on a.attrelid = c.oid and a.attnum = d.adnum
      where n.nspname = 'public'
-       and c.relname in ('marketplace_card_ocr', 'marketplace_blueprint_artists')
+       and c.relname = any(tabs)
        and not a.attisdropped
        and pg_get_expr(d.adbin, d.adrelid) like 'nextval%'
   loop
@@ -113,43 +121,47 @@ begin
     end if;
   end loop;
   if seqs = 0 then
-    raise notice 'no sequence behind a default of either table: nothing granted';
+    raise notice 'no sequence behind a default of those tables: nothing granted';
   end if;
 
-  -- The two AFTER INSERT triggers of marketplace_blueprint_artists (068, 073). Both
-  -- are SECURITY DEFINER, so this is the right to fire them, not a right to their
-  -- tables. A function missing here only warns: it belongs to 068 or 073, and
-  -- re-running this file after those migrations adds the grant.
-  for f in
-    select p.oid::regprocedure as sig
-      from pg_proc p join pg_namespace n on n.oid = p.pronamespace
-     where n.nspname = 'public'
-       and p.proname in ('marketplace_blueprint_artists_copy_same_art',
-                         'marketplace_candidates_sync_artist')
-     order by 1
-  loop
-    execute format('grant execute on function %s to pokoin_newset_writer', f.sig);
-    raise notice 'granted execute on % (a trigger function of marketplace_blueprint_artists)', f.sig;
-    fired := fired + 1;
-  end loop;
-  if fired < 2 then
-    raise notice 'only % of the two artists trigger functions are here: 068 or 073 has not run', fired;
+  -- The counts refresh the artists step calls. It is defined outside this repository, so its rights
+  -- are read off the catalog instead of assumed. EXECUTE is the whole grant: a SECURITY DEFINER body
+  -- writes as its own owner, so no table right comes with it. An invoker body would write as this
+  -- role, and the rights that needs are not rights to hand out here, so that case warns and skips.
+  if to_regprocedure('public.refresh_marketplace_artist_card_counts()') is null then
+    raise notice 'public.refresh_marketplace_artist_card_counts() is not here: nothing granted';
+  else
+    select p.prosecdef into is_definer
+      from pg_proc p
+     where p.oid = 'public.refresh_marketplace_artist_card_counts()'::regprocedure;
+    if coalesce(is_definer, false) then
+      grant execute on function public.refresh_marketplace_artist_card_counts()
+        to pokoin_newset_writer;
+      raise notice 'granted execute on public.refresh_marketplace_artist_card_counts() (definer)';
+    else
+      raise warning 'public.refresh_marketplace_artist_card_counts() is SECURITY INVOKER: not granted';
+    end if;
   end if;
 end $$;
 
--- What the role can reach, for the log. Expect: not superuser, limit 2, no password,
--- can connect, and the two tables of the writes above as what it may write.
+-- What the role can reach, for the log. Expect: not superuser, limit 2, can connect, the three tables
+-- of the writes above as what it may write, and the counts refresh as the one SECURITY DEFINER
+-- function it was given. No password column: see the header.
 select 'pokoin_newset_writer' as role,
        (select rolsuper from pg_roles where rolname = 'pokoin_newset_writer') as superuser,
        (select rolconnlimit from pg_roles where rolname = 'pokoin_newset_writer') as connection_limit,
-       (select rolpassword is null from pg_roles where rolname = 'pokoin_newset_writer') as no_password_yet,
        has_database_privilege('pokoin_newset_writer', current_database(), 'CONNECT') as can_connect,
        (select string_agg(c.oid::regclass::text, ', ' order by c.oid::regclass::text)
           from pg_class c join pg_namespace n on n.oid = c.relnamespace
          where n.nspname = 'public' and c.relkind in ('r', 'p')
            and (has_table_privilege('pokoin_newset_writer', c.oid, 'insert')
              or has_table_privilege('pokoin_newset_writer', c.oid, 'update')
-             or has_table_privilege('pokoin_newset_writer', c.oid, 'delete'))) as tables_it_may_write;
+             or has_table_privilege('pokoin_newset_writer', c.oid, 'delete'))) as tables_it_may_write,
+       (select string_agg(p.oid::regprocedure::text, ', ' order by p.oid::regprocedure::text)
+          from pg_proc p join pg_namespace n on n.oid = p.pronamespace
+          cross join aclexplode(p.proacl) x
+         where n.nspname = 'public' and p.prosecdef
+           and x.grantee = 'pokoin_newset_writer'::regrole) as definer_functions_it_may_execute;
 
 \else
 \echo skipped: :DBNAME is not pokoin_marketplace
