@@ -1820,6 +1820,13 @@ html:has(.mobile-panel.on) .cookie-banner { display: none; }
 
 .rail-scroll::-webkit-scrollbar { display: none; }
 
+/* rail-scroll.js marks a mostly-vertical wheel gesture so the trackpad's small
+   deltaX cannot take a snap step. overflow-y already computes to auto here, so
+   the rail keeps its height and shows no scrollbar. */
+.rail-scroll.is-wheel-y {
+  overflow-x: hidden;
+}
+
 .carousel-track,
 .grid {
   display: grid;

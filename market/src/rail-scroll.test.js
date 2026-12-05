@@ -1,6 +1,9 @@
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { dirname, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import test from 'node:test';
-import { nextRailScrollLeft, railAtEnd, railAtStart, railWheelAxis } from './rail-scroll.js';
+import { bindRailControls, nextRailScrollLeft, railAtEnd, railAtStart, railWheelAxis } from './rail-scroll.js';
 
 test('back at the start stays put', () => {
   const node = { clientWidth: 1000, scrollWidth: 3000, scrollLeft: 0 };
@@ -66,4 +69,80 @@ test('a quiet wheel ends the gesture and the next one picks a fresh axis', () =>
 
 test('shift + wheel keeps the native horizontal rail scroll', () => {
   assert.equal(railWheelAxis(0, 120, null, FRESH_GESTURE, true), 'x');
+});
+
+function fakeRail(scrollLeft = 0) {
+  const listeners = new Map();
+  const classes = new Set();
+  const at = (type) => listeners.get(type) || [];
+  return {
+    scrollLeft,
+    scrollWidth: 3000,
+    clientWidth: 1000,
+    parentElement: { querySelector: () => null },
+    classList: {
+      add: (name) => classes.add(name),
+      remove: (name) => classes.delete(name),
+      contains: (name) => classes.has(name),
+    },
+    addEventListener(type, handler) {
+      listeners.set(type, [...at(type), handler]);
+    },
+    removeEventListener(type, handler) {
+      listeners.set(type, at(type).filter((fn) => fn !== handler));
+    },
+    fire(type, event) {
+      for (const handler of at(type)) handler(event);
+    },
+    count: at,
+  };
+}
+
+test('a vertical wheel gesture locks the rail sideways and unbind clears it', () => {
+  const node = fakeRail(0);
+  const cleanup = bindRailControls(node);
+  assert.equal(node.count('wheel').length, 1, 'bindRailControls listens for wheel');
+  node.fire('wheel', { deltaX: 0, deltaY: 120 });
+  assert.equal(node.classList.contains('is-wheel-y'), true, 'a vertical gesture locks the axis');
+  assert.equal(node.scrollLeft, 0, 'the page keeps its own scroll position');
+  cleanup();
+  assert.equal(node.count('wheel').length, 0, 'cleanup removes the wheel listener');
+  assert.equal(node.count('scroll').length, 0, 'cleanup removes the scroll listener');
+  assert.equal(node.classList.contains('is-wheel-y'), false, 'cleanup drops the lock');
+});
+
+test('a vertical gesture rewinds the slide the first wheel event already took', () => {
+  const node = fakeRail(0);
+  const cleanup = bindRailControls(node);
+  node.fire('scroll', {});
+  node.scrollLeft = 40; // the compositor slid the rail before the handler ran
+  node.fire('wheel', { deltaX: 6, deltaY: 120 });
+  assert.equal(node.scrollLeft, 0, 'the stray sideways step is put back');
+  cleanup();
+});
+
+test('a horizontal wheel gesture leaves the rail free to slide', () => {
+  const node = fakeRail(120);
+  const cleanup = bindRailControls(node);
+  node.fire('wheel', { deltaX: 240, deltaY: 0 });
+  assert.equal(node.classList.contains('is-wheel-y'), false, 'a sideways swipe stays unlocked');
+  assert.equal(node.scrollLeft, 120, 'the rail keeps the position the gesture gave it');
+  cleanup();
+});
+
+test('the vertical lock is dropped when the gesture goes quiet', async () => {
+  const node = fakeRail();
+  const cleanup = bindRailControls(node);
+  node.fire('wheel', { deltaX: 4, deltaY: 120 });
+  assert.equal(node.classList.contains('is-wheel-y'), true);
+  await new Promise((resolve) => setTimeout(resolve, 220));
+  assert.equal(node.classList.contains('is-wheel-y'), false, 'the lock ends with the gesture');
+  cleanup();
+});
+
+test('the lock class is a rail rule that only hides overflow-x', () => {
+  const css = readFileSync(join(dirname(fileURLToPath(import.meta.url)), 'styles.css'), 'utf8');
+  assert.match(css, /\.rail-scroll\.is-wheel-y \{[^}]*overflow-x:\s*hidden/);
+  assert.doesNotMatch(css, /\.rail-scroll\.is-wheel-y \{[^}]*height:/);
+  assert.doesNotMatch(css, /\.rail-scroll\.is-wheel-y \{[^}]*overflow-y:/);
 });

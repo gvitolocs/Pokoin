@@ -59,6 +59,7 @@ export function syncRailControls(track) {
 const WHEEL_AXIS_RATIO = 1.5;
 // Silence this long ends the gesture and the next wheel picks a fresh axis.
 const WHEEL_GESTURE_GAP_MS = 150;
+const WHEEL_LOCK_CLASS = 'is-wheel-y';
 
 export function railWheelAxis(deltaX, deltaY, lock, sinceLastWheel, shiftKey) {
   if (lock && sinceLastWheel < WHEEL_GESTURE_GAP_MS) {
@@ -76,7 +77,17 @@ export function bindRailControls(node) {
   if (!node) {
     return () => {};
   }
-  const update = () => syncRailControls(node);
+  // The rail's resting position, kept by the scroll listener: a passive wheel
+  // handler runs after the compositor may have already slid the rail, so the
+  // first vertical event of a gesture has nothing else to rewind to.
+  let restLeft = 0;
+  let axis = null;
+  let lastWheelAt = 0;
+  let releaseTimer = 0;
+  const update = () => {
+    restLeft = Number(node.scrollLeft) || 0;
+    syncRailControls(node);
+  };
   const observer = typeof ResizeObserver === 'function' ? new ResizeObserver(update) : null;
   // The observer delivers an initial observation after layout, so the synchronous
   // update only forces a layout when there is no observer to do it.
@@ -85,9 +96,34 @@ export function bindRailControls(node) {
   } else {
     update();
   }
+  const release = () => {
+    axis = null;
+    node.classList?.remove(WHEEL_LOCK_CLASS);
+  };
+  const onWheel = (event) => {
+    const now = performance.now();
+    const next = railWheelAxis(event.deltaX, event.deltaY, axis, now - lastWheelAt, event.shiftKey);
+    lastWheelAt = now;
+    clearTimeout(releaseTimer);
+    axis = next;
+    if (next === 'x') {
+      node.classList?.remove(WHEEL_LOCK_CLASS);
+      return;
+    }
+    node.classList?.add(WHEEL_LOCK_CLASS);
+    if ((Number(node.scrollLeft) || 0) !== restLeft) {
+      node.scrollLeft = restLeft;
+    }
+    releaseTimer = setTimeout(release, WHEEL_GESTURE_GAP_MS);
+  };
+  // Passive: this handler must never block or slow the page's vertical scroll.
+  node.addEventListener('wheel', onWheel, { passive: true });
   node.addEventListener('scroll', update, { passive: true });
   return () => {
     node.removeEventListener('scroll', update);
+    node.removeEventListener('wheel', onWheel);
+    clearTimeout(releaseTimer);
+    release();
     observer?.disconnect();
   };
 }
