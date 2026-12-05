@@ -8,7 +8,13 @@ export POKOIN_CATALOG_RUN_ROOT="${POKOIN_CATALOG_RUN_ROOT:-/home/nez/data/pokoin
 mkdir -p "$POKOIN_CATALOG_RUN_ROOT"
 run_started_at=$(date -u +%FT%TZ)
 result=0
-# Per-stage MemoryMax, measured peak + 25% on 2026-12-02; preflight and cards not yet measured.
+# Per-stage MemoryMax, set from measured peaks plus about 25% on 2026-12-02 and revised on
+# 2026-12-04. Catalog measured 750.8M in a 3G scope: node sizes its heap at about half the cgroup
+# limit, and a 1G cap stopped it at a 510 MB heap on 2026-12-03. Picture-sync peaked at its 256M
+# cap on 2026-12-03 and 2026-12-04. Cards stays at 6G, not yet measured on a night that embeds:
+# its two measured nights (152.5M and 122.3M) embedded nothing, under 1 s CPU in 8 to 16 minutes.
+# Lower it only after a peak from a night that embedded new cards. Prices measured 1.5G. Preflight
+# is not yet measured: systemd logged no peak for its scope.
 # Every stage runs in its own systemd scope below, which is outside this unit's cgroup, so the
 # only thing bounding that stage is its own cap: on 2026-11-28 the listing dump grew to 3.9 GB of
 # the unit's 4 GB, the kernel killed the artwork stage and then the dump, and every stage after
@@ -17,13 +23,13 @@ result=0
 # instead of starting it uncapped.
 POKOIN_DAILY_SLICE="${POKOIN_DAILY_SLICE:-pokoin-daily.slice}"
 POKOIN_DAILY_MEM_PREFLIGHT="${POKOIN_DAILY_MEM_PREFLIGHT-512M}"
-POKOIN_DAILY_MEM_CATALOG="${POKOIN_DAILY_MEM_CATALOG-1G}"
+POKOIN_DAILY_MEM_CATALOG="${POKOIN_DAILY_MEM_CATALOG-3G}"
 POKOIN_DAILY_MEM_DUMP="${POKOIN_DAILY_MEM_DUMP-5G}"
 POKOIN_DAILY_MEM_PICTURES="${POKOIN_DAILY_MEM_PICTURES-512M}"
-POKOIN_DAILY_MEM_PICTURE_SYNC="${POKOIN_DAILY_MEM_PICTURE_SYNC-256M}"
+POKOIN_DAILY_MEM_PICTURE_SYNC="${POKOIN_DAILY_MEM_PICTURE_SYNC-384M}"
 POKOIN_DAILY_MEM_ARTWORK="${POKOIN_DAILY_MEM_ARTWORK-4800M}"
 POKOIN_DAILY_MEM_CARDS="${POKOIN_DAILY_MEM_CARDS-6G}"
-POKOIN_DAILY_MEM_PRICES="${POKOIN_DAILY_MEM_PRICES-1800M}"
+POKOIN_DAILY_MEM_PRICES="${POKOIN_DAILY_MEM_PRICES-2G}"
 POKOIN_DAILY_MEM_SOLD="${POKOIN_DAILY_MEM_SOLD-8G}"
 # Magic: measured 11.9G on 2026-12-02 in a 14G scope; lower it once the sold tool bounds its memory.
 POKOIN_DAILY_MEM_SOLD_MAGIC="${POKOIN_DAILY_MEM_SOLD_MAGIC-14G}"
