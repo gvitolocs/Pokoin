@@ -17,9 +17,17 @@
  * expansion, print, day). It is never sent anywhere. Names fade in days,
  * eras and expansions in weeks.
  *
+ * What someone looked at is not needed for the search they asked for, so the
+ * profile follows the cookie banner: it is written, read and kept only under
+ * "Accept all". "Essential only" (or no answer yet) stores nothing, reads
+ * nothing and drops what an earlier accepted visit left — the same rule the
+ * journey ids follow (ux-journey.js).
+ *
  * Revert: stop calling predictInterest / personalizeGroups in SearchBox.jsx
  * and noteCardView in Card.jsx; the ranking underneath is untouched.
  */
+
+import { hasFullCookieConsent } from './cookie-consent.js';
 
 export const INTEREST_MAX = 300;
 /** A name viewed three days ago counts half. */
@@ -73,8 +81,35 @@ function storage() {
   }
 }
 
-/** `[{ d, id, n, s, p }]`, oldest first: day number, card id, name, expansion, print. */
-export function readInterestEvents(gameId = 'pokemon', store = storage()) {
+/**
+ * The banner's answer. `options.consent` and `options.cookie` are the test
+ * seams, and the profile store answers for both by default: the consent answer
+ * and the profile are keys of the same localStorage.
+ */
+function fullConsent(options, store) {
+  try {
+    return hasFullCookieConsent(options.consent ?? store, options.cookie);
+  } catch {
+    return false;
+  }
+}
+
+function dropKey(store, key) {
+  try {
+    store?.removeItem?.(key);
+  } catch {
+    /* private mode throws on removal as it does on every other access */
+  }
+}
+
+/**
+ * `[{ d, id, n, s, p }]`, oldest first: day number, card id, name, expansion, print.
+ * Empty without the banner's "Accept all", so a profile an earlier accepted
+ * visit left behind stops shaping predictions the moment the answer changes —
+ * even where the deletion below cannot reach it.
+ */
+export function readInterestEvents(gameId = 'pokemon', store = storage(), options = {}) {
+  if (!fullConsent(options, store)) return [];
   try {
     const parsed = JSON.parse(store?.getItem(interestKey(gameId)) || '[]');
     if (!Array.isArray(parsed)) return [];
@@ -85,15 +120,40 @@ export function readInterestEvents(gameId = 'pokemon', store = storage()) {
 }
 
 /**
- * Note one card desk view. The same card on the same day counts once, so a
- * refresh is not ten views. Returns the stored list.
+ * Forget the profile of every game, and the bare key an older build wrote.
+ * Called by the banner's "Essential only", next to `dropJourneyIds`, so a
+ * withdrawal deletes what an accepted visit stored instead of only hiding it.
  */
-export function noteCardView(card, { gameId = 'pokemon', now = Date.now(), store = storage(), print = '' } = {}) {
+export function dropInterestProfile({ store = storage() } = {}) {
+  const keys = [KEY];
+  try {
+    const size = Number(store?.length) || 0;
+    for (let index = 0; index < size; index += 1) {
+      const key = store.key?.(index);
+      if (typeof key === 'string' && key.startsWith(`${KEY}:`)) keys.push(key);
+    }
+  } catch {
+    /* a store that throws on enumeration still loses the keys named above */
+  }
+  for (const key of keys) dropKey(store, key);
+}
+
+/**
+ * Note one card desk view. The same card on the same day counts once, so a
+ * refresh is not ten views. Returns the stored list, which is empty until the
+ * visitor accepts all cookies: without the answer nothing is written at all.
+ */
+export function noteCardView(
+  card,
+  { gameId = 'pokemon', now = Date.now(), store = storage(), print = '', consent, cookie } = {},
+) {
+  const options = { consent, cookie };
+  if (!store || !fullConsent(options, store)) return [];
   const name = String(card?.name || '').trim();
   const id = String(card?.id || card?.card_id || card?.cardId || '').trim();
-  if (!name || !id || !store) return readInterestEvents(gameId, store);
+  if (!name || !id) return readInterestEvents(gameId, store, options);
   const day = Math.floor(now / DAY_MS);
-  const events = readInterestEvents(gameId, store);
+  const events = readInterestEvents(gameId, store, options);
   if (events.some((row) => row.d === day && row.id === id)) return events;
   events.push({
     d: day,
