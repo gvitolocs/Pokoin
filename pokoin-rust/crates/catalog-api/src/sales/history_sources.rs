@@ -935,6 +935,117 @@ pub fn chosen_condition_series(rows: &[Value], reverse: bool) -> Option<TcgCondi
     })
 }
 
+/// USD cents as the answer quotes them: dollars, `null` for a day the source has
+/// no price for.
+fn usd_of_cents(cents: Option<i64>) -> Value {
+    cents
+        .map(|cents| pg::js_number(cents as f64 / 100.0))
+        .unwrap_or(Value::Null)
+}
+
+/// A counted cell of the answer, `null` when the row carries no count.
+fn count_of(value: Option<i64>) -> Value {
+    value.map(|value| json!(value)).unwrap_or(Value::Null)
+}
+
+/// One day of the chosen printing: TCGplayer's market price in PKN beside the USD
+/// it is quoted in, the volume of the day and the bucket it was stored in. The
+/// PKN is stamped by [`add_market_pkn`], so it uses the day's rate exactly as the
+/// `tcgplayer` leg does and says `fxApprox` when it stands in for an older one.
+fn condition_day_entry(row: &TcgConditionRow, rates: &FxRates) -> Value {
+    let market = row.market_cents.map(|cents| json!(cents as f64 / 100.0));
+    let mut entry = json!({ "day": row.day });
+    add_market_pkn(&mut entry, market.as_ref(), &row.day, rates);
+    if let Some(object) = entry.as_object_mut() {
+        object.insert("marketUsd".to_owned(), usd_of_cents(row.market_cents));
+        object.insert("quantitySold".to_owned(), count_of(row.quantity_sold));
+        object.insert(
+            "transactionCount".to_owned(),
+            count_of(row.transaction_count),
+        );
+        object.insert("lowSaleUsd".to_owned(), usd_of_cents(row.low_sale_cents));
+        object.insert("highSaleUsd".to_owned(), usd_of_cents(row.high_sale_cents));
+        object.insert("bucketDays".to_owned(), json!(row.bucket_days));
+    }
+    entry
+}
+
+/// The units the chosen printing sold in the 30 days ending at `last_day`, which
+/// is the last day of the asked range: the daily points only, because a weekly
+/// point stands for a whole week and would count its days again.
+fn condition_sold_last_30_days(series: &TcgConditionSeries, last_day: &str) -> i64 {
+    let Some(end) = naive_day(last_day) else {
+        return 0;
+    };
+    let Some(start) = end.checked_sub_days(chrono::Days::new(29)) else {
+        return 0;
+    };
+    let start = start.format("%Y-%m-%d").to_string();
+    series
+        .days
+        .iter()
+        .filter(|row| row.is_daily())
+        .filter(|row| row.day.as_str() >= start.as_str() && row.day.as_str() <= last_day)
+        .map(|row| row.quantity_sold.unwrap_or(0))
+        .sum()
+}
+
+/// The `tcgplayerConditions` block: TCGplayer's market price of one condition of
+/// the printing it plots, on the PKN scale beside the USD it quotes. `condition`
+/// and `language` echo the chips the request asked, so that the desk reads which
+/// line it got whatever the status, and `conditionIsFloor` says that this is that
+/// condition's own market price rather than Cardmarket's cheapest offer of it.
+/// `status` overrides the derived one — which is `ok` for a printing with days and
+/// `no_condition_data` for a watched card whose condition or printing has none in
+/// the range — so that a leg that never reached the table answers the same shape.
+/// `reverse` picks the finish, and `last_day` ends the sold window.
+pub fn tcgplayer_conditions_source(
+    rows: &[Value],
+    status: Option<&str>,
+    condition: &str,
+    language: &str,
+    reverse: bool,
+    last_day: &str,
+    rates: &FxRates,
+) -> Value {
+    let series = chosen_condition_series(rows, reverse);
+    let status = status.unwrap_or(if series.is_none() {
+        "no_condition_data"
+    } else {
+        "ok"
+    });
+    let mut out = Map::new();
+    out.insert("source".to_owned(), json!("tcgplayer/conditions"));
+    out.insert("currency".to_owned(), json!("PKN"));
+    out.insert("metric".to_owned(), json!("marketPrice"));
+    out.insert("status".to_owned(), json!(status));
+    if let Some(series) = series.as_ref() {
+        out.insert("productId".to_owned(), json!(series.product_id));
+        out.insert("variant".to_owned(), json!(series.variant));
+    }
+    out.insert("language".to_owned(), json!(language));
+    out.insert("condition".to_owned(), json!(condition));
+    out.insert("conditionIsFloor".to_owned(), json!(false));
+    if let Some(series) = series.as_ref() {
+        out.insert(
+            "soldLast30Days".to_owned(),
+            json!(condition_sold_last_30_days(series, last_day)),
+        );
+    }
+    let days = series
+        .as_ref()
+        .map(|series| {
+            series
+                .days
+                .iter()
+                .map(|row| condition_day_entry(row, rates))
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+    out.insert("days".to_owned(), Value::Array(days));
+    Value::Object(out)
+}
+
 /// The grade words the desk's condition chip holds — `CONDITIONS` without its
 /// "Any condition" row (`market/src/card-desk.js:16`) — in the spelling the desk
 /// stores them in. `Poor` is a grade of its own, not a code, and both spellings
