@@ -535,8 +535,9 @@ select count(*) from (values ('public.marketplace_blueprint_artists_copy_same_ar
 # 124 took PUBLIC's EXECUTE on every SECURITY DEFINER function away, so this grant is the whole right
 # the nightly has on the counts refresh; the fixture's body writes as its owner, so it needs no table.
 check 'it may execute the artists counts refresh, by that grant alone' 't|1' "$(q pokoin_marketplace "
-select has_function_privilege('pokoin_newset_writer',
-                              'public.refresh_marketplace_artist_card_counts()', 'EXECUTE') || '|' ||
+select (case when has_function_privilege('pokoin_newset_writer',
+                                         'public.refresh_marketplace_artist_card_counts()',
+                                         'EXECUTE') then 't' else 'f' end) || '|' ||
        (select count(*)::text from pg_proc p cross join aclexplode(p.proacl) x
          where p.oid = 'public.refresh_marketplace_artist_card_counts()'::regprocedure
            and x.grantee = 'pokoin_newset_writer'::regrole)")"
