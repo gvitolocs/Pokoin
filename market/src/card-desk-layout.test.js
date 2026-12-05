@@ -222,6 +222,21 @@ test('the listing cells are one line per row and the offer line shares their hei
   assert.match(offer, /display:\s*flex/);
 });
 
+test('the set desk title reserves its print-flag row', () => {
+  const deskCss = readFileSync(join(dirname(fileURLToPath(import.meta.url)), 'desk.css'), 'utf8');
+  const head = readFileSync(
+    join(dirname(fileURLToPath(import.meta.url)), '../../solid/src/components/Desk.jsx'),
+    'utf8',
+  );
+  // The flag is a 2.7rem round image inside the h1, so the h1 grows when it lands.
+  assert.match(head, /class=\{props\.printFlag \? 'page-title has-print-flag' : 'page-title'\}/);
+  assert.match(head, /<header class="page-head">/);
+  assert.match(deskCss, /\.page-print-flag img \{[^}]*width:\s*2\.7rem;[^}]*height:\s*2\.7rem/);
+  const rule = deskCss.match(/\n\.set-desk \.page-head \.page-title \{([^}]*)\}/);
+  assert.ok(rule, 'the set desk title has a rule of its own');
+  assert.match(rule[1], /min-height:\s*2\.7rem/);
+});
+
 test('a narrow desktop keeps the graph readable: tightened filters, then the graph takes its row', () => {
   // Half a desk is not enough for the overlay filter line at its desktop size.
   const at = css.indexOf('@media (max-width: 1200px) {');
