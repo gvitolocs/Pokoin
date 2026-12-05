@@ -2138,11 +2138,13 @@ html.is-card-banding * {
   bottom: 0;
   z-index: 2;
   display: flex;
+  flex-wrap: wrap;
   align-items: flex-end;
-  justify-content: space-between;
   gap: 0.3rem;
   /* A ROW OF CONTROLS, not a strip: the bar itself paints nothing and sits inside
-     the art's corner inset, so the picture still reads as a card. */
+     the art's corner inset, so the picture still reads as a card. It wraps rather
+     than shrinking a chip below its own text, which used to spill the price out
+     of the pill over the Bid caption on a narrow tile. */
   padding: 0 0.4rem 0.4rem;
   pointer-events: none;
 }
@@ -2151,6 +2153,7 @@ html.is-card-banding * {
 .tile-quote .quote-bid {
   flex: 0 1 auto;
   min-width: 0;
+  overflow: hidden;
   pointer-events: auto;
   touch-action: manipulation;
   border: 0;
@@ -2201,6 +2204,9 @@ html.is-card-banding * {
 }
 
 .tile-quote .quote-bid {
+  /* The auto margin, not `justify-content`, holds the Bid to the right edge: a
+     wrapped Bid keeps its side instead of jumping under the Buy pill. */
+  margin-left: auto;
   text-align: right;
   align-items: flex-end;
   border-radius: 10px;
