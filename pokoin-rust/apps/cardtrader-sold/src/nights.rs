@@ -36,10 +36,21 @@ pub struct RunDir {
 /// `listing-dump-status.json`, written by both dumpers as they go. A dump killed
 /// part-way — the nightly one runs out of memory — leaves the file without
 /// `finishedAt`, which is the only trace it has of itself.
+///
+/// Every field but `errors` describes the whole run, all games together, so on a night
+/// whose folder says how many expansions this game has (`RunDir::game_expansions`) the
+/// file decides nothing: the game's own book is the better evidence. It is read where
+/// that count is missing, and nowhere else.
 #[derive(Clone, Debug, Default)]
 pub struct DumpStatus {
-    /// The file was there. An absent one says nothing about the night.
+    /// The file was there and named at least one of the fields below. An absent file, an
+    /// empty one and an object with none of them say nothing about the night, which is
+    /// then judged on its book count alone.
     pub known: bool,
+    /// The file was there but did not parse: a dump rewrites it inside its own loop, so a
+    /// truncated file is a crash of the writer, not a verdict on the night. One warning
+    /// line per night says so, and the counts decide.
+    pub unreadable: bool,
     /// `finishedAt`.
     pub finished: bool,
     /// `stoppedAtDeadline`, `abandonedExpansionId` or `blocked`.
@@ -66,9 +77,10 @@ impl DumpStatus {
         }
     }
 
-    /// The dump did not finish the book it started. Only a file that exists can say
-    /// so: an old night dumped before the status file was written is not condemned
-    /// for it, and its book count is judged on its own.
+    /// The dump did not finish the book it started. Only a status file that names one of
+    /// the run-wide fields can say so: an old night dumped before the file was written, a
+    /// file that did not parse, and an object that names none of them are all silent, and
+    /// the night is judged on its book counts.
     pub fn interrupted(&self) -> bool {
         self.known && (!self.finished || self.stopped || self.completed < self.total)
     }
@@ -118,12 +130,19 @@ impl RunDir {
 /// the margin is there for the nights a new expansion landed on.
 pub const COMPLETE_SHARE: f64 = 0.9;
 
+/// The count half of the rule, in one place: does `books` fall short of the denominator?
+/// [`NightBooks::partial`] judges a night with it, and the replay asks it after every decoded
+/// book to know whether that night still needs a blueprint list remembered for it.
+pub fn book_is_short(books: usize, denominator: f64) -> bool {
+    denominator > 0.0 && (books as f64) < COMPLETE_SHARE * denominator
+}
+
 /// One night's evidence for one game, as the replay of it left it.
 #[derive(Clone, Debug)]
 pub struct NightBooks {
     pub day: Day,
     pub game: i64,
-    /// This game's expansion books that decoded.
+    /// This game's expansion books that decoded, so the expansions the night observed.
     pub books: usize,
     /// This game's books that were there and did not decode.
     pub failed: usize,
@@ -135,11 +154,23 @@ pub struct NightBooks {
 
 impl NightBooks {
     /// Why this night cannot be judged whole, `None` when it can. `reference` is the
-    /// window's own estimate of a complete night's book count.
+    /// window's own estimate of a complete night's book count, used only when the folder
+    /// does not name this game's expansion count.
     fn partial(&self, reference: Option<f64>) -> Option<String> {
         if self.books == 0 {
             return Some("no book for this game".to_string());
         }
+        // The game's own evidence wins. Completeness is per game: a book that covers this
+        // game's expansions is a complete night for it whatever the rest of the run's dump
+        // managed, and `completed`/`totalExpansions` count every game in the run. One
+        // Bridge timeout on a Magic expansion, or a deadline stop after Pokémon finished,
+        // cannot condemn a whole Pokémon book.
+        if let Some(total) = self.expansions {
+            return short_by(self.books, total as f64);
+        }
+        // Without that count the hole in a book is invisible to the arithmetic — the night
+        // looks exactly as large as a night that simply has fewer expansions — so the
+        // dump's own admission and the window's estimate are all there is to judge by.
         if self.failed > 0 {
             return Some(format!("{} books did not decode", self.failed));
         }
@@ -161,31 +192,30 @@ impl NightBooks {
                 )
             });
         }
-        // The night's own catalog listing is the better denominator when it has one;
-        // the window's is the only estimate when the folder does not.
-        let denominator = self.expansions.map(|total| total as f64).or(reference)?;
-        if denominator <= 0.0 {
-            return None;
-        }
-        if (self.books as f64) >= COMPLETE_SHARE * denominator {
-            return None;
-        }
-        Some(format!(
-            "{} of {:.0} expansions, below {:.0}% of it",
-            self.books,
-            denominator,
-            COMPLETE_SHARE * 100.0
-        ))
+        short_by(self.books, reference?)
     }
 }
 
-/// The nights whose book covers the game's expansions. A night is complete when its
-/// dump finished, none of this game's expansions failed or went undecoded and the
-/// book reaches [`COMPLETE_SHARE`] of the game's expansion count — the night's own
-/// `_expansions-all.json` where the folder has one, else the window's estimate from
-/// [`book_reference`]. A partial night is not in the result: its stored rows stay
-/// where they are, because rewriting it would delete the sales of every expansion the
-/// dump never reached.
+/// The reason a book of `books` is short of a denominator, `None` when it is not.
+fn short_by(books: usize, denominator: f64) -> Option<String> {
+    book_is_short(books, denominator).then(|| {
+        format!(
+            "{books} of {denominator:.0} expansions, below {:.0}% of it",
+            COMPLETE_SHARE * 100.0
+        )
+    })
+}
+
+/// The nights whose book covers the game's expansions: `books >= COMPLETE_SHARE *
+/// expansions`, `expansions` being this game's count in the night's own folder, or the
+/// window's [`book_reference`] where the folder does not name it. An expansion missing
+/// from the book — one the dump failed, or one whose file did not decode — is simply not
+/// observed there, so its listings carry over to the next night that has it rather than
+/// condemning this one.
+///
+/// A night left out of the result is not left unwritten: the replay replaces the rows of
+/// the expansions it did hold and touches nothing else, which is what keeps a fifth of a
+/// catalog from being read as a sell-out. See `run::write_plan`.
 pub fn complete_nights(nights: &[NightBooks]) -> BTreeSet<Day> {
     let reference = book_reference(nights);
     nights
@@ -195,8 +225,9 @@ pub fn complete_nights(nights: &[NightBooks]) -> BTreeSet<Day> {
         .collect()
 }
 
-/// The nights that are not complete, with the count and the reason for each, so the
-/// report before a write can list them per database.
+/// The nights that are not complete, with what each held and why, so the report before a
+/// write can list them per database. `observed` is the expansions whose book the night
+/// fed the engine, `missing` the ones its own denominator counts that it did not.
 pub fn partial_nights(nights: &[NightBooks]) -> Vec<Value> {
     let reference = book_reference(nights);
     nights
@@ -207,6 +238,10 @@ pub fn partial_nights(nights: &[NightBooks]) -> Vec<Value> {
                     "day": date_of(night.day).to_string(),
                     "books": night.books,
                     "expansions": night.expansions,
+                    "observed": night.books,
+                    "missing": night
+                        .expansions
+                        .map(|total| total.saturating_sub(night.books)),
                     "why": why,
                 })
             })
@@ -214,33 +249,44 @@ pub fn partial_nights(nights: &[NightBooks]) -> Vec<Value> {
         .collect()
 }
 
-/// The window's estimate of a complete night's book count: see [`complete_nights`].
-/// Anchored at the fullest night, then walked down to the median of the nights that
-/// reach it. The window's plain median will not do: on the nights the dump is killed
-/// the partial nights are the majority, so 863, 129, 234, 234, 212, 864 medians to 234
-/// and passes every partial night in it. The fullest dump is the size of a complete
-/// one, so this settles on 863.5 and the four short nights fall below 90% of it.
+/// The window's estimate of a complete night's book count: see [`complete_nights`]. Only
+/// used when no night in it names this game's expansion count, so nothing outside the window
+/// itself says how big the catalog is.
+///
+/// It starts from the median of the book counts, never from the fullest: one night that dumped
+/// more than the rest — a catalog that grew, a folder nobody cleaned up — would otherwise set a
+/// bar the healthy nights cannot reach, and condemn the whole window (`[863 × 15, 963]` measures
+/// against 863, not 963). From there it climbs to the fullest count at least two nights of the
+/// window reach — one night at a count is one night, two are an agreement that the catalog is
+/// that big — and takes the median of the nights that reach it. A window whose plain median sits
+/// inside the short nights, because the dump has been dying longer than the window is long,
+/// still measures against the nights that agree at the top: 863, 129, 234, 234, 212, 864 agrees
+/// at 863/864, so 863.5 is the bar and the four short nights are the only partial ones.
 pub fn book_reference(nights: &[NightBooks]) -> Option<f64> {
     let counts: Vec<f64> = nights
         .iter()
         .filter(|night| night.books > 0)
         .map(|night| night.books as f64)
         .collect();
-    let mut reference = *counts.iter().max_by(|a, b| a.total_cmp(b))?;
-    for _ in 0..=counts.len() {
-        let top: Vec<f64> = counts
-            .iter()
-            .copied()
-            .filter(|&books| books >= COMPLETE_SHARE * reference)
-            .collect();
-        let next = median(&top);
-        let settled = (next - reference).abs() < 0.5;
-        reference = next;
-        if settled {
-            break;
-        }
+    if counts.is_empty() {
+        return None;
     }
-    Some(reference)
+    let reaching = |top: f64| {
+        counts
+            .iter()
+            .filter(|&&books| books >= COMPLETE_SHARE * top)
+            .copied()
+            .collect::<Vec<_>>()
+    };
+    let mut sorted = counts.clone();
+    sorted.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    match sorted.iter().rev().find(|&&top| reaching(top).len() > 1) {
+        // Two nights at least agree the catalog is this big; their median is the measure.
+        Some(&top) => Some(median(&reaching(top))),
+        // A window of one night, or nights too far apart to agree at any count, is measured
+        // by its own middle rather than by a bar nothing reaches.
+        None => Some(median(&counts)),
+    }
 }
 
 fn median(values: &[f64]) -> f64 {
@@ -284,11 +330,45 @@ pub fn discover(root: &Path, from: Option<Day>, to: Option<Day>) -> Result<Vec<R
     Ok(runs)
 }
 
-/// `listing-dump-status.json`: `known` stays false when the file is not there, which
-/// is the state of every night dumped before either dumper wrote one.
+/// `listing-dump-status.json`. A file that is not there, and one that names none of the
+/// fields the reader knows, say nothing: `known` stays false and the night is judged on
+/// its book count. A file that is there and does not parse is the writer's crash, not the
+/// book's — the dumpers rewrite the file inside their own loop, so a truncated one is a
+/// real shape — and it says so once per night before leaving the counts to decide.
 fn read_dump_status(path: &Path) -> DumpStatus {
-    let Ok(status) = read_json(path) else {
+    let Ok(text) = std::fs::read_to_string(path) else {
         return DumpStatus::default();
+    };
+    let status = decode_dump_status(&text);
+    if status.unreadable {
+        eprintln!(
+            "pokoin-cardtrader-sold: {} is present but unreadable: the night is judged on its book counts",
+            path.display()
+        );
+    }
+    status
+}
+
+/// The keys [`read_dump_status`] reads, so an object with none of them can be told from one
+/// that says the dump did not finish.
+const STATUS_KEYS: [&str; 7] = [
+    "finishedAt",
+    "stoppedAtDeadline",
+    "abandonedExpansionId",
+    "blocked",
+    "completed",
+    "totalExpansions",
+    "errors",
+];
+
+/// The same file from its text: unparsable, or not an object, is `unreadable`; an object
+/// naming none of [`STATUS_KEYS`] is no verdict; anything else is read.
+fn decode_dump_status(text: &str) -> DumpStatus {
+    let Ok(Value::Object(status)) = serde_json::from_str::<Value>(text) else {
+        return DumpStatus {
+            unreadable: true,
+            ..DumpStatus::default()
+        };
     };
     let num = |key: &str| status.get(key).and_then(json_u64).unwrap_or(0);
     let mut errors: BTreeMap<i64, BTreeSet<i64>> = BTreeMap::new();
@@ -307,11 +387,12 @@ fn read_dump_status(path: &Path) -> DumpStatus {
         errors.entry(game).or_default().insert(expansion);
     }
     DumpStatus {
-        known: true,
-        finished: status.get("finishedAt").is_some(),
-        stopped: status.get("stoppedAtDeadline").is_some()
-            || status.get("abandonedExpansionId").is_some()
-            || status.get("blocked").is_some(),
+        known: STATUS_KEYS.iter().any(|key| status.contains_key(*key)),
+        unreadable: false,
+        finished: status.contains_key("finishedAt"),
+        stopped: status.contains_key("stoppedAtDeadline")
+            || status.contains_key("abandonedExpansionId")
+            || status.contains_key("blocked"),
         completed: num("completed"),
         total: num("totalExpansions"),
         errors,
@@ -627,7 +708,7 @@ mod tests {
     }
 
     /// A night with no book for this game at all is not a partial book; it is nothing, and
-    /// `rewrite_days` already keeps it out of the roll.
+    /// `write_plan` already keeps it out of the roll.
     #[test]
     fn a_night_without_a_book_is_not_complete() {
         let nights = vec![night(1, 863), night(2, 0), night(3, 863)];
@@ -636,5 +717,219 @@ mod tests {
             partial_nights(&nights)[0]["why"].as_str(),
             Some("no book for this game")
         );
+    }
+
+    /// A night whose folder names the game's expansion count is judged by that count and
+    /// nothing else: `completed`/`totalExpansions` are the whole run, all games together, and
+    /// one Bridge timeout or a deadline stop after Pokémon finished says nothing about whether
+    /// this game's book is there.
+    #[test]
+    fn the_game_s_own_book_beats_the_run_wide_status() {
+        let other_game = DumpStatus {
+            known: true,
+            finished: true,
+            completed: 899,
+            total: 900,
+            errors: [(7i64, [41i64].into_iter().collect())]
+                .into_iter()
+                .collect(),
+            ..DumpStatus::default()
+        };
+        // The run did not finish, and it admits failing an expansion of another game.
+        assert!(other_game.interrupted(), "the status says the run stopped");
+        let nights = vec![NightBooks {
+            expansions: Some(863),
+            dump: other_game,
+            ..night(1, 863)
+        }];
+        assert_eq!(complete_nights(&nights), days(&[1]));
+        assert!(partial_nights(&nights).is_empty());
+        // A status file that names a stop does the same: the folder is the better evidence.
+        let stopped = DumpStatus {
+            known: true,
+            finished: true,
+            stopped: true,
+            completed: 900,
+            total: 900,
+            ..DumpStatus::default()
+        };
+        let nights = vec![NightBooks {
+            expansions: Some(863),
+            dump: stopped,
+            ..night(1, 863)
+        }];
+        assert_eq!(complete_nights(&nights), days(&[1]));
+    }
+
+    /// An expansion whose book did not decode is not observed on that night. It is not a
+    /// verdict on the night either, so long as the rest of the book is there: 862 of 863 is
+    /// 99.9% of the game, and the listings of the one expansion that did not decode carry
+    /// over to the next night that has them.
+    #[test]
+    fn an_expansion_that_did_not_decode_is_simply_not_observed() {
+        let nights = vec![NightBooks {
+            failed: 1,
+            expansions: Some(863),
+            ..night(1, 862)
+        }];
+        assert_eq!(complete_nights(&nights), days(&[1]));
+        assert!(partial_nights(&nights).is_empty());
+        // The same night when the dump admitted failing that expansion instead: it is not in
+        // the book either, and the book is still 99.9% of the game.
+        let admitted = DumpStatus {
+            known: true,
+            finished: true,
+            completed: 863,
+            total: 863,
+            errors: [(POKEMON_GAME_ID, [777i64].into_iter().collect())]
+                .into_iter()
+                .collect(),
+            ..DumpStatus::default()
+        };
+        assert!(!admitted.interrupted());
+        let nights = vec![NightBooks {
+            expansions: Some(863),
+            dump: admitted.clone(),
+            ..night(1, 862)
+        }];
+        assert_eq!(complete_nights(&nights), days(&[1]));
+        // Without the folder to count against, that admitted failure is the only trace the
+        // hole has, and it is the night that is judged — which is what rule 1 takes away.
+        let nights = vec![dump(1, 862, admitted)];
+        assert!(complete_nights(&nights).is_empty());
+        assert!(partial_nights(&nights)[0]["why"]
+            .as_str()
+            .unwrap_or("")
+            .contains("the dump failed"));
+    }
+
+    /// The same count the folder cannot see: a fifth of the game is not a night to price the
+    /// whole catalog with, and the row says how far it went.
+    #[test]
+    fn a_short_book_is_partial_against_its_own_folder() {
+        let nights = vec![NightBooks {
+            expansions: Some(863),
+            ..night(1, 129)
+        }];
+        assert!(complete_nights(&nights).is_empty());
+        let partial = partial_nights(&nights);
+        assert_eq!(partial.len(), 1);
+        assert_eq!(partial[0]["observed"].as_i64(), Some(129));
+        assert_eq!(partial[0]["missing"].as_i64(), Some(734));
+        assert_eq!(partial[0]["expansions"].as_i64(), Some(863));
+        assert!(partial[0]["why"]
+            .as_str()
+            .unwrap_or("")
+            .contains("below 90%"));
+        // The line is the share of the folder's own count, not of the window's: 777 of 863
+        // reaches 90.03%, 776 does not.
+        let reaches = |books| {
+            complete_nights(&[NightBooks {
+                expansions: Some(863),
+                ..night(1, books)
+            }])
+            .contains(&1)
+        };
+        assert!(reaches(777));
+        assert!(!reaches(776));
+    }
+
+    /// One night that dumped more than the rest must not set the bar: `863 × 15` healthy
+    /// nights beside a single 963 are fifteen complete nights, not fifteen partial ones.
+    #[test]
+    fn one_big_night_does_not_condemn_the_window() {
+        let mut counts = vec![863usize; 15];
+        counts.push(963);
+        let nights: Vec<NightBooks> = counts
+            .iter()
+            .enumerate()
+            .map(|(index, &books)| night(index as Day + 1, books))
+            .collect();
+        assert_eq!(book_reference(&nights), Some(863.0));
+        assert_eq!(
+            complete_nights(&nights),
+            (1..=16).collect::<BTreeSet<Day>>()
+        );
+    }
+
+    /// Its mirror: a window whose fullest night is 863 and whose normal night is 777 measures
+    /// against 777, because four nights agree the catalog is that big and one does not. So all
+    /// five are complete here — including the 700, which is 90.1% of the night the window
+    /// agrees on. Reading the fullest night instead (863) would call the 700 partial on a
+    /// margin of one expansion.
+    #[test]
+    fn the_window_measures_against_the_nights_that_agree() {
+        let nights: Vec<NightBooks> = [863usize, 777, 777, 777, 700]
+            .iter()
+            .enumerate()
+            .map(|(index, &books)| night(index as Day + 1, books))
+            .collect();
+        assert_eq!(book_reference(&nights), Some(777.0));
+        assert_eq!(complete_nights(&nights), (1..=5).collect::<BTreeSet<Day>>());
+    }
+
+    /// A status file the writer was cut inside of is the writer's crash, not the book's: one
+    /// warning line, and the counts decide. Same for an object that names nothing the reader
+    /// knows — a `{}` from an aborted run is not an admission of an interrupted dump.
+    #[test]
+    fn a_status_file_that_does_not_parse_or_names_nothing_says_nothing() {
+        let truncated = decode_dump_status("{\"completed\": 612, \"totalExpansions\": 9");
+        assert!(truncated.unreadable);
+        assert!(!truncated.known);
+        assert!(!truncated.interrupted());
+        for empty in ["{}", "{\"note\": \"the dumper started\"}"] {
+            let status = decode_dump_status(empty);
+            assert!(!status.unreadable, "{empty} parsed");
+            assert!(!status.known, "{empty} named a known field");
+            assert!(!status.interrupted());
+        }
+        // And a file that does name the run is read, truncated or not.
+        let read = decode_dump_status(
+            "{\"finishedAt\": \"x\", \"completed\": 900, \"totalExpansions\": 900}",
+        );
+        assert!(read.known && read.finished && !read.unreadable && !read.interrupted());
+    }
+
+    /// The folder is where a per-game denominator comes from, and the status file where the
+    /// run-wide fields come from: a night whose file was cut off still names its expansions,
+    /// so its book is judged whole if it covers them.
+    #[test]
+    fn a_folder_names_the_expansions_per_game_and_its_own_broken_status() {
+        let root = std::env::temp_dir().join(format!(
+            "pokoin-cardtrader-sold-nights-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |since| since.subsec_nanos())
+        ));
+        let run = root.join("2000-01-02");
+        let books = run.join("listing-books");
+        if std::fs::create_dir_all(&books).is_err() {
+            return; // no writable temp dir to test against
+        }
+        let write = |path: std::path::PathBuf, text: &str| {
+            let _ = std::fs::write(path, text);
+        };
+        // `discover` only asks that the book directory be there.
+        write(books.join("5-sv1.ctb"), "");
+        write(
+            run.join("_expansions-all.json"),
+            "[{\"id\":1,\"game_id\":5},{\"id\":2,\"game_id\":5},{\"id\":3,\"game_id\":7}]",
+        );
+        write(
+            run.join("listing-dump-status.json"),
+            "{\"completed\": 400, \"tot",
+        );
+        let runs = discover(&root, None, None).unwrap_or_default();
+        let found = runs
+            .first()
+            .unwrap_or_else(|| panic!("{} was not discovered", run.display()));
+        let opened = NaiveDate::from_ymd_opt(2000, 1, 2).expect("the epoch day");
+        assert_eq!(found.day, day_of(opened));
+        assert_eq!(found.game_expansions.get(&5).copied(), Some(2));
+        assert_eq!(found.game_expansions.get(&7).copied(), Some(1));
+        assert!(found.dump.unreadable);
+        assert!(!found.dump.interrupted());
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
