@@ -268,8 +268,9 @@ union all
 select 'db-public|' || has_database_privilege('public', current_database(), 'CONNECT') || '|' ||
                    has_database_privilege('public', current_database(), 'TEMPORARY')
 union all
+-- no coalesce: NULL is the default ACL (owner and PUBLIC, both filtered below), and aclexplode errors on '{}'[]
 select 'db-grants|' || count(*)
-  from pg_database d cross join aclexplode(coalesce(d.datacl, '{}'::aclitem[])) as x
+  from pg_database d cross join aclexplode(d.datacl) as x
  where d.datname = current_database()
    and x.grantee <> 0 and x.grantee <> d.datdba
 union all
@@ -293,7 +294,7 @@ select 'seq|' || c.oid::regclass::text || '|' || pg_get_userbyid(relowner) || '|
 union all
 select 'rel-grants|' || count(*)
   from pg_class c join pg_namespace n on n.oid = c.relnamespace
- cross join aclexplode(coalesce(c.relacl, '{}'::aclitem[])) as x
+ cross join aclexplode(c.relacl) as x
  where (n.nspname = 'public' or n.nspname like 'marketplace%')
    and x.grantee <> 0 and x.grantee <> c.relowner
 union all
@@ -306,7 +307,7 @@ select 'fn|' || p.oid::regprocedure::text || '|' || pg_get_userbyid(proowner) ||
 union all
 select 'fn-grants|' || count(*)
   from pg_proc p join pg_namespace n on n.oid = p.pronamespace
- cross join aclexplode(coalesce(p.proacl, '{}'::aclitem[])) as x
+ cross join aclexplode(p.proacl) as x
  where (n.nspname = 'public' or n.nspname like 'marketplace%')
    and x.grantee <> 0 and x.grantee <> p.proowner
 union all
