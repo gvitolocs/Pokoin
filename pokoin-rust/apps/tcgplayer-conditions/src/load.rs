@@ -1173,6 +1173,22 @@ mod tests {
             .starts_with("load: 0 lines, 0 rows, 0 skipped, 0 products"));
     }
 
+    /// The five grades are written down twice: in [`CONDITIONS`], which decides what
+    /// the loader keeps, and in the `condition` check of the migration, which decides
+    /// what the table takes. A grade added to one and not the other is a load that
+    /// skips the rows the table would have held, or a row the table refuses and costs
+    /// the whole statement — so the file is read here and the two cannot drift apart.
+    #[test]
+    fn the_table_checks_every_condition_the_loader_keeps() {
+        let migration = include_str!("../sql/tcg_condition_daily.sql");
+        for condition in CONDITIONS {
+            assert!(
+                migration.contains(&format!("'{condition}'")),
+                "the loader keeps {condition}, the check in the migration does not",
+            );
+        }
+    }
+
     #[test]
     fn the_command_line_needs_a_file_and_may_ask_to_write() {
         let args = |values: &[&str]| {
