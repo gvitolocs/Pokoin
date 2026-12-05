@@ -12,6 +12,8 @@
  *   D00001Y) so the tiles paint with their scans.
  * - Signed in, at idle: the account's ids from other devices (at most once a
  *   minute, shared with the marketplace page).
+ * - Behind the marketplace's own paint (Home): the live quote of every id in the
+ *   rail, in one read, so a stored tile never keeps an ask that is gone.
  *
  * The marketplace page refreshes behind its first paint with the same calls
  * and keeps the painted order (`stableRecentIds`): a refresh patches tiles in
@@ -24,7 +26,9 @@ import { cdnFetchUrl, rasterSiblings } from './image-urls.js';
 import { tileHasName } from './lists.js';
 import { tilePricePkn } from './pkn.js';
 import {
+  hasQuoteFields,
   peekRecentTile,
+  quoteFields,
   readRecentCardIds,
   readRecentTiles,
   rememberRecentTiles,
@@ -78,12 +82,19 @@ export function stableRecentIds(painted, next) {
 }
 
 /**
- * A refetched tile over the one already stored or painted: its price and stock
- * move, its identity and scan stay. A desk visit stores the card page's
- * richer fields (its `_homepage.webp` thumb); the lighter tiles read would
- * swap the scan under a painted tile. Without a new price the old one stays.
+ * A refetched tile over the one already stored or painted: its price, stock and
+ * quote move, its identity and scan stay. A desk visit stores the card page's
+ * richer fields (its `_homepage.webp` thumb); the lighter tiles read would swap
+ * the scan under a painted tile. Without a new price the old one stays.
+ *
+ * The quote group is replaced — so a card whose listing is gone goes back to
+ * "No offers" instead of keeping the stamped figure it stored — only when the
+ * read actually answers it: this row carries the group (`hasQuoteFields`, which
+ * a stamped row does even with no listings) or another row of the same response
+ * does (`quoteFromRead`). A read of the prebuilt rail payload answers none of
+ * them, and must leave the ask the desk visit stored rather than erase it.
  */
-export function refreshTile(prev, next) {
+export function refreshTile(prev, next, { quoteFromRead = false } = {}) {
   if (!tileHasName(prev)) return next;
   const price = tilePricePkn(next);
   return {
@@ -92,6 +103,7 @@ export function refreshTile(prev, next) {
     medianSoldEur: next?.medianSoldEur ?? next?.median_sold_eur ?? prev.medianSoldEur ?? null,
     isMarketAvailable: Boolean(next?.isMarketAvailable || next?.inStock),
     inStock: Boolean(next?.inStock || next?.isMarketAvailable),
+    ...(quoteFromRead || hasQuoteFields(next) ? quoteFields(next) : {}),
   };
 }
 
@@ -152,11 +164,52 @@ export function refreshRecentTiles({ gameId, force = false, now = Date.now(), de
     if (!tiles?.length) return false;
     const priced = await fillPrices(tiles).catch(() => tiles);
     const stored = new Map(before.map((tile) => [String(tile.id), tile]));
-    rememberRecentTiles(priced.map((tile) => refreshTile(stored.get(String(tile.id)), tile)), resolved);
+    const quoteFromRead = tiles.some(hasQuoteFields);
+    rememberRecentTiles(
+      priced.map((tile) => refreshTile(stored.get(String(tile.id)), tile, { quoteFromRead })),
+      resolved,
+    );
     if (stale) markRecentRailFresh(resolved, now);
     return JSON.stringify(readRecentTiles(resolved)) !== JSON.stringify(before);
   })().catch(() => false).finally(() => tileFlights.delete(resolved));
   tileFlights.set(resolved, flight);
+  return flight;
+}
+
+const quoteFlights = new Map();
+
+/**
+ * The rail's live quote, asked for every id in the rail in ONE request, behind
+ * the first paint. `refreshRecentTiles` only reads the tiles it is missing, so a
+ * complete stored rail would never learn that a listing appeared or went away;
+ * the tile keeps the ask/bid it stored (recents-storage.js) so the first frame
+ * already shows a quote, and this read corrects all of them at once. Skipped
+ * when the whole rail was re-read within the freshness window — that read
+ * carried the quote group, so asking the same ids again would only cost.
+ * Resolves to true when the stored tiles changed. `deps` swaps the read (tests).
+ */
+export function refreshRecentQuotes({ gameId, ids, deps = {} } = {}) {
+  const resolved = resolveGameId(gameId);
+  const running = quoteFlights.get(resolved);
+  if (running) return running;
+  const fetchTiles = deps.fetchTiles || fetchCardTiles;
+  const flight = (async () => {
+    const fullReadAt = recentRailRefreshedAt(resolved);
+    if (fullReadAt && Date.now() - fullReadAt < RECENT_RAIL_FRESH_MS) return false;
+    const rail = (ids?.length ? ids : readRecentCardIds(resolved)).slice(0, RECENT_RAIL_SHOWN);
+    if (!rail.length) return false;
+    // Pinned to this game: a TCG switch mid-flight must not read the other catalogue.
+    const tiles = await fetchTiles(rail, { priority: 'low', game: resolved }).catch(() => []);
+    if (!tiles?.length) return false;
+    const stored = new Map(readRecentTiles(resolved).map((tile) => [String(tile.id), tile]));
+    const quoteFromRead = tiles.some(hasQuoteFields);
+    rememberRecentTiles(
+      tiles.map((tile) => refreshTile(stored.get(String(tile.id)), tile, { quoteFromRead })),
+      resolved,
+    );
+    return JSON.stringify(readRecentTiles(resolved)) !== JSON.stringify([...stored.values()]);
+  })().catch(() => false).finally(() => quoteFlights.delete(resolved));
+  quoteFlights.set(resolved, flight);
   return flight;
 }
 
@@ -209,6 +262,7 @@ export function warmRecentCard(card, gameId) {
 /** Tests only: forget running flights and sync times. */
 export function resetRecentRailForTests() {
   tileFlights.clear();
+  quoteFlights.clear();
   accountFlights.clear();
   accountSyncedAt.clear();
 }
