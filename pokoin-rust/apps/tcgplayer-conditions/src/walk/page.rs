@@ -158,7 +158,8 @@ impl RawWriter {
             .append(true)
             .open(&path)?;
         let whole = format!("{line}\n");
-        file.write_all(whole.as_bytes())
+        file.write_all(whole.as_bytes())?;
+        Ok(())
     }
 }
 
