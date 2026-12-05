@@ -1,5 +1,5 @@
--- scripts/sql-reverts/150_cardtrader_sold_engine_ownership.revert.sql
--- reverts: scripts/sql/150_cardtrader_sold_engine_ownership.sql
+-- scripts/sql-reverts/153_cardtrader_sold_engine_ownership.revert.sql
+-- reverts: scripts/sql/153_cardtrader_sold_engine_ownership.sql
 -- db: writer
 -- destructive: drops the ownership ledger and the guard function and renames
 --   refresh_cardtrader_sold_daily_oracle back to refresh_cardtrader_sold_daily, so the Oracle
@@ -13,7 +13,7 @@
 --
 --   docker exec -i pokoin-marketplace-postgres-15t \
 --     psql -U pokoin_marketplace -d pokoin_marketplace -v ON_ERROR_STOP=1 \
---     < scripts/sql-reverts/150_cardtrader_sold_engine_ownership.revert.sql
+--     < scripts/sql-reverts/153_cardtrader_sold_engine_ownership.revert.sql
 
 begin;
 set local lock_timeout = '3s';

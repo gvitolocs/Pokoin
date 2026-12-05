@@ -1,4 +1,4 @@
--- scripts/sql/150_cardtrader_sold_engine_ownership.sql
+-- scripts/sql/153_cardtrader_sold_engine_ownership.sql
 -- db: writer
 -- phase: contract
 -- destructive: the rename has no window in which a caller loses the function — the guard is
@@ -55,9 +55,9 @@
 --
 --   docker exec -i pokoin-marketplace-postgres-15t \
 --     psql -U pokoin_marketplace -d pokoin_marketplace -v ON_ERROR_STOP=1 \
---     < scripts/sql/150_cardtrader_sold_engine_ownership.sql
+--     < scripts/sql/153_cardtrader_sold_engine_ownership.sql
 --
--- Undo: scripts/sql-reverts/150_cardtrader_sold_engine_ownership.revert.sql
+-- Undo: scripts/sql-reverts/153_cardtrader_sold_engine_ownership.revert.sql
 begin;
 
 create table if not exists public.cardtrader_sold_daily_owner (

@@ -2,7 +2,7 @@
 //! Pokémon one (migration `scripts/sql/131_cardtrader_sold_daily_all_games.sql`);
 //! the job creates it when a game database does not have it yet, as the price
 //! cache does for its tables. Pokémon also carries
-//! `cardtrader_sold_daily_owner` (migration 150), which this job fills for every day
+//! `cardtrader_sold_daily_owner` (migration 153), which this job fills for every day
 //! it writes so the Oracle SQL rebuild keeps its hands off them.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -133,7 +133,7 @@ fn row_json(row: &SoldRow) -> Value {
 }
 
 /// The advisory-lock class of one sold day. Migration 150's guard takes the same class and the
-/// same day key (`scripts/sql/150_cardtrader_sold_engine_ownership.sql`) before it reads the
+/// same day key (`scripts/sql/153_cardtrader_sold_engine_ownership.sql`) before it reads the
 /// ledger: without it, an Oracle re-derive of a day and this write can both see the day
 /// unclaimed, and the engine's insert then raises a unique violation inside the Oracle
 /// transaction — which is what a claimed day is supposed to prevent.
@@ -176,7 +176,7 @@ pub const DELETE_DAY_BLUEPRINTS: &str = "
       where observed_day = $1::date and blueprint_id = any($2::bigint[])";
 
 /// Replaces the days of the plan, in one transaction, and claims them for this engine in
-/// `cardtrader_sold_daily_owner` when that table is there (migration 150), so the Oracle SQL
+/// `cardtrader_sold_daily_owner` when that table is there (migration 153), so the Oracle SQL
 /// rebuild keeps its hands off the days this job prices. Each day is locked for the
 /// transaction first, in date order, so a concurrent Oracle finalize of the same day waits
 /// rather than interleaving.
@@ -360,7 +360,7 @@ pub async fn read_rows(pool: &PgPool, from: i32, to: i32) -> Result<Vec<Value>, 
     Ok(out)
 }
 
-/// Whether migration 150's ownership ledger is in this database: where it is, the Oracle
+/// Whether migration 153's ownership ledger is in this database: where it is, the Oracle
 /// SQL rebuild defers to this job for the days it claims, so Pokémon may be written here.
 pub async fn has_owner_ledger(pool: &PgPool) -> Result<bool, sqlx::Error> {
     sqlx::query_scalar("select to_regclass('public.cardtrader_sold_daily_owner') is not null")
@@ -471,14 +471,14 @@ mod tests {
         assert!(scope.blueprints().is_some_and(|set| set.contains(&7)));
     }
 
-    /// The engine's lock and migration 150's guard have to name the same advisory lock, or a
+    /// The engine's lock and migration 153's guard have to name the same advisory lock, or a
     /// claimed day still races the Oracle rebuild. No test in this crate opens a database, so
     /// the agreement is read out of the two texts: same class, same day expression, and the
     /// lock taken before the guard looks at the ledger.
     #[test]
     fn the_day_lock_is_the_one_the_migration_guard_takes() {
         let guard =
-            include_str!("../../../../scripts/sql/150_cardtrader_sold_engine_ownership.sql");
+            include_str!("../../../../scripts/sql/153_cardtrader_sold_engine_ownership.sql");
         let class = format!("pg_advisory_xact_lock({SOLD_DAY_LOCK_CLASS}, ");
         let lock_at = guard
             .find(&class)

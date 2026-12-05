@@ -197,7 +197,7 @@ async fn run_game(
     let mut report = json!({"game": game.slug, "gameId": game.game_id, "database": game.database, "error": null});
     let mut nationality = HashMap::new();
     // Pokémon's sold graph used to belong to the Oracle SQL rebuild. This engine may write
-    // it only where migration 150's ownership ledger exists, because that ledger is what
+    // it only where migration 153's ownership ledger exists, because that ledger is what
     // stops `refresh_cardtrader_sold_daily` from rebuilding a day this job priced: without
     // it two writers would overwrite each other every night. The refusal is per database,
     // so the other games and a measuring --dry-run are unaffected.
@@ -234,13 +234,13 @@ async fn run_game(
             report["pokemonOwnerLedger"] = json!(false);
             if !args.dry_run {
                 report["error"] = json!(
-                    "scripts/sql/150_cardtrader_sold_engine_ownership.sql is not applied in {}: the Oracle job still writes this graph, and two writers would fight over the same days"
+                    "scripts/sql/153_cardtrader_sold_engine_ownership.sql is not applied in {}: the Oracle job still writes this graph, and two writers would fight over the same days"
                         .to_string()
                 );
                 return report;
             }
             eprintln!(
-                "pokoin-cardtrader-sold: {}: dry run only, migration 150 is not applied so the Oracle job keeps the graph",
+                "pokoin-cardtrader-sold: {}: dry run only, migration 153 is not applied so the Oracle job keeps the graph",
                 game.slug
             );
         }
