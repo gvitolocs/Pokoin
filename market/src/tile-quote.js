@@ -118,18 +118,24 @@ export function bidFromCard(card) {
 /**
  * The trend chip (PH-C051): a real non-zero move measured over enough data.
  *
- * `facet` says whether it was measured against the ask listing's own facet
- * ('facet') or the all-facet blend ('blend'), so the tooltip can be honest about
- * which.
+ * It measures ONE printing facet — near mint, in the card's own language — over a
+ * 30-day month against the month before. `trendFacet` names that facet, so a payload
+ * stamped by the older all-conditions weekly rule (no facet, or `blend` / `facet`)
+ * draws no chip: the tile shows a figure only when it can say what it was measured on.
  *
  * The figure is only shown with its own evidence: TREND_MIN_DAYS DISTINCT positive
- * CardTrader sold-data days in EACH 7-day window, carried beside the percentage by
- * the producer (scripts/sync-marketplace-rails.py, the one place the rule is
+ * near-mint sale days in EACH 30-day window, carried beside the percentage by the
+ * producer (scripts/sync-marketplace-rails.py, the one place the rule is
  * computed). Both counts must be present and clear the bar, so a payload stamped by
  * an older, looser rule — or by a run whose trend read failed — draws no badge
  * instead of a stale or thin percentage.
  */
-export const TREND_MIN_DAYS = 5;
+export const TREND_MIN_DAYS = 2;
+
+const TREND_WINDOW_DAYS = 30;
+const TREND_CONDITION = 'NM';
+/** The facets the producer stamps, mapped to the language they measured. */
+const TREND_FACETS = { '30D:NM:EN': 'EN', '30D:NM:JP': 'JP', '30D:NM:ZH': 'ZH' };
 
 export function trendFromCard(card) {
   const pct = Number(card?.trendPct);
@@ -144,8 +150,19 @@ export function trendFromCard(card) {
   if (!Number.isInteger(baselineDays) || baselineDays < TREND_MIN_DAYS) {
     return null;
   }
-  const facet = String(card?.trendFacet || '').trim().toLowerCase() === 'facet' ? 'facet' : 'blend';
-  return { pct, dir: pct > 0 ? 'up' : 'down', facet, recentDays, baselineDays };
+  const language = TREND_FACETS[CODE(card?.trendFacet)];
+  if (!language) {
+    return null;
+  }
+  return {
+    pct,
+    dir: pct > 0 ? 'up' : 'down',
+    windowDays: TREND_WINDOW_DAYS,
+    condition: TREND_CONDITION,
+    language,
+    recentDays,
+    baselineDays,
+  };
 }
 
 /** Small facet caption: `EX · DE`, one side alone, or ''. */

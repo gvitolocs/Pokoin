@@ -208,10 +208,13 @@ test('PH-C051: a single-card grid tile becomes a stock quote (ask / bid / trend)
   assert.match(tile, /<span class="sr-only">\{hiddenIdentity\(\)\}<\/span>/);
 
   // Trend chip: only where the tile carries its sold-day evidence (trendFromCard),
-  // drawn for a non-zero move, coloured up / down.
+  // drawn for a non-zero move, coloured up / down, named by trendName().
   assert.match(tile, /const showTrend = \(\) => trend\(\) != null/);
   assert.match(tile, /class=\{\['quote-trend', trend\(\)\.dir === 'up' \? 'is-up' : 'is-down'\]\}/);
   assert.match(tile, /class="quote-trend-value"/);
+  assert.match(tile, /aria-label=\{trendName\(\)\.label\}/);
+  assert.match(tile, /title=\{trendName\(\)\.title\}/);
+  assert.doesNotMatch(tile, /over the last week/);
 
   // The bar is a ROW OF CONTROLS at the bottom inset, never a full-width strip.
   assert.match(css, /\.tile-quote \.quote-bar \{[^}]*position: absolute;[^}]*bottom: 0/);
@@ -258,6 +261,50 @@ test('PH-C051: a single-card grid tile becomes a stock quote (ask / bid / trend)
   assert.match(landing, /\.landing-rail \.tile-quote \.quote-bar\.is-full \.quote-ask \{ flex: 0 0 auto; \}/);
   assert.match(landing, /\.landing-rail \.tile-quote \.quote-trend \{[\s\S]*?background: #161d29;/);
   assert.match(landing, /\.landing-rail \.tile-quote \.quote-trend\.is-up \{ color: #3dcf74; \}/);
+});
+
+test('the trend chip says month, near mint and language for up and for down', () => {
+  // Run the tile's own naming code with the evidence the producer ships, so the
+  // sentences are asserted exactly as a buyer hears or hovers them.
+  const words = new Function(`return ${tile.match(/const TREND_FACET_WORDS = (\{[^}]*\});/)[1]}`)();
+  const start = tile.indexOf('function trendName() {');
+  const end = tile.indexOf('\n  }', start);
+  assert.ok(start > 0 && end > start, 'trendName is present');
+  const trendName = (trend) =>
+    new Function('trend', 'TREND_FACET_WORDS', `${tile.slice(start, end + 4)}\nreturn trendName();`)(
+      () => trend,
+      words,
+    );
+
+  const up = trendName({ dir: 'up', pct: 12.5, condition: 'NM', language: 'EN', recentDays: 6, baselineDays: 5 });
+  assert.equal(
+    up.label,
+    'Up 12.5 percent over the last month, near mint English, 6 sale days against 5 the month before',
+  );
+  assert.equal(
+    up.title,
+    'Up 12.5% over the last month (near mint, English; 6 sale days against 5 the month before)',
+  );
+
+  const down = trendName({ dir: 'down', pct: -3.5, condition: 'NM', language: 'JP', recentDays: 2, baselineDays: 3 });
+  assert.equal(
+    down.label,
+    'Down 3.5 percent over the last month, near mint Japanese, 2 sale days against 3 the month before',
+  );
+  assert.equal(
+    down.title,
+    'Down 3.5% over the last month (near mint, Japanese; 2 sale days against 3 the month before)',
+  );
+
+  const zh = trendName({ dir: 'up', pct: 4, condition: 'NM', language: 'ZH', recentDays: 4, baselineDays: 7 });
+  assert.equal(
+    zh.label,
+    'Up 4 percent over the last month, near mint Chinese, 4 sale days against 7 the month before',
+  );
+  assert.equal(
+    zh.title,
+    'Up 4% over the last month (near mint, Chinese; 4 sale days against 7 the month before)',
+  );
 });
 
 test('PH-C051: the Buy pill wears the offer condition and language', () => {
