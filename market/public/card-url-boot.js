@@ -37,6 +37,25 @@ var GAME_API = {
 // Lang keeps the old 2-letter (and en-us) shape and adds zht.
 var CARD_BOOT_RE = /^\/(?:([a-z0-9-]+)\/)?marketplace\/(zht|[a-z]{2}(?:-[a-z]{2})?)\/cards\/(\d+)(?:\/([^/?#]+))?$/i;
 
+// The desk's own id rule (market/src/card-id.js), written in the plain style this
+// classic script needs. A route number that cannot be a card is a typed-in digit
+// string: prefetching it and then replacing the address bar turns the desk's
+// "not found" answer into a silent redirect.
+var PROVISIONAL_CARD_OFFSET = 999000000;
+var LARGEST_SAFE_ID = 9007199254740991;
+
+function isPublicCardId(value) {
+  var id = String(value === undefined || value === null ? "" : value);
+  if (!/^\d+$/.test(id)) return false;
+  var digits = Number(id);
+  if (digits <= 0 || digits > LARGEST_SAFE_ID) return false;
+  if (digits < PROVISIONAL_CARD_OFFSET) return true;
+  // The stamp form is the offset plus a doubled leftover id, so the excess is a
+  // positive even number below the offset. Other values in that range are invented.
+  var stamped = digits - PROVISIONAL_CARD_OFFSET;
+  return stamped > 0 && stamped % 2 === 0 && stamped < PROVISIONAL_CARD_OFFSET;
+}
+
 function hostApiGame(hostname) {
   var host = String(hostname || "").toLowerCase().split(":")[0];
   if (host === "onepiece.pokoin.com" || host.indexOf("onepiece.") === 0) return "one_piece";
@@ -58,6 +77,7 @@ function cardBootPlan(pathname, hostname) {
   if (gameSlug && !GAME_API[gameSlug]) return null;
   var lang = match[2].toLowerCase();
   var id = match[3];
+  if (!isPublicCardId(id)) return null;
   var slug = match[4] || "";
   // /cards/{id}/versions is the versions page, not a card with the slug "versions":
   // canonicalising it replaced the URL with the card desk.

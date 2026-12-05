@@ -138,6 +138,39 @@ test('non-card and unknown prefixes do not prefetch', () => {
   assert.equal(cardBootPlan('/marketplace/en/sets/base-set', 'pokoin.com'), null);
 });
 
+test('an id that cannot be a card neither prefetches nor rewrites the address bar', () => {
+  assert.equal(cardBootPlan('/marketplace/en/cards/0', 'pokoin.com'), null);
+  assert.equal(cardBootPlan('/marketplace/en/cards/999999999', 'pokoin.com'), null);
+  assert.equal(cardBootPlan('/marketplace/en/cards/999000000', 'pokoin.com'), null);
+
+  const real = cardBootPlan('/marketplace/en/cards/806370/charizard', 'pokoin.com');
+  assert.ok(real, 'a plain id still prefetches');
+  assert.equal(real.id, '806370');
+
+  const stamped = cardBootPlan('/marketplace/en/cards/999806370', 'pokoin.com');
+  assert.ok(stamped, 'a provisional id still hops to the card it was stamped from');
+  assert.equal(stamped.urlUrl, '/api/marketplace-card-url?cardId=999806370&language=en');
+
+  const calls = [];
+  runInContext(source, createContext({
+    navigator: {},
+    URLSearchParams,
+    encodeURIComponent,
+    location: { pathname: '/marketplace/en/cards/999999999', hostname: 'pokoin.com' },
+    history: {
+      state: null,
+      replaceState() {
+        calls.push('replaceState');
+      },
+    },
+    fetch(url) {
+      calls.push(url);
+      return Promise.resolve({ ok: true, json: () => Promise.resolve({ canonicalPath: '/marketplace/en/cards/1/one' }) });
+    },
+  }));
+  assert.deepEqual(calls, []);
+});
+
 test('a card URL starts exactly one card-page prefetch and one canonical prefetch', () => {
   const calls = [];
   const context = createContext({
