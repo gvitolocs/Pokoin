@@ -251,6 +251,52 @@ test('PH-C051: a single-card grid tile becomes a stock quote (ask / bid / trend)
   assert.match(landing, /\.landing-rail \.tile-quote \.quote-trend\.is-up \{ color: #3dcf74; \}/);
 });
 
+test('PH-C051: the Buy pill wears the offer condition and language', () => {
+  const css = read('../../../market/src/styles.css');
+  const landing = read('../../../home/home.css');
+  const meta = read('../../../market/src/listing-meta.js');
+
+  // One shared palette in listing-meta.js — the stylesheets never repeat the hexes.
+  assert.match(tile, /import \{ conditionChipColors, conditionTone, listingLanguageFlag \} from '@market\/listing-meta\.js'/);
+  assert.match(meta, /export const CONDITION_CHIP_COLORS = Object\.freeze\(\{/);
+  assert.match(meta, /nm: \{ background: '#6f8f3a', color: '#000000' \}/);
+  assert.match(meta, /sp: \{ background: '#9bb84a', color: '#000000' \}/);
+  assert.match(meta, /mp: \{ background: '#d4a017', color: '#000000' \}/);
+  assert.match(meta, /pl: \{ background: '#c45a22', color: '#000000' \}/);
+  assert.match(meta, /poor: \{ background: '#d32f2f', color: '#ffffff' \}/);
+  assert.match(meta, /fallback: \{ background: '#d0202a', color: '#ffffff' \}/);
+  assert.doesNotMatch(css, /#6f8f3a|#9bb84a|#d4a017|#c45a22|#d32f2f/);
+  assert.doesNotMatch(landing, /#6f8f3a|#9bb84a|#d4a017|#c45a22|#d32f2f/);
+
+  // The current ask offer (not the card scan/currency) picks the hue and flag.
+  assert.match(tile, /const askColors = \(\) => conditionChipColors\(askView\(\)\.condition\)/);
+  assert.match(tile, /const askTone = \(\) => conditionTone\(askView\(\)\.condition\) \|\| 'fallback'/);
+  assert.match(tile, /const askFlag = \(\) => \{[\s\S]*?view\.kind !== 'ask' && view\.kind !== 'link'[\s\S]*?listingLanguageFlag\(view\.language\)/);
+
+  // Native button: inline condition tint + flag before Buy.
+  assert.match(tile, /class=\{\['quote-ask', \{ 'is-busy': busy\(\) \}\]\}\s*style=\{askColors\(\)\}\s*data-condition=\{askTone\(\)\}[\s\S]*?<Show when=\{askFlag\(\)\}>[\s\S]*?<img class="quote-flag"[\s\S]*?<span class="quote-tag">\{note\(\) === 'Added' \? 'Added' : 'Buy'\}<\/span>/);
+  // The CardTrader link wears the same pill treatment; its buy deep link is untouched.
+  assert.match(tile, /class=\{\['quote-ask', 'is-link'\]\}\s*style=\{askColors\(\)\}\s*data-condition=\{askTone\(\)\}\s*href=\{askHref\(\)\}[\s\S]*?<Show when=\{askFlag\(\)\}>[\s\S]*?<span class="quote-tag">Buy<\/span>/);
+
+  // Static captions (Last sold / No offers / CardTrader text) stay dark and flag-free.
+  const staticRegion = tile.slice(
+    tile.indexOf('class="quote-ask is-static"'),
+    tile.indexOf("class={['quote-ask', 'is-link']}"),
+  );
+  assert.doesNotMatch(staticRegion, /askColors|quote-flag/);
+  assert.match(css, /\.tile-quote \.quote-ask\.is-static \{[^}]*background: rgb\(0 0 0 \/ 0\.55\)/);
+  assert.match(landing, /\.landing-rail \.tile-quote \.quote-ask\.is-static \{[^}]*background: rgb\(0 0 0 \/ 0\.55\)/);
+
+  // Small existing flag inside the one-line pill, on both surfaces.
+  assert.match(css, /\.tile-quote \.quote-flag \{[^}]*width: 0\.85rem;[^}]*height: 0\.85rem;[^}]*border-radius: 50%;[^}]*object-fit: cover/);
+  assert.match(landing, /\.landing-rail \.tile-quote \.quote-flag \{[^}]*width: 0\.85rem;[^}]*height: 0\.85rem;[^}]*border-radius: 50%;[^}]*object-fit: cover/);
+  // Keyboard focus keeps the hue (inline style wins) and its visible ring.
+  assert.match(css, /\.tile-quote \.tile-link:focus-visible,[\s\S]*?outline: 2px solid var\(--yellow\)/);
+  assert.match(landing, /\.landing-rail \.tile-quote \.tile-link:focus-visible,[\s\S]*?outline: 2px solid var\(--yellow, #ffd33d\)/);
+  assert.match(css, /\.tile-quote \.quote-ask\[data-condition\]:hover,[\s\S]*?filter: brightness\(0\.94\) saturate\(1\.04\)/);
+  assert.match(landing, /\.landing-rail \.tile-quote \.quote-ask\[data-condition\]:hover,[\s\S]*?filter: brightness\(0\.94\) saturate\(1\.04\)/);
+});
+
 test('PH-C051: tile identity survives for search engines and no-script readers', () => {
   // (B) Tiles — quote tiles included — are only ever rendered by client scripts.
   // There is no server render in the repo, and the landing rail is mounted by the
