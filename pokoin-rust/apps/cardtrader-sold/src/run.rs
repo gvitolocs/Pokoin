@@ -253,76 +253,43 @@ async fn run_game(
     let mut night_reports = Vec::new();
     // One row per night of this game's book, the evidence the completeness rule reads.
     let mut evidence: Vec<nights::NightBooks> = Vec::new();
-    // The blueprints each night observed, for as long as it can still turn out partial (see
+    // The blueprints each night may rewrite, for as long as it can still turn out partial (see
     // the decode loop). A partial night's write replaces exactly these rows.
     let mut observed: BTreeMap<Day, BTreeSet<i64>> = BTreeMap::new();
+    // The expansions each night fed the engine, so its folder can be asked for their blueprint
+    // lists afterwards (`widen_scopes`).
+    let mut seen: BTreeMap<Day, BTreeSet<i64>> = BTreeMap::new();
     for run in runs {
         let night_started = Instant::now();
         let night = Night::new(run.day);
         let before = engine.counts.clone();
-        let sellers = ctbook::Sellers::load(&run.books_dir().join(ctbook::SELLERS_FILE)).ok();
-        let books = match run.game_books(game.game_id) {
-            Ok(books) => books,
+        let books = match observe_night(
+            run,
+            game.game_id,
+            night,
+            &mut engine,
+            &mut shaper,
+            &mut observed,
+            &mut seen,
+        ) {
+            Ok(night) => night,
             Err(error) => {
                 report["error"] = json!(error);
                 return report;
             }
         };
-        let known = run.game_expansions.get(&game.game_id).copied();
-        let (mut read, mut failed) = (0u64, 0u64);
-        let (mut decode_seconds, mut engine_seconds) = (0f64, 0f64);
-        // Books decode and shape in parallel (brotli + JSON is most of the time);
-        // the engine still takes them one by one in expansion order.
-        let Shaper { strings, rules } = &mut shaper;
-        let engine_ref = &mut engine;
-        let observed = &mut observed;
-        let night_day = run.day;
-        decode_in_order(
-            &books,
-            sellers.as_ref(),
-            rules,
-            decode_threads(),
-            |index, result, waited| {
-                decode_seconds += waited;
-                let engine_started = Instant::now();
-                let (expansion, path) = &books[index];
-                match result {
-                    Ok(raws) => {
-                        let rows: Vec<Listing> =
-                            raws.into_iter().map(|raw| strings.listing(raw)).collect();
-                        note_observed(
-                            observed,
-                            night_day,
-                            known,
-                            read as usize + 1,
-                            rows.iter().map(|row| row.blueprint),
-                        );
-                        engine_ref.expansion(night, *expansion, rows);
-                        read += 1;
-                    }
-                    Err(error) => {
-                        failed += 1;
-                        eprintln!(
-                            "pokoin-cardtrader-sold: skipped {}: {error}",
-                            path.display()
-                        );
-                    }
-                }
-                engine_seconds += engine_started.elapsed().as_secs_f64();
-            },
-        );
+        let (read, failed, decode_seconds, engine_seconds) = books;
         let finalize_started = Instant::now();
         engine.finalize(night);
         let finalize_seconds = finalize_started.elapsed().as_secs_f64();
         let after = &engine.counts;
-        let read = read as usize;
-        let failed = failed as usize;
         evidence.push(nights::NightBooks {
             day: run.day,
             game: game.game_id,
             books: read,
             failed,
-            expansions: known,
+            expansions: run.game_expansions.get(&game.game_id).copied(),
+            book_expansions: run.game_book_expansions(game.game_id),
             dump: run.dump.clone(),
         });
         night_reports.push(json!({
@@ -367,12 +334,15 @@ async fn run_game(
         .filter(|night| !booked.contains(&night.day))
         .map(|night| night.day)
         .collect();
+    // A partial night is answerable for the whole of every expansion it observed, not only for
+    // the blueprints its book happened to list, so its scope widens before the plan is built.
+    widen_scopes(&mut observed, &seen, &partial, runs);
     let partial_rows = nights::partial_nights(&evidence);
     report["bookReference"] = json!(nights::book_reference(&evidence));
     report["partialNights"] = json!(partial_rows);
     for row in &partial_rows {
         eprintln!(
-            "pokoin-cardtrader-sold: {} {} is a partial night: {} of {} expansions, {} — only its observed blueprints are rewritten",
+            "pokoin-cardtrader-sold: {} {} is a partial night: {} of {} expansions, {} — only the blueprints of its observed expansions are rewritten",
             game.slug,
             row["day"].as_str().unwrap_or(""),
             row["books"].as_i64().unwrap_or(0),
@@ -667,8 +637,112 @@ fn sample(engine: &Engine, shaper: &Shaper, rows: &[SoldRow], blueprint: i64) ->
     json!({"blueprint": blueprint, "liveListings": live, "episodes": episodes, "soldRows": sold})
 }
 
-/// What the replay remembers of a night while it decodes it: the blueprints of the books that
-/// came in, because those are the rows a partial night's write is allowed to replace.
+/// One night of one game's books: decode them, shape them, hand them to the engine, and
+/// remember what the night observed. Split out of `run_game` so a test can build real night
+/// folders and read back the scope the write takes. The return is `(books that decoded, books
+/// that did not, seconds decoding, seconds in the engine)`.
+fn observe_night(
+    run: &RunDir,
+    game_id: i64,
+    night: Night,
+    engine: &mut Engine,
+    shaper: &mut Shaper,
+    observed: &mut BTreeMap<Day, BTreeSet<i64>>,
+    seen: &mut BTreeMap<Day, BTreeSet<i64>>,
+) -> Result<(usize, usize, f64, f64), String> {
+    let sellers = ctbook::Sellers::load(&run.books_dir().join(ctbook::SELLERS_FILE)).ok();
+    let books = run.game_books(game_id)?;
+    let known = run.game_expansions.get(&game_id).copied();
+    let (mut read, mut failed) = (0usize, 0usize);
+    let (mut decode_seconds, mut engine_seconds) = (0f64, 0f64);
+    // Books decode and shape in parallel (brotli + JSON is most of the time);
+    // the engine still takes them one by one in expansion order.
+    let Shaper { strings, rules } = shaper;
+    decode_in_order(
+        &books,
+        sellers.as_ref(),
+        rules,
+        decode_threads(),
+        |index, result, waited| {
+            decode_seconds += waited;
+            let engine_started = Instant::now();
+            let (expansion, path) = &books[index];
+            match result {
+                Ok(raws) => {
+                    let rows: Vec<Listing> =
+                        raws.into_iter().map(|raw| strings.listing(raw)).collect();
+                    read += 1;
+                    engine.expansion(night, *expansion, rows);
+                    // The engine scopes its work for a book to the blueprints it carried for that
+                    // expansion plus the ones the book lists (`Engine::expansion`), so this night
+                    // can price a blueprint the book has no listing for: the card whose last copy
+                    // left. The write's scope has to be the same set, which is why it is taken
+                    // from the engine after the book is in it rather than from the rows before.
+                    note_observed(
+                        observed,
+                        night.removed,
+                        known,
+                        read,
+                        engine.known_blueprints(*expansion),
+                    );
+                    seen.entry(night.removed).or_default().insert(*expansion);
+                }
+                Err(error) => {
+                    failed += 1;
+                    eprintln!(
+                        "pokoin-cardtrader-sold: skipped {}: {error}",
+                        path.display()
+                    );
+                }
+            }
+            engine_seconds += engine_started.elapsed().as_secs_f64();
+        },
+    );
+    Ok((read, failed, decode_seconds, engine_seconds))
+}
+
+/// Every blueprint of every expansion a partial night observed, from the sources a book cannot
+/// be: the blueprints the engine carries are already in `observed` (`observe_night`), and
+/// the night folder's `_blueprints_export-<expansion>.json` is the expansion's own blueprint
+/// list, which also names the printings the engine never saw a listing of. A stored row of that
+/// kind is on a day this night claims, so the night has to replace or delete it.
+///
+/// Only partial nights are read: a complete night owns its whole day, and the export of 863
+/// expansions would be the bulk of the folder for nothing.
+fn widen_scopes(
+    observed: &mut BTreeMap<Day, BTreeSet<i64>>,
+    seen: &BTreeMap<Day, BTreeSet<i64>>,
+    partial: &BTreeSet<Day>,
+    runs: &[RunDir],
+) {
+    for run in runs.iter().filter(|run| partial.contains(&run.day)) {
+        let (Some(expansions), Some(scope)) = (seen.get(&run.day), observed.get_mut(&run.day))
+        else {
+            continue;
+        };
+        for expansion in expansions {
+            scope.extend(blueprint_export(&run.path, *expansion));
+        }
+    }
+}
+
+/// The blueprint ids in `_blueprints_export-<expansion>.json`, the file the nightly picture
+/// refresh reads the same way (`scripts/refresh-all-cardtrader-pictures.py`). A night whose
+/// folder has no such file, or one that does not parse as a list of objects with ids, names
+/// nothing: the scope then stays at the blueprints the engine knows.
+fn blueprint_export(folder: &Path, expansion: i64) -> BTreeSet<i64> {
+    let path = folder.join(format!("_blueprints_export-{expansion}.json"));
+    let Ok(Value::Array(rows)) = nights::read_json(&path) else {
+        return BTreeSet::new();
+    };
+    rows.iter()
+        .filter_map(|row| row.get("id").and_then(nights::json_i64))
+        .collect()
+}
+
+/// What the replay remembers of a night while it decodes it: the blueprints a partial night's
+/// write is allowed to replace, which is every blueprint of each expansion it observed rather
+/// than the ones its book happened to list — see `observe_night` and `widen_scopes`.
 ///
 /// A night whose folder names the game's expansion count and whose decodes have already reached
 /// the complete share cannot end partial — a book that does not decode only lowers the count,
@@ -720,7 +794,8 @@ fn stamp_verdicts(rows: &mut [Value], evidence: &[nights::NightBooks], booked: &
 ///
 /// A complete night is that day's whole book, so the day is `Whole` and every stored row of it
 /// goes. A partial night is a sample of the day — the expansions whose books did not decode are
-/// simply not observed — so it owns only `observed`, the blueprints its own books carried: the
+/// simply not observed — so it owns `observed`: every blueprint of every expansion it did
+/// observe, from the book, the engine and the folder's blueprint export (`widen_scopes`). The
 /// rows of the expansions it did not see keep whatever an earlier complete night left on them,
 /// and nothing here invents a price for them. A night with no book at all is in neither set and
 /// is not in the plan, which is what makes a hole in the archive safe: rewriting it from the
@@ -1167,7 +1242,7 @@ fn round(seconds: f64) -> f64 {
 mod tests {
     use super::{date_of, write_window, WARMUP_NIGHTS};
     use crate::sold::SoldRow;
-    use serde_json::json;
+    use serde_json::{json, Value};
 
     const FIRST: i32 = 740_000;
     const LAST: i32 = FIRST + 15;
@@ -1238,6 +1313,7 @@ mod tests {
                 books,
                 failed: 0,
                 expansions: None,
+                book_expansions: (1..=books as i64).collect(),
                 dump: Default::default(),
             })
             .collect();
@@ -1316,6 +1392,7 @@ mod tests {
                 books,
                 failed: 0,
                 expansions,
+                book_expansions: (1..=books as i64).collect(),
                 dump: Default::default(),
             })
             .collect();
@@ -1418,6 +1495,239 @@ mod tests {
         // partial night leaves no hole behind.
         assert_eq!(apply(&plan, &[], &mine), mine);
         assert_eq!(mine.len(), 4);
+    }
+
+    /// A book file as the dumper writes one: every listing of a blueprint under that id.
+    fn book_file(rows: &[(i64, Vec<Value>)]) -> Value {
+        let mut book = serde_json::Map::new();
+        for (blueprint, products) in rows {
+            book.insert(blueprint.to_string(), json!(products));
+        }
+        Value::Object(book)
+    }
+
+    /// Rule 1 through the path a run actually takes: night folders on disk, the real decoder,
+    /// the replay's own `observe_night`, the completeness rule, `widen_scopes`, `write_plan`, and
+    /// the delete model of `db::write_rows`. Eight nights of two expansions — A (`10`) and B
+    /// (`20`) — where the fifth one holds only A's book and is therefore the partial night.
+    ///
+    /// On that night, blueprint 101 has lost its only listing, 102 has lost one of its two seller
+    /// stacks and keeps the other, 104 is unchanged, and 103 is a printing of A no book of the
+    /// window ever listed: only the folder's `_blueprints_export-10.json` names it. B's 201 is
+    /// listed as ever, but B has no book that night.
+    ///
+    /// 101 gets no sale row, and that is the engine's rule rather than the scope's: a blueprint
+    /// whose book comes back empty is frozen, not sold — `an_emptied_blueprint_is_frozen_not_sold`
+    /// in `tests/engine.rs` — so widening the scope cannot make a row appear for it. What the
+    /// widening does make is the rest: 101, 102, 103 and 104 are all in the night's delete set
+    /// (101, 102 and 104 from the blueprints the engine carries for A, 103 from the export), 102's
+    /// real sale is written, and 201 — the expansion the night did not observe — keeps the row an
+    /// earlier run left there.
+    #[test]
+    fn a_partial_night_owns_every_blueprint_of_the_expansions_it_observed() {
+        use super::{blueprint_export, in_scope, observe_night, widen_scopes, write_plan};
+        use crate::engine::{Engine, Night};
+        use crate::listing::Shaper;
+        use crate::nights::{self, complete_nights, NightBooks, POKEMON_GAME_ID};
+        use crate::sold::sold_rows_guarded;
+        use std::collections::HashMap;
+
+        fn listing(id: u64, blueprint: i64, seller: u64) -> Value {
+            json!({"id": id, "blueprint_id": blueprint, "quantity": 1, "price_cents": 1000,
+                "properties_hash": {"condition": "Near Mint", "mtg_language": "en"},
+                "user": {"id": seller, "username": format!("seller{seller}")}})
+        }
+
+        let root = std::env::temp_dir().join(format!(
+            "pokoin-cardtrader-sold-scope-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |since| since.subsec_nanos())
+        ));
+        if std::fs::create_dir_all(&root).is_err() {
+            eprintln!("skipped: {} is not writable", root.display());
+            return;
+        }
+        // Nights 0..3 hold both expansions whole. From night 4 on, blueprint 101 has no listing
+        // at all, 102 has only the copy that stayed and 104 is unchanged: nothing comes back
+        // later, which would void the removals this is about.
+        let full_a = book_file(&[
+            (101, vec![listing(1, 101, 7)]),
+            (102, vec![listing(2, 102, 8), listing(3, 102, 9)]),
+            (104, vec![listing(5, 104, 11)]),
+        ]);
+        let thin_a = book_file(&[
+            (102, vec![listing(3, 102, 9)]),
+            (104, vec![listing(5, 104, 11)]),
+        ]);
+        let book_b = book_file(&[(201, vec![listing(4, 201, 10)])]);
+        // Night 4 is the one whose dump died before B's book landed, and the first the two
+        // stacks are gone from: that is the sale's day, and the three nights after it are the
+        // complete absences 093 needs.
+        let partial_night = FIRST + 4;
+        for index in 0..8 {
+            let day = FIRST + index;
+            let folder = root.join(date_of(day).to_string());
+            let books = folder.join("listing-books");
+            if std::fs::create_dir_all(&books).is_err() {
+                eprintln!("skipped: {} is not writable", books.display());
+                return;
+            }
+            let write = |name: &str, book: &Value| {
+                let bytes = ctbook::write(book, 5).expect("encode the book");
+                ctbook::write_atomic(&books.join(name), &bytes).expect("write the book");
+            };
+            write(
+                "5-10.ctb",
+                if day < partial_night {
+                    &full_a
+                } else {
+                    &thin_a
+                },
+            );
+            if day != partial_night {
+                write("5-20.ctb", &book_b);
+            }
+        }
+        std::fs::write(
+            root.join(date_of(partial_night).to_string())
+                .join("_blueprints_export-10.json"),
+            json!([{"id": 101}, {"id": 102}, {"id": 103}, {"id": 104}]).to_string(),
+        )
+        .expect("write the blueprint export");
+        let runs = nights::discover(&root, None, None).expect("the night folders");
+        assert_eq!(runs.len(), 8, "one folder per night");
+        let mut engine = Engine::default();
+        engine.pokemon = true;
+        let mut shaper = Shaper::new(0.005, HashMap::new());
+        let mut observed: std::collections::BTreeMap<i32, std::collections::BTreeSet<i64>> =
+            std::collections::BTreeMap::new();
+        let mut seen: std::collections::BTreeMap<i32, std::collections::BTreeSet<i64>> =
+            std::collections::BTreeMap::new();
+        let mut evidence: Vec<NightBooks> = Vec::new();
+        for run in &runs {
+            let night = Night::new(run.day);
+            let (read, failed, _, _) = observe_night(
+                run,
+                POKEMON_GAME_ID,
+                night,
+                &mut engine,
+                &mut shaper,
+                &mut observed,
+                &mut seen,
+            )
+            .expect("the night's books read");
+            engine.finalize(night);
+            evidence.push(NightBooks {
+                day: run.day,
+                game: POKEMON_GAME_ID,
+                books: read,
+                failed,
+                expansions: run.game_expansions.get(&POKEMON_GAME_ID).copied(),
+                book_expansions: run.game_book_expansions(POKEMON_GAME_ID),
+                dump: run.dump.clone(),
+            });
+        }
+        // Nothing in these folders names an expansion count, so the window's own ids decide:
+        // seven nights hold both expansions, night 4 holds one of the two, which is under 90%.
+        let booked: Vec<i32> = complete_nights(&evidence).into_iter().collect();
+        assert_eq!(
+            booked,
+            vec![
+                FIRST,
+                FIRST + 1,
+                FIRST + 2,
+                FIRST + 3,
+                FIRST + 5,
+                FIRST + 6,
+                FIRST + 7
+            ]
+        );
+        assert!(
+            seen.get(&partial_night).is_some_and(|ids| ids.len() == 1),
+            "{seen:?}"
+        );
+        // Before the widening, the night owns only what A's book and the engine's carried state
+        // name: 101, 102 and 104. 103 is a printing of A whose listings no book of this window
+        // ever listed, so nothing here can name it.
+        let carried = &observed[&partial_night];
+        assert!(
+            carried.contains(&101) && carried.contains(&102) && carried.contains(&104),
+            "{carried:?}"
+        );
+        assert!(!carried.contains(&103), "{carried:?}");
+        assert_eq!(blueprint_export(&runs[4].path, 10).len(), 4);
+        let partial: std::collections::BTreeSet<i32> = [partial_night].into_iter().collect();
+        widen_scopes(&mut observed, &seen, &partial, &runs);
+        let plan = write_plan(&booked, &observed, FIRST + 1, FIRST + 7);
+        assert_eq!(plan[&(FIRST + 1)], crate::db::DayScope::Whole);
+        let scope = plan[&partial_night]
+            .blueprints()
+            .expect("night 4 is scoped");
+        assert!(
+            scope.contains(&101)
+                && scope.contains(&102)
+                && scope.contains(&103)
+                && scope.contains(&104),
+            "{scope:?}"
+        );
+        assert!(!scope.contains(&201), "B was not observed: {scope:?}");
+        // The engine's whole window: 102's vanished stack is a sale of night 4, three complete
+        // absences later. 101 has no row, and that is the engine's rule rather than the scope's:
+        // a book that comes back without a blueprint at all freezes it, it does not sell it —
+        // `an_emptied_blueprint_is_frozen_not_sold` in `tests/engine.rs`.
+        let (rows, _, _) = sold_rows_guarded(&engine, &shaper.strings, FIRST + 1, FIRST + 7);
+        let named = |rows: &[SoldRow]| -> Vec<(i64, i32)> {
+            rows.iter()
+                .map(|row| (row.key.blueprint, row.key.day))
+                .collect()
+        };
+        assert_eq!(
+            named(&rows),
+            vec![(102, partial_night)],
+            "{:?}",
+            named(&rows)
+        );
+        // What `db::write_rows` is left holding. The stale rows of the expansion the night did
+        // observe are gone — 101's retracted sale, 103's row for a printing no book named, 104's
+        // row for listings that never left — the night's real sale replaced 102's, and 201, the
+        // expansion with no book that night, is untouched.
+        let stored = [
+            (101, partial_night, 900),
+            (103, partial_night, 700),
+            (104, partial_night, 600),
+            (102, partial_night, 100),
+            (201, partial_night, 500),
+        ];
+        let mine: Vec<(i64, i32, i64)> = rows
+            .iter()
+            .filter(|row| in_scope(&plan, row.key.day, row.key.blueprint))
+            .map(|row| {
+                (
+                    row.key.blueprint,
+                    row.key.day,
+                    crate::db::stored_price(row.median_pkn, 1),
+                )
+            })
+            .collect();
+        assert_eq!(mine.len(), 1, "{mine:?}");
+        let after = apply(&plan, &stored, &mine);
+        assert_eq!(
+            named_rows(&after),
+            vec![(102, partial_night), (201, partial_night)],
+            "{after:?}"
+        );
+        // Running the same night again leaves the same table: 103's stale row does not come
+        // back, and 201's is still the one this night never had the right to touch.
+        assert_eq!(apply(&plan, &after, &mine), after);
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    /// `(blueprint, day)` of the model rows, so an assertion says which rows are where without
+    /// printing the price it also has to agree on.
+    fn named_rows(rows: &[(i64, i32, i64)]) -> Vec<(i64, i32)> {
+        rows.iter().map(|(b, d, _)| (*b, *d)).collect()
     }
 
     /// Rule 5 on the measure: `compare_diff` of a dry run counts the rows the write would

@@ -91,12 +91,12 @@ impl RunDir {
         self.path.join("listing-books")
     }
 
-    /// `(expansion id, path)` of this game's books, expansion order.
-    pub fn game_books(&self, game_id: i64) -> Result<Vec<(i64, PathBuf)>, String> {
+    /// Every book file in the folder as `(game id, expansion id, path)`, the books the dump
+    /// admitted failing included. `<game>-<expansion>.ctb`, or `.json.gz` for a night whose
+    /// book was never converted; a name whose expansion token is not a number is not a book.
+    fn book_files(&self) -> Result<Vec<(i64, i64, PathBuf)>, String> {
         let dir = self.books_dir();
-        let prefix = format!("{game_id}-");
-        let skip = self.dump.failed(game_id);
-        let mut books = Vec::new();
+        let mut files = Vec::new();
         for entry in
             std::fs::read_dir(&dir).map_err(|error| format!("{}: {error}", dir.display()))?
         {
@@ -106,7 +106,10 @@ impl RunDir {
             let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
                 continue;
             };
-            let Some(rest) = name.strip_prefix(&prefix) else {
+            let Some((game, rest)) = name.split_once('-') else {
+                continue;
+            };
+            let Ok(game_id) = game.parse::<i64>() else {
                 continue;
             };
             let stem = rest
@@ -115,13 +118,37 @@ impl RunDir {
             let Some(expansion) = stem.and_then(|stem| stem.parse::<i64>().ok()) else {
                 continue;
             };
-            if !skip.contains(&expansion) {
-                books.push((expansion, path));
-            }
+            files.push((game_id, expansion, path));
         }
-        books.sort();
+        files.sort();
+        Ok(files)
+    }
+
+    /// `(expansion id, path)` of this game's books, expansion order.
+    pub fn game_books(&self, game_id: i64) -> Result<Vec<(i64, PathBuf)>, String> {
+        let skip = self.dump.failed(game_id);
+        let mut books: Vec<(i64, PathBuf)> = self
+            .book_files()?
+            .into_iter()
+            .filter(|(game, expansion, _)| *game == game_id && !skip.contains(expansion))
+            .map(|(_, expansion, path)| (expansion, path))
+            .collect();
         books.dedup_by_key(|(expansion, _)| *expansion);
         Ok(books)
+    }
+
+    /// The expansions this folder holds a book for, the ones whose dump failed and whose book
+    /// will not decode included. `run_game` hands it to `NightBooks::book_expansions`, which is
+    /// what a partial night's rewrite is scoped to and what the fallback denominator counts.
+    pub fn game_book_expansions(&self, game_id: i64) -> BTreeSet<i64> {
+        let Ok(files) = self.book_files() else {
+            return BTreeSet::new();
+        };
+        files
+            .into_iter()
+            .filter(|(game, _, _)| *game == game_id)
+            .map(|(_, expansion, _)| expansion)
+            .collect()
     }
 }
 
@@ -149,7 +176,22 @@ pub struct NightBooks {
     /// The game's expansion count in this night's `_expansions-all.json`, when the
     /// folder has one: the denominator the dump itself worked to.
     pub expansions: Option<usize>,
+    /// The expansions this night's folder holds a book for, decoded or not — the ids of
+    /// `RunDir::game_book_expansions`. A partial night rewrites every blueprint of each of
+    /// them (`run::write_plan`), and they are what the fallback denominator counts. Empty in
+    /// a fixture that names none, where the count stands in for the list.
+    pub book_expansions: BTreeSet<i64>,
     pub dump: DumpStatus,
+}
+
+/// The ids of the expansions a night has books for, so a window can be measured by the
+/// expansions it saw rather than by a count. A night that names none is measured by its own
+/// `books`, which is the same set when nights differ only in size.
+fn night_ids(night: &NightBooks) -> BTreeSet<i64> {
+    if !night.book_expansions.is_empty() {
+        return night.book_expansions.clone();
+    }
+    (1..=night.books as i64).collect()
 }
 
 impl NightBooks {
@@ -253,50 +295,26 @@ pub fn partial_nights(nights: &[NightBooks]) -> Vec<Value> {
 /// used when no night in it names this game's expansion count, so nothing outside the window
 /// itself says how big the catalog is.
 ///
-/// It starts from the median of the book counts, never from the fullest: one night that dumped
-/// more than the rest — a catalog that grew, a folder nobody cleaned up — would otherwise set a
-/// bar the healthy nights cannot reach, and condemn the whole window (`[863 × 15, 963]` measures
-/// against 863, not 963). From there it climbs to the fullest count at least two nights of the
-/// window reach — one night at a count is one night, two are an agreement that the catalog is
-/// that big — and takes the median of the nights that reach it. A window whose plain median sits
-/// inside the short nights, because the dump has been dying longer than the window is long,
-/// still measures against the nights that agree at the top: 863, 129, 234, 234, 212, 864 agrees
-/// at 863/864, so 863.5 is the bar and the four short nights are the only partial ones.
+/// It is the number of *distinct* expansions the window holds a book for on any night. A
+/// measure taken from the counts instead — the fullest night, the median, the counts that agree
+/// — cannot tell a dump that died from a catalog that is simply smaller, and every candidate
+/// that fixes one of those breaks the other: the fullest night condemns a window whose catalog
+/// grew mid-window, the median condemns a window that has been dying longer than it is long.
+/// Ids can: an expansion no night of the window ever had a book for is not a hole in any of
+/// them, and one that some nights have is measured where it is missing.
+///
+/// One night that holds books the rest never had therefore raises the bar for all of them, and
+/// fifteen nights of 863 beside one night of 963 are fifteen partial nights. That is intended.
+/// Calling a night partial costs it the reach of its write, not the write: it is still rewritten
+/// for every expansion it observed (`run::write_plan`), while calling a short night complete
+/// deletes a whole day and prices it from a part of the catalog.
 pub fn book_reference(nights: &[NightBooks]) -> Option<f64> {
-    let counts: Vec<f64> = nights
+    let ids: BTreeSet<i64> = nights
         .iter()
         .filter(|night| night.books > 0)
-        .map(|night| night.books as f64)
+        .flat_map(night_ids)
         .collect();
-    if counts.is_empty() {
-        return None;
-    }
-    let reaching = |top: f64| {
-        counts
-            .iter()
-            .filter(|&&books| books >= COMPLETE_SHARE * top)
-            .copied()
-            .collect::<Vec<_>>()
-    };
-    let mut sorted = counts.clone();
-    sorted.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
-    match sorted.iter().rev().find(|&&top| reaching(top).len() > 1) {
-        // Two nights at least agree the catalog is this big; their median is the measure.
-        Some(&top) => Some(median(&reaching(top))),
-        // A window of one night, or nights too far apart to agree at any count, is measured
-        // by its own middle rather than by a bar nothing reaches.
-        None => Some(median(&counts)),
-    }
-}
-
-fn median(values: &[f64]) -> f64 {
-    let mut sorted = values.to_vec();
-    sorted.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
-    match sorted.len() {
-        0 => 0.0,
-        odd if odd % 2 == 1 => sorted[odd / 2],
-        even => (sorted[even / 2 - 1] + sorted[even / 2]) / 2.0,
-    }
+    (!ids.is_empty()).then_some(ids.len() as f64)
 }
 
 /// Run folders between `from` and `to` (inclusive) that hold listing books.
@@ -534,7 +552,21 @@ mod tests {
             books,
             failed: 0,
             expansions: None,
+            // The fixture counts without naming ids, so the nights of a window nest: the
+            // smaller night is always a subset of the bigger one, which is what the fallback
+            // measures.
+            book_expansions: (1..=books as i64).collect(),
             dump: DumpStatus::default(),
+        }
+    }
+
+    /// A night whose books are these exact expansion ids, so a window can be measured against
+    /// ids that overlap without nesting.
+    fn night_at(day: Day, ids: &[i64]) -> NightBooks {
+        NightBooks {
+            book_expansions: ids.iter().copied().collect(),
+            books: ids.len(),
+            ..night(day, ids.len())
         }
     }
 
@@ -560,8 +592,8 @@ mod tests {
     }
 
     /// The nightly run the lead read off production: the dump was killed on 27-30
-    /// November, so four of the six nights hold a fifth of the catalog. The window's
-    /// plain median (234) is inside that fifth, so it is not the measure.
+    /// November, so four of the six nights hold a fifth of the catalog. The window holds books
+    /// for 864 expansions, so that is the bar, and only the two whole nights reach it.
     #[test]
     fn only_the_nights_with_a_whole_book_are_complete() {
         let nights: Vec<NightBooks> = [863usize, 129, 234, 234, 212, 864]
@@ -569,7 +601,7 @@ mod tests {
             .enumerate()
             .map(|(index, &books)| night(index as Day + 1, books))
             .collect();
-        assert_eq!(book_reference(&nights), Some(863.5));
+        assert_eq!(book_reference(&nights), Some(864.0));
         assert_eq!(complete_nights(&nights), days(&[1, 6]));
         let partial = partial_nights(&nights);
         assert_eq!(partial.len(), 4);
@@ -699,11 +731,12 @@ mod tests {
 
     /// A window nothing can be judged against — every night as short as the next, because
     /// the dump has been dying for longer than the window — still has to be able to write
-    /// something, or the graph stops entirely.
+    /// something, or the graph stops entirely. The nights nest, so the bar is the widest of
+    /// them; each of the others is 98% or more of it, which is inside the margin.
     #[test]
     fn a_window_of_equal_nights_is_judged_by_its_own_size() {
         let nights = vec![night(1, 129), night(2, 130), night(3, 128)];
-        assert_eq!(book_reference(&nights), Some(129.0));
+        assert_eq!(book_reference(&nights), Some(130.0));
         assert_eq!(complete_nights(&nights), days(&[1, 2, 3]));
     }
 
@@ -834,38 +867,57 @@ mod tests {
         assert!(!reaches(776));
     }
 
-    /// One night that dumped more than the rest must not set the bar: `863 × 15` healthy
-    /// nights beside a single 963 are fifteen complete nights, not fifteen partial ones.
+    /// The bar is every expansion the window has a book for, so one night that dumped more
+    /// than the rest does raise it for all of them: fifteen nights of the same 863 expansions
+    /// beside a 963rd night that holds those and 100 more are one complete night and fifteen
+    /// partial ones. That is the intended reading — a partial night is still written for every
+    /// expansion it observed (`run::write_plan`), so the fifteen lose reach, not their nights,
+    /// while a 963 night called partial would be written scoped instead of whole.
     #[test]
-    fn one_big_night_does_not_condemn_the_window() {
-        let mut counts = vec![863usize; 15];
-        counts.push(963);
-        let nights: Vec<NightBooks> = counts
+    fn a_night_that_outgrows_the_window_judges_the_smaller_nights_partial() {
+        let mut nights: Vec<NightBooks> =
+            (1..=15).map(|index| night(index, 863)).collect::<Vec<_>>();
+        nights.push(night(16, 963));
+        assert_eq!(book_reference(&nights), Some(963.0));
+        assert_eq!(complete_nights(&nights), days(&[16]));
+        let partial = partial_nights(&nights);
+        assert_eq!(partial.len(), 15);
+        for row in &partial {
+            assert_eq!(row["books"].as_i64(), Some(863));
+            assert!(
+                row["why"].as_str().unwrap_or("").contains("below 90%"),
+                "{}",
+                row["why"]
+            );
+        }
+    }
+
+    /// Its mirror, and the reason the measure is not a median: four nights agreeing on 234
+    /// expansions do not make 234 the size of a catalog the window also has 863 of.
+    #[test]
+    fn a_count_the_nights_agree_on_is_still_short_of_the_expansions_they_miss() {
+        let nights: Vec<NightBooks> = [863usize, 234, 234, 234, 234]
             .iter()
             .enumerate()
             .map(|(index, &books)| night(index as Day + 1, books))
             .collect();
         assert_eq!(book_reference(&nights), Some(863.0));
-        assert_eq!(
-            complete_nights(&nights),
-            (1..=16).collect::<BTreeSet<Day>>()
-        );
+        assert_eq!(complete_nights(&nights), days(&[1]));
+        assert_eq!(partial_nights(&nights).len(), 4);
     }
 
-    /// Its mirror: a window whose fullest night is 863 and whose normal night is 777 measures
-    /// against 777, because four nights agree the catalog is that big and one does not. So all
-    /// five are complete here — including the 700, which is 90.1% of the night the window
-    /// agrees on. Reading the fullest night instead (863) would call the 700 partial on a
-    /// margin of one expansion.
+    /// Distinct ids, not counts: two nights of three books each, holding different expansions,
+    /// are a window of six. Neither covers the other's book, so neither is whole, and the same
+    /// window measured by count (3 and 3) would call both complete.
     #[test]
-    fn the_window_measures_against_the_nights_that_agree() {
-        let nights: Vec<NightBooks> = [863usize, 777, 777, 777, 700]
-            .iter()
-            .enumerate()
-            .map(|(index, &books)| night(index as Day + 1, books))
-            .collect();
-        assert_eq!(book_reference(&nights), Some(777.0));
-        assert_eq!(complete_nights(&nights), (1..=5).collect::<BTreeSet<Day>>());
+    fn a_window_of_different_expansions_is_measured_by_all_of_them() {
+        let nights = vec![
+            night_at(1, &[1, 2, 3]),
+            night_at(2, &[4, 5, 6]),
+            night_at(3, &[1, 2, 3, 4, 5, 6]),
+        ];
+        assert_eq!(book_reference(&nights), Some(6.0));
+        assert_eq!(complete_nights(&nights), days(&[3]));
     }
 
     /// A status file the writer was cut inside of is the writer's crash, not the book's: one
