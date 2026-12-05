@@ -1065,7 +1065,8 @@ mod tests {
                 Skip::NoBuckets,
             ),
             (
-                json!({"variant": "Holofoil", "language": "English", "condition": "Damaged", "buckets": []}),
+                json!({"variant": "Holofoil", "language": "English",
+                       "condition": "Damaged", "buckets": []}),
                 Skip::NoBuckets,
             ),
         ] {
