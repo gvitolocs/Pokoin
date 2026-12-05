@@ -297,7 +297,7 @@ fn tile_cards(
             (None, Some(row)) => live_tile(row),
             (None, None) => continue,
         };
-        if let Some(row) = row.filter(|row| has_tile_quote(*row)) {
+        if let Some(row) = row.filter(|row| has_tile_quote(row)) {
             for (snake, camel) in TILE_QUOTE_FIELDS {
                 card[camel] = tile_quote_field(row, snake);
             }
