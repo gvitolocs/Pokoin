@@ -5,7 +5,8 @@
 //! `WARMUP_NIGHTS` nights only build state (a listing seen on the first night
 //! looks brand new, and 101 keeps listings under three days old out of sales).
 //! Rows are written for `[from + WARMUP_NIGHTS, to]`; older days keep what an
-//! earlier run wrote. 093's three complete absences mean the newest days fill
+//! earlier run wrote, and `--write-from` / `--write-to` move the two ends of that range
+//! without shortening the replay. 093's three complete absences mean the newest days fill
 //! in over the next two nights, exactly as on the Pokémon graph.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -26,7 +27,8 @@ const DEFAULT_ROOT: &str = "/home/nez/data/pokoin-catalog-refresh/daily";
 
 const USAGE: &str =
     "usage: pokoin-cardtrader-sold [--root DIR] [--game SLUG,...] [--from YYYY-MM-DD] \
-[--to YYYY-MM-DD] [--write-from YYYY-MM-DD] [--dry-run] [--compare] [--sample BLUEPRINT_ID]";
+[--to YYYY-MM-DD] [--write-from YYYY-MM-DD] [--write-to YYYY-MM-DD] [--dry-run] [--compare] \
+[--sample BLUEPRINT_ID]";
 
 #[derive(Default)]
 struct Args {
@@ -35,6 +37,7 @@ struct Args {
     from: Option<Day>,
     to: Option<Day>,
     write_from: Option<Day>,
+    write_to: Option<Day>,
     dry_run: bool,
     compare: bool,
     sample: Option<i64>,
@@ -71,6 +74,7 @@ impl Args {
                 "--write-from" => {
                     args.write_from = Some(day_of(parse_date(&value("--write-from")?)?))
                 }
+                "--write-to" => args.write_to = Some(day_of(parse_date(&value("--write-to")?)?)),
                 "--sample" => {
                     args.sample = Some(
                         value("--sample")?
@@ -97,6 +101,45 @@ fn write_window(replayed: Day, to: Day, requested: Option<Day>) -> Day {
         .min(to)
 }
 
+/// The days one pass may write, `from` after `to` when it may write none of them.
+type WriteRange = (Day, Day);
+
+/// The days one pass may write: `[write_window, min(last night, --write-to)]`. The upper bound
+/// cuts the WRITE only — the delete, the insert, the ownership claim and the `--compare` numbers
+/// — while the replay still runs to the newest night, because a sale of the last writable day is
+/// confirmed by the absences of the nights after it. An empty range, `from` past `to`, is a run
+/// that writes nothing: `--write-to` below the first writable day asks for days the replay cannot
+/// judge, and the nights around them are not evidence for them.
+fn write_span(
+    replayed: Day,
+    to: Day,
+    requested_from: Option<Day>,
+    requested_to: Option<Day>,
+) -> WriteRange {
+    (
+        write_window(replayed, to, requested_from),
+        requested_to.unwrap_or(to).min(to),
+    )
+}
+
+/// The `writing …` field of the run's first line: the span the pass may write, and when the bound
+/// leaves it empty, the reason it writes nothing. One field, not a line of its own too: a run that
+/// may write no day says so once.
+fn writing_field(write: WriteRange, last: Day) -> String {
+    let (from, to) = write;
+    if from > to {
+        format!(
+            "nothing (--write-to {} is before the first writable day {})",
+            date_of(to),
+            date_of(from)
+        )
+    } else if to == last {
+        format!("from {}", date_of(from))
+    } else {
+        format!("{}..{}", date_of(from), date_of(to))
+    }
+}
+
 pub async fn run() -> Result<i32, String> {
     let args = Args::parse()?;
     let root = args.root.clone().unwrap_or_else(default_root);
@@ -115,7 +158,9 @@ pub async fn run() -> Result<i32, String> {
     // The replay reaches the nights on disk, which a deep --from may not cover: the
     // written window follows them so a pass never deletes days it could not measure.
     let replayed = runs[0].day;
-    let write_from = write_window(replayed, to, args.write_from);
+    let write = write_span(replayed, to, args.write_from, args.write_to);
+    let (write_from, write_to) = write;
+    let writable = write_from <= write_to;
     let mut games = nights::load_targets(&latest.path)?;
     if !args.games.is_empty() {
         games.retain(|game| {
@@ -140,12 +185,12 @@ pub async fn run() -> Result<i32, String> {
     };
 
     eprintln!(
-        "pokoin-cardtrader-sold: {} nights on disk {}..{}, requested --from {}, writing from {}{} (per database: {}",
+        "pokoin-cardtrader-sold: {} nights on disk {}..{}, requested --from {}, writing {}{} (per database: {}",
         runs.len(),
         date_of(runs[0].day),
         date_of(runs[runs.len() - 1].day),
         date_of(from),
-        date_of(write_from),
+        writing_field(write, to),
         if args.dry_run { " (dry run)" } else { "" },
         if args.dry_run { "nothing written" } else { "days below it stay as an earlier run left them" }
     );
@@ -153,7 +198,7 @@ pub async fn run() -> Result<i32, String> {
     let mut reports = Vec::new();
     let mut failed = false;
     for game in &games {
-        let report = run_game(game, &runs, write_from, to, rate, &args, login.as_ref()).await;
+        let report = run_game(game, &runs, write, to, rate, &args, login.as_ref()).await;
         if report.get("error").is_some_and(|value| !value.is_null()) {
             failed = true;
         }
@@ -166,7 +211,8 @@ pub async fn run() -> Result<i32, String> {
         "dryRun": args.dry_run,
         "from": date_of(from).to_string(),
         "to": date_of(to).to_string(),
-        "writeFrom": date_of(write_from).to_string(),
+        "writeFrom": writable.then(|| date_of(write_from).to_string()),
+        "writeTo": writable.then(|| date_of(write_to).to_string()),
         "nights": runs.len(),
         "games": reports,
     });
@@ -184,25 +230,32 @@ pub async fn run() -> Result<i32, String> {
 
 type Login = ((String, String), u16);
 
+/// One game's pass: replay every night in `runs`, then write only the days of `write`
+/// (`write_span`'s empty range writes nothing and opens no transaction). `to` is the last night
+/// the replay reaches, which `--write-to` may put behind the write bound: the nights after it are
+/// what confirms a sale of the last day it may write.
 async fn run_game(
     game: &Game,
     runs: &[RunDir],
-    write_from: Day,
+    write: WriteRange,
     to: Day,
     rate: f64,
     args: &Args,
     login: Option<&Login>,
 ) -> Value {
     let started = Instant::now();
+    let (write_from, write_to) = write;
+    let writable = write_from <= write_to;
     let mut report = json!({"game": game.slug, "gameId": game.game_id, "database": game.database, "error": null});
     let mut nationality = HashMap::new();
     // Pokémon's sold graph used to belong to the Oracle SQL rebuild. This engine may write
     // it only where migration 153's ownership ledger exists, because that ledger is what
     // stops `refresh_cardtrader_sold_daily` from rebuilding a day this job priced: without
     // it two writers would overwrite each other every night. The refusal is per database,
-    // so the other games and a measuring --dry-run are unaffected.
+    // so the other games and a measuring --dry-run are unaffected, and a pass whose write
+    // range is empty is unaffected too: it claims no day, so it has nothing to fight over.
     let mut claims_days = false;
-    if game.is_pokemon() {
+    if game.is_pokemon() && writable {
         let Some(((user, password), port)) = login else {
             report["error"] =
                 json!("Pokémon needs the database login: its nationality and its ownership ledger are both there");
@@ -361,20 +414,20 @@ async fn run_game(
         &booked.iter().copied().collect(),
     );
     let mut judge_from = write_from;
-    let plan = write_plan(&booked, &observed, write_from, to);
+    let plan = write_plan(&booked, &observed, write_from, write_to);
     let scoped = plan
         .iter()
         .filter(|(_, scope)| scope.blueprints().is_some())
         .count();
     let rewrite: Vec<Day> = plan.keys().copied().collect();
-    let gaps = gap_days(&plan, &partial, write_from, to);
+    let gaps = gap_days(&plan, &partial, write_from, write_to);
     if let Some(first) = rewrite.first() {
         judge_from = *first;
     }
     let untouched = match login {
         Some(((user, password), port)) => {
             match db::connect(&game.database, user, password, *port, true).await {
-                Ok(pool) => match db::stored_span(&pool, write_from, to).await {
+                Ok(pool) => match db::stored_span(&pool, write_from, write_to).await {
                     Ok(value) => Some(value),
                     Err(error) => {
                         report["error"] = json!(db::redact(&error.to_string(), password));
@@ -390,7 +443,7 @@ async fn run_game(
         None => None,
     };
     eprintln!(
-        "pokoin-cardtrader-sold: {}: books {}..{} on {} nights, first night it can judge is {} (the {} before it build the book), rewriting {} nights {} ({} whole, {} scoped)",
+        "pokoin-cardtrader-sold: {}: books {}..{} on {} nights, first night it can judge is {} (the {} before it build the book), rewriting {} nights {} ({} whole, {} scoped){}",
         game.slug,
         booked.first().map_or_else(|| "-".to_string(), |day| date_of(*day).to_string()),
         booked.last().map_or_else(|| "-".to_string(), |day| date_of(*day).to_string()),
@@ -399,7 +452,13 @@ async fn run_game(
         judge_from - booked.first().copied().unwrap_or(judge_from),
         rewrite.len(),
         if rewrite.is_empty() {
-            "nothing".to_string()
+            // A bounded-empty pass says so on the run's own first line, once; this field names
+            // the nights the plan holds, and an empty plan holds no range to name.
+            if writable {
+                "nothing".to_string()
+            } else {
+                "-".to_string()
+            }
         } else {
             format!(
                 "{}..{}",
@@ -409,6 +468,15 @@ async fn run_game(
         },
         rewrite.len() - scoped,
         scoped,
+        if write_to == to || !writable {
+            String::new()
+        } else {
+            format!(
+                ", --write-to {} is the bound: {} nights after it are not written",
+                date_of(write_to),
+                to - write_to
+            )
+        },
     );
     if !gaps.is_empty() {
         eprintln!(
@@ -438,6 +506,15 @@ async fn run_game(
     report["bookLast"] = json!(booked.last().map(|day| date_of(*day).to_string()));
     report["bookNights"] = json!(booked.len());
     report["judgeFrom"] = json!(date_of(judge_from).to_string());
+    // The days this pass may write, as they came out of `--write-from` and `--write-to`: null,
+    // with a null `writeRange`, when the bound is below the first writable day, which writes
+    // nothing at all.
+    report["writeFrom"] = json!(writable.then(|| date_of(write_from).to_string()));
+    report["writeTo"] = json!(writable.then(|| date_of(write_to).to_string()));
+    report["writeRange"] = json!(writable.then(|| json!({
+        "from": date_of(write_from).to_string(),
+        "to": date_of(write_to).to_string(),
+    })));
     report["rewriteNights"] = json!(rewrite.len());
     report["rewriteWholeNights"] = json!(rewrite.len() - scoped);
     report["rewriteScopedNights"] = json!(scoped);
@@ -468,7 +545,7 @@ async fn run_game(
     );
     report["nightFloors"] = json!(floor_count);
     report["nightFloorBytes"] = json!(floor_bytes);
-    let (rows, skipped, drops) = sold_rows_guarded(&engine, &shaper.strings, write_from, to);
+    let (rows, skipped, drops) = sold_rows_guarded(&engine, &shaper.strings, write_from, write_to);
     let mut per_day: BTreeMap<String, (u64, i64)> = BTreeMap::new();
     for row in &rows {
         let entry = per_day.entry(date_of(row.key.day).to_string()).or_default();
@@ -533,7 +610,7 @@ async fn run_game(
         // parity check prints: a measuring pass that says nothing is a measuring pass
         // nobody can review.
         if args.compare || args.dry_run {
-            match compare(game, &rows, &plan, &partial, write_from, to, login).await {
+            match compare(game, &rows, &plan, &partial, write_from, write_to, login).await {
                 Ok(value) => {
                     report["compare"] = value.clone();
                     eprintln!(
@@ -562,12 +639,10 @@ async fn run_game(
         if !args.dry_run {
             // Exactly what the plan replaces: a whole day for a complete night, the observed
             // blueprints of the day for a partial one. The insert covers the same rows the
-            // delete does, and so does the ownership claim.
-            let mine: Vec<SoldRow> = rows
-                .iter()
-                .filter(|row| in_scope(&plan, row.key.day, row.key.blueprint))
-                .cloned()
-                .collect();
+            // delete does, and so does the ownership claim — all three take their days from the
+            // plan, so a day past `--write-to` is deleted by nothing, written by nothing and
+            // claimed by nothing: the Oracle job keeps whatever it stored there.
+            let mine = write_batch(&plan, &rows);
             // What the rewrite leaves as an earlier run left it, split by why: on a partial
             // night, a blueprint whose expansion that night did not observe; a gap, a night
             // the folder never had a book for.
@@ -585,16 +660,25 @@ async fn run_game(
                         && !in_scope(&plan, row.key.day, row.key.blueprint)
                 })
                 .count());
-            report["unbookedRows"] = json!(rows.len() - mine.len());
-            let written = match db::connect(&game.database, user, password, *port, false).await {
-                Ok(pool) => db::write_rows(&pool, &plan, &mine)
-                    .await
-                    .map_err(|error| db::redact(&error.to_string(), password)),
-                Err(error) => Err(error),
-            };
-            match written {
-                Ok(count) => report["written"] = json!(count),
-                Err(error) => report["error"] = json!(error),
+            report["unbookedRows"] = json!(rows.len() - mine.as_ref().map_or(0, Vec::len));
+            match mine {
+                // Nothing for the transaction to do: an empty plan deletes no day, inserts no
+                // row and claims no night, and opening one anyway takes the advisory lock
+                // migration 153 guards on for a round trip that changes nothing.
+                None => report["written"] = json!(0),
+                Some(mine) => {
+                    let written =
+                        match db::connect(&game.database, user, password, *port, false).await {
+                            Ok(pool) => db::write_rows(&pool, &plan, &mine)
+                                .await
+                                .map_err(|error| db::redact(&error.to_string(), password)),
+                            Err(error) => Err(error),
+                        };
+                    match written {
+                        Ok(count) => report["written"] = json!(count),
+                        Err(error) => report["error"] = json!(error),
+                    }
+                }
             }
         }
     }
@@ -800,6 +884,9 @@ fn stamp_verdicts(rows: &mut [Value], evidence: &[nights::NightBooks], booked: &
 /// and nothing here invents a price for them. A night with no book at all is in neither set and
 /// is not in the plan, which is what makes a hole in the archive safe: rewriting it from the
 /// nights around it would replace stored prices with none.
+///
+/// `to` is the write bound of [`write_span`], not the replay's last night: a day after it is in no
+/// scope, which is the one place the delete, the insert and the ledger claim are all decided.
 fn write_plan(
     booked: &[Day],
     observed: &BTreeMap<Day, BTreeSet<i64>>,
@@ -842,6 +929,22 @@ fn in_scope(plan: &BTreeMap<Day, db::DayScope>, day: Day, blueprint: i64) -> boo
         Some(db::DayScope::Whole) => true,
         Some(db::DayScope::Blueprints(blueprints)) => blueprints.contains(&blueprint),
     }
+}
+
+/// The rows the write transaction is handed: the measured rows whose day the plan replaces and
+/// whose blueprint that day's scope names. `None` is a pass with nothing to do — an empty write
+/// range, or a window whose nights named no blueprint at all — and `run_game` opens no transaction
+/// for it: an empty write still takes the advisory lock of every planned day, and the writer that
+/// owns those days waits for a round trip that cannot change a row. This is the one place that
+/// decides, so an empty write range — a bound below the first writable day, a `--write-from` past
+/// the bound — cannot reach `db::write_rows`.
+fn write_batch(plan: &BTreeMap<Day, db::DayScope>, rows: &[SoldRow]) -> Option<Vec<SoldRow>> {
+    (!plan.is_empty()).then(|| {
+        rows.iter()
+            .filter(|row| in_scope(plan, row.key.day, row.key.blueprint))
+            .cloned()
+            .collect()
+    })
 }
 
 /// What a rewrite would do to the stored rows: how many are there before and after, how
@@ -897,7 +1000,8 @@ fn reverse_only(stored: &[SoldRow], ours: &[SoldRow]) -> Value {
 /// this pass: a difference on a day it does not name — or on a blueprint of a day it names
 /// only in part — is reported as such rather than blamed on a rule, because the write would
 /// not touch it. `partial` is the nights whose book covers only part of the catalog, which
-/// the check counts apart from both.
+/// the check counts apart from both. `[from, to]` is the write span, so the stored days past
+/// `--write-to` are not even read: the numbers are the rewrite's, not the window's.
 async fn compare(
     game: &Game,
     rows: &[SoldRow],
@@ -1266,6 +1370,70 @@ mod tests {
         // last night.
         assert_eq!(write_window(FIRST, LAST, Some(FIRST + 9)), FIRST + 9);
         assert_eq!(write_window(FIRST, FIRST + 1, None), FIRST + 1);
+    }
+
+    /// `--write-to` bounds the same span from above. Without the flag the span is the pair the
+    /// write used before the option existed, and with it the span ends at the bound — unless the
+    /// bound is past the newest night, which is no bound at all. Below the first writable day it
+    /// is an empty span: a run that writes nothing rather than one that deletes what it cannot
+    /// measure, which is why the two ends are returned instead of a clamped pair. The refusal is
+    /// one field of the run's first line, so a pass that writes no day says so once.
+    #[test]
+    fn a_write_bound_ends_the_span_it_names_and_never_the_replay() {
+        use super::{write_span, write_window, writing_field};
+        assert_eq!(
+            write_span(FIRST, LAST, None, None),
+            (write_window(FIRST, LAST, None), LAST)
+        );
+        assert_eq!(
+            write_span(FIRST, LAST, None, Some(FIRST + 6)),
+            (FIRST + 4, FIRST + 6)
+        );
+        // A bound at or past the newest night cuts nothing.
+        assert_eq!(write_span(FIRST, LAST, None, Some(LAST)), (FIRST + 4, LAST));
+        assert_eq!(
+            write_span(FIRST, LAST, None, Some(LAST + 40)),
+            (FIRST + 4, LAST)
+        );
+        // It never moves the first writable day, which is the replay's own floor.
+        assert_eq!(
+            write_span(FIRST, LAST, Some(FIRST), Some(FIRST + 6)),
+            (FIRST + 4, FIRST + 6)
+        );
+        assert_eq!(
+            write_span(FIRST, LAST, Some(FIRST + 5), Some(FIRST + 9)),
+            (FIRST + 5, FIRST + 9)
+        );
+        // Below the floor, and past it from above: an empty span, `from` after `to`.
+        assert!(write_span(FIRST, LAST, None, Some(FIRST + 2)).0 > FIRST + 2);
+        let (from, to) = write_span(FIRST, LAST, Some(FIRST + 9), Some(FIRST + 6));
+        assert_eq!((from, to), (FIRST + 9, FIRST + 6));
+        assert!(
+            from > to,
+            "the refused write is an empty range, not a clamped one"
+        );
+        // What the run prints for each of those three cases. The empty one is one field, naming
+        // the bound and the floor it sits below, and it is the only place the line says the run
+        // writes nothing.
+        assert_eq!(
+            writing_field(write_span(FIRST, LAST, None, None), LAST),
+            format!("from {}", date_of(FIRST + 4))
+        );
+        assert_eq!(
+            writing_field(write_span(FIRST, LAST, None, Some(FIRST + 6)), LAST),
+            format!("{}..{}", date_of(FIRST + 4), date_of(FIRST + 6))
+        );
+        let refused = writing_field(write_span(FIRST, LAST, None, Some(FIRST + 2)), LAST);
+        assert_eq!(
+            refused,
+            format!(
+                "nothing (--write-to {} is before the first writable day {})",
+                date_of(FIRST + 2),
+                date_of(FIRST + 4)
+            )
+        );
+        assert!(!refused.contains('\n'), "{refused}");
+        assert_eq!(refused.matches("nothing").count(), 1, "{refused}");
     }
 
     #[test]
@@ -1728,6 +1896,285 @@ mod tests {
     /// printing the price it also has to agree on.
     fn named_rows(rows: &[(i64, i32, i64)]) -> Vec<(i64, i32)> {
         rows.iter().map(|(b, d, _)| (*b, *d)).collect()
+    }
+
+    /// `--write-to` through the path a run takes, on fixtures of the same shape as the
+    /// partial-night test: eight complete nights of two expansions on disk, the replay reaching
+    /// every one of them and the write stopping at the sixth. Blueprint 102 loses one of its two
+    /// seller stacks on the fifth night and never gets it back, so its sale belongs to that day and
+    /// needs the three absences of the sixth, the seventh and the eighth to count — the first of
+    /// them inside the bound, the other two past it. The bound cuts the delete scope, the rows, the
+    /// ledger claim and the `--compare` read, and nothing else: the sale of the fifth day is still
+    /// written, the two days after the bound keep exactly the rows an earlier run left there, and a
+    /// day the bound still writes carries the price the unbounded run writes for it.
+    #[test]
+    fn write_to_stops_the_write_without_stopping_the_replay() {
+        use super::{
+            in_scope, observe_night, sold_rows_guarded, widen_scopes, write_batch, write_plan,
+            write_span, write_window,
+        };
+        use crate::engine::{Engine, Night};
+        use crate::listing::Shaper;
+        use crate::nights::{self, complete_nights, NightBooks, POKEMON_GAME_ID};
+        use std::collections::HashMap;
+
+        fn listing(id: u64, blueprint: i64, seller: u64) -> Value {
+            json!({"id": id, "blueprint_id": blueprint, "quantity": 1, "price_cents": 1000,
+                "properties_hash": {"condition": "Near Mint", "mtg_language": "en"},
+                "user": {"id": seller, "username": format!("seller{seller}")}})
+        }
+
+        let root = std::env::temp_dir().join(format!(
+            "pokoin-cardtrader-sold-bound-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |since| since.subsec_nanos())
+        ));
+        if std::fs::create_dir_all(&root).is_err() {
+            eprintln!("skipped: {} is not writable", root.display());
+            return;
+        }
+        // The eighth night is the last of the replay; the sixth is the last the write may touch.
+        let last = FIRST + 7;
+        let bound = FIRST + 5;
+        let whole_a = book_file(&[
+            (102, vec![listing(2, 102, 8), listing(3, 102, 9)]),
+            (104, vec![listing(5, 104, 11), listing(6, 104, 12)]),
+        ]);
+        let thin_a = book_file(&[
+            (102, vec![listing(3, 102, 9)]),
+            (104, vec![listing(5, 104, 11), listing(6, 104, 12)]),
+        ]);
+        let book_b = book_file(&[(201, vec![listing(4, 201, 10)])]);
+        for index in 0..8 {
+            let day = FIRST + index;
+            let books = root.join(date_of(day).to_string()).join("listing-books");
+            if std::fs::create_dir_all(&books).is_err() {
+                eprintln!("skipped: {} is not writable", books.display());
+                return;
+            }
+            let write = |name: &str, book: &Value| {
+                let bytes = ctbook::write(book, 5).expect("encode the book");
+                ctbook::write_atomic(&books.join(name), &bytes).expect("write the book");
+            };
+            write("5-10.ctb", if day < FIRST + 4 { &whole_a } else { &thin_a });
+            write("5-20.ctb", &book_b);
+        }
+        let runs = nights::discover(&root, None, None).expect("the night folders");
+        assert_eq!(runs.len(), 8, "one folder per night");
+        // A cold replay of the first `count` nights, exactly as `run_game` drives it.
+        let replay = |count: usize| {
+            let mut engine = Engine::default();
+            engine.pokemon = true;
+            let mut shaper = Shaper::new(0.005, HashMap::new());
+            let mut observed: std::collections::BTreeMap<i32, std::collections::BTreeSet<i64>> =
+                std::collections::BTreeMap::new();
+            let mut seen: std::collections::BTreeMap<i32, std::collections::BTreeSet<i64>> =
+                std::collections::BTreeMap::new();
+            let mut evidence: Vec<NightBooks> = Vec::new();
+            for run in runs.iter().take(count) {
+                let night = Night::new(run.day);
+                let (read, failed, _, _) = observe_night(
+                    run,
+                    POKEMON_GAME_ID,
+                    night,
+                    &mut engine,
+                    &mut shaper,
+                    &mut observed,
+                    &mut seen,
+                )
+                .expect("the night's books read");
+                engine.finalize(night);
+                evidence.push(NightBooks {
+                    day: run.day,
+                    game: POKEMON_GAME_ID,
+                    books: read,
+                    failed,
+                    expansions: run.game_expansions.get(&POKEMON_GAME_ID).copied(),
+                    book_expansions: run.game_book_expansions(POKEMON_GAME_ID),
+                    dump: run.dump.clone(),
+                });
+            }
+            (engine, shaper, observed, seen, evidence)
+        };
+        let (engine, shaper, mut observed, seen, evidence) = replay(8);
+        let booked: Vec<i32> = complete_nights(&evidence).into_iter().collect();
+        assert_eq!(
+            booked,
+            (FIRST..=last).collect::<Vec<_>>(),
+            "every night holds both expansions"
+        );
+        let partial: std::collections::BTreeSet<i32> = evidence
+            .iter()
+            .filter(|night| !booked.contains(&night.day))
+            .map(|night| night.day)
+            .collect();
+        assert!(partial.is_empty(), "{partial:?}");
+        widen_scopes(&mut observed, &seen, &partial, &runs);
+        let (write_from, write_to) = write_span(runs[0].day, last, None, Some(bound));
+        assert_eq!(
+            (write_from, write_to),
+            (FIRST + 4, bound),
+            "--write-to is the last writable day, and the replay floor is the first"
+        );
+        let plan = write_plan(&booked, &observed, write_from, write_to);
+        let named = |rows: &[SoldRow]| -> Vec<(i64, i32)> {
+            rows.iter()
+                .map(|row| (row.key.blueprint, row.key.day))
+                .collect()
+        };
+        let (rows, _, _) = sold_rows_guarded(&engine, &shaper.strings, write_from, write_to);
+        assert_eq!(
+            named(&rows),
+            vec![(102, FIRST + 4)],
+            "the sale of the fifth night is written, and nothing else"
+        );
+        // That row is the replay's doing and not the write window's: stop the replay at the bound
+        // and the absence that confirms the sale is missing, so there is no row to write at all.
+        let (short, short_shaper, _, _, _) = replay(6);
+        let (short_rows, _, _) =
+            sold_rows_guarded(&short, &short_shaper.strings, write_from, bound);
+        assert!(
+            short_rows.is_empty(),
+            "the sixth night is the first absence, not the third: {:?}",
+            named(&short_rows)
+        );
+        // Days 7 and 8 of the window are in no delete scope, and no row of theirs can be inserted.
+        assert_eq!(
+            plan.keys().copied().collect::<Vec<_>>(),
+            vec![FIRST + 4, FIRST + 5]
+        );
+        let unbounded = write_plan(&booked, &observed, write_from, last);
+        assert_eq!(
+            unbounded.keys().copied().collect::<Vec<_>>(),
+            (FIRST + 4..=last).collect::<Vec<_>>(),
+            "without the bound two more whole days would be rewritten"
+        );
+        for day in [FIRST + 6, FIRST + 7] {
+            assert!(!plan.contains_key(&day), "{day} is past --write-to");
+            assert!(
+                !in_scope(&plan, day, 102) && !in_scope(&plan, day, 201),
+                "{day} is past --write-to"
+            );
+        }
+        // `db::write_rows` claims the ledger days from the plan's own keys, so the two cut days
+        // stay unclaimed and the Oracle rebuild still answers for them.
+        let claimed: Vec<String> = plan.keys().map(|day| date_of(*day).to_string()).collect();
+        assert_eq!(
+            claimed,
+            vec![
+                date_of(FIRST + 4).to_string(),
+                date_of(FIRST + 5).to_string()
+            ],
+            "the ledger claims the plan's own days and no others"
+        );
+        assert_eq!(
+            unbounded
+                .keys()
+                .map(|day| date_of(*day).to_string())
+                .collect::<Vec<_>>(),
+            (FIRST + 4..=last)
+                .map(|day| date_of(day).to_string())
+                .collect::<Vec<_>>(),
+            "without the bound the rewrite claims the two cut days too"
+        );
+        // The table: the days up to the bound are rewritten whole, and every day past it keeps the
+        // rows an earlier run left there — price and all. Read off the same model without the
+        // bound, those same rows are deleted, because the unbounded rewrite owns those days too.
+        let stored = [
+            (102, FIRST + 4, 100),
+            (104, FIRST + 5, 60),
+            (102, FIRST + 6, 300),
+            (201, FIRST + 7, 500),
+        ];
+        let mine =
+            |rows: &[SoldRow], plan: &std::collections::BTreeMap<i32, crate::db::DayScope>| {
+                rows.iter()
+                    .filter(|row| in_scope(plan, row.key.day, row.key.blueprint))
+                    .map(|row| {
+                        (
+                            row.key.blueprint,
+                            row.key.day,
+                            crate::db::stored_price(row.median_pkn, 1),
+                        )
+                    })
+                    .collect::<Vec<_>>()
+            };
+        let table = apply(&plan, &stored, &mine(&rows, &plan));
+        assert_eq!(
+            table
+                .iter()
+                .filter(|(_, day, _)| *day > write_to)
+                .copied()
+                .collect::<Vec<_>>(),
+            vec![(102, FIRST + 6, 300), (201, FIRST + 7, 500)],
+            "the days past --write-to keep exactly what an earlier run stored"
+        );
+        assert_eq!(
+            named_rows(&table),
+            vec![(102, FIRST + 4), (102, FIRST + 6), (201, FIRST + 7)],
+            "the bound's own days hold the row this replay measured and nothing else"
+        );
+        let (rows_all, _, _) = sold_rows_guarded(&engine, &shaper.strings, write_from, last);
+        assert_eq!(
+            named_rows(&apply(&unbounded, &stored, &mine(&rows_all, &unbounded))),
+            vec![(102, FIRST + 4)]
+        );
+        // The bound moves which days are written, never what a day it still writes says.
+        let kept: Vec<SoldRow> = rows_all
+            .iter()
+            .filter(|row| row.key.day <= write_to)
+            .cloned()
+            .collect();
+        assert_eq!(rows, kept);
+        // With no flag the span is the pair the write used before the option existed, so the plan
+        // of an unbounded run is today's plan.
+        assert_eq!(
+            write_span(runs[0].day, last, None, None),
+            (write_window(runs[0].day, last, None), last)
+        );
+        assert_eq!(
+            unbounded,
+            write_plan(
+                &booked,
+                &observed,
+                write_window(runs[0].day, last, None),
+                last
+            )
+        );
+        // `--write-from` past the bound is an empty span: nothing planned, nothing measured, the
+        // stored rows coming back untouched and no day claimed.
+        let (deep_from, deep_to) = write_span(runs[0].day, last, Some(FIRST + 6), Some(bound));
+        assert!(deep_from > deep_to, "{deep_from}..{deep_to}");
+        let refused = write_plan(&booked, &observed, deep_from, deep_to);
+        assert!(refused.is_empty());
+        let (refused_rows, _, _) = sold_rows_guarded(&engine, &shaper.strings, deep_from, deep_to);
+        assert!(refused_rows.is_empty());
+        assert_eq!(apply(&refused, &stored, &[]), stored.to_vec());
+        // The write itself. `write_batch` is the one place that decides, and an empty range is
+        // its `None` — the branch `run_game` takes instead of `db::connect` and `db::write_rows`,
+        // so a bound below the floor cannot reach the transaction that would take the day locks
+        // of days it has no claim on. A range the bound leaves alive hands over exactly the rows
+        // its plan replaces, bounded and unbounded alike.
+        let batched = |batch: Option<Vec<SoldRow>>| -> Vec<(i64, i32)> {
+            batch.map(|rows| named(&rows)).unwrap_or_default()
+        };
+        assert!(
+            write_batch(&refused, &refused_rows).is_none(),
+            "an empty range opens no write transaction"
+        );
+        assert_eq!(
+            batched(write_batch(&plan, &rows)),
+            named(&rows),
+            "the bounded range writes the days it names"
+        );
+        assert_eq!(
+            batched(write_batch(&unbounded, &rows_all)),
+            named(&rows_all),
+            "without the bound the two cut days would be written too"
+        );
+        std::fs::remove_dir_all(&root).ok();
     }
 
     /// Rule 5 on the measure: `compare_diff` of a dry run counts the rows the write would

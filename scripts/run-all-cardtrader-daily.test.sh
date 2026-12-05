@@ -111,14 +111,19 @@ STUB
 for stage in cards prices; do
   printf '#!/usr/bin/env bash\necho "%s stage" >>"%s"\nexit 0\n' "$stage" "$log" >"$tmp/bin/say-$stage"
 done
-# The sold binary serves two stages, so its stub logs which one it was called for: --game magic
-# is the magic stage and any other game list is the first one. SOLD_STAGE_EXIT makes only the
-# first of the two fail, to show the other still runs.
+# The sold binary serves three stages, so its stub logs which one it was called for: --game magic
+# is the magic stage, --game pokemon with a --write-from is the Pokémon stage and any other game
+# list is the first one. SOLD_STAGE_EXIT makes only the games replay fail, to show the others still
+# run.
 cat >"$tmp/bin/say-sold" <<STUB
 #!/usr/bin/env bash
 if [[ "\$*" == "--game magic" ]]; then
   echo "sold-magic stage" >>"$log"
   exit "\${MAGIC_STAGE_EXIT:-0}"
+fi
+if [[ "\$*" == "--game pokemon --write-from "* ]]; then
+  echo "sold-pokemon stage" >>"$log"
+  exit "\${POKEMON_STAGE_EXIT:-0}"
 fi
 echo "sold stage" >>"$log"
 exit "\${SOLD_STAGE_EXIT:-0}"
@@ -258,6 +263,12 @@ grep -q '^systemctl --user is-active --quiet pokoin-daily-dump-[0-9]\{8\}T[0-9]\
   || fail "sold gate: the dump's unit was never asked of systemd: $(grep '^systemctl' "$log")"
 [[ "$(grep -c '^systemctl --user is-active' "$log")" == 1 ]] \
   || fail "sold gate: want one question about the dump's unit, got $(grep '^systemctl --user is-active' "$log")"
+# Pokémon is the Oracle job's game: the games replay must never name it, or this runner and that job
+# would write the same days twice. The nightly Pokémon stage is case 23's separate scope.
+grep -q -- '--unit=pokoin-daily-sold-[0-9]' "$log" || fail "sold gate: no games replay to check"
+games_line="$(grep -- '--unit=pokoin-daily-sold-[0-9]' "$log" | head -1)"
+[[ "$games_line" != *"pokemon"* ]] \
+  || fail "sold gate: the games replay names pokemon: $games_line"
 [[ "$code" == 0 ]] || fail "scoped run: every stage passed but the runner exited $code"
 grep -q 'cardtrader-daily-notify.py' "$log" || fail "scoped run: no summary"
 grep -q -- '--exit-code' "$log" || fail "scoped run: summary without an exit code"
@@ -821,5 +832,144 @@ notify_line="$(grep 'cardtrader-daily-notify.py' "$log")"
 if grep -q 'the dump is still running' "$tmp/err"; then
   fail "dump active, sold off: a skipped stage was refused as well: $(cat "$tmp/err")"
 fi
+
+# 23. POKOIN_CT_SOLD_POKEMON_FROM: empty by default, and then the run is exactly the one of case 3
+#     (ten scopes, no sold-pokemon status). Set to a day, an eleventh scope runs the tool on Pokémon
+#     with --write-from that day, after sold and sold-magic, and the summary carries its status.
+: >"$log"
+code=0
+env "${scoped[@]}" bash "$runner" >/dev/null 2>"$tmp/err" || code=$?
+[[ "$code" == 0 ]] || fail "pokemon off by default: runner exited $code: $(cat "$tmp/err")"
+[[ "$(grep -c -- '--unit=pokoin-daily-' "$log")" == 10 ]] \
+  || fail "pokemon off by default: want 10 scoped stages, got $(grep -c -- '--unit=pokoin-daily-' "$log")"
+notify_line="$(grep 'cardtrader-daily-notify.py' "$log")"
+[[ "$notify_line" != *"sold-pokemon"* ]] \
+  || fail "pokemon off by default: the summary names a stage that never ran: $notify_line"
+grep -q 'sold-pokemon' "$tmp/err" && fail "pokemon off by default: the run talks about a stage it was not asked for"
+: >"$log"
+code=0
+env "${scoped[@]}" POKOIN_CT_SOLD_POKEMON_FROM=2026-10-20 bash "$runner" >/dev/null 2>"$tmp/err" || code=$?
+[[ "$code" == 0 ]] || fail "pokemon stage: runner exited $code with every stage passing: $(cat "$tmp/err")"
+[[ "$(grep -c -- '--unit=pokoin-daily-' "$log")" == 11 ]] \
+  || fail "pokemon stage: want 11 scoped stages, got $(grep -c -- '--unit=pokoin-daily-' "$log")"
+pokemon_line="$(grep -- '--unit=pokoin-daily-sold-pokemon-[0-9]\{8\}T[0-9]\{6\}Z ' "$log" || true)"
+[[ "$(printf '%s\n' "$pokemon_line" | grep -c .)" == 1 ]] \
+  || fail "pokemon stage: started $pokemon_line, want one scope"
+[[ "$pokemon_line" == *"-p MemoryMax=8G -p MemorySwapMax=0 -- "* ]] \
+  || fail "pokemon stage: not capped with the default 8G: $pokemon_line"
+pokemon_payload="${pokemon_line#* -- bash -c }" pokemon_payload="${pokemon_payload#* _ }"
+pokemon_payload="${pokemon_payload#* }"
+[[ "$pokemon_payload" == "$tmp/bin/say-sold --game pokemon --write-from 2026-10-20" ]] \
+  || fail "pokemon stage: command line: $pokemon_line"
+[[ "$(grep -cxF "sold-pokemon stage" "$log")" == 1 ]] \
+  || fail "pokemon stage: the replay ran $(grep -cxF "sold-pokemon stage" "$log") times, want exactly once"
+# It is the last of the three: the games replay, then magic alone, then Pokémon from the day named.
+games_at="$(grep -n -- '--unit=pokoin-daily-sold-[0-9]' "$log" | head -1 | cut -d: -f1)"
+magic_at="$(grep -n -- '--unit=pokoin-daily-sold-magic-[0-9]' "$log" | head -1 | cut -d: -f1)"
+pokemon_at="$(grep -n -- '--unit=pokoin-daily-sold-pokemon-[0-9]' "$log" | head -1 | cut -d: -f1)"
+[[ -n "$games_at" && -n "$magic_at" && -n "$pokemon_at" \
+  && "$games_at" -lt "$magic_at" && "$magic_at" -lt "$pokemon_at" ]] \
+  || fail "pokemon stage: want sold, sold-magic, sold-pokemon in that order (sold=$games_at magic=$magic_at pokemon=$pokemon_at)"
+for once in "sold stage" "sold-magic stage"; do
+  [[ "$(grep -cxF "$once" "$log")" == 1 ]] \
+    || fail "pokemon stage: '$once' ran $(grep -cxF "$once" "$log") times, want exactly once"
+done
+notify_line="$(grep 'cardtrader-daily-notify.py' "$log")"
+[[ "$notify_line" == *"sold-pokemon=0"* && "$notify_line" == *"--exit-code 0"* ]] \
+  || fail "pokemon stage: summary $notify_line"
+# The cap comes from the environment like every other stage's.
+: >"$log"
+env "${scoped[@]}" POKOIN_CT_SOLD_POKEMON_FROM=2026-10-20 POKOIN_DAILY_MEM_SOLD_POKEMON=1G \
+  bash "$runner" >/dev/null 2>&1 || true
+grep -q -- '--unit=pokoin-daily-sold-pokemon-[0-9]\{8\}T[0-9]\{6\}Z -p MemoryMax=1G ' "$log" \
+  || fail "pokemon cap: not capped from POKOIN_DAILY_MEM_SOLD_POKEMON: $(grep -- '--unit=pokoin-daily-sold-pokemon-' "$log")"
+
+# 24. The ways the Pokémon stage can fail, and the two switches that keep it out of the run. An
+#     empty cap is the programming error it is for every stage (2, named, nothing started); a value
+#     that is not a day is refused before the binary starts and names the variable; the sold switch
+#     and a live dump skip or refuse it with the other two; a kill of its own makes the run partial
+#     exactly as the games replay does, and leaves the summary carrying it.
+: >"$log"
+code=0
+env "${scoped[@]}" POKOIN_CT_SOLD_POKEMON_FROM=2026-10-20 POKOIN_DAILY_MEM_SOLD_POKEMON= \
+  bash "$runner" >/dev/null 2>"$tmp/err" || code=$?
+(( code != 0 )) || fail "pokemon empty cap: runner exited 0"
+grep -q 'stage sold-pokemon has no memory cap' "$tmp/err" \
+  || fail "pokemon empty cap: the stage is not named on stderr: $(cat "$tmp/err")"
+grep -q -- '--unit=pokoin-daily-sold-pokemon-' "$log" \
+  && fail "pokemon empty cap: the stage was started uncapped"
+notify_line="$(grep 'cardtrader-daily-notify.py' "$log")"
+[[ "$notify_line" == *"sold-pokemon=2"* && "$notify_line" == *"--exit-code 1"* ]] \
+  || fail "pokemon empty cap: summary $notify_line"
+for once in "sold stage" "sold-magic stage"; do
+  [[ "$(grep -cxF "$once" "$log")" == 1 ]] \
+    || fail "pokemon empty cap: '$once' ran $(grep -cxF "$once" "$log") times, want exactly once"
+done
+for bad in yesterday 2026-10-2 20260102 "2026/10/20"; do
+  : >"$log"
+  code=0
+  env "${scoped[@]}" POKOIN_CT_SOLD_POKEMON_FROM="$bad" bash "$runner" >/dev/null 2>"$tmp/err" || code=$?
+  (( code != 0 )) || fail "pokemon bad day $bad: runner exited 0"
+  [[ "$(grep -c "POKOIN_CT_SOLD_POKEMON_FROM is not YYYY-MM-DD: $bad" "$tmp/err")" == 1 ]] \
+    || fail "pokemon bad day $bad: want one line naming the variable, got $(cat "$tmp/err")"
+  grep -q -- '--unit=pokoin-daily-sold-pokemon-' "$log" \
+    && fail "pokemon bad day $bad: the binary was started in a scope although the day is unusable"
+  [[ "$(grep -cxF "sold-pokemon stage" "$log")" == 0 ]] \
+    || fail "pokemon bad day $bad: the tool ran"
+  notify_line="$(grep 'cardtrader-daily-notify.py' "$log")"
+  [[ "$notify_line" == *"sold-pokemon=2"* && "$notify_line" == *"--exit-code 1"* ]] \
+    || fail "pokemon bad day $bad: summary $notify_line"
+  for once in "sold stage" "sold-magic stage"; do
+    [[ "$(grep -cxF "$once" "$log")" == 1 ]] \
+      || fail "pokemon bad day $bad: '$once' ran $(grep -cxF "$once" "$log") times, want exactly once"
+  done
+done
+# POKOIN_CT_SOLD=off skips the whole sold family, and says nothing about a stage it was not run.
+: >"$log"
+env "${scoped[@]}" POKOIN_CT_SOLD=off POKOIN_CT_SOLD_POKEMON_FROM=2026-10-20 bash "$runner" >/dev/null 2>&1 || true
+notify_line="$(grep 'cardtrader-daily-notify.py' "$log")"
+[[ "$notify_line" == *"sold=0"* && "$notify_line" != *"sold-pokemon"* ]] \
+  || fail "pokemon with sold off: summary $notify_line"
+grep -q -- '--unit=pokoin-daily-sold-' "$log" && fail "pokemon with sold off: a sold scope was started anyway"
+# The dump gate and a missing binary cover it exactly as they cover the other two stages.
+: >"$log"
+code=0
+env "${scoped[@]}" POKOIN_TEST_DUMP_ACTIVE=1 POKOIN_CT_SOLD_POKEMON_FROM=2026-10-20 \
+  bash "$runner" >/dev/null 2>&1 || code=$?
+(( code != 0 )) || fail "pokemon, dump active: runner exited 0"
+notify_line="$(grep 'cardtrader-daily-notify.py' "$log")"
+[[ "$notify_line" == *"sold-pokemon=125"* ]] || fail "pokemon, dump active: summary $notify_line"
+grep -q -- '--unit=pokoin-daily-sold-pokemon-' "$log" \
+  && fail "pokemon, dump active: the stage ran while the dump was writing its books"
+: >"$log"
+code=0
+env "${scoped[@]}" POKOIN_CT_SOLD_BIN="$tmp/bin/nope" POKOIN_CT_SOLD_POKEMON_FROM=2026-10-20 \
+  bash "$runner" >/dev/null 2>&1 || code=$?
+(( code != 0 )) || fail "pokemon, no binary: runner exited 0"
+notify_line="$(grep 'cardtrader-daily-notify.py' "$log")"
+[[ "$notify_line" == *"sold-pokemon=127"* && "$notify_line" == *"sold=127"* ]] \
+  || fail "pokemon, no binary: summary $notify_line"
+# Its own failure is the run's failure, and the cap it died against is named.
+: >"$log"
+code=0
+env "${scoped[@]}" POKOIN_CT_SOLD_POKEMON_FROM=2026-10-20 POKEMON_STAGE_EXIT=137 \
+  bash "$runner" >/dev/null 2>"$tmp/err" || code=$?
+(( code != 0 )) || fail "pokemon 137: runner exited 0"
+grep -q '^run-all-cardtrader-daily: sold-pokemon: killed (status 137; MemoryMax 8G)$' "$tmp/err" \
+  || fail "pokemon 137: the kill does not name the stage and its cap: $(cat "$tmp/err")"
+notify_line="$(grep 'cardtrader-daily-notify.py' "$log")"
+[[ "$notify_line" == *"sold=0"* && "$notify_line" == *"sold-magic=0"* && "$notify_line" == *"sold-pokemon=137"* \
+  && "$notify_line" == *"--exit-code 1"* ]] || fail "pokemon 137: summary $notify_line"
+# Without a scope of its own the same line names no cap, as for the other two stages.
+: >"$log"
+code=0
+env "${stubs[@]}" POKOIN_DAILY_SCOPES=off POKOIN_CT_SOLD_POKEMON_FROM=2026-10-20 POKEMON_STAGE_EXIT=137 \
+  bash "$runner" >/dev/null 2>"$tmp/err" || code=$?
+(( code != 0 )) || fail "pokemon 137 direct: runner exited 0"
+grep -q '^run-all-cardtrader-daily: sold-pokemon: killed (status 137)$' "$tmp/err" \
+  || fail "pokemon 137 direct: the line does not name the stage without a cap: $(cat "$tmp/err")"
+notify_line="$(grep 'cardtrader-daily-notify.py' "$log")"
+[[ "$notify_line" == *"sold-pokemon=137"* ]] || fail "pokemon 137 direct: summary $notify_line"
+grep -q 'MemoryMax' "$tmp/err" && fail "pokemon 137 direct: a cap was named for a stage that had none"
 
 echo "run-all-cardtrader-daily: ok"

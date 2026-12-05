@@ -39,7 +39,7 @@ binaries default to `~/services/pokoin-cardtrader/current/…`.
 |---|---|
 | nezopt | `pokoin-cardtrader-listing-dump` (`pokoin-rust/apps/cardtrader-listing-dump`): order, resume, deadline, status, storage |
 | nezopt | `pokoin-cardtrader-price-cache` (`pokoin-rust/apps/cardtrader-price-cache`): those books → each game's price cache |
-| nezopt | `pokoin-cardtrader-sold` (`pokoin-rust/apps/cardtrader-sold`): those books → the sold graph of every game except Pokémon |
+| nezopt | `pokoin-cardtrader-sold` (`pokoin-rust/apps/cardtrader-sold`): those books → the sold graph of every game, Pokémon included once something names the day |
 | nezopt | `daily-card-refresh.sh` (BattleScan `server-rs`, `~/.local/lib/card-refresh/current`), the `cards` stage after artwork: CDN faces that are a placeholder get the real picture under the same key (same-card file, CardTrader full size, TCGdex, pokemontcg.io, Scryfall); new and recovered cards are embedded into the scan index, cards with no picture stay as rows that never match; the index is swapped after a health check; an app catalog revision is staged and published only with `CARDRAILS_CATALOG_AUTOPUBLISH=1` |
 | Oracle `pokoin-marketplace` | `pokoin-cardtrader-bridge` (`pokoin-rust/apps/cardtrader-bridge`): CardTrader GETs; the token never leaves Oracle |
 | both | `ctbook` (`pokoin-rust/crates/ctbook`): the `.ctb` book format and a CLI |
@@ -134,17 +134,33 @@ writes `<root>/price-cache-status.json`.
 ## Sold graph
 
 The card desk's sold graph and "Market price" read `cardtrader_sold_daily` from
-the card's game database (`GET /api/marketplace-card-sales`). For Pokémon the
-Oracle job `pokoin-cardtrader-daily-market-refresh` fetches the Pokémon
+the card's game database (`GET /api/marketplace-card-sales`). Until 2026-10-20
+nothing built it outside Pokémon: the other games had their books and their price
+cache, but every desk said "No sold-card analytics yet".
+
+The rows are inferred, never reported. A seller stack that leaves the book counts
+as sold the night it vanished, and such a sale is priced at the lower of its own
+last ask and the cheapest other listing of the same facet in the book of that
+night. The cap only ever lowers: a pulled listing that was itself the cheapest of
+its facet keeps its own price. `pokoin-cardtrader-sold`
+(`pokoin-rust/apps/cardtrader-sold`) is the Rust of the rules the writer's SQL
+already had.
+
+Pokémon is the game the Oracle job builds:
+`pokoin-cardtrader-daily-market-refresh` (01:00 UTC) fetches the Pokémon
 expansions a second time and runs the writer's persist SQL (MARKET.md "Sold
-comps"). Until 2026-10-20 nothing built it for the other games: their books
-and price cache existed, but every desk said "No sold-card analytics yet".
+comps"). It no longer owns every Pokémon day. Migration 153 added
+`cardtrader_sold_daily_owner`, one row per night `pokoin-cardtrader-sold` priced,
+and turned `refresh_cardtrader_sold_daily` into a guard: a day the ledger claims
+answers 0, any other day goes to the preserved Oracle body. The two writers are
+serialized by an advisory lock on the day, so whichever of them wrote a day is the
+one that answers for it.
 
 After the price cache, `run-all-cardtrader-daily.sh` runs
 `pokoin-cardtrader-sold` when installed (`POKOIN_CT_SOLD_BIN` overrides the
-path, `POKOIN_CT_SOLD=off` skips it). It replays the last 16 nights of books of
-every game but Pokémon through the same rules, one expansion book per persist
-step and the finalize after each night:
+path, `POKOIN_CT_SOLD=off` skips every sold stage). It replays the last 16 nights
+of books through the same rules, one expansion book per persist step and the
+finalize after each night:
 
 - the seller stack is seller + blueprint + condition + language + reverse/foil +
   1st edition + graded (D00002Q, D00002S); a new listing id for the same stack is
@@ -155,12 +171,40 @@ step and the finalize after each night:
 - only removed-sale rows of one day per listing and no longer live, as
   `refresh_cardtrader_sold_daily`.
 
-It writes only `cardtrader_sold_daily` (migration 131) for removed days
-`[from + 4, to]`; the first four nights rebuild the live book. Older days keep
-what earlier runs wrote, so a day stops changing once it leaves the 10-day
-correction window. The per-listing history stays in memory: nothing but the
-daily rows reaches the writer or the Pi replica. The graph's newest two days
-fill in over the next nights (3 complete absences), as on Pokémon.
+Three stages, three scopes. `sold` replays `POKOIN_CT_SOLD_GAMES_FIRST` (every
+CardTrader game but magic and Pokémon), `sold-magic` replays magic alone because
+its replay needs the most memory, and `sold-pokemon` runs after both only when
+`POKOIN_CT_SOLD_POKEMON_FROM` names the first day it may write; empty by default,
+which leaves Pokémon to the Oracle job. Its cap is
+`POKOIN_DAILY_MEM_SOLD_POKEMON` (8G, not yet measured, same as `sold`), and a
+value that is not `YYYY-MM-DD` fails the stage before the binary starts. The tool
+writes Pokémon only where migration 153 is applied, and says so as a failed stage
+where it is not, so the handover is one switch and not two.
+
+It writes only `cardtrader_sold_daily` (migration 131), for the days
+`[first night replayed + 4, last night]`: the first four nights only rebuild the
+live book. Older days keep what earlier runs wrote, so a day stops changing once
+it leaves the 10-day correction window. The per-listing history stays in memory:
+nothing but the daily rows reaches the writer or the Pi replica. The graph's
+newest two days fill in over the next nights (3 complete absences), as on Pokémon.
+
+`--write-from` and `--write-to` move the two ends of that span, and a day past
+`--write-to` is deleted by nothing, written by nothing and claimed by nothing, so
+the other writer keeps whatever it stored there. The bound cuts the write only:
+the replay still reads every night up to the newest, because a sale of the last
+written day is confirmed by the absences of the nights after it. `--write-from`
+below the replay's own floor is raised to it, and a `--write-to` under that floor
+writes nothing: one stderr line says so, and one only; `sold-status.json` leaves
+`writeFrom` and `writeTo` null at the top and `writeRange` null inside that
+game's entry, because the range is a per-database fact. Such a run opens no
+write transaction at all, and exits 0.
+
+A night whose dump did not fetch the whole catalog is a partial night. It is
+judged per game against that night's `_expansions-all.json`, the list the dump
+built its books from, and against the window's other nights when a folder has no
+such file. A partial night is not thrown away: it is written, scoped to the
+blueprints of the expansions it did observe, so the other rows of that day keep
+what an earlier complete night left on them.
 
 Two rules are new for the other games:
 
@@ -174,15 +218,15 @@ Two rules are new for the other games:
   11–12 Sep cutovers (D00000G, D00000R). Same-id drips still count.
 
 `--dry-run` computes and reports without writing; `--compare` also reads the
-stored rows of the same days, and `--game pokemon --dry-run --compare` is the
-parity check against the Oracle job (it refuses to write Pokémon). On
-2026-10-20, 8–19 Oct: 92,819 rows replayed vs 91,697 stored, 85,865 keys in
-both, 84,188 of them with the same median; 12–19 Oct within a few percent per
-day. `--sample <blueprint>` prints that printing's episodes and rows. `--from`,
-`--to`, `--write-from` set the range (a backfill), `POKOIN_CT_SOLD_THREADS` the
-decode threads (6). The run writes `<root>/sold-status.json`
-(`sold-dry-status.json` for a dry run). About 13 s per Pokémon-sized night;
-the 15 other games take about 20 minutes for 16 nights.
+stored rows of the days it would write, so
+`--game pokemon --write-from <day> --dry-run --compare` is the parity check
+against what the Oracle job left there. On 2026-10-20, 8–19 Oct: 92,819 rows
+replayed vs 91,697 stored, 85,865 keys in both, 84,188 of them with the same
+median; 12–19 Oct within a few percent per day. `--sample <blueprint>` prints
+that printing's episodes and rows. `--from` and `--to` move the replay window (a
+backfill), `POKOIN_CT_SOLD_THREADS` the decode threads (6). The run writes
+`<root>/sold-status.json` (`sold-dry-status.json` for a dry run). About 13 s per
+Pokémon-sized night; the 15 other games take about 20 minutes for 16 nights.
 
 `pokoin-api job build-lists --kind=median` (the `build-lists-medians` CronJob)
 now also stores each CardTrader game's tile medians in

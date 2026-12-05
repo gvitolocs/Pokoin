@@ -33,6 +33,13 @@ POKOIN_DAILY_MEM_PRICES="${POKOIN_DAILY_MEM_PRICES-2G}"
 POKOIN_DAILY_MEM_SOLD="${POKOIN_DAILY_MEM_SOLD-8G}"
 # Magic: measured 11.9G on 2026-12-02 in a 14G scope; lower it once the sold tool bounds its memory.
 POKOIN_DAILY_MEM_SOLD_MAGIC="${POKOIN_DAILY_MEM_SOLD_MAGIC-14G}"
+# Pokémon: not yet measured, same as sold. Its book is the largest of the night, so this stage is
+# off until POKOIN_CT_SOLD_POKEMON_FROM names the first night it should write.
+POKOIN_DAILY_MEM_SOLD_POKEMON="${POKOIN_DAILY_MEM_SOLD_POKEMON-8G}"
+# The first day the nightly Pokémon stage may write, empty by default: Pokémon is written by the
+# Oracle job, and this stage only takes over from the night it names. Set, it runs after sold and
+# sold-magic with the same guards.
+POKOIN_CT_SOLD_POKEMON_FROM="${POKOIN_CT_SOLD_POKEMON_FROM:-}"
 # The games the sold graph replays in its own scope; magic is not in this list because it runs
 # alone in the stage after it. An override set to empty keeps the list: skipping the sold replay
 # is POKOIN_CT_SOLD=off, which skips both stages.
@@ -430,11 +437,16 @@ fi
 (( prices_result == 0 )) || result=1
 stage_args+=(--stage-result "prices=$prices_result")
 # Sold graph of the other games, replayed from the stored books (docs/CARDTRADER_DAILY_DUMP.md
-# "Sold graph"). Pokémon's comes from the Oracle job. POKOIN_CT_SOLD=off skips both stages.
-# Magic runs alone and last: its replay needs the most memory (12.7M listings a night) and must
-# not stop the other games.
+# "Sold graph"). Pokémon has its own Oracle job, which writes the days it owns; this runner joins
+# it only when POKOIN_CT_SOLD_POKEMON_FROM names the first day this stage may write, and then it
+# writes from that day on, the nights after it still replayed for the confirmations.
+# POKOIN_CT_SOLD=off skips every sold stage.
+# Magic gets a stage of its own because its replay needs the most memory (12.7M listings a night)
+# and must not stop the other games; the Pokémon stage runs after both.
 sold_result=0
 sold_magic_result=0
+# Empty until the stage is asked for: an unasked stage reports no status and changes no result.
+sold_pokemon_result=""
 if [[ "${POKOIN_CT_SOLD:-on}" != off ]]; then
   if dump_running; then
     # 125 is the status of a start request that was never carried out. Neither sold stage runs:
@@ -443,22 +455,41 @@ if [[ "${POKOIN_CT_SOLD:-on}" != off ]]; then
     echo "run-all-cardtrader-daily: sold: the dump is still running; sold stages not started" >&2
     sold_result=125
     sold_magic_result=125
+    [[ -z "$POKOIN_CT_SOLD_POKEMON_FROM" ]] || sold_pokemon_result=125
   elif [[ -f "$SOLD_BIN" && -x "$SOLD_BIN" ]]; then
     # Two stages, two scopes, two results: whatever the games replay ends with, the magic replay
     # is still started, and nothing runs after it but the notifier.
     run_stage sold "$POKOIN_DAILY_MEM_SOLD" -- "$SOLD_BIN" --game "$POKOIN_CT_SOLD_GAMES_FIRST" || sold_result=$?
     run_stage sold-magic "$POKOIN_DAILY_MEM_SOLD_MAGIC" -- "$SOLD_BIN" --game magic || sold_magic_result=$?
+    if [[ -n "$POKOIN_CT_SOLD_POKEMON_FROM" ]]; then
+      sold_pokemon_result=0
+      # The tool parses its dates before it reads a book, so a bad value fails at once inside its
+      # scope. The runner refuses it before it starts one: same answer, no unit, no cgroup, and
+      # the line names the variable that was set wrong.
+      if [[ ! "$POKOIN_CT_SOLD_POKEMON_FROM" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}$ ]]; then
+        echo "run-all-cardtrader-daily: sold-pokemon: POKOIN_CT_SOLD_POKEMON_FROM is not YYYY-MM-DD: $POKOIN_CT_SOLD_POKEMON_FROM" >&2
+        sold_pokemon_result=2
+      else
+        run_stage sold-pokemon "$POKOIN_DAILY_MEM_SOLD_POKEMON" -- \
+          "$SOLD_BIN" --game pokemon --write-from "$POKOIN_CT_SOLD_POKEMON_FROM" || sold_pokemon_result=$?
+      fi
+    fi
   else
     echo "run-all-cardtrader-daily: sold: not executable: $SOLD_BIN" >&2
     echo "run-all-cardtrader-daily: sold-magic: not executable: $SOLD_BIN" >&2
     sold_result=127
     sold_magic_result=127
+    [[ -z "$POKOIN_CT_SOLD_POKEMON_FROM" ]] || sold_pokemon_result=127
   fi
 fi
 (( sold_result == 0 )) || result=1
 (( sold_magic_result == 0 )) || result=1
 stage_args+=(--stage-result "sold=$sold_result")
 stage_args+=(--stage-result "sold-magic=$sold_magic_result")
+if [[ -n "$sold_pokemon_result" ]]; then
+  (( sold_pokemon_result == 0 )) || result=1
+  stage_args+=(--stage-result "sold-pokemon=$sold_pokemon_result")
+fi
 # Normal end: every stage and the dump has been waited for, so no marker is of any use now and
 # the per-run directory goes. This is the only place they are removed: a run ended by a signal
 # leaves them, so a stage that was still running when the unit went down can be read afterwards.
