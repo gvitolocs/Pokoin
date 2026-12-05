@@ -21,6 +21,8 @@ import { useCardSelect } from './CardSelectGrid.jsx';
 import PriceStack from './PriceStack.jsx';
 import { gameHref } from '@market/game.js';
 
+const TREND_FACET_WORDS = { NM: 'near mint', EN: 'English', JP: 'Japanese', ZH: 'Chinese' };
+
 /**
  * Grid / rail / list tile. A plain anchor:
  * the router claims the click and intent-preloads the desk chunk + data on
@@ -41,7 +43,8 @@ import { gameHref } from '@market/game.js';
  * act on it is static and reads "Last sold" / "No offers". The offer count and the
  * listing facet are not painted on the face; they ride in the accessible name and
  * the tooltip.
- * The trend chip appears only where the producer shipped its evidence (`trendFromCard`).
+ * The trend chip is the near-mint sold median of the card's own language over the
+ * last month, and appears only where the producer shipped that evidence (`trendFromCard`).
  * Bid is a real link to the desk's sell flow carrying the best buy offer's facet.
  * Sealed products, album (cut) tiles, list rows and bundles keep their text
  * footer. The tile uses no router hook, so it renders on the landing island too.
@@ -104,6 +107,18 @@ export default function CardTile(props) {
   const trend = () => trendFromCard(card());
   // A trend chip is drawn only for a real non-zero move (unknown or 0 → none).
   const showTrend = () => trend() != null;
+  // The chip is the arrow and the figure only; the month, the near mint condition and
+  // the language it measured ride in the accessible name and the tooltip.
+  function trendName() {
+    const t = trend();
+    const move = `${t.dir === 'up' ? 'Up' : 'Down'} ${Math.abs(t.pct)}`;
+    const facet = `${TREND_FACET_WORDS[t.condition]} ${TREND_FACET_WORDS[t.language]}`;
+    const days = `${t.recentDays} sale days against ${t.baselineDays} the month before`;
+    return {
+      label: `${move} percent over the last month, ${facet}, ${days}`,
+      title: `${move}% over the last month (${TREND_FACET_WORDS[t.condition]}, ${TREND_FACET_WORDS[t.language]}; ${days})`,
+    };
+  }
   const showBid = () => bidView() != null && bidAmount() != null;
   const deskUrl = () => gameHref(cardHref(card()));
   const sellHref = () => `${deskUrl()}${sellQuery(bidView() || {})}`;
@@ -257,8 +272,8 @@ export default function CardTile(props) {
             <Show when={showTrend()}>
               <span
                 class={['quote-trend', trend().dir === 'up' ? 'is-up' : 'is-down']}
-                aria-label={`${trend().dir === 'up' ? 'Up' : 'Down'} ${Math.abs(trend().pct)} percent over the last week on ${trend().recentDays} sale days against ${trend().baselineDays} the week before, ${trend().facet === 'facet' ? 'this condition' : 'all conditions'}`}
-                title={`${trend().dir === 'up' ? 'Up' : 'Down'} ${Math.abs(trend().pct)}% over the last week (${trend().facet === 'facet' ? 'this condition' : 'all conditions'}, ${trend().recentDays} sale days vs ${trend().baselineDays} before)`}
+                aria-label={trendName().label}
+                title={trendName().title}
               >
                 <span class="quote-trend-arrow" aria-hidden="true">{trend().dir === 'up' ? '▲' : '▼'}</span>
                 <span class="quote-trend-value">{`${Math.abs(trend().pct)}%`}</span>
