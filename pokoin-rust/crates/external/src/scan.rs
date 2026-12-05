@@ -18,6 +18,9 @@ use crate::error::{clean_text, ApiError, ApiResult};
 
 const QUERY_KEYS: [&str; 7] = ["catalog", "top_k", "live", "multi", "album", "ids", "wait_ms"];
 
+/// The only public text when no worker answered; the cause goes to the log.
+const UNAVAILABLE: &str = "Card recognition is unavailable right now. Try again in a moment.";
+
 fn now_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -208,9 +211,7 @@ impl RecognitionClient {
             attempts.push((WorkerRole::Fallback, self.fallback.clone(), self.fallback_timeout));
         }
         if attempts.is_empty() {
-            return Err(ApiError::unavailable(
-                "Card recognition is unavailable right now. Try again in a moment.",
-            ));
+            return Err(ApiError::unavailable(UNAVAILABLE));
         }
         let last_index = attempts.len() - 1;
         let mut last_error = String::from("No recognition worker answered.");
@@ -247,15 +248,13 @@ impl RecognitionClient {
                 }
             }
         }
-        Err(ApiError::unavailable(format!(
-            "Card recognition is unavailable right now. Try again in a moment. ({})",
-            clean_text(Some(&last_error), 160)
-        )))
+        tracing::warn!(error = %clean_text(Some(&last_error), 160), "scan workers failed");
+        Err(ApiError::unavailable(UNAVAILABLE))
     }
 
     /// `GET /api/scan/health` — probe both workers without falling back.
     pub async fn health(&self) -> (bool, Value) {
-        let probe = |base: String, client: reqwest::Client| async move {
+        let probe = |role: WorkerRole, base: String, client: reqwest::Client| async move {
             let started = now_ms();
             if base.is_empty() {
                 return json!({ "ok": false, "error": "not_configured" });
@@ -263,15 +262,28 @@ impl RecognitionClient {
             let url = format!("{base}/health");
             match client.get(&url).timeout(Duration::from_millis(3000)).send().await {
                 Ok(response) => {
-                    let ok = response.status().as_u16() == 200;
-                    json!({ "ok": ok, "ms": now_ms().saturating_sub(started) })
+                    let status = response.status().as_u16();
+                    let ms = now_ms().saturating_sub(started);
+                    if status == 200 {
+                        json!({ "ok": true, "ms": ms })
+                    } else {
+                        json!({ "ok": false, "ms": ms, "status": status })
+                    }
                 }
-                Err(error) => json!({ "ok": false, "error": clean_text(Some(&error.to_string()), 120) }),
+                Err(error) => {
+                    tracing::warn!(
+                        worker = role.as_str(),
+                        error = %clean_text(Some(&error.to_string()), 160),
+                        "scan worker health probe failed"
+                    );
+                    let code = if error.is_timeout() { "timeout" } else { "unreachable" };
+                    json!({ "ok": false, "error": code })
+                }
             }
         };
         let (primary, fallback) = tokio::join!(
-            probe(self.primary.clone(), self.http.clone()),
-            probe(self.fallback.clone(), self.http.clone())
+            probe(WorkerRole::Primary, self.primary.clone(), self.http.clone()),
+            probe(WorkerRole::Fallback, self.fallback.clone(), self.http.clone())
         );
         let ok = primary["ok"] == json!(true) || fallback["ok"] == json!(true);
         (
