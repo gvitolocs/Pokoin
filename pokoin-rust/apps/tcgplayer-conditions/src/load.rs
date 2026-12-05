@@ -663,6 +663,7 @@ fn env_url(key: &str) -> anyhow::Result<String> {
         .ok_or_else(|| anyhow!("{key} is not set"))
 }
 
+#[derive(Debug)]
 struct Args {
     path: PathBuf,
     apply: bool,

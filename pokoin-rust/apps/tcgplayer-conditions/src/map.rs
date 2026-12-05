@@ -261,6 +261,7 @@ async fn write_atomic(path: &Path, body: String) -> anyhow::Result<()> {
     result
 }
 
+#[derive(Debug)]
 struct Args {
     watchlist: PathBuf,
     out: PathBuf,
