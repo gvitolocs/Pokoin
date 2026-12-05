@@ -472,6 +472,31 @@ impl TcgConditionFailure {
     }
 }
 
+/// The five values of `TCG_CONDITION_HISTORY_SQL`, in its `$1..$5` order: the
+/// products it is watched under, the condition name, the language column —
+/// `NullText` for the desk's "any language", which the statement's
+/// `($3::text is null or …)` then leaves unfiltered — and the two day bounds. Pure,
+/// because the order is the only thing that ties a value to a placeholder: a swap of
+/// two same-typed binds is invisible in the answer and visible only here.
+fn condition_binds(
+    products: &[i64],
+    condition: &str,
+    language: Option<&str>,
+    from: &str,
+    to: &str,
+) -> Vec<Bind> {
+    vec![
+        Bind::BigIntArray(products.to_vec()),
+        Bind::Text(condition.to_owned()),
+        match language {
+            Some(language) => Bind::Text(language.to_owned()),
+            None => Bind::NullText,
+        },
+        Bind::Text(from.to_owned()),
+        Bind::Text(to.to_owned()),
+    ]
+}
+
 /// The condition days of the mapped products: one grade, the language the chip
 /// names or `None` for the desk's "any language", the asked range. The rows come
 /// back in the statement's order, which is the group order the leg's series choice
@@ -487,16 +512,7 @@ async fn condition_rows(
     pg::pool_rows(
         pool,
         history_sources::TCG_CONDITION_HISTORY_SQL,
-        &[
-            Bind::BigIntArray(products.to_vec()),
-            Bind::Text(condition.to_owned()),
-            match language {
-                Some(language) => Bind::Text(language.to_owned()),
-                None => Bind::NullText,
-            },
-            Bind::Text(from.to_owned()),
-            Bind::Text(to.to_owned()),
-        ],
+        &condition_binds(products, condition, language, from, to),
     )
     .await
 }
@@ -611,6 +627,66 @@ mod condition_tests {
             history_sources::TCG_CONDITION_TABLE,
             "public.tcg_condition_daily"
         );
+    }
+
+    /// A bind as the statement receives it: the array as its joined ids, a text as
+    /// itself, a null text empty. Anything else is not a bind of this statement.
+    fn bound(bind: &Bind) -> String {
+        match bind {
+            Bind::BigIntArray(values) => values
+                .iter()
+                .map(|value| value.to_string())
+                .collect::<Vec<_>>()
+                .join(","),
+            Bind::Text(text) => text.clone(),
+            Bind::NullText => String::new(),
+            other => panic!("{other:?} is not a bind of the condition statement"),
+        }
+    }
+
+    /// Which value reaches which `$n`. The statement is the only place that order is
+    /// written down, so the test asks it what each placeholder filters and the binds
+    /// what they carry, and joins the two by the number: position `n` of the array is
+    /// what `pg::pool_rows` binds to `$n`. A condition bound to `$3` or a `to` bound
+    /// to `$4` is invisible in the answer — both are plain text, and the range and the
+    /// facet only look plausible — so nothing but this would notice.
+    #[test]
+    fn the_condition_binds_answer_the_placeholders_of_their_statement() {
+        let sql = history_sources::TCG_CONDITION_HISTORY_SQL;
+        let products = [662185i64, 589965];
+        let binds = condition_binds(
+            &products,
+            "Near Mint",
+            Some("English"),
+            "2026-11-01",
+            "2026-12-01",
+        );
+        assert_eq!(binds.len(), 5);
+        for (placeholder, filter, expected) in [
+            ("$1", "product_id = any($1)", "662185,589965"),
+            ("$2", "condition = $2", "Near Mint"),
+            ("$3", "language = $3", "English"),
+            ("$4", "day between $4::date", "2026-11-01"),
+            ("$5", "and $5::date order by", "2026-12-01"),
+        ] {
+            assert!(
+                sql.contains(filter),
+                "{filter} is not of the statement: {sql}"
+            );
+            let number = placeholder
+                .strip_prefix('$')
+                .and_then(|n| n.parse::<usize>().ok())
+                .expect("a numbered placeholder");
+            assert_eq!(
+                bound(&binds[number - 1]),
+                expected,
+                "{placeholder} filters {filter}"
+            );
+        }
+        // The desk's "any language" is the null `$3`, which is what the statement's
+        // `($3::text is null or …)` reads as no filter at all.
+        let any = condition_binds(&products, "Near Mint", None, "2026-11-01", "2026-12-01");
+        assert!(matches!(any[2], Bind::NullText), "any language: {any:?}");
     }
 
     /// The statuses the leg can fail into, and which of them keep the response out
