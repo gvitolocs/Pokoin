@@ -339,21 +339,6 @@ impl DomainState {
         !self.game_database_url(game).is_empty()
     }
 
-    /// The pool of a game's own catalog database, for the games that are not Pokémon: the
-    /// process-wide satellite pool of [`game_database_url`](Self::game_database_url).
-    pub fn game_database(&self, game: &str) -> crate::error::Result<MarketplaceDb> {
-        let url = self.game_database_url(game);
-        if url.is_empty() {
-            return Err(crate::error::ApiError::internal(
-                "Marketplace database is not configured.",
-            ));
-        }
-        let pool = pokoin_db::satellite_pool(&url).map_err(|error| {
-            crate::error::ApiError::internal(format!("Marketplace database pool failed: {error}"))
-        })?;
-        Ok(MarketplaceDb::from_pool(pool))
-    }
-
     /// The valuation admission this state's requests use, or `None` for the one the whole
     /// process shares.
     pub fn valuation_budget(&self) -> Option<&'static ValuationBudget> {

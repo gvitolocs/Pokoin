@@ -1263,7 +1263,16 @@ fn game_db(state: &DomainState, game: &str) -> Result<MarketplaceDb> {
     if is_pokemon_game(game) {
         return state.marketplace_db();
     }
-    state.game_database(game)
+    let url = state.game_database_url(game);
+    if url.is_empty() {
+        return Err(ApiError::internal(
+            "Marketplace database is not configured.",
+        ));
+    }
+    let pool = pokoin_db::satellite_pool(&url).map_err(|error| {
+        ApiError::internal(format!("Marketplace database pool failed: {error}"))
+    })?;
+    Ok(MarketplaceDb::from_pool(pool))
 }
 
 /// `relationExists(qualified)`.
