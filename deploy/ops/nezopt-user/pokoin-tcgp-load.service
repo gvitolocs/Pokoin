@@ -1,0 +1,27 @@
+[Unit]
+Description=Daily TCGplayer condition load — the walk's raw day files → tcgprices.tcg_condition_daily (docs/PRICE_DUMPS.md)
+After=network-online.target
+OnFailure=pokoin-notify@%n.service
+
+[Service]
+Type=oneshot
+# The loader's own database login (TCGPRICES_DATABASE_URL, the tcgprices database
+# holding tcg_condition_daily) comes from this env file, and nothing secret is in
+# this unit.
+EnvironmentFile=-%h/.config/pokoin/tcgplayer-conditions.env
+# The walk leaves one file per day, raw/<UTC date>.jsonl, and appends a line to it
+# for every page it kept.
+# Yesterday and today are the two days one run is asked for, and both are loaded
+# because neither is finished when this runs: today's file is still growing and
+# the walk may still be writing it after midnight. Loading a day twice is a check,
+# not a rewrite — the load keeps the newest observation of a bucket, so an older
+# file rolls nothing back. Unlike the Cardmarket load, a day whose file is not
+# there is skipped with a line on stderr and is not a failure: the walk only
+# writes a day it ran on, and the owner starts it by hand, so a quiet day is a
+# walk that was not running and not a feed that broke (docs/PRICE_DUMPS.md,
+# "Gaps").
+# The two dates are GNU date's own ISO form, so no percent sign is written here
+# for systemd's specifiers to eat.
+ExecStart=/usr/bin/bash -c 'r=%h/data/tcgplayer-conditions/raw; x=%h/services/pokoin-cardtrader/current/pokoin-tcgplayer-conditions; for day in $(date -u -d yesterday --iso-8601=date) $(date -u --iso-8601=date); do if [[ -f "$$r/$$day.jsonl" ]]; then "$$x" load --file "$$r/$$day.jsonl" --apply || exit 1; else echo "pokoin-tcgp-load: $$r/$$day.jsonl is not there: nothing walked that day, skipped" >&2; fi; done'
+Nice=10
+TimeoutStartSec=10min
