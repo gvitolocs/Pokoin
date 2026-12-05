@@ -597,14 +597,19 @@ fn store_state(
 
     // No Postgres behind it: every card of every list answers held and unpriced, which
     // is what keeps these tests about the HTTP contract rather than the price book.
-    (
-        pokoin_accounts::state::DomainState::with_transport(
-            test_config(),
-            transport.as_transport(),
-        ),
-        store,
-        transport,
+    //
+    // The state decides the two facts the runner would otherwise decide for the handler:
+    // which game databases it may open (an empty environment hands it none but Pokémon's,
+    // whatever `MARKETPLACE_DATABASE_URL` the job exported) and which valuation admission
+    // it competes for (the process one is shared with every other request of this binary,
+    // and a seller two of them name is admitted by one and refused by the other).
+    let state = pokoin_accounts::state::DomainState::with_transport(
+        test_config(),
+        transport.as_transport(),
     )
+    .with_game_env(Vec::new())
+    .with_private_valuations();
+    (state, store, transport)
 }
 
 /// Every Firestore wire call a request made — document reads and writes, queries and
@@ -2112,14 +2117,13 @@ async fn a_thai_and_a_vietnamese_card_are_answered_and_saved_again_as_written() 
 /// A list of another game's card, with the Pokémon database up a dead port. The
 /// Pokémon queries are not asked for it, so nothing that happens to that database
 /// can reach the answer — and the answer says no `seriesError` for a reason this test
-/// can show rather than one it has to assume: a game's own database comes from the
-/// process environment, which no test of this binary may set, so on this deployment
-/// the held game is one the platform has no pool for. That is *not priceable by
-/// design*, which is why the card comes back with no price and the series still
-/// draws. A game whose read was asked for and **failed** is the other half of that
-/// rule and cannot be reached from here: the handler tests it with its own market
-/// (`a_game_whose_read_failed_leaves_the_lists_unpriced`), and the flow test prices a
-/// Riftbound card for real over live Postgres.
+/// can show rather than one it has to assume: the state decides its own game databases,
+/// so Riftbound is one this deployment has no pool for whatever `MARKETPLACE_DATABASE_URL`
+/// the runner exported. That is *not priceable by design*, which is why the card comes
+/// back with no price and the series still draws. A game whose read was asked for and
+/// **failed** is the other half of that rule and cannot be reached from here: the handler
+/// tests it with its own market (`a_game_whose_read_failed_leaves_the_lists_unpriced`),
+/// and the flow test prices a Riftbound card for real over live Postgres.
 #[tokio::test]
 async fn a_list_of_another_game_answers_with_the_pokemon_database_down() {
     let (state, _store, _transport) = store_state(vec![document(
@@ -2136,6 +2140,14 @@ async fn a_list_of_another_game_answers_with_the_pokemon_database_down() {
         )
         .expect("a lazy pool never connects"),
     ));
+    // The premise, and not by the runner's leave: the state decides which game databases
+    // the handler may open, so a base URL exported by the job running this binary cannot
+    // hand it a Riftbound market to lose.
+    assert_eq!(
+        state.game_database_url("riftbound"),
+        "",
+        "a game database this state was never handed"
+    );
     let app = router(state);
 
     let (status, body, _) = get(&app, Some(SELLER)).await;
@@ -2322,4 +2334,65 @@ async fn a_document_the_query_was_not_asked_for_is_never_answered_as_yours() {
         vec!["Their vault".to_string()],
         "a delete answers only what the seller owns: {body}"
     );
+}
+
+/// Two things used to be decided for these tests by whoever started the binary: the
+/// environment a game's catalog database is resolved in, and the valuation admission every
+/// request of the process shares. `store_state` closes both, and neither leak shows itself
+/// when a test runs alone — the job that found them runs the whole binary, where the sibling
+/// below holds the shared admission for the four seconds its dead port takes to time out,
+/// and this test's seller is the same seller it is already valuing. So this asks for those
+/// runs the way the job does, in child processes whose environment this test decides.
+///
+/// A child, never `std::env::set_var`: the binary runs its tests beside each other, so a
+/// variable one test set would be visible to whichever of them was answering.
+#[test]
+fn a_state_the_runner_cannot_influence_answers_alone_and_beside_its_siblings() {
+    // Both up a port nothing listens on: a base URL whose derived Riftbound database is
+    // dead, and Riftbound's own variable. Reading either is the whole timeout.
+    const DEAD_BASE: &str = "postgres://pokoin:pokoin@127.0.0.1:1/pokoin";
+    const DEAD_RIFTBOUND: &str = "postgres://pokoin:pokoin@127.0.0.1:1/pokoin_riftbound";
+    const ANOTHER_GAME: &str = "a_list_of_another_game_answers_with_the_pokemon_database_down";
+    const HOLDS_THE_ADMISSION: &str =
+        "a_price_read_that_failed_answers_the_lists_and_says_the_series_is_missing";
+
+    let exe = std::env::current_exe().expect("a test binary knows itself");
+    let run = |threads: usize, env: &[(&str, &str)], tests: &[&str]| {
+        let mut command = std::process::Command::new(&exe);
+        command
+            .arg("--exact")
+            .args(tests)
+            .arg(format!("--test-threads={threads}"))
+            .env_clear();
+        for (key, value) in env {
+            command.env(key, value);
+        }
+        let output = command
+            .output()
+            .unwrap_or_else(|error| panic!("re-running this binary failed: {error}"));
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let passed = format!("test result: ok. {} passed", tests.len());
+        assert!(
+            output.status.success() && stdout.contains(passed.as_str()),
+            "threads={threads} env={env:?} tests={tests:?}
+--- stdout ---
+{stdout}
+--- stderr ---
+{stderr}"
+        );
+    };
+
+    // Alone, with a game database the process was handed anyway: the answer is the state's,
+    // so the market was never asked and no series went missing.
+    run(
+        1,
+        &[
+            ("MARKETPLACE_DATABASE_URL", DEAD_BASE),
+            ("RIFTBOUND_MARKETPLACE_DATABASE_URL", DEAD_RIFTBOUND),
+        ],
+        &[ANOTHER_GAME],
+    );
+    // Beside the sibling that contends for the shared admission, as the job runs them.
+    run(2, &[], &[HOLDS_THE_ADMISSION, ANOTHER_GAME]);
 }
