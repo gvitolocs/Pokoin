@@ -665,7 +665,12 @@ export function fetchCanonicalPath(cardId, { lang = 'en' } = {}) {
   }
   const pending = getJson(`/api/marketplace-card-url?${params}`).then((data) => {
     const path = data?.canonicalPath || data?.canonical_path || '';
-    if (path) assertCardPageIdentity(id, { card: { id: data?.cardId || data?.card_id || id }, game: data?.game, canonicalPath: path }, { gameId: game().id });
+    // The endpoint answers the id a card has now, so an old one the catalog moved
+    // comes back with the newer `cardId` (card_url.rs joins on ct_id as well).
+    // Identity therefore binds the path to the card the answer names; a row for
+    // another card or another catalog still fails.
+    const announced = String(data?.cardId || data?.card_id || id);
+    if (path) assertCardPageIdentity(announced, { card: { id: announced }, game: data?.game, canonicalPath: path }, { gameId: game().id });
     if (path) {
       rememberMap(canonicalPathCache, key, path, 48);
     }

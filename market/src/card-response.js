@@ -51,6 +51,21 @@ export function ownerGameLocation(err, options) {
   return ownerGameChoice(err, options).location;
 }
 
+/**
+ * Where a desk goes when the id it was asked for no longer has a card page because
+ * the catalog moved it: `marketplace-card-url` answers the desk path of the card that
+ * took the id, and that is where the visitor meant to come. Returns that desk's public
+ * URL under the current game (query and hash ride along), or '' when the answer is
+ * this very card — the API has no other desk for this id, so the card is missing.
+ */
+export function movedCardLocation(cardId, path, { gameId = 'pokemon', search = '', hash = '' } = {}) {
+  const clean = String(path || '').split(/[?#]/)[0].replace(/\/+$/, '');
+  const moved = clean.match(/\/cards\/([1-9]\d*)(?:\/|$)/);
+  if (!moved || moved[1] === String(cardId || '').trim()) return '';
+  const next = publicGamePath(clean, gameId);
+  return next ? `${next}${search}${hash}` : '';
+}
+
 export function cardPageMatchesId(cardId, data, { gameId = 'pokemon' } = {}) {
   const expected = String(cardId || '').trim();
   const actual = String(data?.card?.id || data?.card?.card_id || '').trim();
