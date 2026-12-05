@@ -51,9 +51,12 @@ mkdir -p "$t/bin"
 calls="$t/calls.log"
 busy_file="$t/deploy-running"
 blank_file="$t/checks-blank"
+wording_file="$t/checks-wording"
+answers="$t/answers.log"
 merge_sha=a1b2c3d4e5f60718293a4b5c6d7e8f9012345678
 export FAKE_GH_LOG="$calls" FAKE_PS_LOG="$calls" FAKE_PS_BUSY_FILE="$busy_file"
-export FAKE_GH_CHECKS_BLANK_FILE="$blank_file"
+export FAKE_GH_CHECKS_BLANK_FILE="$blank_file" FAKE_GH_CHECKS_WORDING_FILE="$wording_file"
+export FAKE_GH_ANSWER_LOG="$answers"
 
 cat > "$t/bin/gh" <<'FAKEGH'
 #!/usr/bin/env bash
@@ -65,7 +68,15 @@ case "$1 $2" in
     [ -n "${FAKE_GH_CHECKS_BLANK_FILE:-}" ] && left="$(cat "$FAKE_GH_CHECKS_BLANK_FILE" 2>/dev/null || echo 0)"
     if [ "$left" -gt 0 ]; then
       printf '%s\n' $((left - 1)) > "$FAKE_GH_CHECKS_BLANK_FILE"
-      printf '%s\n' "No Checks Reported on the 'site-map-refresh/20261205T010203Z' branch"
+      # gh words the empty answer by its flags; the case can force either, and
+      # caps says it in capitals to prove the match ignores case.
+      wording="$(cat "${FAKE_GH_CHECKS_WORDING_FILE:-/dev/null}" 2>/dev/null || echo required)"
+      case "$wording" in
+        plain) answer="no checks reported on the 'site-map-refresh/20261205T010203Z' branch" ;;
+        caps) answer="No Required Checks Reported on the 'site-map-refresh/20261205T010203Z' branch" ;;
+        *) answer="no required checks reported on the 'site-map-refresh/20261205T010203Z' branch" ;;
+      esac
+      printf '%s\n' "$answer" | tee -a "${FAKE_GH_ANSWER_LOG:-/dev/null}"
       exit 1
     fi
     case " $* " in
@@ -98,7 +109,8 @@ export PATH="$t/bin:$PATH"
 fresh() {
   local kv
   : > "$calls"
-  rm -f "$busy_file" "$blank_file"
+  : > "$answers"
+  rm -f "$busy_file" "$blank_file" "$wording_file"
   unset FAKE_GH_CREATE_OUT FAKE_GH_CHECKS_RC FAKE_GH_CHECKS_SLEEP FAKE_PS_BUSY_ONCE
   unset POKOIN_SITE_MAP_CHECKS_TIMEOUT_S POKOIN_SITE_MAP_CHECKS_APPEAR_S
   unset POKOIN_SITE_MAP_CHECKS_POLL_S POKOIN_SITE_MAP_BUSY_WAIT_S POKOIN_SITE_MAP_BUSY_POLL_S
@@ -106,9 +118,14 @@ fresh() {
   for kv in "$@"; do export "${kv?}"; done
 }
 
-# blank N: the next N `gh pr checks` calls report nothing yet, the way GitHub
-# answers for the first seconds of a freshly opened pull request.
-blank() { printf '%s\n' "$1" > "$blank_file"; }
+# blank N [required|plain|caps]: the next N `gh pr checks` calls report nothing
+# yet, the way GitHub answers for the first seconds of a freshly opened pull
+# request. --required, which is how the job asks, words it "no required checks
+# reported"; without it the sentence has no "required" in it.
+blank() {
+  printf '%s\n' "$1" > "$blank_file"
+  printf '%s\n' "${2-required}" > "$wording_file"
+}
 
 # no_admin: nothing this case recorded asked gh to override the branch rules.
 no_admin() {
@@ -176,24 +193,35 @@ grep -q '^ps -eo args$' "$calls" || fail "the busy probe never ran: $(cat "$call
 no_admin
 
 # Checks that have not been registered yet are waited out, not treated as a
-# failing check: two blank answers, then the table, then the bounded watch.
-fresh POKOIN_SITE_MAP_CHECKS_POLL_S=0
-blank 2
-out="$(merge_pull_request 731 2> "$t/progress.log")" && rc=0 || rc=$?
-[ "$rc" -eq 0 ] || fail "checks that appeared late stopped the flow: $out"
-[ "$out" = "$merge_sha" ] || fail "merge_pull_request printed $out"
-polls="$(grep -c '^gh pr checks 731 --repo gvitolocs/pokoin --required$' "$calls")"
-[ "$polls" = "3" ] || fail "the checks appeared after $polls looks, not after the two blank ones: $(cat "$calls")"
-awk '/^gh pr checks/ && !seen {seen = 1; if ($0 ~ /--watch/) bad = 1} END {exit bad}' "$calls" \
-  || fail "the bounded watch ran before the checks were reported: $(cat "$calls")"
-grep -qF -- 'gh pr checks 731 --repo gvitolocs/pokoin --required --watch --fail-fast' "$calls" \
-  || fail "the bounded watch never ran: $(cat "$calls")"
-no_admin
+# failing check: two blank answers, then the table, then the bounded watch. All
+# three empty sentences gh uses — the --required wording, the plain one and the
+# same words in capitals — have to read as "not yet".
+for wording in required plain caps; do
+  fresh POKOIN_SITE_MAP_CHECKS_POLL_S=0
+  blank 2 "$wording"
+  out="$(merge_pull_request 731 2> "$t/progress.log")" && rc=0 || rc=$?
+  [ "$rc" -eq 0 ] || fail "checks blanked with the $wording wording stopped the flow: $out"
+  [ "$out" = "$merge_sha" ] || fail "the $wording merge printed $out"
+  case "$(head -1 "$answers")" in
+    "no required checks reported on the "*) said=required ;;
+    "no checks reported on the "*) said=plain ;;
+    "No Required Checks Reported on the "*) said=caps ;;
+    *) said="nothing: $(head -1 "$answers")" ;;
+  esac
+  [ "$said" = "$wording" ] || fail "the $wording case did not get the $wording empty answer: $said"
+  polls="$(grep -c '^gh pr checks 731 --repo gvitolocs/pokoin --required$' "$calls")"
+  [ "$polls" = "3" ] || fail "the $wording checks appeared after $polls looks, not after the two blank ones: $(cat "$calls")"
+  awk '/^gh pr checks/ && !seen {seen = 1; if ($0 ~ /--watch/) bad = 1} END {exit bad}' "$calls" \
+    || fail "the bounded watch ran before the $wording checks were reported: $(cat "$calls")"
+  grep -qF -- 'gh pr checks 731 --repo gvitolocs/pokoin --required --watch --fail-fast' "$calls" \
+    || fail "the bounded watch never ran ($wording): $(cat "$calls")"
+  no_admin
+done
 
 # Checks that never appear stop before the watch and before any merge, and the
 # pull request is named so the alert says which one to look at.
 fresh POKOIN_SITE_MAP_CHECKS_APPEAR_S=0 POKOIN_SITE_MAP_CHECKS_POLL_S=0
-blank 99
+blank 99 required
 out="$(merge_pull_request 731 2>&1)" && rc=0 || rc=$?
 [ "$rc" -ne 0 ] || fail "checks that never appeared did not stop the flow"
 case "$out" in *"never appeared"*"https://github.com/gvitolocs/pokoin/pull/731"*) ;; *) fail "the missing checks were not reported: $out" ;; esac

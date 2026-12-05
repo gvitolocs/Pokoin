@@ -137,9 +137,10 @@ open_pull_request() {
 }
 
 # For a few seconds after the pull request opens GitHub has not registered the
-# workflow runs yet, and `gh pr checks` answers "no checks reported" and exits
-# non-zero. On a healthy pull request that is not a failing check, so the watch
-# below waits for the checks to appear first. checks_appear is the poll the
+# workflow runs yet, and `gh pr checks` answers "no checks reported" — with
+# --required, which is how it is asked below, "no required checks reported" —
+# and exits non-zero. On a healthy pull request that is not a failing check, so
+# the watch first waits for the checks to appear. checks_appear is the poll the
 # test puts a blanking fake gh behind.
 checks_appear() {
   local n="$1" out
@@ -148,7 +149,7 @@ checks_appear() {
   local waited=0
   while :; do
     out="$("${GH_CMD[@]}" pr checks "$n" --repo "$GH_REPO" --required 2>&1 || true)"
-    printf '%s\n' "$out" | grep -iE 'no checks reported' >/dev/null || return 0
+    printf '%s\n' "$out" | grep -iE 'no (required )?checks reported' >/dev/null || return 0
     [ "$waited" -lt "$limit" ] || return 1
     say "the checks are not reported yet; looking again in ${poll}s (${waited}/${limit}s)" >&2
     sleep "$poll"
