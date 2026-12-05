@@ -431,6 +431,9 @@ pub async fn read_tcgplayer_graph_history(
 /// a different fact and one the desk cannot tell apart from a table that is not
 /// there, a database that is down or a chip nobody collects.
 pub enum TcgConditionFailure {
+    /// No `pkCondition` on the request: the visitor holds no grade chip, so the leg
+    /// was never asked and read nothing.
+    NotAsked,
     /// A game whose printings TCGplayer's condition series is not collected for.
     UnsupportedGame,
     /// A `cmLanguage` chip the table names no language of.
@@ -453,11 +456,12 @@ pub enum TcgConditionFailure {
 
 impl TcgConditionFailure {
     /// The `status` the block carries. A table that is not migrated yet, a card
-    /// with no product and a facet nobody collects have no data to plot; only a
-    /// database that could not be asked is an outage, and only an outage keeps the
-    /// answer out of the cache.
+    /// with no product, a facet nobody collects and a chip nobody picked have no
+    /// data to plot; only a database that could not be asked is an outage, and only
+    /// an outage keeps the answer out of the cache.
     pub fn status(&self) -> &'static str {
         match self {
+            TcgConditionFailure::NotAsked => "not_asked",
             TcgConditionFailure::UnsupportedGame => "unsupported_game",
             TcgConditionFailure::UnsupportedLanguage => "unsupported_language",
             TcgConditionFailure::UnsupportedCondition => "unsupported_condition",
@@ -497,13 +501,25 @@ async fn condition_rows(
     .await
 }
 
+/// Whether the visitor picked a grade for the `tcgplayerConditions` leg, which is
+/// the only thing that says so: the web always sends `cmCondition` — it defaults to
+/// NM — so that chip cannot tell an asked grade from the desk's "Any condition",
+/// while the desk says `pkCondition` only while a grade is held. An unsaid, empty or
+/// blank chip is a released one.
+fn condition_asked(pk_condition: Option<&str>) -> bool {
+    pk_condition.is_some_and(|word| !word.trim().is_empty())
+}
+
 /// The rows of the `tcgplayerConditions` leg of a card: the same TCGplayer
 /// products the `tcgplayer` leg reads, in the grade and language the desk's
 /// `cmCondition`/`cmLanguage` chips name, over the asked range. Nothing is read
-/// before the leg knows it can answer: a game that is not Pokémon, a chip it has
-/// no name for, no condition pool, a card that maps to no product and a database
-/// without `tcg_condition_daily` are each an error the caller turns into the
-/// block's status, and none of them reaches Postgres (PH-02).
+/// before the leg knows it can answer: a chip nobody picked, a game that is not
+/// Pokémon, a chip it has no name for, no condition pool, a card that maps to no
+/// product and a database without `tcg_condition_daily` are each an error the caller
+/// turns into the block's status, and none of them reaches Postgres (PH-02).
+///
+/// `pk_condition` is the desk's raw `pkCondition`, and it is a gate only: the grade
+/// plotted is `cm_condition`, which is what the line's price is read for.
 ///
 /// The rows alone, not the block: the PKN of a day needs the rates, which the
 /// handler reads in the same join, so it builds the block once both are there —
@@ -511,11 +527,15 @@ async fn condition_rows(
 pub async fn read_tcgplayer_conditions(
     game: &str,
     card_id: &str,
+    pk_condition: Option<&str>,
     cm_condition: &str,
     cm_language: &str,
     from: &str,
     to: &str,
 ) -> Result<Vec<Value>, TcgConditionFailure> {
+    if !condition_asked(pk_condition) {
+        return Err(TcgConditionFailure::NotAsked);
+    }
     if game != "pokemon" {
         return Err(TcgConditionFailure::UnsupportedGame);
     }
@@ -598,6 +618,7 @@ mod condition_tests {
     #[test]
     fn a_condition_failure_names_its_status() {
         for (failure, expected) in [
+            (TcgConditionFailure::NotAsked, "not_asked"),
             (TcgConditionFailure::UnsupportedGame, "unsupported_game"),
             (
                 TcgConditionFailure::UnsupportedLanguage,
@@ -618,7 +639,9 @@ mod condition_tests {
 
     /// A game that is not Pokémon and a chip the table has no name for are each a
     /// status, and none of them reaches the pool: the leg answers the same way with
-    /// no database to ask, which is why it needs no `TCGCSV_DATABASE_URL` here.
+    /// no database to ask, which is why it needs no `TCGCSV_DATABASE_URL` here. The
+    /// third argument is the picked `pkCondition` these asks all carry: without one
+    /// the leg would answer `not_asked` before it looked at the facet.
     #[tokio::test]
     async fn the_leg_refuses_a_facet_it_cannot_plot() {
         for ((game, condition, language), expected) in [
@@ -629,6 +652,7 @@ mod condition_tests {
             let rows = read_tcgplayer_conditions(
                 game,
                 "662185",
+                Some("NM"),
                 condition,
                 language,
                 "2026-11-01",
@@ -637,6 +661,59 @@ mod condition_tests {
             .await;
             let failure = rows.expect_err("a facet the leg cannot answer is a status");
             assert_eq!(failure.status(), expected, "{game}/{condition}/{language}");
+        }
+    }
+
+    /// The pick the leg waits for: `cmCondition` is on every web request (it
+    /// defaults to NM), so it is `pkCondition` — which the desk sends only while a
+    /// grade is held — that says whether the leg was asked at all. A released chip
+    /// is empty or blank, the same reading `pokoin_facet` gives the same parameter.
+    #[test]
+    fn only_a_picked_chip_asks_the_condition_leg() {
+        for (pk_condition, asked) in [
+            (None, false),
+            (Some(""), false),
+            (Some(" "), false),
+            (Some("\t "), false),
+            (Some("NM"), true),
+            (Some("Poor"), true),
+            (Some(" NM "), true),
+        ] {
+            assert_eq!(
+                condition_asked(pk_condition),
+                asked,
+                "pkCondition {pk_condition:?}"
+            );
+        }
+    }
+
+    /// An unpicked chip is answered before the facet is looked at and before any
+    /// pool is built, so the leg runs no statement of any kind for it — the game,
+    /// the grade and the language it is handed cannot matter.
+    #[tokio::test]
+    async fn the_leg_reads_nothing_before_a_chip_is_picked() {
+        for (game, condition, language) in [
+            ("pokemon", "NM", "EN"),
+            ("magic", "NM", "EN"),
+            ("pokemon", "NM", "DE"),
+            ("pokemon", "Mint", "EN"),
+        ] {
+            let rows = read_tcgplayer_conditions(
+                game,
+                "662185",
+                None,
+                condition,
+                language,
+                "2026-11-01",
+                "2026-12-01",
+            )
+            .await;
+            let failure = rows.expect_err("a chip nobody picked reads nothing");
+            assert_eq!(
+                failure.status(),
+                "not_asked",
+                "{game}/{condition}/{language}"
+            );
         }
     }
 }

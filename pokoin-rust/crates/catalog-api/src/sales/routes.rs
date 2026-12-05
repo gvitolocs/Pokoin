@@ -920,9 +920,13 @@ pub async fn card_price_history(State(state): State<RouteState>, method: Method,
             offers_printing,
         ),
         history_sources::pokoin_history(&pool, &card_id, &selection, &from, &to),
+        // The leg's third argument is the desk's grade pick, said only when there is
+        // one: it is what the leg waits for before it reads anything, while
+        // `cm_condition` stays the grade the line is plotted for.
         tcgcsv::read_tcgplayer_conditions(
             &game_id,
             &card_id,
+            q.search_param("pkCondition"),
             &cm_condition,
             &cm_language,
             &from,
@@ -936,9 +940,10 @@ pub async fn card_price_history(State(state): State<RouteState>, method: Method,
         Err(TcgError::Db(_)) => tcgplayer_source(&[], &rates, Some("unavailable")),
     };
     // The condition leg is the same distinction the `tcgplayer` one makes: a pool
-    // that was never configured says so, and a facet the table cannot plot says
-    // which. Its rows are read only when the leg reached the table, so an
-    // `ok` block always comes with a printing it actually chose.
+    // that was never configured says so, a facet the table cannot plot says which
+    // and a grade chip nobody picked says `not_asked`. Its rows are read only when
+    // the leg reached the table, so an `ok` block always comes with a printing it
+    // actually chose.
     let conditions_status = conditions.as_ref().err().map(|failure| match failure {
         tcgcsv::TcgConditionFailure::Unconfigured => unconfigured_status(),
         failure => failure.status(),
@@ -1270,14 +1275,16 @@ mod condition_tests {
     use super::*;
 
     /// Which `tcgplayerConditions` status makes the whole answer undeployable to the
-    /// cache: a facet the table cannot plot, a card with no product and a table that
-    /// is not migrated yet are facts about the data, and only a database that could
-    /// not be asked is an outage the next request may not repeat.
+    /// cache: a facet the table cannot plot, a grade chip nobody picked, a card with
+    /// no product and a table that is not migrated yet are facts about the data, and
+    /// only a database that could not be asked is an outage the next request may not
+    /// repeat.
     #[test]
     fn only_an_unreachable_condition_source_degrades_the_answer() {
         let rates = history_sources::FxRates::default();
         for (status, failed) in [
             ("ok", false),
+            ("not_asked", false),
             ("no_condition_data", false),
             ("empty", false),
             ("unsupported_game", false),

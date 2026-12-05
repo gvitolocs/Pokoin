@@ -4598,10 +4598,12 @@ mod condition_tests {
     /// Every status the leg can answer, and the shape it answers in: the chips and
     /// the `days` array are there whatever happened, so the desk never reads a
     /// missing field, and only a printing actually chosen carries an id and a
-    /// sold count.
+    /// sold count. `not_asked` is among them: a leg that read nothing still says
+    /// which grade it would have plotted.
     #[test]
     fn every_other_status_still_names_the_facet_and_has_no_days() {
         for status in [
+            "not_asked",
             "no_condition_data",
             "empty",
             "unconfigured",
