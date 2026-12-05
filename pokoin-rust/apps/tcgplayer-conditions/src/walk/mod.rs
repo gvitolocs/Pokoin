@@ -34,9 +34,9 @@ use std::time::{Duration, Instant};
 use chrono::Utc;
 use serde_json::Value;
 
-use crate::walk::cdp::{self, Cdp};
-use crate::walk::page::{self, Limits, RawWriter, Status, Visit};
-use crate::walk::state::{self, HaltStep, Product, Time};
+use crate::walk::cdp::Cdp;
+use crate::walk::page::{Limits, RawWriter, Status, Visit};
+use crate::walk::state::{HaltStep, Product, Time};
 
 /// A wrong command line: a missing flag, a value that is not a number, a debug
 /// endpoint that is not on this machine.
