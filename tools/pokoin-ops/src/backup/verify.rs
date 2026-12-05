@@ -100,11 +100,20 @@ impl Container {
     }
 }
 
+/// The resource limits every restore container gets, so one test cannot take all of nezopt.
+pub fn resource_limits() -> Vec<String> {
+    let mem = env::get_or("POKOIN_RESTORE_MEMORY", "6g");
+    let cpus = env::get_or("POKOIN_RESTORE_CPUS", "2");
+    vec!["--memory".into(), mem, "--cpus".into(), cpus]
+}
+
 /// Deletes a work dir whose pgdata belongs to the container's postgres uid.
 pub fn remove_work(work: &Path, image: &str) {
     if work.join("pgdata").exists() {
         let mount = format!("{}:/w", work.display());
-        let _ = Command::new("docker").args(["run", "--rm", "--network", "none", "-v", &mount, image, "rm", "-rf", "/w/pgdata"]).status();
+        let _ = Command::new("docker")
+            .args(["run", "--rm", "--network", "none", "--memory", "256m", "--cpus", "1", "-v", &mount, image, "rm", "-rf", "/w/pgdata"])
+            .status();
     }
     let _ = std::fs::remove_dir_all(work);
 }
@@ -245,14 +254,19 @@ fn restore_and_check(
 
     let pgdata = format!("{}:/var/lib/postgresql/data", work.join("pgdata").display());
     let restore = format!("{}:/restore:ro", files.display());
-    let mem = env::get_or("POKOIN_RESTORE_MEMORY", "6g");
-    sys::output("docker", &[
-        "run", "-d", "--name", &c.name, "--label", "pokoin-restore-test=1", "--network", "none",
-        "--shm-size", "1g", "--memory", &mem, "-e", "POSTGRES_HOST_AUTH_METHOD=trust",
-        "-v", &pgdata, "-v", &restore, &cfg.pg_image,
-        "-c", "fsync=off", "-c", "full_page_writes=off", "-c", "synchronous_commit=off",
-        "-c", "autovacuum=off", "-c", "max_wal_size=16GB", "-c", "maintenance_work_mem=512MB",
-    ])?;
+    let limits = resource_limits();
+    let mut args: Vec<String> = vec![
+        "run".into(), "-d".into(), "--name".into(), c.name.clone(), "--label".into(), "pokoin-restore-test=1".into(), "--network".into(), "none".into(),
+        "--shm-size".into(), "1g".into(),
+    ];
+    args.extend(limits);
+    args.extend([
+        "-e".into(), "POSTGRES_HOST_AUTH_METHOD=trust".into(),
+        "-v".into(), pgdata, "-v".into(), restore, cfg.pg_image.clone(),
+        "-c".into(), "fsync=off".into(), "-c".into(), "full_page_writes=off".into(), "-c".into(), "synchronous_commit=off".into(),
+        "-c".into(), "autovacuum=off".into(), "-c".into(), "max_wal_size=16GB".into(), "-c".into(), "maintenance_work_mem=512MB".into(),
+    ]);
+    sys::output("docker", &args.iter().map(|s| s.as_str()).collect::<Vec<_>>())?;
     c.wait_ready(Duration::from_secs(300), true)?;
 
     if let Some((_, globals)) = plain.iter().find(|(db, _)| db.is_none()) {
@@ -318,5 +332,18 @@ mod tests {
     #[test]
     fn literals_escape_quotes() {
         assert_eq!(sql_literal(r#""Odd's"."t""#), r#"'"Odd''s"."t"'"#);
+    }
+
+    #[test]
+    fn resource_limits_cap_memory_and_cpu() {
+        std::env::remove_var("POKOIN_RESTORE_MEMORY");
+        std::env::remove_var("POKOIN_RESTORE_CPUS");
+        let _g = crate::env::ENV_LOCK.lock().unwrap();
+        std::env::set_var("POKOIN_RESTORE_MEMORY", "3g");
+        std::env::set_var("POKOIN_RESTORE_CPUS", "4");
+        assert_eq!(resource_limits(), vec!["--memory", "3g", "--cpus", "4"]);
+        std::env::remove_var("POKOIN_RESTORE_MEMORY");
+        std::env::remove_var("POKOIN_RESTORE_CPUS");
+        assert_eq!(resource_limits(), vec!["--memory", "6g", "--cpus", "2"]);
     }
 }
