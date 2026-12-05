@@ -782,6 +782,7 @@ mod tests {
             forwards: Vec::new(),
             k3s_container: "pokoin-k3s".into(),
             k3s_namespace: "pokoin-overflow".into(),
+            writer_record: PathBuf::from("../deploy/ops/nezopt-user/writer-postgres.expected.json"),
         }
     }
 

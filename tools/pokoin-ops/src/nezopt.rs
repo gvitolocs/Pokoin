@@ -33,6 +33,8 @@ const LOG_SIGNALS: [LogSignal; 3] = [
 
 pub struct NezCfg {
     pub expected_file: PathBuf,
+    /// The recorded `docker run` of the writer container (`writer.rs`), compared with the live one.
+    pub writer_record: PathBuf,
     /// Extra forward targets `name=host:port,…` (the Infisical :8088 forward is not a unit).
     pub forwards: Vec<(String, String)>,
     pub k3s_container: String,
@@ -50,6 +52,9 @@ impl NezCfg {
             expected_file: env::get("POKOIN_SENTINEL_EXPECTED_FILE")
                 .map(PathBuf::from)
                 .unwrap_or_else(|| env::home().join(".config/pokoin/expected-active.txt")),
+            writer_record: env::get("POKOIN_SENTINEL_WRITER_EXPECTED")
+                .map(PathBuf::from)
+                .unwrap_or_else(writer::default_record),
             forwards,
             k3s_container: env::get_or("POKOIN_K3S_CONTAINER", "pokoin-k3s"),
             k3s_namespace: env::get_or("POKOIN_K3S_NAMESPACE", "pokoin-overflow"),
@@ -254,6 +259,24 @@ pub fn checks(cfg: &Cfg, nz: &NezCfg, state: &mut State, now: i64) -> Vec<CheckO
     state.restarts.retain(|id, _| {
         seen.contains(id) || (id.starts_with("unit:") && !units_ok) || (id.starts_with("container:") && !containers_ok)
     });
+
+    // (c2) the writer container is the run recorded for it (`writer.rs`).
+    outs.push(crate::sentinel::check("writer-run", 1, || {
+        let path = &nz.writer_record;
+        if !path.exists() {
+            eprintln!("sentinel: no writer record at {}", path.display());
+            return Ok(vec![]);
+        }
+        let (name, diffs) = crate::writer::compare(path)?;
+        let (sev, detail) = if diffs.is_empty() {
+            (Sev::Ok, "matches the recorded run".to_string())
+        } else {
+            (Sev::Crit, diffs.join("; "))
+        };
+        let key = format!("writer-run.{name}");
+        let meta = Meta::new("container", &name);
+        Ok(vec![found(key, sev, detail, 1, meta)])
+    }));
 
     // (d) k3s: failed Jobs created since the previous run stay a warning for an hour.
     outs.push(crate::sentinel::check("k3s", 1, || {

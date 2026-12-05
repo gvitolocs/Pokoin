@@ -16,6 +16,7 @@ mod secretary;
 mod sentinel;
 mod sys;
 mod wal;
+mod writer;
 
 use anyhow::{anyhow, Result};
 use clap::{Parser, Subcommand};
@@ -37,6 +38,19 @@ enum Cmd {
         /// The unit is a systemd --user unit.
         #[arg(long)]
         user: bool,
+    },
+    /// Print the commands that recreate the writer Postgres container from its record; runs no docker command.
+    WriterRun {
+        #[arg(long, value_name = "PATH")]
+        expected: Option<PathBuf>,
+        /// Named in the printed docker run only; the record holds no environment value.
+        #[arg(long = "env-file", value_name = "PATH", default_value = writer::ENV_FILE_PLACEHOLDER)]
+        env_file: String,
+    },
+    /// Compare the live writer Postgres container with its record: 1 on a difference, 2 when the record or docker inspect failed.
+    WriterCheck {
+        #[arg(long, value_name = "PATH")]
+        expected: Option<PathBuf>,
     },
     /// Mail the weekly summary of deferred alerts.
     Digest {
@@ -80,6 +94,19 @@ enum Cmd {
         /// checked. Never pass it from an install script or unit. Repeatable.
         #[arg(long = "env-file", value_name = "PATH")]
         env_files: Vec<PathBuf>,
+    },
+    /// Print the commands that recreate the writer Postgres container from its record; runs no docker command.
+    WriterRun {
+        #[arg(long, value_name = "PATH")]
+        expected: Option<PathBuf>,
+        /// Named in the printed docker run only; the record holds no environment value.
+        #[arg(long = "env-file", value_name = "PATH", default_value = "<ENV_FILE>")]
+        env_file: String,
+    },
+    /// Compare the live writer Postgres container with its record: 1 on a difference, 2 when the record or docker inspect failed.
+    WriterCheck {
+        #[arg(long, value_name = "PATH")]
+        expected: Option<PathBuf>,
     },
     #[command(subcommand)]
     Backup(BackupCmd),
@@ -144,6 +171,27 @@ fn main() {
 fn run(cli: Cli) -> Result<()> {
     match cli.cmd {
         Cmd::NotifyUnit { unit, user } => notify::run(&unit, user),
+        Cmd::WriterRun { expected, env_file } => {
+            writer::print_commands(&writer::record_path(expected.as_deref()), &env_file)
+        }
+        Cmd::WriterCheck { expected } => {
+            match writer::compare(&writer::record_path(expected.as_deref())) {
+                Err(err) => {
+                    eprintln!("pokoin-ops: {err:#}");
+                    std::process::exit(2);
+                }
+                Ok((_, diffs)) if diffs.is_empty() => {
+                    println!("writer run matches the record");
+                    Ok(())
+                }
+                Ok((_, diffs)) => {
+                    for d in &diffs {
+                        println!("{d}");
+                    }
+                    std::process::exit(1);
+                }
+            }
+        }
         Cmd::HcPing { slug, unit, kind } => {
             let slug = match (slug, unit) {
                 (Some(s), _) => s,
