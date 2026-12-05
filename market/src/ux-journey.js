@@ -11,6 +11,10 @@
  * is stored, none is sent — and the choice is re-read before every step, so
  * turning it off mid-session stops the id immediately.
  *
+ * Neither id exists without full cookie consent, which is read the same way at
+ * every step: "Essential only" or no answer yet sends both as null, and removes
+ * from storage the pair that an earlier accepted visit minted.
+ *
  * A step's `path` is the ROUTE PATTERN the router matched
  * (`/marketplace/:lang/users/:username`), never the pathname: a username, a
  * seller handle, an invite code and a location name have no way to reach the
@@ -26,6 +30,7 @@
 
 import { publicApiUrl } from './extension-auth-bridge.js';
 import { readAuthToken } from './auth-session.js';
+import { hasFullCookieConsent } from './cookie-consent.js';
 import { gameIdFromPath, stripGamePrefix } from './game.js';
 
 export const UX_EVENT_ROUTE = '/api/marketplace-ux-event';
@@ -93,6 +98,14 @@ function storeSet(store, key, value) {
   }
 }
 
+function storeRemove(store, key) {
+  try {
+    store?.removeItem?.(key);
+  } catch (_) {
+    /* a store that will not be read will not be cleared either */
+  }
+}
+
 /** A key that survives is minted once and kept for the life of its store. */
 function keyIn(store, name) {
   const existing = storeGet(store, name);
@@ -127,16 +140,49 @@ export function visitorIdAllowed(options = {}) {
 }
 
 /**
+ * The banner's "Accept all", read live like the privacy switches, and defaulting
+ * to no for a visitor who chose essential, never answered, or whose storage
+ * cannot be read at all. `options.consent` and `options.cookie` are the test
+ * seams; with neither the answer comes from this browser's own storage.
+ */
+function fullConsentGranted(options) {
+  try {
+    return hasFullCookieConsent(options.consent, options.cookie);
+  } catch (_) {
+    return false;
+  }
+}
+
+/**
+ * Forget both ids. Called by `visitorKeys` for every step it cannot key and by
+ * the banner's "Essential only" button, so a withdrawal deletes what an earlier
+ * accepted visit minted instead of only hiding it.
+ */
+export function dropJourneyIds(options = {}) {
+  const local = 'local' in options ? options.local : globalThis.localStorage;
+  const session = 'session' in options ? options.session : globalThis.sessionStorage;
+  storeRemove(local, VISITOR_SLOT);
+  storeRemove(session, SESSION_SLOT);
+}
+
+/**
  * The two ids every journey event carries.
  *
- * `sessionId` lives in sessionStorage, so it spans one tab's browsing session
- * and nothing else. `visitorId` lives in localStorage and returns `null`
+ * Both are null without full cookie consent, and nothing is minted or kept:
+ * a persistent analytics identifier is a cookie, and this one is refused.
+ *
+ * With it, `sessionId` lives in sessionStorage, so it spans one tab's browsing
+ * session and nothing else. `visitorId` lives in localStorage and returns `null`
  * whenever visitor id is switched off — including when a value an earlier
  * visit left behind is still in storage.
  */
 export function visitorKeys(options = {}) {
   const session = 'session' in options ? options.session : globalThis.sessionStorage;
   const local = 'local' in options ? options.local : globalThis.localStorage;
+  if (!fullConsentGranted(options)) {
+    dropJourneyIds({ local, session });
+    return { sessionId: null, visitorId: null };
+  }
   return {
     sessionId: keyIn(session, SESSION_SLOT) || null,
     visitorId: visitorIdAllowed(options) ? keyIn(local, VISITOR_SLOT) || null : null,

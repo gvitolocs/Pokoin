@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
 import test from 'node:test';
 
 import {
@@ -6,6 +7,7 @@ import {
   JOURNEY_EVENTS,
   SESSION_SLOT,
   VISITOR_SLOT,
+  dropJourneyIds,
   journeyRoute,
   journeyRoutePaths,
   resetJourney,
@@ -17,6 +19,7 @@ import {
   visitorIdAllowed,
   visitorKeys,
 } from './ux-journey.js';
+import { COOKIE_CONSENT_ALL, COOKIE_CONSENT_ESSENTIAL, COOKIE_CONSENT_KEY } from './cookie-consent.js';
 
 function memoryStore(initial = {}) {
   const data = { ...initial };
@@ -27,6 +30,9 @@ function memoryStore(initial = {}) {
     dump: () => ({ ...data }),
   };
 }
+
+/** The banner answered "Accept all": the only answer that lets an id exist. */
+const acceptedConsent = () => memoryStore({ [COOKIE_CONSENT_KEY]: COOKIE_CONSENT_ALL });
 
 const HEX32 = /^[0-9a-f]{32}$/;
 
@@ -83,19 +89,21 @@ setJourneyRoutes(ROUTES);
 test('the two keys are minted once, kept, and never the same value', () => {
   const session = memoryStore();
   const local = memoryStore();
-  const first = visitorKeys({ session, local, nav: {} });
+  const consent = acceptedConsent();
+  const first = visitorKeys({ session, local, nav: {}, consent });
   assert.match(first.sessionId, HEX32);
   assert.match(first.visitorId, HEX32);
   assert.notEqual(first.sessionId, first.visitorId);
-  assert.deepEqual(visitorKeys({ session, local, nav: {} }), first);
+  assert.deepEqual(visitorKeys({ session, local, nav: {}, consent }), first);
   assert.equal(session.dump()[SESSION_SLOT], first.sessionId);
   assert.equal(local.dump()[VISITOR_SLOT], first.visitorId);
 });
 
 test('a new tab session keeps the visitor and gets a new session', () => {
   const local = memoryStore();
-  const before = visitorKeys({ session: memoryStore(), local, nav: {} });
-  const after = visitorKeys({ session: memoryStore(), local, nav: {} });
+  const consent = acceptedConsent();
+  const before = visitorKeys({ session: memoryStore(), local, nav: {}, consent });
+  const after = visitorKeys({ session: memoryStore(), local, nav: {}, consent });
   assert.equal(after.visitorId, before.visitorId);
   assert.notEqual(after.sessionId, before.sessionId);
 });
@@ -109,12 +117,122 @@ test('tracking is off when the browser or the build says so', () => {
 
   for (const nav of [{ globalPrivacyControl: true }, { doNotTrack: '1' }]) {
     const local = memoryStore({ [VISITOR_SLOT]: 'left-over-from-an-old-build' });
-    const { sessionId, visitorId } = visitorKeys({ session: memoryStore(), local, nav, env: {} });
+    const { sessionId, visitorId } = visitorKeys({ session: memoryStore(), local, nav, env: {}, consent: acceptedConsent() });
     assert.equal(visitorId, null, JSON.stringify(nav));
     assert.match(sessionId, HEX32);
     // Nothing new is written for a visitor who opted out.
     assert.deepEqual(Object.keys(local.dump()), [VISITOR_SLOT]);
   }
+});
+
+/**
+ * A persistent analytics identifier is a cookie, and the banner's "Essential
+ * only" is a refusal of it, so both ids exist only under full consent — and the
+ * answer is re-read at every step rather than cached.
+ */
+test('a visitor who has not answered the banner has no id at all', () => {
+  const session = memoryStore();
+  const local = memoryStore();
+  const keys = visitorKeys({ session, local, nav: {}, env: {}, consent: memoryStore(), cookie: '' });
+  assert.deepEqual(keys, { sessionId: null, visitorId: null });
+  // Nothing is created and nothing is stored: there is no key to withdraw later.
+  assert.deepEqual(session.dump(), {});
+  assert.deepEqual(local.dump(), {});
+});
+
+test('essential-only is an answer but not consent, and has no id either', () => {
+  const session = memoryStore();
+  const local = memoryStore();
+  const consent = memoryStore({ [COOKIE_CONSENT_KEY]: COOKIE_CONSENT_ESSENTIAL });
+  const keys = visitorKeys({ session, local, nav: {}, env: {}, consent, cookie: '' });
+  assert.deepEqual(keys, { sessionId: null, visitorId: null });
+  assert.deepEqual(session.dump(), {});
+  assert.deepEqual(local.dump(), {});
+  assert.deepEqual(Object.keys(consent.dump()), [COOKIE_CONSENT_KEY], 'the answer is not a journey key');
+});
+
+test('unreadable consent is no consent, and an id left behind is still dropped', () => {
+  const broken = {
+    getItem() { throw new Error('credentialless'); },
+    setItem() { throw new Error('credentialless'); },
+    removeItem() { throw new Error('credentialless'); },
+  };
+  assert.deepEqual(
+    visitorKeys({ session: broken, local: broken, nav: {}, env: {}, consent: broken }),
+    { sessionId: null, visitorId: null },
+    'a store that throws is not a reason to key anybody',
+  );
+
+  const local = memoryStore({ [VISITOR_SLOT]: 'accepted-on-an-earlier-visit' });
+  const session = memoryStore({ [SESSION_SLOT]: 'accepted-on-an-earlier-visit' });
+  assert.deepEqual(visitorKeys({ session, local, nav: {}, env: {}, consent: broken }), { sessionId: null, visitorId: null });
+  assert.deepEqual(local.dump(), {});
+  assert.deepEqual(session.dump(), {});
+});
+
+test('accepting all mints both ids and keeps them across calls', () => {
+  const session = memoryStore();
+  const local = memoryStore();
+  const first = visitorKeys({ session, local, nav: {}, env: {}, consent: acceptedConsent() });
+  assert.match(first.sessionId, HEX32);
+  assert.match(first.visitorId, HEX32);
+  assert.deepEqual(visitorKeys({ session, local, nav: {}, env: {}, consent: acceptedConsent() }), first);
+  assert.equal(session.dump()[SESSION_SLOT], first.sessionId);
+  assert.equal(local.dump()[VISITOR_SLOT], first.visitorId);
+});
+
+test('accepting all still does not outvote the privacy switches', () => {
+  const { sessionId, visitorId } = visitorKeys({
+    session: memoryStore(),
+    local: memoryStore(),
+    nav: { globalPrivacyControl: true },
+    env: {},
+    consent: acceptedConsent(),
+  });
+  assert.equal(visitorId, null, 'the visitor id is still refused');
+  assert.match(sessionId, HEX32);
+});
+
+test('withdrawing consent deletes the ids it once allowed', () => {
+  const session = memoryStore();
+  const local = memoryStore();
+  const consent = acceptedConsent();
+  const keyed = visitorKeys({ session, local, nav: {}, env: {}, consent });
+  assert.match(keyed.sessionId, HEX32);
+  assert.match(keyed.visitorId, HEX32);
+
+  // The same tab changes its mind: the next step has no ids and the minted pair
+  // is gone from its stores, not merely unsent.
+  consent.setItem(COOKIE_CONSENT_KEY, COOKIE_CONSENT_ESSENTIAL);
+  assert.deepEqual(visitorKeys({ session, local, nav: {}, env: {}, consent }), { sessionId: null, visitorId: null });
+  assert.deepEqual(session.dump(), {});
+  assert.deepEqual(local.dump(), {});
+});
+
+test('a step without consent is still sent, with both keys null', async (t) => {
+  const sent = captureFetch(t);
+  isolatedStorage(t);
+  fresh();
+  // handlers/ux_events.rs stores a step whose ids are NULL (the columns are
+  // nullable and `parse_ux_event` drops an absent key), so the anonymous count
+  // of the journey is kept and only the keys are lost.
+  assert.equal(trackJourney('cart_add', {}, { path: '/cart' }), true);
+  await settle();
+  assert.equal(sent.length, 1);
+  assert.equal(sent[0].body.sessionId, null);
+  assert.equal(sent[0].body.visitorId, null);
+  assert.equal(sent[0].body.eventType, 'cart_add');
+});
+
+test('the essential-only button clears the stored ids on the click', () => {
+  const banner = fs.readFileSync(new URL('../../solid/src/components/CookieBanner.jsx', import.meta.url), 'utf8');
+  assert.match(banner, /acceptCookieConsent\(undefined, COOKIE_CONSENT_ESSENTIAL\);[\s\S]{0,200}?dropJourneyIds\(\);/);
+
+  const session = memoryStore({ [SESSION_SLOT]: 'accepted-earlier' });
+  const local = memoryStore({ [VISITOR_SLOT]: 'accepted-earlier' });
+  dropJourneyIds({ session, local });
+  assert.deepEqual(session.dump(), {});
+  assert.deepEqual(local.dump(), {});
 });
 
 test('a page_view is one event per route change', async (t) => {
@@ -264,7 +382,14 @@ test('the payload of every journey step carries the keys and nothing else', asyn
   const sent = captureFetch(t);
   const session = globalThis.sessionStorage;
   globalThis.sessionStorage = memoryStore();
-  t.after(() => { globalThis.sessionStorage = session; });
+  // This one measures the keys a step carries, so the browser starts from the
+  // answer that allows them: the banner's "Accept all".
+  const local = globalThis.localStorage;
+  globalThis.localStorage = acceptedConsent();
+  t.after(() => {
+    globalThis.sessionStorage = session;
+    globalThis.localStorage = local;
+  });
 
   for (const eventType of JOURNEY_EVENTS) {
     fresh();
@@ -415,6 +540,9 @@ test('the privacy switch is read again before every step', async (t) => {
   const nav = { globalPrivacyControl: false };
   Object.defineProperty(globalThis, 'navigator', { value: nav, configurable: true, writable: true });
   isolatedStorage(t);
+  // The switch this test measures is the privacy one, so the banner is already
+  // answered with "Accept all" and an id is allowed to exist until GPC says no.
+  globalThis.localStorage.setItem(COOKIE_CONSENT_KEY, COOKIE_CONSENT_ALL);
   t.after(() => {
     Object.defineProperty(globalThis, 'navigator', { value: original, configurable: true, writable: true });
   });
