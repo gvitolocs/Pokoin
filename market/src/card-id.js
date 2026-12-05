@@ -49,6 +49,16 @@ export function isPublicCardId(value) {
   return String(realValue + PROVISIONAL_PUBLIC_OFFSET) === id;
 }
 
+/**
+ * The id a card route asks the desk to show. A value that cannot be a public
+ * id is handed on as it was typed: decoding it would name a different, real
+ * card and move the address bar onto that card.
+ */
+export function routeCardId(raw) {
+  const id = String(raw ?? '').trim();
+  return isPublicCardId(id) ? realPublicCardId(id) : id;
+}
+
 /** Leftover dump id: public card id / 2. Desk paths stay public; image keys do not. */
 export function leftoverCdnId(cardId) {
   const id = realPublicCardId(cardId);

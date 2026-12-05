@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { cardStubFromRoute, leftoverCdnId, leftoverUrlFromCard, mergeDeskCard, parseMarketplaceCardSlug, preferCatalogName, preferCatalogNumber, isPublicCardId, provisionalPublicCardId, realPublicCardId, expandProvisionalCardIds, normalizeRecentCardIds, rewriteCanonicalCardPath } from './card-stub.js';
+import { cardStubFromRoute, leftoverCdnId, leftoverUrlFromCard, mergeDeskCard, parseMarketplaceCardSlug, preferCatalogName, preferCatalogNumber, isPublicCardId, provisionalPublicCardId, realPublicCardId, routeCardId, expandProvisionalCardIds, normalizeRecentCardIds, rewriteCanonicalCardPath } from './card-stub.js';
 
 test('SVP promo slug keeps Pikachu, not Illustration Contest in the title', () => {
   const parsed = parseMarketplaceCardSlug(
@@ -359,4 +359,21 @@ test('only a value that can be a public card id reaches a desk', () => {
   assert.equal(cardStubFromRoute({ cardId: '0' }), null, 'a zero route paints no stub');
   assert.equal(cardStubFromRoute({ cardId: '999999999' }), null);
   assert.equal(cardStubFromRoute({ cardId: '806370' }).id, '806370');
+});
+
+test('the desk id comes from the route, and a number that is not an id stays as typed', () => {
+  // Decoding is only for values that really are provisional stamps. A made-up
+  // number in the address bar is not one, and the card its subtraction names is
+  // somebody else's desk.
+  assert.equal(routeCardId('999806370'), '806370');
+  assert.equal(routeCardId('806370'), '806370');
+  assert.equal(routeCardId(' 806370 '), '806370');
+  assert.equal(routeCardId('999999999'), '999999999');
+  assert.equal(routeCardId('999000000'), '999000000');
+  assert.equal(routeCardId('0'), '0');
+  assert.equal(routeCardId('nope'), 'nope');
+  for (const value of ['999999999', '999000000', '0', 'nope', '']) {
+    assert.equal(cardStubFromRoute({ cardId: routeCardId(value) }), null);
+  }
+  assert.equal(cardStubFromRoute({ cardId: routeCardId('999806370') }).id, '806370');
 });

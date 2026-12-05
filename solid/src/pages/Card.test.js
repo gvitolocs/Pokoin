@@ -1003,3 +1003,14 @@ test('a route id that cannot be a card keeps its URL and is not found', () => {
   const missing = page.slice(page.indexOf('<Match when={error() && !page()?.card}>'), page.indexOf('<Match when={!page()?.card && !stubCard()}>'));
   assert.match(missing, /<SeoHead[^>]*noindex/);
 });
+
+test('the desk id is the route value, decoded only when it is a real stamp', () => {
+  const desk = page.slice(page.indexOf('export default function Card()'), page.indexOf('function CardDesk(props)'));
+  assert.match(desk, /const cardId = \(\) => routeCardId\(params\.cardId\);/);
+  assert.doesNotMatch(desk, /realPublicCardId\(params\.cardId\)/);
+  assert.match(page, /import \{[^}]*\brouteCardId\b[^}]*\} from '@market\/card-stub\.js'/);
+  // Every desk id — the key, the hop comparison, the mount — comes from that one
+  // reader, so no arm of the page can disagree about which card is showing.
+  assert.match(desk, /const deskKey = createMemo\(\(\) => `\$\{lang\(\)\}:\$\{cardId\(\)\}`\);/);
+  assert.match(desk, /const idKey = createMemo\(\(\) => `\$\{params\.cardId\}\|\$\{cardId\(\)\}`\);/);
+});

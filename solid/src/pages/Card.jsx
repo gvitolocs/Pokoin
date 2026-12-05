@@ -83,7 +83,7 @@ import {
   pricedOffers,
   sortOffers,
 } from '@market/card-desk.js';
-import { cardStubFromRoute, isPublicCardId, mergeDeskCard, realPublicCardId } from '@market/card-stub.js';
+import { cardStubFromRoute, isPublicCardId, mergeDeskCard, routeCardId } from '@market/card-stub.js';
 import {
   deskClipCandidates,
   deskSetShortcuts,
@@ -239,7 +239,7 @@ export default function Card() {
   const location = useLocation();
   const navigate = useGameNavigate();
   const lang = () => params.lang || 'en';
-  const cardId = () => realPublicCardId(params.cardId);
+  const cardId = () => routeCardId(params.cardId);
   const deskKey = createMemo(() => `${lang()}:${cardId()}`);
 
   // A provisional public id redirects to the real one (React useLayoutEffect).
