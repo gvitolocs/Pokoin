@@ -91,7 +91,9 @@ pub fn ensure_loopback(url: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
-fn http_client() -> anyhow::Result<reqwest::Client> {
+/// The one HTTP client the walk uses: no redirects, so a debug endpoint cannot
+/// send it somewhere else. `--yield-url` is checked with it too.
+pub fn http_client() -> anyhow::Result<reqwest::Client> {
     Ok(reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .build()?)
