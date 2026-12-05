@@ -88,7 +88,11 @@ impl WorkerRole {
 /// Drop a top-level `host` key from a JSON object reply. Any other body,
 /// including JSON without that key, keeps its exact bytes.
 fn without_host_key(content_type: &str, body: Bytes) -> Bytes {
-    if !content_type.trim_start().to_ascii_lowercase().starts_with("application/json") {
+    if !content_type
+        .trim_start()
+        .to_ascii_lowercase()
+        .starts_with("application/json")
+    {
         return body;
     }
     let Ok(mut object) = serde_json::from_slice::<serde_json::Map<String, Value>>(&body) else {
@@ -223,10 +227,18 @@ impl RecognitionClient {
         let path = if qs.is_empty() { route.to_string() } else { format!("{route}?{qs}") };
         let mut attempts: Vec<(WorkerRole, String, Duration)> = Vec::new();
         if self.primary_available() {
-            attempts.push((WorkerRole::Primary, self.primary.clone(), self.primary_timeout));
+            attempts.push((
+                WorkerRole::Primary,
+                self.primary.clone(),
+                self.primary_timeout,
+            ));
         }
         if !self.fallback.is_empty() {
-            attempts.push((WorkerRole::Fallback, self.fallback.clone(), self.fallback_timeout));
+            attempts.push((
+                WorkerRole::Fallback,
+                self.fallback.clone(),
+                self.fallback_timeout,
+            ));
         }
         if attempts.is_empty() {
             return Err(ApiError::unavailable(UNAVAILABLE));
@@ -295,14 +307,22 @@ impl RecognitionClient {
                         error = %clean_text(Some(&error.to_string()), 160),
                         "scan worker health probe failed"
                     );
-                    let code = if error.is_timeout() { "timeout" } else { "unreachable" };
+                    let code = if error.is_timeout() {
+                        "timeout"
+                    } else {
+                        "unreachable"
+                    };
                     json!({ "ok": false, "error": code })
                 }
             }
         };
         let (primary, fallback) = tokio::join!(
             probe(WorkerRole::Primary, self.primary.clone(), self.http.clone()),
-            probe(WorkerRole::Fallback, self.fallback.clone(), self.http.clone())
+            probe(
+                WorkerRole::Fallback,
+                self.fallback.clone(),
+                self.http.clone()
+            )
         );
         let ok = primary["ok"] == json!(true) || fallback["ok"] == json!(true);
         (
@@ -356,7 +376,11 @@ mod tests {
         }
     }
 
-    async fn fake_worker(status: u16, content_type: &'static str, body: &'static str) -> FakeWorker {
+    async fn fake_worker(
+        status: u16,
+        content_type: &'static str,
+        body: &'static str,
+    ) -> FakeWorker {
         let app = axum::Router::new().fallback(move || async move {
             axum::http::Response::builder()
                 .status(status)
@@ -369,7 +393,10 @@ mod tests {
         let task = tokio::spawn(async move {
             let _ = axum::serve(listener, app).await;
         });
-        FakeWorker { base: format!("http://{address}"), task }
+        FakeWorker {
+            base: format!("http://{address}"),
+            task,
+        }
     }
 
     /// A base URL whose port refuses connections: bound, then released.
@@ -404,11 +431,17 @@ mod tests {
         assert_eq!(keys, ["primary", "fallback"]);
         assert_eq!(workers["primary"]["ok"], json!(true));
         assert!(workers["primary"]["ms"].is_u64());
-        assert_eq!(workers["fallback"], json!({ "ok": false, "error": "unreachable" }));
+        assert_eq!(
+            workers["fallback"],
+            json!({ "ok": false, "error": "unreachable" })
+        );
         let mut texts = Vec::new();
         strings_in(&payload, &mut texts);
         for text in texts {
-            assert!(!text.contains("127.0.0.1") && !text.contains("http"), "{text}");
+            assert!(
+                !text.contains("127.0.0.1") && !text.contains("http"),
+                "{text}"
+            );
         }
     }
 
@@ -422,22 +455,40 @@ mod tests {
         assert_eq!(primary["ok"], json!(false));
         assert_eq!(primary["status"], json!(503));
         assert!(primary["ms"].is_u64());
-        assert_eq!(payload["workers"]["fallback"], json!({ "ok": false, "error": "not_configured" }));
+        assert_eq!(
+            payload["workers"]["fallback"],
+            json!({ "ok": false, "error": "not_configured" })
+        );
     }
 
     #[tokio::test]
     async fn forward_failure_has_only_the_fixed_message() {
         let client = RecognitionClient::new(refused_base().await, refused_base().await);
-        let error = client.forward("/catalogs", "GET", &[], None, None, "203.0.113.9").await.err().unwrap();
+        let error = client
+            .forward("/catalogs", "GET", &[], None, None, "203.0.113.9")
+            .await
+            .err()
+            .unwrap();
         assert_eq!(error.status, 503);
-        assert_eq!(error.message, "Card recognition is unavailable right now. Try again in a moment.");
+        assert_eq!(
+            error.message,
+            "Card recognition is unavailable right now. Try again in a moment."
+        );
     }
 
     #[tokio::test]
     async fn forward_drops_a_top_level_host_key() {
-        let worker = fake_worker(200, "application/json", "{\"ok\":true,\"host\":\"x\",\"hits\":[]}").await;
+        let worker = fake_worker(
+            200,
+            "application/json",
+            "{\"ok\":true,\"host\":\"x\",\"hits\":[]}",
+        )
+        .await;
         let client = RecognitionClient::new(worker.base.clone(), String::new());
-        let reply = client.forward("/identify", "GET", &[], None, None, "203.0.113.9").await.unwrap();
+        let reply = client
+            .forward("/identify", "GET", &[], None, None, "203.0.113.9")
+            .await
+            .unwrap();
         assert_eq!(reply.status, 200);
         assert_eq!(reply.content_type, "application/json");
         let body: Value = serde_json::from_slice(&reply.body).unwrap();
@@ -450,7 +501,10 @@ mod tests {
         const RAW: &str = "{ \"ok\": true,\n  \"hits\": [ {\"host\": \"nested\"} ] }";
         let worker = fake_worker(200, "application/json; charset=utf-8", RAW).await;
         let client = RecognitionClient::new(worker.base.clone(), String::new());
-        let reply = client.forward("/identify", "GET", &[], None, None, "203.0.113.9").await.unwrap();
+        let reply = client
+            .forward("/identify", "GET", &[], None, None, "203.0.113.9")
+            .await
+            .unwrap();
         assert_eq!(&reply.body[..], RAW.as_bytes());
         assert_eq!(reply.content_type, "application/json; charset=utf-8");
     }
@@ -460,7 +514,10 @@ mod tests {
         const RAW: &str = "{\"host\":\"x\"}";
         let worker = fake_worker(200, "text/plain", RAW).await;
         let client = RecognitionClient::new(worker.base.clone(), String::new());
-        let reply = client.forward("/identify", "GET", &[], None, None, "203.0.113.9").await.unwrap();
+        let reply = client
+            .forward("/identify", "GET", &[], None, None, "203.0.113.9")
+            .await
+            .unwrap();
         assert_eq!(&reply.body[..], RAW.as_bytes());
     }
 
@@ -469,13 +526,19 @@ mod tests {
         let primary = fake_worker(200, "application/json", "{\"ok\":true}").await;
         let fallback = fake_worker(200, "application/json", "{\"ok\":true}").await;
         let client = RecognitionClient::new(primary.base.clone(), fallback.base.clone());
-        let reply = client.forward("/catalogs", "GET", &[], None, None, "203.0.113.9").await.unwrap();
+        let reply = client
+            .forward("/catalogs", "GET", &[], None, None, "203.0.113.9")
+            .await
+            .unwrap();
         assert_eq!(reply.worker, WorkerRole::Primary);
         assert_eq!(reply.worker.as_str(), "primary");
 
         let broken = fake_worker(502, "application/json", "{}").await;
         let client = RecognitionClient::new(broken.base.clone(), fallback.base.clone());
-        let reply = client.forward("/catalogs", "GET", &[], None, None, "203.0.113.9").await.unwrap();
+        let reply = client
+            .forward("/catalogs", "GET", &[], None, None, "203.0.113.9")
+            .await
+            .unwrap();
         assert_eq!(reply.worker, WorkerRole::Fallback);
         assert_eq!(reply.worker.as_str(), "fallback");
     }

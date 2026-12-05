@@ -429,10 +429,16 @@ mod tests {
     #[test]
     fn readiness_redis_check_has_no_connection_details() {
         let check = redis_check(json!({"ok": true}));
-        assert_eq!(check, json!({"ok": true, "role": "required", "cache": null}));
+        assert_eq!(
+            check,
+            json!({"ok": true, "role": "required", "cache": null})
+        );
         assert!(check.get("host").is_none());
         assert!(check.get("port").is_none());
         let failed = redis_check(json!({"ok": false, "error": "timeout"}));
-        assert_eq!(failed, json!({"ok": false, "error": "timeout", "role": "required", "cache": null}));
+        assert_eq!(
+            failed,
+            json!({"ok": false, "error": "timeout", "role": "required", "cache": null})
+        );
     }
 }
