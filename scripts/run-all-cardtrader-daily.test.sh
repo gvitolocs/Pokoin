@@ -972,4 +972,131 @@ notify_line="$(grep 'cardtrader-daily-notify.py' "$log")"
 [[ "$notify_line" == *"sold-pokemon=137"* ]] || fail "pokemon 137 direct: summary $notify_line"
 grep -q 'MemoryMax' "$tmp/err" && fail "pokemon 137 direct: a cap was named for a stage that had none"
 
+# 25. SP-R011: the newset nightly stage. Off by default, and then the run is the run of case 3
+#     (ten scopes, nothing started for newset) with the skip named on stderr. POKOIN_NEWSET_STAGE=on
+#     and an installed binary start it once, in its own scope, with its memory cap and its CPU
+#     quota, after the artwork stage and before the cards stage.
+cat >"$tmp/bin/say-newset" <<STUB
+#!/usr/bin/env bash
+echo "newset nightly" >>"$log"
+exit "\${NEWSET_STAGE_EXIT:-0}"
+STUB
+chmod +x "$tmp/bin/say-newset"
+newset_env=(POKOIN_NEWSET_BIN="$tmp/bin/say-newset")
+# 25a. Off: not started, the skip named, and the summary still carrying the stage as passed.
+: >"$log"
+code=0
+env "${scoped[@]}" bash "$runner" >/dev/null 2>"$tmp/err" || code=$?
+[[ "$code" == 0 ]] || fail "newset off by default: runner exited $code: $(cat "$tmp/err")"
+[[ "$(grep -c -- '--unit=pokoin-daily-' "$log")" == 10 ]] \
+  || fail "newset off by default: want 10 scoped stages, got $(grep -c -- '--unit=pokoin-daily-' "$log")"
+grep -q -- '--unit=pokoin-daily-newset-' "$log" && fail "newset off by default: a scope was started"
+grep -qxF 'newset nightly' "$log" && fail "newset off by default: the binary ran"
+grep -q '^run-all-cardtrader-daily: newset: skipped (POKOIN_NEWSET_STAGE=off)$' "$tmp/err" \
+  || fail "newset off by default: the skip is not named: $(cat "$tmp/err")"
+notify_line="$(grep 'cardtrader-daily-notify.py' "$log")"
+[[ "$notify_line" == *"newset=0"* ]] || fail "newset off by default: summary $notify_line"
+# 25b. On with a stub binary: one scope, capped and quota'd, between artwork and cards.
+: >"$log"
+code=0
+env "${scoped[@]}" "${newset_env[@]}" POKOIN_NEWSET_STAGE=on bash "$runner" >/dev/null 2>"$tmp/err" || code=$?
+[[ "$code" == 0 ]] || fail "newset on: runner exited $code with every stage passing: $(cat "$tmp/err")"
+newset_line="$(grep -- '--unit=pokoin-daily-newset-[0-9]\{8\}T[0-9]\{6\}Z ' "$log" || true)"
+[[ "$(printf '%s\n' "$newset_line" | grep -c .)" == 1 ]] \
+  || fail "newset on: started $newset_line, want one scope"
+[[ "$(grep -cxF 'newset nightly' "$log")" == 1 ]] \
+  || fail "newset on: the binary ran $(grep -cxF 'newset nightly' "$log") times, want exactly once"
+if grep -q 'newset: skipped' "$tmp/err"; then
+  fail "newset on: an opted-in stage reported itself skipped: $(cat "$tmp/err")"
+fi
+# 25c. The flags of its scope: the default 6G cap, the default 400% quota, and nothing else new.
+[[ "$newset_line" == "systemd-run --user --scope --quiet --collect --slice=pokoin-daily.slice --unit=pokoin-daily-newset-"* ]] \
+  || fail "newset on: flags, slice or unit: $newset_line"
+[[ "$newset_line" == *"-p MemoryMax=6G -p MemorySwapMax=0 -p CPUQuota=400% -- "* ]] \
+  || fail "newset on: not capped at 6G with a 400% quota: $newset_line"
+[[ "$newset_line" == *'-- bash -c printf %s "$$" >"$1" 2>/dev/null; shift; exec "$@" _ '* ]] \
+  || fail "newset on: not started through the marker wrapper: $newset_line"
+newset_payload="${newset_line#* -- bash -c }" newset_payload="${newset_payload#* _ }"
+newset_payload="${newset_payload#* }"
+[[ "$newset_payload" == "$tmp/bin/say-newset nightly --run-root $tmp/run/newset --repo $tmp/repo --python $tmp/bin/ai-python --device cpu --apply" ]] \
+  || fail "newset on: command line: $newset_line"
+# 25d. It sits after the artwork scope and before the cards scope, and the summary names it
+#      between those two stages.
+artwork_at="$(grep -n -- '--unit=pokoin-daily-artwork-[0-9]' "$log" | head -1 | cut -d: -f1)"
+newset_at="$(grep -n -- '--unit=pokoin-daily-newset-[0-9]' "$log" | head -1 | cut -d: -f1)"
+cards_at="$(grep -n -- '--unit=pokoin-daily-cards-[0-9]' "$log" | head -1 | cut -d: -f1)"
+[[ -n "$artwork_at" && -n "$newset_at" && -n "$cards_at" \
+  && "$artwork_at" -lt "$newset_at" && "$newset_at" -lt "$cards_at" ]] \
+  || fail "newset on: want artwork, newset, cards in that order (artwork=$artwork_at newset=$newset_at cards=$cards_at)"
+notify_line="$(grep 'cardtrader-daily-notify.py' "$log")"
+[[ "$notify_line" == *"--stage-result artwork=0 --stage-result newset=0 --stage-result cards=0"* ]] \
+  || fail "newset on: the summary does not name it between artwork and cards: $notify_line"
+# 25e. Both marks come from the environment like every other stage's, and a stage that names no
+#      quota is launched with no CPUQuota at all.
+: >"$log"
+env "${scoped[@]}" "${newset_env[@]}" POKOIN_NEWSET_STAGE=on POKOIN_DAILY_MEM_NEWSET=1G \
+  POKOIN_DAILY_CPU_NEWSET=200% bash "$runner" >/dev/null 2>&1 || true
+grep -q -- '--unit=pokoin-daily-newset-[0-9]\{8\}T[0-9]\{6\}Z -p MemoryMax=1G -p MemorySwapMax=0 -p CPUQuota=200% -- ' "$log" \
+  || fail "newset marks: not capped and quotted from the environment: $(grep -- '--unit=pokoin-daily-newset-' "$log")"
+: >"$log"
+env "${scoped[@]}" "${newset_env[@]}" POKOIN_NEWSET_STAGE=on POKOIN_DAILY_CPU_NEWSET= \
+  bash "$runner" >/dev/null 2>&1 || true
+grep -q -- '--unit=pokoin-daily-newset-[0-9]\{8\}T[0-9]\{6\}Z -p MemoryMax=6G -p MemorySwapMax=0 -- ' "$log" \
+  || fail "newset no quota: an empty quota still reached the scope: $(grep -- '--unit=pokoin-daily-newset-' "$log")"
+# 25f. An empty cap is the programming error it is for every stage: refused with 2 and named,
+#      and the binary never started.
+: >"$log"
+code=0
+env "${scoped[@]}" "${newset_env[@]}" POKOIN_NEWSET_STAGE=on POKOIN_DAILY_MEM_NEWSET= \
+  bash "$runner" >/dev/null 2>"$tmp/err" || code=$?
+(( code != 0 )) || fail "newset empty cap: runner exited 0"
+grep -q 'stage newset has no memory cap' "$tmp/err" \
+  || fail "newset empty cap: the stage is not named on stderr: $(cat "$tmp/err")"
+grep -q -- '--unit=pokoin-daily-newset-' "$log" && fail "newset empty cap: the stage was started uncapped"
+notify_line="$(grep 'cardtrader-daily-notify.py' "$log")"
+[[ "$notify_line" == *"newset=2"* && "$notify_line" == *"--exit-code 1"* ]] \
+  || fail "newset empty cap: summary $notify_line"
+# 25g. A binary that is not there skips the stage instead of failing the run, and names the path.
+: >"$log"
+code=0
+env "${scoped[@]}" POKOIN_NEWSET_STAGE=on POKOIN_NEWSET_BIN="$tmp/bin/nope" \
+  bash "$runner" >/dev/null 2>"$tmp/err" || code=$?
+[[ "$code" == 0 ]] || fail "newset no binary: runner exited $code: $(cat "$tmp/err")"
+grep -q -- '--unit=pokoin-daily-newset-' "$log" && fail "newset no binary: a scope was started"
+grep -q "newset: skipped (not executable: $tmp/bin/nope)" "$tmp/err" \
+  || fail "newset no binary: the path is not named: $(cat "$tmp/err")"
+notify_line="$(grep 'cardtrader-daily-notify.py' "$log")"
+[[ "$notify_line" == *"newset=0"* ]] || fail "newset no binary: summary $notify_line"
+# 25h. Its own failure is the run's failure, and a kill names the cap it died against.
+: >"$log"
+code=0
+env "${scoped[@]}" "${newset_env[@]}" POKOIN_NEWSET_STAGE=on NEWSET_STAGE_EXIT=3 \
+  bash "$runner" >/dev/null 2>&1 || code=$?
+(( code != 0 )) || fail "newset fails: runner exited 0"
+notify_line="$(grep 'cardtrader-daily-notify.py' "$log")"
+[[ "$notify_line" == *"newset=3"* && "$notify_line" == *"--exit-code 1"* ]] \
+  || fail "newset fails: summary $notify_line"
+: >"$log"
+code=0
+env "${scoped[@]}" "${newset_env[@]}" POKOIN_NEWSET_STAGE=on NEWSET_STAGE_EXIT=137 \
+  bash "$runner" >/dev/null 2>"$tmp/err" || code=$?
+(( code != 0 )) || fail "newset 137: runner exited 0"
+grep -q '^run-all-cardtrader-daily: newset: killed (status 137; MemoryMax 6G)$' "$tmp/err" \
+  || fail "newset 137: the kill does not name the stage and its cap: $(cat "$tmp/err")"
+# In direct mode the same stage runs without a scope and the same line names no cap.
+: >"$log"
+code=0
+env "${stubs[@]}" "${newset_env[@]}" POKOIN_DAILY_SCOPES=off POKOIN_NEWSET_STAGE=on NEWSET_STAGE_EXIT=137 \
+  bash "$runner" >/dev/null 2>"$tmp/err" || code=$?
+(( code != 0 )) || fail "newset 137 direct: runner exited 0"
+grep -q '^run-all-cardtrader-daily: newset: killed (status 137)$' "$tmp/err" \
+  || fail "newset 137 direct: the line does not name the stage without a cap: $(cat "$tmp/err")"
+# 25i. No other stage gained a quota: every scope of a run that was not asked for one is started
+#      with the memory cap and the swap rule and nothing between them and the command.
+: >"$log"
+env "${scoped[@]}" bash "$runner" >/dev/null 2>&1 || true
+[[ "$(grep -- '--unit=pokoin-daily-' "$log" | grep -c -- '-p MemorySwapMax=0 -- ')" == 10 ]] \
+  || fail "cpu quota: a stage other than newset carries one: $(grep -- '--unit=pokoin-daily-' "$log" | grep -c -- '-p MemorySwapMax=0 -- ') of 10"
+grep -q 'CPUQuota' "$log" && fail "cpu quota: CPUQuota reached a run that never opted in"
+
 echo "run-all-cardtrader-daily: ok"
