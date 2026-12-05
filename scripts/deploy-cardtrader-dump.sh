@@ -4,7 +4,8 @@
 #   scripts/deploy-cardtrader-dump.sh            # from a clean checkout of origin/main
 #
 # nezopt: /home/nez/pokoin-cardtrader/releases/<commit>/ + `current` symlink, which
-#   scripts/run-all-cardtrader-daily.sh runs when present (else the Python dump).
+#   scripts/run-all-cardtrader-daily.sh runs when present (else the Python dump); the release
+#   also carries pokoin-newset, which the nightly newset stage runs.
 # Oracle: /home/ubuntu/bin/pokoin-cardtrader-bridge (x86_64, needs glibc >= 2.34),
 #   replaced atomically; a run already using the old binary keeps it until it exits.
 set -euo pipefail
@@ -19,10 +20,10 @@ git -C "$REPO" diff --quiet HEAD -- || die "tracked changes must be committed be
 
 TARGET="${CARGO_TARGET_DIR:-$REPO/pokoin-rust/target}"
 ( cd "$REPO/pokoin-rust" && cargo build --release --locked \
-    -p cardtrader-listing-dump -p cardtrader-bridge -p ctbook -p cardtrader-price-cache -p cardtrader-sold )
+    -p cardtrader-listing-dump -p cardtrader-bridge -p ctbook -p cardtrader-price-cache -p cardtrader-sold -p newset )
 RELEASE="$BASE/releases/${COMMIT:0:12}"
 mkdir -p "$RELEASE"
-for bin in pokoin-cardtrader-listing-dump pokoin-cardtrader-bridge ctbook pokoin-cardtrader-price-cache pokoin-cardtrader-sold; do
+for bin in pokoin-cardtrader-listing-dump pokoin-cardtrader-bridge ctbook pokoin-cardtrader-price-cache pokoin-cardtrader-sold pokoin-newset; do
   install -m 0755 "$TARGET/release/$bin" "$RELEASE/$bin"
 done
 newest=$(objdump -T "$RELEASE/pokoin-cardtrader-bridge" | grep -o 'GLIBC_2\.[0-9]*' | sed 's/GLIBC_2\.//' | sort -n | tail -1)
