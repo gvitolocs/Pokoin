@@ -364,7 +364,8 @@ class NewCardsRaritySpacingTests(unittest.TestCase):
 
 class StockQuoteTilePayloadTests(unittest.TestCase):
     # PH-C051: the tile payload carries ask count, bid (highest open buy offer +
-    # count) and a 30d-vs-prior-30d near-mint sold trend measured per language.
+    # count) and a 30d-vs-prior-30d sold trend measured per language near mint, or
+    # over every condition and language when no near-mint month qualifies.
     # The trend math and the stamp are pure; the SQL fields are asserted as text so
     # no database is needed.
 
