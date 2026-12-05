@@ -21,6 +21,10 @@
 //! `--status` answers from the state files alone, so a person can ask how far the
 //! walk got without the walk touching the browser.
 
+mod cdp;
+mod page;
+mod state;
+
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -510,7 +514,8 @@ async fn walk(config: &Config, base: &str, client: &Cdp, stop: &AtomicBool) -> E
 }
 
 /// Item 11: count the run of error pages. Item 10: stop the walk at once on a
-/// refusal or a check page, and on the fifth error in a row. The run is returned.
+/// refusal or a check page, and on the fifth error in a row. A page that halts
+/// the walk ends the run: from here the halt, not the count, decides what happens.
 fn outcome(
     config: &Config,
     base: &str,
@@ -552,7 +557,7 @@ fn outcome(
         )
     };
     eprintln!("walk: {reason} at {base}: someone has to look at it there. Waiting, one test page every {} min.", config.recheck_min);
-    run
+    0
 }
 
 /// Item 10: only a page that answers ends a halt. An error page says nothing
