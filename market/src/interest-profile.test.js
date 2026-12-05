@@ -1,8 +1,11 @@
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
 import test from 'node:test';
 import {
   INTEREST_MAX,
   buildInterestProfile,
+  dropInterestProfile,
+  interestKey,
   nameStem,
   personalPopup,
   noteCardView,
@@ -12,13 +15,24 @@ import {
   printFamily,
   readInterestEvents,
 } from './interest-profile.js';
+import { COOKIE_CONSENT_ESSENTIAL, COOKIE_CONSENT_KEY } from './cookie-consent.js';
 
 const DAY = 86400000;
 const NOW = 20000 * DAY + 3600000;
 
-function memoryStore() {
-  const map = new Map();
-  return { getItem: (key) => (map.has(key) ? map.get(key) : null), setItem: (key, value) => map.set(key, String(value)), map };
+/** The profile and the banner answer are keys of the same localStorage, so one fake store carries both. */
+const ACCEPTED = { [COOKIE_CONSENT_KEY]: '1' };
+
+function memoryStore(initial = ACCEPTED) {
+  const map = new Map(Object.entries(initial));
+  return {
+    get length() { return map.size; },
+    key: (index) => [...map.keys()][index] ?? null,
+    getItem: (key) => (map.has(key) ? map.get(key) : null),
+    setItem: (key, value) => map.set(key, String(value)),
+    removeItem: (key) => map.delete(key),
+    map,
+  };
 }
 
 const ERAS = { 'Base Set': 'Original', Jungle: 'Original', Fossil: 'Original', 'Lost Thunder': 'Sun & Moon', 'Paldea Evolved': 'Scarlet & Violet', 'Fairy Rise': 'Sun & Moon' };
@@ -55,6 +69,31 @@ test('a view is stored once per card and day, and the list stays bounded', () =>
   assert.deepEqual(readInterestEvents('pokemon', { getItem: () => '{broken' }), []);
   assert.deepEqual(readInterestEvents('pokemon', null), []);
   assert.equal(readInterestEvents('magic', store).length, 0, 'each game has its own profile');
+});
+
+test('the profile is written only for a visitor who accepted all cookies', () => {
+  const silent = memoryStore({});
+  assert.deepEqual(view(silent, '1', 'Lugia V', 'Silver Tempest', 'western'), [], 'no answer, nothing stored');
+  assert.equal(silent.map.has(interestKey('pokemon')), false);
+
+  const essential = memoryStore({ [COOKIE_CONSENT_KEY]: COOKIE_CONSENT_ESSENTIAL });
+  assert.deepEqual(view(essential, '1', 'Lugia V', 'Silver Tempest', 'western'), []);
+  assert.equal(essential.map.has(interestKey('pokemon')), false, 'essential stores nothing either');
+
+  const accepted = memoryStore();
+  assert.equal(view(accepted, '1', 'Lugia V', 'Silver Tempest', 'western').length, 1, 'accepted all stores as before');
+  assert.equal(readInterestEvents('pokemon', accepted).length, 1);
+
+  // The answer can be handed in as well, the way the journey ids take it.
+  const refused = memoryStore({ [COOKIE_CONSENT_KEY]: COOKIE_CONSENT_ESSENTIAL });
+  const local = memoryStore();
+  assert.deepEqual(noteCardView({ id: '2', name: 'Mew' }, { store: local, now: NOW, consent: refused }), []);
+  assert.equal(local.map.has(interestKey('pokemon')), false, 'a refused view never reaches storage');
+
+  // And it can come from the cookie, which is where a wiped localStorage leaves it.
+  const rows = JSON.stringify([{ d: 20000, id: '1', n: 'Lugia' }]);
+  const fromCookie = memoryStore({ [interestKey('pokemon')]: rows });
+  assert.equal(readInterestEvents('pokemon', fromCookie, { cookie: 'pokoin_cookie_consent=1' }).length, 1);
 });
 
 test('one letter offers the name the visitor has been viewing', () => {
@@ -181,4 +220,53 @@ test('a wider pool is cut back to the popup size across groups', () => {
     ['Charizard', ['Paldea Evolved', 'Base Set', 'Fossil']],
     ['Charizard ex', ['Paldea Evolved']],
   ]);
+});
+
+test('the view list of every game goes, and nothing else in storage', () => {
+  const store = memoryStore({
+    [COOKIE_CONSENT_KEY]: COOKIE_CONSENT_ESSENTIAL,
+    [interestKey('pokemon')]: '[{"d":20000,"id":"1","n":"Lugia"}]',
+    [interestKey('one_piece')]: '[{"d":20000,"id":"9","n":"Luffy"}]',
+    'pokoin.interest.v1': '[{"d":20000,"id":"0","n":"Old build row"}]',
+    'pokoin.recentCardTiles.pokemon': '[1,2]',
+  });
+  dropInterestProfile({ store });
+  assert.deepEqual([...store.map.keys()], [COOKIE_CONSENT_KEY, 'pokoin.recentCardTiles.pokemon'],
+    'the profile of both games and the bare key, with the answer and the tile cache left alone');
+
+  // Storage can be missing outright, or throw the way private mode does.
+  assert.doesNotThrow(() => dropInterestProfile({ store: null }));
+  assert.doesNotThrow(() => dropInterestProfile({
+    store: {
+      get length() { throw new Error('blocked'); },
+      key() { throw new Error('blocked'); },
+      removeItem() { throw new Error('blocked'); },
+    },
+  }));
+});
+
+test('a profile an accepted visit left behind predicts nothing after a switch to essential', () => {
+  const rows = Array.from({ length: 6 }, (_, i) => ({ d: 20000, id: `l${i}`, n: 'Lugia', s: 'Silver Tempest', p: 'western' }));
+  const store = memoryStore({
+    [COOKIE_CONSENT_KEY]: '1',
+    [interestKey('pokemon')]: JSON.stringify(rows),
+  });
+  const profile = buildInterestProfile(readInterestEvents('pokemon', store), { now: NOW, eraOf });
+  assert.equal(predictInterest('l', profile).text, 'Lugia');
+
+  // The same storage, the answer changed and the rows still in it: the popup
+  // reads no profile, so it stays the ranking's own order.
+  store.map.set(COOKIE_CONSENT_KEY, COOKIE_CONSENT_ESSENTIAL);
+  assert.deepEqual(readInterestEvents('pokemon', store), []);
+  assert.equal(buildInterestProfile(readInterestEvents('pokemon', store), { now: NOW, eraOf }).views, 0);
+  const groups = [group('Lugia', ['Silver Tempest', 'Base Set'])];
+  const paint = () => groups;
+  assert.equal(personalPopup(paint, 'lu', buildInterestProfile([], { now: NOW, eraOf }), { eraOf, limit: 3, pool: 6 }), groups);
+  assert.deepEqual(view(store, 'x1', 'Mew', 'Fossil', 'western'), [], 'and the switch stops the writes too');
+});
+
+test('the essential-only button forgets the profile next to the journey ids', () => {
+  const banner = fs.readFileSync(new URL('../../solid/src/components/CookieBanner.jsx', import.meta.url), 'utf8');
+  assert.match(banner, /import \{ dropInterestProfile \} from '@market\/interest-profile\.js'/);
+  assert.match(banner, /acceptCookieConsent\(undefined, COOKIE_CONSENT_ESSENTIAL\);[\s\S]{0,320}?dropJourneyIds\(\);[\s\S]{0,240}?dropInterestProfile\(\);/);
 });

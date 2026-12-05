@@ -9,6 +9,7 @@ import {
   isEmbeddedMarketplace,
   shouldShowCookieBanner,
 } from '@market/cookie-consent.js';
+import { dropInterestProfile } from '@market/interest-profile.js';
 import { dropJourneyIds } from '@market/ux-journey.js';
 import AppLink from './AppLink.jsx';
 
@@ -87,6 +88,9 @@ export default function CookieBanner() {
               // Essential pays for sign-in and cart, not for a persistent id:
               // the pair an accepted visit minted is deleted here, not hidden.
               dropJourneyIds();
+              // Nor for a list of the desks they viewed: the search popup goes
+              // back to the plain ranking with nothing to personalize from.
+              dropInterestProfile();
               if (withdraws) {
                 import('@market/google-reviews.js')
                   .then(({ removeReviewsBadge }) => removeReviewsBadge())
