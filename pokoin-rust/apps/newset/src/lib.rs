@@ -181,7 +181,7 @@ async fn run_artists(
         db.require_writable().await?;
         db.require_notes_table()?;
     }
-    let plan = artists::plan(&mut db, &mut texts, sets, limit, from_table).await?;
+    let plan = artists::plan(&mut db, &mut texts, sets, None, limit, from_table).await?;
     let mut refreshed = 0u8;
     if apply {
         let inserted = artists::apply(&mut db, &plan).await?;

@@ -15,7 +15,7 @@
 //! `raw_metadata` carries the credit that was read and how many tokens of it the
 //! match needed.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::Path;
 
 use serde_json::Value;
@@ -470,26 +470,40 @@ pub async fn table_texts(
     Ok(read)
 }
 
-pub async fn plan(
-    db: &mut Db,
-    texts: &mut HashMap<i64, OcrText>,
-    sets: &[String],
-    limit: Option<i64>,
-    from_table: bool,
-) -> Result<Plan, String> {
-    let known = known_names(db).await?;
-    let rows = candidates(db, sets, limit).await?;
-    if from_table {
-        let ids: Vec<i64> = rows.iter().map(|card| card.ct_id).collect();
-        table_texts(db, &ids, texts).await?;
-    }
+/// The candidates a call is allowed to decide on. `only` names the ct_ids the
+/// caller actually read: a card that is artist-less but is not in that list has no
+/// OCR record behind it, and deciding on it would write a `no_ocr` note about a
+/// card this run never looked at. `None` is every candidate of the sets, which is
+/// what the standalone `artists` subcommand plans over.
+pub fn keep_only(
+    rows: Vec<crate::worklist::Candidate>,
+    only: Option<&[i64]>,
+) -> Vec<crate::worklist::Candidate> {
+    let Some(ids) = only else {
+        return rows;
+    };
+    let allowed: BTreeSet<i64> = ids.iter().copied().collect();
+    rows.into_iter()
+        .filter(|card| allowed.contains(&card.ct_id))
+        .collect()
+}
+
+/// One decision per candidate row, from the OCR text the caller actually read: an
+/// accept when the credit names someone the book agrees on, a note otherwise. A row
+/// that is not in `rows` cannot be decided on at all, which is why the nightly hands
+/// [`keep_only`] its own list before calling this.
+pub fn decide_all(
+    rows: Vec<crate::worklist::Candidate>,
+    texts: &HashMap<i64, OcrText>,
+    known: &Known,
+) -> Plan {
     let mut out = Plan {
         candidates: rows.len(),
         ..Plan::default()
     };
     for card in rows {
         let record = texts.get(&card.ct_id);
-        let outcome = decide(record, card.object_key.is_some(), &known);
+        let outcome = decide(record, card.object_key.is_some(), known);
         match outcome {
             Outcome::Accept(hit) => out.accepted.push((card.ct_id, hit)),
             Outcome::Note { reason, detail } => {
@@ -503,6 +517,24 @@ pub async fn plan(
             }
         }
     }
+    out
+}
+
+pub async fn plan(
+    db: &mut Db,
+    texts: &mut HashMap<i64, OcrText>,
+    sets: &[String],
+    only: Option<&[i64]>,
+    limit: Option<i64>,
+    from_table: bool,
+) -> Result<Plan, String> {
+    let known = known_names(db).await?;
+    let rows = keep_only(candidates(db, sets, limit).await?, only);
+    if from_table {
+        let ids: Vec<i64> = rows.iter().map(|card| card.ct_id).collect();
+        table_texts(db, &ids, texts).await?;
+    }
+    let mut out = decide_all(rows, texts, &known);
     if db.notes_exist {
         out.stale_notes = notes::count_stale_artist(
             db,
@@ -1028,5 +1060,50 @@ on conflict (blueprint_id) do nothing"
         assert!(line.contains("note_no_ocr=1"), "{line}");
         assert!(line.ends_with("apply=false"), "{line}");
         assert!(plan.summary(true).ends_with("apply=true"));
+    }
+
+    fn artistless(ct_id: i64, set: &str) -> crate::worklist::Candidate {
+        crate::worklist::Candidate {
+            ct_id,
+            card_id: ct_id * 2,
+            name: "Sunkern".to_string(),
+            set_name: set.to_string(),
+            num: "12/99".to_string(),
+            expansion_id: 1,
+            code: "SVI".to_string(),
+            nationality: "western".to_string(),
+            object_key: Some(format!("cards/{ct_id}.webp")),
+        }
+    }
+
+    #[test]
+    fn a_card_that_is_not_on_the_list_gets_no_note_and_no_decision() {
+        // The night's OCR list is a few hundred cards; the artist-less book is
+        // tens of thousands. Deciding on the difference would write a `no_ocr`
+        // note about a card this run never opened, so `only` is what bounds it.
+        let book = known(&["Kouki Saitou"]);
+        let mut texts = HashMap::new();
+        texts.insert(7, record("attack 60\nIllus. Kouki Saitou\nweakness 2"));
+        let rows = vec![
+            artistless(7, "Scarlet Violet"),
+            artistless(8, "Scarlet Violet"),
+        ];
+
+        let whole = decide_all(rows.clone(), &texts, &book);
+        assert_eq!(whole.candidates, 2);
+        assert_eq!(whole.accepted.len(), 1);
+        assert_eq!(whole.notes.len(), 1, "{:?}", whole.notes);
+        assert_eq!(whole.notes[0].blueprint_id, 8);
+        assert_eq!(whole.notes[0].reason, notes::REASON_NO_OCR);
+
+        let tonight = decide_all(keep_only(rows.clone(), Some(&[7])), &texts, &book);
+        assert_eq!(tonight.candidates, 1);
+        let accepted: Vec<i64> = tonight.accepted.iter().map(|(id, _)| *id).collect();
+        assert_eq!(accepted, vec![7]);
+        assert!(tonight.notes.is_empty(), "{:?}", tonight.notes);
+
+        // `None` is the standalone subcommand: every candidate of the set stays.
+        assert_eq!(keep_only(rows.clone(), None).len(), 2);
+        assert!(keep_only(rows, Some(&[])).is_empty());
     }
 }

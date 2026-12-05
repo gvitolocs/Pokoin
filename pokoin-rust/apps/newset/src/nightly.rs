@@ -362,6 +362,12 @@ fn imported_count(output: &str, apply: bool) -> Option<usize> {
     }
 }
 
+/// The ct_ids tonight's list actually holds: the only cards the artist step may
+/// decide on, since a note about a card this run never OCR'd would be a lie.
+fn listed_ids(listed: &[worklist::Candidate]) -> Vec<i64> {
+    listed.iter().map(|card| card.ct_id).collect()
+}
+
 /// The sets on the OCR list, once each in name order: the order the per-set
 /// `artists` calls are made in.
 fn distinct_sets(rows: &[worklist::Candidate]) -> Vec<String> {
@@ -441,11 +447,13 @@ async fn open_db(apply: bool) -> Result<Db, String> {
     Ok(db)
 }
 
-async fn step_worklist_ocr(options: &Options, db: &mut Db) -> Result<(usize, Vec<String>), String> {
+async fn step_worklist_ocr(
+    options: &Options,
+    db: &mut Db,
+) -> Result<Vec<worklist::Candidate>, String> {
     let list = worklist::ocr(db, Mode::Full, &[], options.limit).await?;
     let lines: Vec<String> = list.rows.iter().map(worklist::csv_line).collect();
     worklist::write_out(&options.csv(), &lines)?;
-    let sets = distinct_sets(&list.rows);
     append_log(
         &options.log(STEP_WORKLIST_OCR),
         &format!(
@@ -456,7 +464,7 @@ async fn step_worklist_ocr(options: &Options, db: &mut Db) -> Result<(usize, Vec
             string(&options.csv()),
         ),
     )?;
-    Ok((list.rows.len(), sets))
+    Ok(list.rows)
 }
 
 async fn step_worklist_layout(options: &Options, db: &mut Db) -> Result<usize, String> {
@@ -475,14 +483,26 @@ async fn step_worklist_layout(options: &Options, db: &mut Db) -> Result<usize, S
 }
 
 /// The names for one set, run in this process rather than as a child of it: the
-/// plan the counts come from is what the `artists` subcommand returns.
+/// plan the counts come from is what the `artists` subcommand returns. Only the
+/// ct_ids of tonight's list are decided on — see [`artists::keep_only`] — so a
+/// card that has been artist-less since before this night is left for a run that
+/// has actually read it.
 async fn step_artists(
     options: &Options,
     db: &mut Db,
     texts: &mut HashMap<i64, artists::OcrText>,
     set: &str,
+    only: &[i64],
 ) -> Result<(usize, usize), String> {
-    let plan = artists::plan(db, texts, &[set.to_string()], options.limit, false).await?;
+    let plan = artists::plan(
+        db,
+        texts,
+        &[set.to_string()],
+        Some(only),
+        options.limit,
+        false,
+    )
+    .await?;
     let mut refresh = 0u8;
     if options.apply {
         let inserted = artists::apply(db, &plan).await?;
@@ -554,24 +574,23 @@ async fn execute(options: &Options, summary: &mut Summary) -> Vec<String> {
         }
     };
     // a: the OCR list. Its rows are what the names will later be asked about.
-    let mut sets: Vec<String> = Vec::new();
+    let mut listed: Vec<worklist::Candidate> = Vec::new();
     let mut ocr_dead = false;
     match step_worklist_ocr(options, &mut db).await {
-        Ok((0, _)) => {
-            summary.ocr_cards = Some(0);
-            ocr_dead = true;
-        }
-        Ok((cards, found)) => {
-            summary.ocr_cards = Some(cards);
-            sets = found;
+        Ok(list) => {
+            summary.ocr_cards = Some(list.len());
+            listed = list;
         }
         Err(error) => {
             failures.push(format!("step {STEP_WORKLIST_OCR}: {error}"));
             ocr_dead = true;
         }
     }
-    // b: the OCR run over that list.
-    if !ocr_dead {
+    let sets = distinct_sets(&listed);
+    let ids = listed_ids(&listed);
+    // b: the OCR run over that list. An empty list is not a failure and opens
+    // nothing, so the chain after it has nothing to read either.
+    if !ocr_dead && !listed.is_empty() {
         if let Err(error) = run_child(&ocr_step(options), &options.repo) {
             failures.push(format!("step {STEP_OCR}: {error}"));
             ocr_dead = true;
@@ -580,8 +599,8 @@ async fn execute(options: &Options, summary: &mut Summary) -> Vec<String> {
     }
     // c and d: the import feeds the artist book, and both read the same jsonl. A
     // run that produced no record has nothing for either of them to read.
-    let rows = summary.ocr_rows.unwrap_or(0);
-    if !ocr_dead && rows > 0 {
+    let records = summary.ocr_rows.unwrap_or(0);
+    if !ocr_dead && records > 0 {
         let step = import_step(options);
         match run_child(&step, &options.repo) {
             Ok(()) => summary.imported = imported_count(&read_log(&step.log), options.apply),
@@ -595,7 +614,7 @@ async fn execute(options: &Options, summary: &mut Summary) -> Vec<String> {
             let mut accepted = 0usize;
             let mut noted = 0usize;
             for set in &sets {
-                match step_artists(options, &mut db, &mut texts, set).await {
+                match step_artists(options, &mut db, &mut texts, set, &ids).await {
                     Ok((here, notes)) => {
                         accepted += here;
                         noted += notes;
@@ -798,6 +817,19 @@ mod tests {
         assert_eq!(steps[0].args[2..4], ["--set", "Paldean Wonders"]);
         // A list with no rows has no sets, so no call is made for it.
         assert!(artists_steps(&options(true), &[]).is_empty());
+    }
+
+    #[test]
+    fn the_names_are_offered_only_the_cards_tonight_listed() {
+        // The artist-less book holds far more cards than one night reads, so the
+        // ids of this list — not the set alone — are what bounds the decisions.
+        let listed = [
+            candidate("Sun & Moon", 10),
+            candidate("Paldean Wonders", 12),
+            candidate("Sun & Moon", 14),
+        ];
+        assert_eq!(listed_ids(&listed), vec![10, 12, 14]);
+        assert!(listed_ids(&[]).is_empty());
     }
 
     #[test]
