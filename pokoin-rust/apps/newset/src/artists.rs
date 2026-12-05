@@ -15,7 +15,7 @@
 //! `raw_metadata` carries the credit that was read and how many tokens of it the
 //! match needed.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::Path;
 
 use serde_json::Value;
@@ -299,22 +299,31 @@ pub struct Plan {
 
 impl Plan {
     /// The rows `--apply` would put in the database, one line each: an insert,
-    /// a note, or a note that the next run removes.
-    pub fn print_would_write(&self) {
+    /// a note, or a note that the next run removes. Lines rather than prints, so a
+    /// caller that keeps a log of its own can file the same text it shows the terminal.
+    pub fn would_write_lines(&self) -> Vec<String> {
+        let mut lines = Vec::with_capacity(self.accepted.len() + self.notes.len() + 1);
         for (ct_id, hit) in &self.accepted {
-            println!(
+            lines.push(format!(
                 "would insert {ct_id} artist={} tokens={} credit={}",
                 hit.artist, hit.tokens, hit.credit
-            );
+            ));
         }
         for note in &self.notes {
-            println!(
+            lines.push(format!(
                 "would note {} {}/{} {}",
                 note.blueprint_id, note.facet, note.reason, note.detail
-            );
+            ));
         }
         if self.stale_notes > 0 {
-            println!("would clear {} artist notes", self.stale_notes);
+            lines.push(format!("would clear {} artist notes", self.stale_notes));
+        }
+        lines
+    }
+
+    pub fn print_would_write(&self) {
+        for line in self.would_write_lines() {
+            println!("{line}");
         }
     }
 
@@ -470,26 +479,40 @@ pub async fn table_texts(
     Ok(read)
 }
 
-pub async fn plan(
-    db: &mut Db,
-    texts: &mut HashMap<i64, OcrText>,
-    sets: &[String],
-    limit: Option<i64>,
-    from_table: bool,
-) -> Result<Plan, String> {
-    let known = known_names(db).await?;
-    let rows = candidates(db, sets, limit).await?;
-    if from_table {
-        let ids: Vec<i64> = rows.iter().map(|card| card.ct_id).collect();
-        table_texts(db, &ids, texts).await?;
-    }
+/// The candidates a call is allowed to decide on. `only` names the ct_ids the
+/// caller actually read: a card that is artist-less but is not in that list has no
+/// OCR record behind it, and deciding on it would write a `no_ocr` note about a
+/// card this run never looked at. `None` is every candidate of the sets, which is
+/// what the standalone `artists` subcommand plans over.
+pub fn keep_only(
+    rows: Vec<crate::worklist::Candidate>,
+    only: Option<&[i64]>,
+) -> Vec<crate::worklist::Candidate> {
+    let Some(ids) = only else {
+        return rows;
+    };
+    let allowed: BTreeSet<i64> = ids.iter().copied().collect();
+    rows.into_iter()
+        .filter(|card| allowed.contains(&card.ct_id))
+        .collect()
+}
+
+/// One decision per candidate row, from the OCR text the caller actually read: an
+/// accept when the credit names someone the book agrees on, a note otherwise. A row
+/// that is not in `rows` cannot be decided on at all, which is why the nightly hands
+/// [`keep_only`] its own list before calling this.
+pub fn decide_all(
+    rows: Vec<crate::worklist::Candidate>,
+    texts: &HashMap<i64, OcrText>,
+    known: &Known,
+) -> Plan {
     let mut out = Plan {
         candidates: rows.len(),
         ..Plan::default()
     };
     for card in rows {
         let record = texts.get(&card.ct_id);
-        let outcome = decide(record, card.object_key.is_some(), &known);
+        let outcome = decide(record, card.object_key.is_some(), known);
         match outcome {
             Outcome::Accept(hit) => out.accepted.push((card.ct_id, hit)),
             Outcome::Note { reason, detail } => {
@@ -503,6 +526,24 @@ pub async fn plan(
             }
         }
     }
+    out
+}
+
+pub async fn plan(
+    db: &mut Db,
+    texts: &mut HashMap<i64, OcrText>,
+    sets: &[String],
+    only: Option<&[i64]>,
+    limit: Option<i64>,
+    from_table: bool,
+) -> Result<Plan, String> {
+    let known = known_names(db).await?;
+    let rows = keep_only(candidates(db, sets, limit).await?, only);
+    if from_table {
+        let ids: Vec<i64> = rows.iter().map(|card| card.ct_id).collect();
+        table_texts(db, &ids, texts).await?;
+    }
+    let mut out = decide_all(rows, texts, &known);
     if db.notes_exist {
         out.stale_notes = notes::count_stale_artist(
             db,
@@ -536,8 +577,28 @@ on conflict (blueprint_id) do nothing"
     )
 }
 
+/// What the writer said while it wrote. Every line goes to stdout, because the
+/// standalone subcommand is read there, and the same lines are kept so a caller that
+/// files a log can put down what actually happened rather than a summary of it.
+#[derive(Debug, Default)]
+pub struct Echo {
+    lines: Vec<String>,
+}
+
+impl Echo {
+    pub fn say(&mut self, line: impl Into<String>) {
+        let line = line.into();
+        println!("{line}");
+        self.lines.push(line);
+    }
+
+    pub fn lines(&self) -> &[String] {
+        &self.lines
+    }
+}
+
 /// The inserts, chunked like the JS script. Returns how many rows went in.
-pub async fn apply(db: &mut Db, plan: &Plan) -> Result<usize, String> {
+pub async fn apply(db: &mut Db, plan: &Plan, echo: &mut Echo) -> Result<usize, String> {
     let artists = db.t("marketplace_blueprint_artists");
     let notes_table = db.t(crate::db::NOTES_TABLE);
     let sql = insert_sql(&artists);
@@ -576,14 +637,16 @@ pub async fn apply(db: &mut Db, plan: &Plan) -> Result<usize, String> {
             .await
             .map_err(|error| db.why("commit failed", error))?;
         inserted += mine;
-        println!(
+        echo.say(format!(
             "newset artists: inserted {inserted}/{}",
             plan.accepted.len()
-        );
+        ));
     }
     let noted = notes::write(db, &notes_table, &plan.notes).await?;
     let cleared = notes::clear_stale_artist(db, &notes_table, &artists).await?;
-    println!("newset artists: notes_written={noted} notes_cleared={cleared}");
+    echo.say(format!(
+        "newset artists: notes_written={noted} notes_cleared={cleared}"
+    ));
     Ok(inserted)
 }
 
@@ -592,7 +655,7 @@ pub async fn apply(db: &mut Db, plan: &Plan) -> Result<usize, String> {
 /// Called once, after the inserts, and only when something went in; no trigger is
 /// disabled to make the refresh cheap. Returns 1 when the function ran, 0 when it
 /// is not in this schema — the summary line's `refresh=` key.
-pub async fn refresh_counts(db: &mut Db, inserted: usize) -> Result<u8, String> {
+pub async fn refresh_counts(db: &mut Db, inserted: usize, echo: &mut Echo) -> Result<u8, String> {
     if inserted == 0 {
         return Ok(0);
     }
@@ -603,14 +666,14 @@ pub async fn refresh_counts(db: &mut Db, inserted: usize) -> Result<u8, String> 
         .await
         .map_err(|error| db.why("cannot look for the artist count refresh", error))?;
     if exists.is_none() {
-        println!("artist counts: function absent, not refreshed");
+        echo.say("artist counts: function absent, not refreshed");
         return Ok(0);
     }
     sqlx::query(&format!("select {call}"))
         .execute(&mut db.conn)
         .await
         .map_err(|error| db.why("the artist count refresh failed", error))?;
-    println!("artist counts: refreshed");
+    echo.say("artist counts: refreshed");
     Ok(1)
 }
 
@@ -1028,5 +1091,50 @@ on conflict (blueprint_id) do nothing"
         assert!(line.contains("note_no_ocr=1"), "{line}");
         assert!(line.ends_with("apply=false"), "{line}");
         assert!(plan.summary(true).ends_with("apply=true"));
+    }
+
+    fn artistless(ct_id: i64, set: &str) -> crate::worklist::Candidate {
+        crate::worklist::Candidate {
+            ct_id,
+            card_id: ct_id * 2,
+            name: "Sunkern".to_string(),
+            set_name: set.to_string(),
+            num: "12/99".to_string(),
+            expansion_id: 1,
+            code: "SVI".to_string(),
+            nationality: "western".to_string(),
+            object_key: Some(format!("cards/{ct_id}.webp")),
+        }
+    }
+
+    #[test]
+    fn a_card_that_is_not_on_the_list_gets_no_note_and_no_decision() {
+        // The night's OCR list is a few hundred cards; the artist-less book is
+        // tens of thousands. Deciding on the difference would write a `no_ocr`
+        // note about a card this run never opened, so `only` is what bounds it.
+        let book = known(&["Kouki Saitou"]);
+        let mut texts = HashMap::new();
+        texts.insert(7, record("attack 60\nIllus. Kouki Saitou\nweakness 2"));
+        let rows = vec![
+            artistless(7, "Scarlet Violet"),
+            artistless(8, "Scarlet Violet"),
+        ];
+
+        let whole = decide_all(rows.clone(), &texts, &book);
+        assert_eq!(whole.candidates, 2);
+        assert_eq!(whole.accepted.len(), 1);
+        assert_eq!(whole.notes.len(), 1, "{:?}", whole.notes);
+        assert_eq!(whole.notes[0].blueprint_id, 8);
+        assert_eq!(whole.notes[0].reason, notes::REASON_NO_OCR);
+
+        let tonight = decide_all(keep_only(rows.clone(), Some(&[7])), &texts, &book);
+        assert_eq!(tonight.candidates, 1);
+        let accepted: Vec<i64> = tonight.accepted.iter().map(|(id, _)| *id).collect();
+        assert_eq!(accepted, vec![7]);
+        assert!(tonight.notes.is_empty(), "{:?}", tonight.notes);
+
+        // `None` is the standalone subcommand: every candidate of the set stays.
+        assert_eq!(keep_only(rows.clone(), None).len(), 2);
+        assert!(keep_only(rows, Some(&[])).is_empty());
     }
 }

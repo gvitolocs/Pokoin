@@ -28,6 +28,14 @@ POKOIN_DAILY_MEM_DUMP="${POKOIN_DAILY_MEM_DUMP-5G}"
 POKOIN_DAILY_MEM_PICTURES="${POKOIN_DAILY_MEM_PICTURES-512M}"
 POKOIN_DAILY_MEM_PICTURE_SYNC="${POKOIN_DAILY_MEM_PICTURE_SYNC-384M}"
 POKOIN_DAILY_MEM_ARTWORK="${POKOIN_DAILY_MEM_ARTWORK-4800M}"
+# The newset nightly stage is off unless POKOIN_NEWSET_STAGE names it on, and its cap is not
+# measured yet: the stage has never run on a night of its own, so this is the 6G of the cards
+# stage it sits in front of, not a peak plus 25%. Set it from the first measured peak.
+POKOIN_DAILY_MEM_NEWSET="${POKOIN_DAILY_MEM_NEWSET-6G}"
+# The only stage with a CPU quota, and it is not measured either: the nightly is CPU OCR plus a
+# layout pass over the printings of one night, and the quota is what keeps it from taking the box
+# from the rest of the run. Set it empty and the stage gets no CPUQuota at all.
+POKOIN_DAILY_CPU_NEWSET="${POKOIN_DAILY_CPU_NEWSET-400%}"
 POKOIN_DAILY_MEM_CARDS="${POKOIN_DAILY_MEM_CARDS-6G}"
 POKOIN_DAILY_MEM_PRICES="${POKOIN_DAILY_MEM_PRICES-2G}"
 POKOIN_DAILY_MEM_SOLD="${POKOIN_DAILY_MEM_SOLD-8G}"
@@ -44,6 +52,15 @@ POKOIN_CT_SOLD_POKEMON_FROM="${POKOIN_CT_SOLD_POKEMON_FROM:-}"
 # alone in the stage after it. An override set to empty keeps the list: skipping the sold replay
 # is POKOIN_CT_SOLD=off, which skips both stages.
 POKOIN_CT_SOLD_GAMES_FIRST="${POKOIN_CT_SOLD_GAMES_FIRST:-palworld,union_arena,cyberpunk,sorcery,vanguard,gundam,star_wars,digimon,dragon_ball_super,flesh_and_blood,lorcana,riftbound,one_piece,yugioh}"
+# The newset binary of the nightly stage below, from the install that already carries the dump,
+# the price cache and the sold tool. POKOIN_CT_DUMP_HOME names that install (deploy-cardtrader-
+# dump.sh); with it unset the stage looks in the services path, and a binary that is not there
+# leaves the stage skipped rather than failed.
+if [[ -n "${POKOIN_CT_DUMP_HOME:-}" ]]; then
+  POKOIN_NEWSET_BIN="${POKOIN_NEWSET_BIN:-$POKOIN_CT_DUMP_HOME/current/pokoin-newset}"
+else
+  POKOIN_NEWSET_BIN="${POKOIN_NEWSET_BIN:-/home/nez/services/pokoin-cardtrader/current/pokoin-newset}"
+fi
 run_stamp=$(date -u +%Y%m%dT%H%M%SZ)
 # Per-run marker directory: the first action inside a scoped stage writes that stage's marker
 # here, which is how the runner knows the scope actually started the command rather than
@@ -190,6 +207,15 @@ no_start_marker() {
 # shellcheck disable=SC2016 # $$ and $1 expand inside the stage, when the wrapper runs, not here
 scope_marker_script='printf %s "$$" >"$1" 2>/dev/null; shift; exec "$@"'
 
+# POKOIN_DAILY_CPU_<STAGE> uppercased is how a stage asks for a CPU quota on its scope, and only a
+# stage that names one ever gets `-p CPUQuota=`: the arguments of every other stage's systemd-run
+# stay exactly what they were. Empty, or no such variable, means no quota.
+stage_cpu_quota() {
+  local var="POKOIN_DAILY_CPU_${1//-/_}"
+  var="${var^^}"
+  printf '%s' "${!var-}"
+}
+
 # run_stage <stage> <cap> -- <cmd> [args...]: start the stage's command exactly once, inside
 # its own memory-capped scope while scope mode is in use, and return the status that command
 # ended with, so a stage the kernel kills cannot reach the stages after it. No stage is ever
@@ -199,7 +225,7 @@ scope_marker_script='printf %s "$$" >"$1" 2>/dev/null; shift; exec "$@"'
 # uncapped stage is a programming error: it is refused with status 2 and named.
 # shellcheck disable=SC2317 # run_stage is invoked by every stage below.
 run_stage() {
-  local stage="$1" cap="$2" marker unit status=0
+  local stage="$1" cap="$2" marker unit status=0 cpu_quota
   shift 2
   [[ "${1:-}" == "--" ]] && shift
   if [[ -z "$cap" ]]; then
@@ -212,6 +238,11 @@ run_stage() {
     trap - TERM INT
   fi
   marker="$(scope_marker_path "$stage")"
+  # A stage that names a CPU quota adds it to the scope; an empty array adds nothing at all, so
+  # the launch of every other stage is the same command it always was.
+  cpu_quota="$(stage_cpu_quota "$stage")"
+  local -a cpu_args=()
+  [[ -n "$cpu_quota" ]] && cpu_args=(-p "CPUQuota=$cpu_quota")
   if use_scope; then
     unit="$(stage_unit "$stage")"
   else
@@ -238,7 +269,7 @@ run_stage() {
     "$@" &
   else
     systemd-run --user --scope --quiet --collect --slice="$POKOIN_DAILY_SLICE" \
-      --unit="$unit" -p MemoryMax="$cap" -p MemorySwapMax=0 -- \
+      --unit="$unit" -p MemoryMax="$cap" -p MemorySwapMax=0 "${cpu_args[@]}" -- \
       bash -c "$scope_marker_script" _ "$marker" "$@" &
   fi
   running_pid=$!
@@ -400,6 +431,22 @@ else
 fi
 (( artwork_result == 0 )) || result=1
 stage_args+=(--stage-result "artwork=$artwork_result")
+# The newset nightly: the printings the picture stages added today get their OCR rows, their
+# artist names and their artwork layout here, in one run of `pokoin-newset nightly` with --apply,
+# so nothing of this needs a manual step the morning after. Off by default and it says so, because
+# it writes the catalog: POKOIN_NEWSET_STAGE=on opts in. The stage is skipped, not failed, when
+# the binary is not installed, exactly as the cards stage below it. Its work lists, its OCR jsonl
+# and one log per step land under the run root, in newset/.
+newset_result=0
+if [[ "${POKOIN_NEWSET_STAGE:-off}" != on ]]; then
+  echo "run-all-cardtrader-daily: newset: skipped (POKOIN_NEWSET_STAGE=${POKOIN_NEWSET_STAGE:-off})" >&2
+elif [[ ! -x "$POKOIN_NEWSET_BIN" ]]; then
+  echo "run-all-cardtrader-daily: newset: skipped (not executable: $POKOIN_NEWSET_BIN)" >&2
+else
+  run_stage newset "$POKOIN_DAILY_MEM_NEWSET" -- "$POKOIN_NEWSET_BIN" nightly --run-root "$POKOIN_CATALOG_RUN_ROOT/newset" --repo "$PWD" --python "$AI_PYTHON" --device cpu --apply || newset_result=$?
+fi
+(( newset_result == 0 )) || result=1
+stage_args+=(--stage-result "newset=$newset_result")
 # Card pictures (BattleScan server-rs `scripts/daily-card-refresh.sh`, installed by its
 # install-card-refresh.sh): CDN faces that are a placeholder get the real picture from the
 # first source that has it, new and recovered cards are embedded into the scan index (swapped
