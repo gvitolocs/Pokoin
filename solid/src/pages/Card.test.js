@@ -878,30 +878,48 @@ test('a deep link honours only a known URL condition / language (PH-C051 N5)', (
   assert.doesNotMatch(page, /const cond = String\(searchParams\.condition \|\| ''\)\.toUpperCase\(\);/);
 });
 
-test('a 404 desk follows a moved card id before it says the card is missing', () => {
+test('a 404 desk hops once onto a moved card id before it says the card is missing', () => {
   const notFound = page.slice(
     page.indexOf('.catch((err) => {'),
     page.indexOf('if (!cached && !untrack(stubCard)) setError('),
   );
   assert.ok(notFound.includes('err.status === 404'), 'the 404 branch is the one under test');
-  // The read that knows the catalog moved the id runs before any not-found state.
-  assert.match(notFound, /fetchCanonicalPath\(cardId, \{ lang \}\)\.then\(\(path\) => \{/);
-  assert.match(notFound, /const moved = movedCardLocation\(cardId, path, \{ gameId: game\(\)\.id, search, hash \}\);/);
+  // Only this branch asks the moved read; the landing block keeps the strict one.
+  assert.match(notFound, /fetchCanonicalPath\(cardId, \{ lang, moved: true \}\)\.then\(\(path\) => \{/);
+  assert.match(notFound, /const moved = movedCardLocation\(cardId, path, \{ gameId: game\(\)\.id, search, hash, viaMove: reachedByMove \}\);/);
+  assert.equal((page.match(/moved: true/g) || []).length, 1, 'no other caller opts into a moved id');
+  assert.equal((page.match(/fetchCanonicalPath\(cardId, \{ lang \}\)/g) || []).length, 1, 'the landing block stays strict');
   // The only setError on this path sits inside missing(), so it is reached when the
-  // read says there is no other desk: after the fetch, never before it.
+  // read says there is no other desk.
   assert.equal(notFound.split('setError(').length - 1, 1);
   const missingBlock = notFound.match(/const missing = \(\) => \{[\s\S]*?\n        \};/)[0];
   assert.match(missingBlock, /setOwnerChoices\(owner\.choices\);/);
   assert.match(missingBlock, /setPage\(null\);/);
   assert.match(missingBlock, /setError\(err\.message \|\| 'Card not found\.'\);/);
-  const asked = notFound.indexOf('fetchCanonicalPath(cardId, { lang })');
-  const after = notFound.slice(asked);
-  assert.ok(after.includes('missing();') && after.includes('.catch(missing);'), 'both not-found exits follow the read');
   assert.match(notFound, /if \(!moved\) \{\n            missing\(\);/);
   assert.match(notFound, /\.catch\(missing\);/);
-  // The boot rewrites the address bar without a navigation, so a bar already at the
-  // target must reload the document; otherwise the router moves in place.
-  assert.match(notFound, /if \(cleanPath\(window\.location\.pathname\) === cleanPath\(moved\)\) window\.location\.replace\(moved\);/);
-  assert.match(notFound, /else replaceToCanonical\(path\);/);
+  // A late answer belongs to nobody once the desk is gone or moved to another card.
+  const after = notFound.slice(notFound.indexOf('fetchCanonicalPath(cardId, { lang, moved: true })'));
+  assert.match(after, /if \(disposed\) return;/);
+  assert.match(after, /if \(untrack\(\(\) => String\(props\.cardId\)\) !== cardId\) return;/);
+  assert.ok(
+    after.indexOf('if (disposed) return;') < after.indexOf('window.location.replace(moved);'),
+    'the guards run before the navigation',
+  );
+  assert.ok(
+    after.indexOf('if (untrack(() => String(props.cardId)) !== cardId) return;') < after.indexOf('window.location.replace(moved);'),
+    'the id check runs before the navigation',
+  );
+  // Exactly one navigation, always a document load: no in-app canonicalize here.
+  assert.equal((after.match(/window\.location\.replace\(moved\);/g) || []).length, 1);
+  assert.doesNotMatch(after, /replaceToCanonical/);
+  assert.doesNotMatch(after, /cleanPath\(/);
+  assert.match(after, /markCardMoveHop\(\);\n          window\.location\.replace\(moved\);/);
+  assert.match(page, /const reachedByMove = takeCardMoveHop\(\);/);
+  // Every sessionStorage touch is guarded: a browser without it just has no loop guard.
+  assert.match(page, /function takeCardMoveHop\(\) \{\n  try \{/);
+  assert.match(page, /const seen = window\.sessionStorage\.getItem\(CARD_MOVE_HOP\) === '1';\n    window\.sessionStorage\.removeItem\(CARD_MOVE_HOP\);\n    return seen;\n  \} catch \{/);
+  assert.match(page, /function markCardMoveHop\(\) \{\n  try \{\n    window\.sessionStorage\.setItem\(CARD_MOVE_HOP, '1'\);\n  \} catch \{/);
+  assert.equal((page.match(/window\.sessionStorage/g) || []).length, 3, 'no unguarded storage read');
   assert.match(page, /import \{ movedCardLocation, ownerGameChoice \} from '@market\/card-response\.js';/);
 });

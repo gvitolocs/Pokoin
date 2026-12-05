@@ -205,6 +205,28 @@ function offerCopies(rows) {
   return (rows || []).map((row) => ({ ...row }));
 }
 
+const CARD_MOVE_HOP = 'pokoin.card-move-hop';
+
+/** The hop marker of this document, taken once: a desk may follow a moved id only once. */
+function takeCardMoveHop() {
+  try {
+    const seen = window.sessionStorage.getItem(CARD_MOVE_HOP) === '1';
+    window.sessionStorage.removeItem(CARD_MOVE_HOP);
+    return seen;
+  } catch {
+    return false;
+  }
+}
+
+/** Leave the marker for the desk the reload below mounts, so it stops there. */
+function markCardMoveHop() {
+  try {
+    window.sessionStorage.setItem(CARD_MOVE_HOP, '1');
+  } catch {
+    // No session storage (private mode, blocked): the loop guard is simply absent.
+  }
+}
+
 /**
  * Card desk route. One desk per `lang:cardId`:
  * ‹ › and the version select remount it, which resets the per-card state the
@@ -256,6 +278,8 @@ export default function Card() {
 function CardDesk(props) {
   const cardId = untrack(() => String(props.cardId));
   const lang = untrack(() => props.lang);
+  // This document already hopped once onto a moved id: rule in card-response.js.
+  const reachedByMove = takeCardMoveHop();
   const location = useLocation();
   const [searchParams] = useSearchParams();
   const navigate = useGameNavigate();
@@ -486,20 +510,23 @@ function CardDesk(props) {
           setPage(null);
           setError(err.message || 'Card not found.');
         };
-        // Or this catalog moved the id to a newer card, and the URL read is the one
-        // that says so: the card counts as missing only once it names no other desk.
-        fetchCanonicalPath(cardId, { lang }).then((path) => {
+        // Or this catalog moved the id to a newer card, and the moved URL read is the
+        // one that says so: the card counts as missing once it names no other desk.
+        fetchCanonicalPath(cardId, { lang, moved: true }).then((path) => {
           if (disposed) return;
-          const moved = movedCardLocation(cardId, path, { gameId: game().id, search, hash });
+          // The desk moved on (an arrow, the version select) while the read was out:
+          // this answer belongs to a card nobody is looking at.
+          if (untrack(() => String(props.cardId)) !== cardId) return;
+          const moved = movedCardLocation(cardId, path, { gameId: game().id, search, hash, viaMove: reachedByMove });
           if (!moved) {
             missing();
             return;
           }
-          // The boot script rewrites the address bar without a navigation
-          // (market/public/card-url-boot.js), so the router can be behind the URL the
-          // page is at: when that URL already is the desk to end on, load the document.
-          if (cleanPath(window.location.pathname) === cleanPath(moved)) window.location.replace(moved);
-          else replaceToCanonical(path);
+          // One navigation, always a document load: the boot script may already have
+          // rewritten the bar without a navigation (market/public/card-url-boot.js), and
+          // the desk state was built for the id that 404'd.
+          markCardMoveHop();
+          window.location.replace(moved);
         }).catch(missing);
         return;
       }
