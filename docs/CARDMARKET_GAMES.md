@@ -119,6 +119,9 @@ pokoin-cardmarket-catalog prices --apply              # needs scripts/sql/126_ca
   (02:15 UTC; the guide is built around 00:45 UTC). Install the binary at
   `~/pokoin-cardmarket/current/` from an origin/main build.
 
+The order the buy button walks (stored link, one product id, a generated page) is
+[MARKET.md](MARKET.md), "Cardmarket link".
+
 Dry run 2026-10-16: 1,094 of 1,823 Cardmarket singles match catalog cards
 (every card of 11 sets, 90.9–97.9% of the other 6; the 25 left are tokens,
 core cards and misprint/corrected scans Cardmarket does not list), 532 new

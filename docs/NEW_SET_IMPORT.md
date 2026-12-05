@@ -551,7 +551,7 @@ split by reason, `unnoted`, `empty-row` (an artist row carrying no name),
 `no-ocr-row` (the western sets only, since the OCR pass reads nothing else),
 `no-layout`, `no-version` and `no-cm`. A card counts as linked when a stored
 printing link or a verified link exists, or its blueprint holds exactly one
-Cardmarket product id ([MARKET.md](MARKET.md), "Card URLs"). With no `--set` the
+Cardmarket product id ([MARKET.md](MARKET.md), "Cardmarket link"). With no `--set` the
 window is the sets imported in the last 60 days; an explicit `--set` reports that
 set however old its last import was. Exit 1 comes from one number, `unnoted`: a
 single with neither an artist nor an artist note means the pipeline stopped

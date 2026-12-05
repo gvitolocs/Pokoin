@@ -255,7 +255,7 @@ SPA and `/api/marketplace-home?v=rising-month` (Worker strips `?v=`).
 | Center | Sign in / List card | Sign in → `/auth`; signed-in List card POSTs with Firebase bearer |
 | Best Deal | Language / condition | Always enabled (all langs / conditions). Filters Best Deal when listings exist; seeds List your card |
 | Best Deal | Add to cart / Unavailable | Native listing → local cart then `/cart` |
-| Best Deal | Silver CT / CM / VT | Unsigned → `/auth`. Signed-in unlock `POST /api/unlock-silver` (20 site PKN). Silver can paint from `localStorage pokoin.auth.session` (`auth-session.js`) before Firebase returns. Silver: **CT** leftover `cardtrader.com/en/cards/{ct_id}` via `window.open` noreferrer (Sanji `818358` → `409179`; no pokoin 302 in the tab). **CM** JSON URL then `window.open` noreferrer (Pokemon stored/product, else Singles `{name} {collector}` like VT `dawn 129`; OP `/en/OnePiece/Products/Search`; RB `/en/Riftbound/Products/Search`). Do not fetch cardmarket.com from Oracle/nezopt (Cloudflare 403). **VT** Vinted `search_text`: Pokemon `{name} {collector}` (`Gumshoos 184`; name-only → 500+) plus `catalog[]=4824` (Hobby e collezionismo). OP `One Piece Card Game {name} {number}`. RB `Riftbound TCG {name} {number}`. Skip English set names (Vinted AND + IT titles). All three pills `window.open(..., 'noopener,noreferrer')` so CT/CM/VT see a direct visit, not pokoin.com. Do not cloak as Google. Pills: CardTrader light blue, Cardmarket dark blue (`#1a4f9c`), Vinted dark green. |
+| Best Deal | Silver CT / CM / VT | Unsigned → `/auth`. Signed-in unlock `POST /api/unlock-silver` (20 site PKN). Silver can paint from `localStorage pokoin.auth.session` (`auth-session.js`) before Firebase returns. Silver: **CT** leftover `cardtrader.com/en/cards/{ct_id}` via `window.open` noreferrer (Sanji `818358` → `409179`; no pokoin 302 in the tab). **CM** JSON URL then `window.open` noreferrer (Pokemon stored/product, else Singles `{name} {collector}` like VT `dawn 129`; OP `/en/OnePiece/Products/Search`; RB `/en/Riftbound/Products/Search`). The order that URL is chosen in: **Cardmarket link** below. Do not fetch cardmarket.com from Oracle/nezopt (Cloudflare 403). **VT** Vinted `search_text`: Pokemon `{name} {collector}` (`Gumshoos 184`; name-only → 500+) plus `catalog[]=4824` (Hobby e collezionismo). OP `One Piece Card Game {name} {number}`. RB `Riftbound TCG {name} {number}`. Skip English set names (Vinted AND + IT titles). All three pills `window.open(..., 'noopener,noreferrer')` so CT/CM/VT see a direct visit, not pokoin.com. Do not cloak as Google. Pills: CardTrader light blue, Cardmarket dark blue (`#1a4f9c`), Vinted dark green. |
 | Shop | Sort / condition / language | Client filter of native listings; one header row |
 | Shop | Listing row | Adds that offer to the local cart. Your own row is not a buy; it has trash to cancel that listing (`PATCH` `status=inactive`). Username opens `/marketplace/{lang}/users/{username}`. Condition uses CardTrader colors; language and seller-country are flags. |
 | Desk | Related cards | At most **12** priced tiles (`RelatedCards.jsx`). Same-name printings stay on the rail above Shop. |
@@ -340,6 +340,48 @@ bulk put` on the Free plan. `pokoin.com/card-images/*` stays on
 
 The card page still replaces the URL with the canonical path when a
 request reaches the SPA without a slug.
+
+---
+
+## Cardmarket link
+
+`GET /api/cardmarket-redirect?id={publicId}` answers one Cardmarket address for a
+card; `GET /api/cardmarket-matches` returns that address as `primary` plus every
+stored address as `matches` (the pill opens a chooser when `matches` holds more
+than one). Both run one resolver,
+`pokoin-rust/crates/external/src/cardmarket.rs`. Nothing server-side fetches
+cardmarket.com — from this datacenter that is a Cloudflare **403**; the buyer's
+browser is what opens the address.
+
+The resolver takes the first tier that answers.
+
+| Tier | Address | Source |
+| --- | --- | --- |
+| Stored link | `…/{locale}/{Game}/Products/Singles/<set>/<card>` | `public.pokoin_printing_cm_links.cm_url` for the public `card_id`, then `public.marketplace_cm_verified_links` (`confidence` `verified` / `manual`) and `public.marketplace_cm_product_parsing` (`match_status` `verified` / `manual`) for the leftover `blueprint_id`. Requested locale, else `en`; newest `verified_at` first. How those rows get written: [CARDMARKET_GAMES.md](CARDMARKET_GAMES.md). |
+| One product id | `…/{locale}/{Game}/Products?idProduct=<id>` | The confirmed blueprint's `card_market_ids` (`public.pokoin_pokemon_blueprints`, `marketplace_{game}.cardtrader_blueprints`) holding **exactly one** id. Two or more answer nothing here — which product is this printing is not ours to pick. |
+| Generated | A search page: `…/Pokemon/Products/Singles?searchMode=v2&idCategory=51&…&searchString=<name> <number>`; other games `…/{Game}/Products/Search?searchString=<name> <number>`. A Pokémon card whose set the rules rows name gets the exact `/Products/Singles/<set>/<card>` page instead (below). | A search page is a results page, never a product page. Pokémon drops the mechanic words (`mega`, `ex`, `gx`, `vmax`, `vstar`, `LV.X`, `BREAK`, `prime`) and the punctuation from the name. Battle Spirits Saga and Weiss Schwarz search the name alone: their Cardmarket product names carry no number. |
+
+Product ids are read only for a blueprint the catalog confirmed; a request id is
+never treated as one, because a public `card_id` is twice the leftover id.
+A Pokémon Misprints card is a **409**: Cardmarket has no dedicated Misprints
+singles section.
+
+Nothing composes a set-code address from the catalog alone. The Cardmarket
+expansion slug, the set code and the collector number all come from stored rows —
+a verified or manual `public.marketplace_cm_expansion_rules` row read by the
+lookup, or the bundled table in
+`pokoin-rust/crates/external/src/fixtures/cardmarket/tables.json` — and a set with
+no such row falls to the search page.
+
+The one derived part is the marker of a repeated name. Cardmarket numbers the
+printings that share a name `-V1`, `-V2` …, and that order is Cardmarket's: our
+catalogue does not hold it. `marketplace_card_versions.product_variant` holds it
+where a verified row wrote it. The candidate builder otherwise counts the
+same-name printings in collector order and tries that as the marker
+(`inferred_product_variant`, `fixtures/cardmarket/baseQuery.sql`) — a guess at
+someone else's numbering. Trust a `-V` address only where `product_variant` is
+stored; `scripts/check-new-set.py` counts a link that is only a search page as
+MISSING for the same reason.
 
 ---
 
