@@ -194,6 +194,8 @@ export default function Search() {
     setMoreBusy(value);
   };
   let stopRestore = () => {};
+  // The last request's read, set by the search effect and kept for `Try again`.
+  let reload = null;
 
   function putCards(next) {
     cardsNow = next;
@@ -425,12 +427,20 @@ export default function Search() {
       setLoading(false);
     };
 
-    if (hot?.data) {
-      deliver(hot.data, hot.count).catch(fail);
-    } else {
+    // The read, kept callable: `Try again` asks the same request again with the
+    // filter chips as the visitor left them. Re-running the effect is not a
+    // retry — it would reset them. A retry never re-awaits the warmed page whose
+    // read failed; it asks the API.
+    reload = (retry) => {
+      if (state.cancelled) return;
+      const warm = retry ? null : hot;
+      if (warm?.data) {
+        deliver(warm.data, warm.count).catch(fail);
+        return;
+      }
       setLoading(true);
       putCards([]);
-      putTotal(hot?.count || 0);
+      putTotal(warm?.count || 0);
       // Singles: the resolved set's rows lead, then the popup's recall union
       // (search-recall.js), so "View all N" lists the N printings it counted.
       const setOnly = aware && req.tab !== 'singles';
@@ -438,11 +448,12 @@ export default function Search() {
         ? rank.fetchSetAwareCards(queryParts, { fetchSearch, lang: req.lang }).then((rows) => ({ cards: rows, hasMore: false }))
         : aware
           ? fetchSearchRecall({ query: req.query, offset: 0, limit: PAGE, lang: req.lang, ...fetchOpts, head: () => rank.fetchSetAwareCards(queryParts, { fetchSearch, lang: req.lang }) })
-          : (hot?.promise || fetchPage(0));
+          : (warm?.promise || fetchPage(0));
       pending
-        .then((data) => deliver(data, setOnly ? data?.cards?.length : (payloadTotal(data) ?? hot?.count)))
+        .then((data) => deliver(data, setOnly ? data?.cards?.length : (payloadTotal(data) ?? warm?.count)))
         .catch(fail);
-    }
+    };
+    reload();
     return cleanup;
   });
 
@@ -574,7 +585,8 @@ export default function Search() {
                 <strong>{results.sellers.length.toLocaleString('en-US')}</strong> sellers
               </Show>
             </Match>
-            <Match when={!results.cards.length}>
+            <Match when={!results.cards.length && error()}>Search unavailable.</Match>
+            <Match when={!results.cards.length && !error()}>
               {tab() === 'product' ? 'No products match that search.' : 'No cards match that search.'}
             </Match>
             <Match when={filtersOn()}>
@@ -653,6 +665,14 @@ export default function Search() {
               </For>
             </ul>
           </Show>
+        </Match>
+        <Match when={!loading() && !results.cards.length && error()}>
+          {/* A read that never answered is not a search that found nothing, so it
+              is not filed under the empty state: it names itself and asks again. */}
+          <EmptyDesk title="Search unavailable" lede="Pokoin could not read this search. Nothing here says there is nothing to find.">
+            <button class="btn" type="button" data-testid="search-retry" onClick={() => reload?.(true)}>Try again</button>
+            <a class="btn ghost" href={gameHref(marketUrl('/marketplace'))}>Browse marketplace</a>
+          </EmptyDesk>
         </Match>
         <Match when={!loading() && !results.cards.length && !error()}>
           <EmptyDesk title={emptyTitle()} lede={emptyLede()}>
