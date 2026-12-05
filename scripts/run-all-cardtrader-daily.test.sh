@@ -1014,6 +1014,7 @@ fi
   || fail "newset on: flags, slice or unit: $newset_line"
 [[ "$newset_line" == *"-p MemoryMax=6G -p MemorySwapMax=0 -p CPUQuota=400% -- "* ]] \
   || fail "newset on: not capped at 6G with a 400% quota: $newset_line"
+# shellcheck disable=SC2016 # the literal wrapper: its $$ and $1 expand inside the stage, not here
 [[ "$newset_line" == *'-- bash -c printf %s "$$" >"$1" 2>/dev/null; shift; exec "$@" _ '* ]] \
   || fail "newset on: not started through the marker wrapper: $newset_line"
 newset_payload="${newset_line#* -- bash -c }" newset_payload="${newset_payload#* _ }"
