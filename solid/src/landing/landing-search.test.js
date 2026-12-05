@@ -123,6 +123,18 @@ test('the idle warm is the first Popular chip only', () => {
   assert.match(island, /landing\.warmPopular\(query, \{ thumbs: true \}\)/);
 });
 
+test('a quiet warm hydrates the caches and asks for no pictures', () => {
+  // Catalog hydration was the one place a thumbs-less warm still reached for
+  // images, so the guard sits on the preload itself and the flag travels with
+  // the warm rather than with a global.
+  assert.match(box, /function hydrateTarget\(live, target, lang, \{ signal \} = \{\}, thumbs = true\) \{/);
+  assert.match(box, /if \(thumbs\) preloadSuggestThumbs\(collectPrintingThumbUrls\(live\.groupsFromCards\(cards\), suggestThumbSrc\)\)/);
+  // Only the prewarm passes the flag. Typing passes nothing, so the popup's own
+  // rows keep their thumbnails exactly as they did.
+  assert.equal((box.match(/hydrateTarget\(live, target, lang, \{ signal[^}]*\}, thumbs\)/g) || []).length, 1);
+  assert.match(box, /hydrateTarget\(live, target, lang, \{ signal \}\)\s*\.then/);
+});
+
 test('the title-language picker does not navigate away from the landing', () => {
   for (const lang of ['jp', 'it', 'en']) {
     assert.equal(searchLanguageNavigationPath('/marketplace', lang), '/marketplace');
@@ -138,7 +150,7 @@ test('a Popular chip is warmed ahead and fills the box in one update', () => {
   assert.match(box, /pageUniverse\(live, q, \{ lang, print, signal: controller\.signal \}\),/);
   // Catalog hydration and row warming are shared too.
   assert.match(box, /for \(const target of catalogTargets\(live, text, lang\)\) \{\s*hydrateTarget\(live, target, lang, \{ signal \}\)/);
-  assert.match(box, /\.\.\.catalogTargets\(live, q, lang\)\.map\(\(target\) => hydrateTarget\(live, target, lang, \{ signal: controller\.signal \}\)/);
+  assert.match(box, /\.\.\.catalogTargets\(live, q, lang\)\.map\(\(target\) => hydrateTarget\(live, target, lang, \{ signal: controller\.signal \}, thumbs\)/);
   assert.match(box, /warmRows\(rows, rotatePreload\.length \? rows\.concat\(rotatePreload\) : rows\);/);
   // The results total is asked for with the same options as the popup's count.
   assert.match(box, /prefetchSearchPage\(q, lang, \{ fetchSearchPage: fetchSearchRecall, tab, printLang: print, signal: controller\.signal \}\)/);
