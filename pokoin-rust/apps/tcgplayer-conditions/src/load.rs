@@ -292,9 +292,11 @@ pub fn cents(raw: &str) -> Option<i64> {
         .checked_add(tenths * 10)?
         .checked_add(hundredths)?;
     if digits.get(2).is_some_and(|digit| *digit >= b'5') {
-        value += 1;
+        // A price already at the top of `i64` has no cent above it to round into, and
+        // the same is true of the sign below: an absurd string is not a price.
+        value = value.checked_add(1)?;
     }
-    Some(sign * value)
+    Some(sign.checked_mul(value)?)
 }
 
 /// The text of a JSON scalar: a string as written, a number as printed. The
@@ -830,6 +832,9 @@ mod tests {
             ".",
             "-",
             "123456789012345678901234567890",
+            // `i64::MAX` cents exactly, and a third digit that asks for one more: the
+            // round has nowhere to go, so this is not a price the loader can hold.
+            "92233720368547758.075",
         ] {
             assert_eq!(cents(raw), None, "{raw} is not a price it can hold");
         }
