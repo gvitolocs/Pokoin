@@ -93,8 +93,10 @@ impl Options {
         self.repo.join("scripts").join(name).display().to_string()
     }
 
-    /// `--limit` goes to every step that has one, so the one number the caller
-    /// gave bounds the whole night rather than the first step of it.
+    /// Only the two work lists: `--limit` bounds the night, and a list cut there is
+    /// the whole run after it, because every step after a list reads that file. The
+    /// scripts would otherwise cut the same list a second time, and a number they
+    /// were handed would mean something other than the night the caller sized.
     fn push_limit(&self, args: &mut Vec<String>) {
         if let Some(n) = self.limit {
             args.push("--limit".to_string());
@@ -174,7 +176,7 @@ pub fn worklist_ocr_step(options: &Options) -> Step {
 /// already read them. The script's `latest_ocr_rows` skips a file that is not there,
 /// so the first night needs no empty jsonl made ahead of it.
 pub fn ocr_step(options: &Options) -> Step {
-    let mut args = vec![
+    let args = vec![
         options.script("western-gpu-ocr.py"),
         "--csv".to_string(),
         string(&options.csv()),
@@ -187,7 +189,6 @@ pub fn ocr_step(options: &Options) -> Step {
         "--also-done".to_string(),
         string(&options.jsonl()),
     ];
-    options.push_limit(&mut args);
     Step {
         name: STEP_OCR,
         subject: None,
@@ -204,7 +205,6 @@ pub fn import_step(options: &Options) -> Step {
         "--jsonl".to_string(),
         string(&options.jsonl()),
     ];
-    options.push_limit(&mut args);
     options.push_apply(&mut args);
     Step {
         name: STEP_IMPORT,
@@ -227,7 +227,6 @@ pub fn artists_steps(options: &Options, sets: &[String]) -> Vec<Step> {
                 "--set".to_string(),
                 set.clone(),
             ];
-            options.push_limit(&mut args);
             options.push_apply(&mut args);
             Step {
                 name: STEP_ARTISTS,
@@ -274,7 +273,6 @@ pub fn layout_step(options: &Options) -> Step {
     if options.device != "gpu" {
         args.push("--no-gpu".to_string());
     }
-    options.push_limit(&mut args);
     options.push_apply(&mut args);
     Step {
         name: STEP_LAYOUT,
@@ -532,7 +530,9 @@ async fn step_artists(
         texts,
         &[set.to_string()],
         Some(only),
-        options.limit,
+        // No limit: the list this set came from was cut by the work list already, and
+        // cutting the per-set decisions again would drop cards the night had read.
+        None,
         false,
     )
     .await?;
@@ -1026,16 +1026,31 @@ mod tests {
     }
 
     #[test]
-    fn the_limit_reaches_every_step_that_has_one() {
+    fn the_limit_bounds_the_night_at_its_two_work_lists() {
         let mut opts = options(true);
         opts.limit = Some(50);
         let steps = plan(&opts, 4, &["X".to_string()], 2);
         assert_eq!(steps.len(), 6);
-        for step in &steps {
-            let joined = step.args.join(" ");
-            assert!(joined.contains("--limit 50"), "{}: {joined}", step.label());
+        // The two lists are where the night is cut. Every step after a list reads the
+        // file that list wrote, so the cut the caller sized is already in it, and a
+        // second `--limit` would cut the same list again.
+        for name in [STEP_WORKLIST_OCR, STEP_WORKLIST_LAYOUT] {
+            let step = steps.iter().find(|step| step.name == name).expect(name);
+            assert!(
+                step.args.join(" ").contains("--limit 50"),
+                "{name}: {:?}",
+                step.args
+            );
         }
-        // No limit given is no limit passed: the steps run uncut.
+        for name in [STEP_OCR, STEP_IMPORT, STEP_ARTISTS, STEP_LAYOUT] {
+            let step = steps.iter().find(|step| step.name == name).expect(name);
+            assert!(
+                !step.args.iter().any(|arg| arg == "--limit"),
+                "{name} was handed the cut it should read whole: {:?}",
+                step.args
+            );
+        }
+        // No limit given is no limit passed: the lists run uncut.
         for step in &planned(false) {
             assert!(
                 !step.args.iter().any(|arg| arg == "--limit"),
