@@ -66,11 +66,27 @@ pub fn worker_query(query: &[(String, String)]) -> String {
         .join("&")
 }
 
+/// Which recognition worker answered. Only these labels reach a response.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WorkerRole {
+    Primary,
+    Fallback,
+}
+
+impl WorkerRole {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            WorkerRole::Primary => "primary",
+            WorkerRole::Fallback => "fallback",
+        }
+    }
+}
+
 /// One worker reply, passed through by the route.
 pub struct WorkerReply {
     pub status: u16,
     pub content_type: String,
-    pub worker: &'static str,
+    pub worker: WorkerRole,
     pub body: Bytes,
 }
 
@@ -184,12 +200,12 @@ impl RecognitionClient {
     ) -> ApiResult<WorkerReply> {
         let qs = worker_query(query);
         let path = if qs.is_empty() { route.to_string() } else { format!("{route}?{qs}") };
-        let mut attempts: Vec<(&'static str, String, Duration)> = Vec::new();
+        let mut attempts: Vec<(WorkerRole, String, Duration)> = Vec::new();
         if self.primary_available() {
-            attempts.push(("nezopt", self.primary.clone(), self.primary_timeout));
+            attempts.push((WorkerRole::Primary, self.primary.clone(), self.primary_timeout));
         }
         if !self.fallback.is_empty() {
-            attempts.push(("pi", self.fallback.clone(), self.fallback_timeout));
+            attempts.push((WorkerRole::Fallback, self.fallback.clone(), self.fallback_timeout));
         }
         if attempts.is_empty() {
             return Err(ApiError::unavailable(
@@ -198,33 +214,33 @@ impl RecognitionClient {
         }
         let last_index = attempts.len() - 1;
         let mut last_error = String::from("No recognition worker answered.");
-        for (index, (name, base, timeout)) in attempts.iter().enumerate() {
+        for (index, (role, base, timeout)) in attempts.iter().enumerate() {
             match self
                 .call(base, &path, method, body.clone(), content_type, client_ip, *timeout)
                 .await
             {
                 Ok((status, content_type, bytes)) => {
                     if status >= 500 && index != last_index {
-                        last_error = format!("{name} answered {status}");
-                        if *name == "nezopt" {
+                        last_error = format!("{} answered {status}", role.as_str());
+                        if *role == WorkerRole::Primary {
                             self.primary_down_until
                                 .store(now_ms() + self.cooldown.as_millis() as u64, Ordering::Relaxed);
                         }
                         continue;
                     }
-                    if *name == "nezopt" {
+                    if *role == WorkerRole::Primary {
                         self.primary_down_until.store(0, Ordering::Relaxed);
                     }
                     return Ok(WorkerReply {
                         status,
                         content_type,
-                        worker: name,
+                        worker: *role,
                         body: bytes,
                     });
                 }
                 Err(error) => {
                     last_error = error;
-                    if *name == "nezopt" {
+                    if *role == WorkerRole::Primary {
                         self.primary_down_until
                             .store(now_ms() + self.cooldown.as_millis() as u64, Ordering::Relaxed);
                     }
@@ -253,12 +269,15 @@ impl RecognitionClient {
                 Err(error) => json!({ "ok": false, "error": clean_text(Some(&error.to_string()), 120) }),
             }
         };
-        let (nezopt, pi) = tokio::join!(
+        let (primary, fallback) = tokio::join!(
             probe(self.primary.clone(), self.http.clone()),
             probe(self.fallback.clone(), self.http.clone())
         );
-        let ok = nezopt["ok"] == json!(true) || pi["ok"] == json!(true);
-        (ok, json!({ "ok": ok, "workers": { "nezopt": nezopt, "pi": pi } }))
+        let ok = primary["ok"] == json!(true) || fallback["ok"] == json!(true);
+        (
+            ok,
+            json!({ "ok": ok, "workers": { "primary": primary, "fallback": fallback } }),
+        )
     }
 }
 
