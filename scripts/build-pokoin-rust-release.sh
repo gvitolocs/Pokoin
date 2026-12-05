@@ -56,17 +56,10 @@ git -C "$SRC" checkout -q --detach --force "$COMMIT"
 git -C "$SRC" clean -q -ffdx
 [[ "$(git -C "$SRC" rev-parse HEAD)" == "$COMMIT" ]] || die "checkout is not at $SHORT"
 
-cap_target() {
-  local dir="$1" gb
-  [[ -d "$dir" ]] || return 0
-  gb=$(( $(du -xsk -- "$dir" | cut -f1) / 1024 / 1024 ))
-  if (( gb > MAX_GB )); then
-    echo "build-pokoin-rust-release: $dir is ${gb} GB (> ${MAX_GB}); wiping it" >&2
-    rm -rf -- "$dir"
-  fi
-}
-cap_target "$X86"
-cap_target "$ARM"
+# shellcheck source=/dev/null
+source "$root/scripts/lib/cap-target.sh"
+cap_target "$X86" "$MAX_GB"
+cap_target "$ARM" "$MAX_GB"
 
 # shellcheck disable=SC1091
 source "$HOME/.cargo/env"
