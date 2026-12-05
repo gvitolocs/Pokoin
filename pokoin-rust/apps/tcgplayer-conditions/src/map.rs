@@ -12,10 +12,12 @@
 //! a card that owns two products yields two lines.
 //!
 //! A line this command cannot use is counted, never fatal: one broken line must
-//! not cost the walk the eleven hundred it got right. The one thing it refuses is
-//! a file with nothing loadable in it, because that is the shape of a watchlist
-//! job that failed upstream, and a map written from it would silently walk
-//! nothing.
+//! not cost the walk the eleven hundred it got right. The two things it refuses
+//! are a file with nothing loadable in it — the shape of a watchlist job that
+//! failed upstream — and a watchlist that was read with not one product among its
+//! cards, which is the shape of the links table answering nothing. Either one ends
+//! with an empty map, and an empty map written over the last good one is a day the
+//! walk silently does not run.
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -175,6 +177,19 @@ fn linked(rows: Vec<(i64, i64)>) -> HashMap<i64, Vec<i64>> {
     links
 }
 
+/// Why a run writes nothing, and nothing when it has a map to write: cards were read
+/// and not one of them came out with a product. The map is the walk's entire day, so
+/// an empty one is not worth the file it would replace — the last good run's list
+/// stays on disk and the unit fails, which is what sends the mail. A watchlist that
+/// named no card at all is refused before this point, and never reaches it.
+fn refusal(read: usize, written: usize) -> Option<&'static str> {
+    if read > 0 && written == 0 {
+        Some("no card of the watchlist has an active product link")
+    } else {
+        None
+    }
+}
+
 async fn run(args: &Args) -> anyhow::Result<Summary> {
     let text = tokio::fs::read_to_string(&args.watchlist)
         .await
@@ -211,11 +226,19 @@ async fn run(args: &Args) -> anyhow::Result<Summary> {
         })
         .collect::<Vec<_>>();
     let (lines, without) = mapping(&watchlist.cards, &linked(rows));
-    let body = if lines.is_empty() {
-        String::new()
-    } else {
-        format!("{}\n", lines.join("\n"))
-    };
+    // A map of nothing at all is the one thing the walk must not be handed: the
+    // list of the last good run is the better file to leave where it is, and the
+    // failing exit is what sends the mail.
+    if let Some(reason) = refusal(watchlist.cards.len(), lines.len()) {
+        return Err(anyhow!(
+            "{reason}: {} cards read, {} left as it is",
+            watchlist.cards.len(),
+            args.out.display(),
+        ));
+    }
+    // Past that refusal the map has a line in it, so what lands on disk is never the
+    // empty file this command exists to refuse.
+    let body = format!("{}\n", lines.join("\n"));
     write_atomic(&args.out, body).await?;
     Ok(Summary {
         read: watchlist.cards.len(),
@@ -456,6 +479,26 @@ mod tests {
         let (none, without) = mapping(&cards, &HashMap::new());
         assert!(none.is_empty());
         assert_eq!(without, 3, "no card found a product");
+    }
+
+    /// The decision of a run, told without a database: cards read and no product
+    /// written is the one count that may not replace `--out`. Every other one writes,
+    /// the empty watchlist included — a file that named no card is refused on the file
+    /// itself, before the links table is asked anything.
+    #[test]
+    fn an_empty_map_is_refused_and_every_other_count_writes() {
+        assert_eq!(
+            refusal(340, 0),
+            Some("no card of the watchlist has an active product link"),
+            "cards in, nothing out: the walk would be handed an empty day",
+        );
+        for (read, written) in [(0, 0), (1, 1), (1, 4), (340, 1), (340, 1200)] {
+            assert_eq!(
+                refusal(read, written),
+                None,
+                "{read} read, {written} written"
+            );
+        }
     }
 
     #[test]
