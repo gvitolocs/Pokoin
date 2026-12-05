@@ -358,6 +358,62 @@ grep -Eq "^installsrc $record_sha $stage_re/[0-9]+/$record_re\$" "$LOG" \
 no_values "writer record"
 no_stage_left "writer record"
 
+# The alerts step makes POKOIN_SENTINEL_IMMEDIATE in the host's alerts.env match writer-run keys. Fixtures only.
+wr_old='^pods\.(no-ready|restarted|over-memory)'
+wr_file="$home/.config/pokoin/alerts.env"
+wr_bak="$wr_file.before-writer-run"
+wr_fixture() { # <value text as written after the =>
+  good_cfg
+  printf '%s\n' 'POKOIN_HC_PING_KEY=marker-fake-credential' "POKOIN_SENTINEL_IMMEDIATE=$1" 'POKOIN_HC_SLUG_PREFIX=nezopt-' >"$wr_file"
+  chmod 600 "$wr_file"; rm -f "$wr_bak"
+  sed -e '/^POKOIN_SENTINEL_IMMEDIATE=/d' "$wr_file" >"$tmp/wr-others"
+}
+wr_others_same() { # <label>
+  sed -e '/^POKOIN_SENTINEL_IMMEDIATE=/d' "$wr_file" | cmp -s - "$tmp/wr-others" || fail "$1: another line changed"
+}
+wr_quiet() { # <label>
+  ! grep -q 'marker' "$tmp/out" || fail "$1: output shows a line"
+  ! grep -Fq -e 'pods\.' -e 'no-ready' -e '^writer-run' "$tmp/out" || fail "$1: output shows a value"
+  [[ "$(grep -c '^== alerts.env:' "$tmp/out")" == 1 ]] || fail "$1: not one line for the case"
+}
+wr_unquoted() {
+  wr_fixture "$wr_old"
+  run "$sd/install-ops-nezopt.sh" alerts
+  [[ "$rc_out" == 0 ]] || fail "writer-run immediate (a): alerts failed ($(cat "$tmp/out"))"
+  [[ "$(grep '^POKOIN_SENTINEL_IMMEDIATE=' "$wr_file")" == "POKOIN_SENTINEL_IMMEDIATE=$wr_old"'|^writer-run\.' ]] || fail "writer-run immediate (a): line not extended"
+  wr_others_same "writer-run immediate (a)"
+  [[ "$(stat -c %a "$wr_file")" == 600 && "$(stat -c %a "$wr_bak")" == 600 ]] || fail "writer-run immediate (a): mode"
+  grep -qxF "POKOIN_SENTINEL_IMMEDIATE=$wr_old" "$wr_bak" || fail "writer-run immediate (a): backup lacks the old value"
+  grep -qx 'POKOIN_HC_PING_KEY=marker-fake-credential' "$wr_bak" || fail "writer-run immediate (a): backup lacks the other lines"
+  wr_quiet "writer-run immediate (a)"
+  no_stage_left "writer-run immediate (a)"
+}
+wr_unquoted
+# (b) a double-quoted value takes the addition inside the quotes.
+wr_fixture "\"$wr_old\""
+run "$sd/install-ops-nezopt.sh" alerts
+[[ "$rc_out" == 0 ]] || fail "writer-run immediate (b): alerts failed"
+[[ "$(grep '^POKOIN_SENTINEL_IMMEDIATE=' "$wr_file")" == "POKOIN_SENTINEL_IMMEDIATE=\"$wr_old"'|^writer-run\."' ]] || fail "writer-run immediate (b): not inside the quotes"
+wr_others_same "writer-run immediate (b)"
+[[ "$(stat -c %a "$wr_file")" == 600 && "$(stat -c %a "$wr_bak")" == 600 ]] || fail "writer-run immediate (b): mode"
+wr_quiet "writer-run immediate (b)"
+# (c) a second run changes nothing.
+before="$(sha256sum "$wr_file" "$wr_bak")"
+run "$sd/install-ops-nezopt.sh" alerts
+[[ "$rc_out" == 0 ]] || fail "writer-run immediate (c): second alerts failed"
+[[ "$(sha256sum "$wr_file" "$wr_bak")" == "$before" ]] || fail "writer-run immediate (c): a second run changed a file"
+wr_quiet "writer-run immediate (c)"
+# (d) without the variable the file is unchanged and no backup is made.
+good_cfg
+printf '%s\n' 'POKOIN_HC_PING_KEY=marker-fake-credential' '# POKOIN_SENTINEL_IMMEDIATE=commented' >"$wr_file"; chmod 600 "$wr_file"; rm -f "$wr_bak"
+before="$(sha256sum <"$wr_file")"
+run "$sd/install-ops-nezopt.sh" alerts
+[[ "$rc_out" == 0 ]] || fail "writer-run immediate (d): alerts failed"
+[[ "$(sha256sum <"$wr_file")" == "$before" && ! -e "$wr_bak" ]] || fail "writer-run immediate (d): file changed or backup made"
+wr_quiet "writer-run immediate (d)"
+# (e) no temp file is left behind.
+! compgen -G "$home/.config/pokoin/.alerts.env.*" >/dev/null || fail "writer-run immediate: a temp file was left"
+
 # A newly created alerts.env names the two mail keys only in comments, so it defines neither key (key names only,
 # never an address) and cannot shadow a later file. The template is captured from the ssh stub's stdin.
 mkdir -p "$home/.config/pokoin"

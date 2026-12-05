@@ -65,6 +65,62 @@ dropin() { # unit
   vinstall -D -m 644 "$ops/$1.d-alerts.conf" "$units/$1.d/alerts.conf"
 }
 
+# Makes POKOIN_SENTINEL_IMMEDIATE in the host's alerts.env match writer-run keys, so a writer that differs from its
+# record is mailed at once. The line is found the way tools/pokoin-ops/src/env.rs reads it (first one wins, optional
+# "export ", optional matching quotes). Unset, or an empty value (an empty regex matches every key), already mails every
+# critical finding at once. Prints one line naming the case; never the file, a line of it, or a value.
+writer_run_immediate() {
+  local f="$cfg/alerts.env" bak="$cfg/alerts.env.before-writer-run" add='|^writer-run\.'
+  local re='^([[:space:]]*(export[[:space:]]+)?POKOIN_SENTINEL_IMMEDIATE[[:space:]]*=)(.*)$'
+  local line n=0 hit=0 v lead trail q inner tmp mode
+  [[ -f "$f" ]] || return 0
+  while IFS= read -r line || [[ -n "$line" ]]; do
+    n=$((n + 1))
+    if [[ $line =~ $re ]]; then hit=$n; v="${BASH_REMATCH[3]}"; break; fi
+  done <"$f"
+  if ((!hit)); then
+    say "alerts.env: POKOIN_SENTINEL_IMMEDIATE is not set, so every critical finding is already mailed at once; unchanged"
+    return 0
+  fi
+  lead="${v%%[![:space:]]*}"
+  trail="${v##*[![:space:]]}"
+  v="${v#"$lead"}"
+  v="${v%"$trail"}"
+  if [[ -z "$v" ]]; then
+    say "alerts.env: POKOIN_SENTINEL_IMMEDIATE is empty, so every critical finding is already mailed at once; unchanged"
+    return 0
+  fi
+  if [[ "$v" == *writer-run* ]]; then
+    say "alerts.env: POKOIN_SENTINEL_IMMEDIATE already names writer-run; unchanged"
+    return 0
+  fi
+  q=""
+  inner="$v"
+  if [[ ${#v} -ge 2 && ( ( "${v:0:1}" == '"' && "${v: -1}" == '"' ) || ( "${v:0:1}" == "'" && "${v: -1}" == "'" ) ) ]]; then
+    q="${v:0:1}"
+    inner="${v:1:${#v}-2}"
+  fi
+  tmp="$(mktemp "$cfg/.alerts.env.XXXXXXXX")"
+  mode="$(stat -c %a "$f")"
+  n=0
+  while IFS= read -r line || [[ -n "$line" ]]; do
+    n=$((n + 1))
+    if ((n == hit)); then
+      line="${line%"$v$trail"}${q}${inner}${add}${q}${trail}"
+    fi
+    printf '%s\n' "$line"
+  done <"$f" >"$tmp"
+  # A file that did not end in a newline keeps no extra one.
+  if [[ -n "$(tail -c1 "$f")" ]]; then truncate -s -1 "$tmp"; fi
+  chmod "$mode" "$tmp"
+  if [[ ! -e "$bak" ]]; then
+    ( umask 077; cat "$f" >"$bak" )
+    chmod 600 "$bak"
+  fi
+  mv -f "$tmp" "$f"
+  say "alerts.env: POKOIN_SENTINEL_IMMEDIATE now also matches writer-run keys; the old file is $bak"
+}
+
 alerts() {
   install_bin
   mkdir -p "$cfg"
@@ -85,6 +141,7 @@ alerts() {
   # The writer record is the repo's file, so a host copy is always replaced, never kept.
   vinstall -m 644 "$ops/writer-postgres.expected.json" "$cfg/writer-postgres.expected.json"
   say "wrote $cfg/writer-postgres.expected.json (the recorded docker run of the writer container)"
+  writer_run_immediate
   for u in pokoin-all-cardtrader-daily.service pokoin-site-map-refresh.service pokoin-overflow-sync.service \
            pokoin-shipping-rates-sync.service pokoin-uptime-mail.service; do
     dropin "$u"
