@@ -16,8 +16,12 @@ import ShopListingRow from '../desk/ShopListing.jsx';
  * and what the card really has (`3 of 100`), so a capped cell never reads as the
  * whole market.
  *
- * props: rows, card, ready, marketPrice, max, open, mineIds, listingBusy,
- * onCart(offer, qty), onInspect(event), onEdit(offer), onCancel(offer), onSeeAll(total).
+ * An empty answer and a failed one are different sentences: nobody selling the
+ * card is market news, a read that never landed is a gap in the desk, so it
+ * names itself and asks again instead of being filed under `No listings yet.`.
+ *
+ * props: rows, card, ready, failed, pending, marketPrice, max, open, mineIds, listingBusy,
+ * onCart(offer, qty), onInspect(event), onEdit(offer), onCancel(offer), onSeeAll(total), onRetry().
  */
 export default function CheapestListings(props) {
   const rows = () => cheapestRows({ rows: props.rows, max: props.max });
@@ -47,7 +51,23 @@ export default function CheapestListings(props) {
         fallback={(
           <div class="empty-shop">
             <Show when={props.ready} fallback={<p class="status"> </p>}>
-              <p class="status">No listings yet.</p>
+              <Show when={props.failed}>
+                <p class="status">
+                  Listings unavailable.{' '}
+                  <button
+                    type="button"
+                    class="linkish"
+                    data-testid="desk-listings-retry"
+                    disabled={Boolean(props.pending)}
+                    onClick={() => props.onRetry()}
+                  >
+                    Try again
+                  </button>
+                </p>
+              </Show>
+              <Show when={!props.failed}>
+                <p class="status">No listings yet.</p>
+              </Show>
             </Show>
           </div>
         )}

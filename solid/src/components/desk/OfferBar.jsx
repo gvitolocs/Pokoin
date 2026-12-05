@@ -61,10 +61,11 @@ const SHEET_QUERY = '(max-width: 720px)';
  * and the gear open the Define offer popup (price, copies, condition, language,
  * duration, Reverse / 1st Ed.). Nothing expands inside the panel. Selling into an
  * offer is not here: every Sell action opens Quick Sell (`QuickSellDialog.jsx`),
- * so this popup is only the buyer's side. The
- * desk loads the one buy-order book (lib/buy-book.js) and hands it over as
- * props.buy, shared with the book rows beside the bar; while the book is missing
- * or the request failed, the bar is not drawn. Prices are typed and shown in the
+ * so this popup is only the buyer's side. The desk loads the one buy-order book
+ * (lib/buy-book.js) and hands it over as props.buy, shared with the book rows
+ * beside the bar; the bar is drawn from the first paint, and until the book is
+ * known its price is a skeleton. A book read that failed says the offers are
+ * unavailable rather than that there are none. Prices are typed and shown in the
  * visitor's display currency.
  * props: buy, card, condition, language, languages, pinned, above,
  * askFor(condition, language), onBuyNow().
@@ -76,6 +77,9 @@ export default function OfferBar(props) {
   const preview = buy.preview;
   const book = buy.book;
   const loading = () => !buy.known();
+  // The book read was refused: the bar shows the house offer it can still name,
+  // but it must not claim that nobody is buying.
+  const readFailed = () => Boolean(buy.error());
   const [open, setOpen] = createSignal(false);
   const [pos, setPos] = createSignal('');
   // Settings the visitor changed in the popup; everything else follows the desk's chips.
@@ -424,8 +428,8 @@ export default function OfferBar(props) {
             <Show when={!loading()} fallback={<span class="offer-bar-skel" aria-hidden="true" />}>
               <Show when={barModel().hasOffer} fallback={(
                 <span class="offer-bar-none">
-                  <span class="offer-bar-none-long">No offers yet</span>
-                  <span class="offer-bar-none-short">No offers</span>
+                  <span class="offer-bar-none-long">{readFailed() ? 'Offers unavailable' : 'No offers yet'}</span>
+                  <span class="offer-bar-none-short">{readFailed() ? 'Unavailable' : 'No offers'}</span>
                 </span>
               )}>
                 <span class="offer-bar-label">Offer</span>
