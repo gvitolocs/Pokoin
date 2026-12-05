@@ -370,7 +370,7 @@ fn series_rows(
         .get("condition")
         .and_then(Value::as_str)
         .map(str::trim)
-        .filter(|condition| CONDITIONS.contains(&condition))
+        .filter(|condition| CONDITIONS.contains(condition))
     else {
         file.skip(Skip::BadCondition);
         return;
