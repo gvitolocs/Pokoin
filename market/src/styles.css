@@ -2214,6 +2214,13 @@ html.is-card-banding * {
   color: #fff;
 }
 
+/* A condition-tinted pill keeps its own hue; the inline tint wins the background,
+   so a slight darkening (not a red swap) signals hover and keyboard focus. */
+.tile-quote .quote-ask[data-condition]:hover,
+.tile-quote .quote-ask[data-condition]:focus-visible {
+  filter: brightness(0.94) saturate(1.04);
+}
+
 .tile-quote .quote-bid:hover,
 .tile-quote .quote-bid:focus-visible {
   background: rgb(0 0 0 / 0.74);
@@ -2226,6 +2233,16 @@ html.is-card-banding * {
   letter-spacing: 0.02em;
   opacity: 0.82;
   white-space: nowrap;
+}
+
+/* The offer's language flag rides inside the one-line Buy pill, before "Buy". */
+.tile-quote .quote-flag {
+  width: 0.85rem;
+  height: 0.85rem;
+  flex: none;
+  align-self: center;
+  border-radius: 50%;
+  object-fit: cover;
 }
 
 /* Ask amount is the largest thing on the bar; Bid is one size class smaller. */

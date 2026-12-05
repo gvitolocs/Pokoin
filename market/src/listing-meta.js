@@ -217,6 +217,26 @@ const CONDITION_CHIP_FILE = Object.freeze({
   poor: 'po.svg',
 });
 
+/** Background/foreground of each condition swatch, identical to `conditions/*.svg`.
+ * The four lighter greens/ambers take black text; Poor and the safe fallback keep
+ * white. `fallback` is a real red but no grade — a missing/unknown condition must
+ * never claim NM. */
+export const CONDITION_CHIP_COLORS = Object.freeze({
+  nm: { background: '#6f8f3a', color: '#000000' },
+  ex: { background: '#6f8f3a', color: '#000000' },
+  sp: { background: '#9bb84a', color: '#000000' },
+  mp: { background: '#d4a017', color: '#000000' },
+  pl: { background: '#c45a22', color: '#000000' },
+  poor: { background: '#d32f2f', color: '#ffffff' },
+  fallback: { background: '#d0202a', color: '#ffffff' },
+});
+
+/** Palette row for a condition; the safe red (no grade) when it is missing/unknown. */
+export function conditionChipColors(condition) {
+  const tone = conditionTone(condition);
+  return CONDITION_CHIP_COLORS[tone] || CONDITION_CHIP_COLORS.fallback;
+}
+
 /** Public URL for the SVG chip matching this condition grade. */
 export function conditionChipSrc(condition) {
   const tone = conditionTone(condition) || 'nm';
