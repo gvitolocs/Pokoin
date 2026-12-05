@@ -163,7 +163,7 @@ pub fn parse_list(text: &str) -> List {
             list.bad += 1;
             continue;
         };
-        if seen.insert(product_id).is_some() {
+        if !seen.insert(product_id) {
             list.bad += 1;
             continue;
         }
