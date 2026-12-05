@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import test from 'node:test';
 import { assertCardPageIdentity, movedCardLocation } from './card-response.js';
+import { publicGamePath } from './game.js';
 
 // Production answer of GET /api/marketplace-card-url?cardId=406727&language=en: the
 // catalog moved that id, and 813454 is the card which took its place.
@@ -38,60 +39,103 @@ function canonicalReader(answer, { gameId = 'pokemon', stored = null } = {}) {
   return { ...api, asked };
 }
 
-test('the URL read of a moved card id answers the card which took its place', async () => {
+test('the strict read still refuses an answer that names another card', async () => {
   const desk = canonicalReader(MOVED_ANSWER);
-  const path = await desk.fetchCanonicalPath('406727', { lang: 'en' });
-  assert.equal(path, MOVED_PATH);
-  assert.deepEqual(desk.asked, ['/api/marketplace-card-url?cardId=406727&language=en']);
-  // The desk ends on that card, so its page, title, listings and graph read 813454.
-  assert.equal(movedCardLocation('406727', path, { gameId: 'pokemon' }), MOVED_PATH);
-  // The visitor's own query and hash ride along, as the boot redirect keeps them.
-  assert.equal(
-    movedCardLocation('406727', path, { gameId: 'pokemon', search: '?utm_source=x', hash: '#shop' }),
-    `${MOVED_PATH}?utm_source=x#shop`,
+  await assert.rejects(
+    () => desk.fetchCanonicalPath('406727', { lang: 'en' }),
+    /did not match/,
+    'the default call behaves exactly as it did before the moved read existed',
   );
-});
-
-test('the moved answer is remembered, so the same desk does not ask twice', async () => {
-  const desk = canonicalReader(MOVED_ANSWER);
-  assert.equal(await desk.fetchCanonicalPath('406727', { lang: 'en' }), MOVED_PATH);
-  assert.equal(await desk.fetchCanonicalPath('406727', { lang: 'en' }), MOVED_PATH);
+  // Refused is not remembered: the landing block must never see this path.
+  assert.equal(desk.peekCanonicalPath('406727', { lang: 'en' }), '');
   assert.equal(desk.asked.length, 1);
 });
 
-test('a canonical URL is not a move: the desk stays and navigates nowhere', async () => {
+test('the moved read answers the card which took the id', async () => {
   const desk = canonicalReader(MOVED_ANSWER);
-  const path = await desk.fetchCanonicalPath('813454', { lang: 'en' });
-  assert.equal(path, MOVED_PATH);
-  // The desk is already at the answer, so following it would be a navigation to itself.
-  assert.equal(movedCardLocation('813454', path, { gameId: 'pokemon' }), '');
-  assert.equal(movedCardLocation('813454', `${path}/`, { gameId: 'pokemon' }), '');
+  assert.equal(await desk.fetchCanonicalPath('406727', { lang: 'en', moved: true }), MOVED_PATH);
+  assert.deepEqual(desk.asked, ['/api/marketplace-card-url?cardId=406727&language=en']);
+  // Asked twice, read once.
+  assert.equal(await desk.fetchCanonicalPath('406727', { lang: 'en', moved: true }), MOVED_PATH);
+  assert.equal(desk.asked.length, 1);
+  // …and the strict read of the same id after it still refuses.
+  await assert.rejects(() => desk.fetchCanonicalPath('406727', { lang: 'en' }), /did not match/);
+  assert.equal(desk.peekCanonicalPath('406727', { lang: 'en' }), '');
 });
 
-test('a desk whose page is known adds no URL read at all', async () => {
+test('the moved read refuses another card or another catalog', async () => {
+  const third = { cardId: '813454', canonicalPath: '/marketplace/en/cards/999999/other' };
+  await assert.rejects(
+    () => canonicalReader(third).fetchCanonicalPath('406727', { lang: 'en', moved: true }),
+    /did not match/,
+    'the path must carry the id the answer names',
+  );
+  const other = { ...MOVED_ANSWER, game: 'magic' };
+  await assert.rejects(
+    () => canonicalReader(other).fetchCanonicalPath('406727', { lang: 'en', moved: true }),
+    /did not match/,
+    'another catalog cannot answer for this desk',
+  );
+  const foreign = { cardId: '813454', canonicalPath: '/magic/marketplace/en/cards/813454/x' };
+  await assert.rejects(() => canonicalReader(foreign).fetchCanonicalPath('406727', { lang: 'en', moved: true }), /did not match/);
+});
+
+test('a canonical desk keeps the strict read and adds no URL request', async () => {
   const desk = canonicalReader(MOVED_ANSWER, { stored: { card: { canonicalPath: MOVED_PATH } } });
   assert.equal(await desk.fetchCanonicalPath('813454', { lang: 'en' }), MOVED_PATH);
   assert.deepEqual(desk.asked, []);
 });
 
-test('an answer for another card than the one it names is still refused', async () => {
-  const wrong = canonicalReader({ cardId: '813454', canonicalPath: '/marketplace/en/cards/999999/other' });
-  await assert.rejects(() => wrong.fetchCanonicalPath('406727', { lang: 'en' }), /did not match/);
-  const noId = canonicalReader({ canonicalPath: '/marketplace/en/cards/813454/ultra-rare-mew-ex' });
-  await assert.rejects(() => noId.fetchCanonicalPath('406727', { lang: 'en' }), /did not match/);
-});
-
-test('another catalog cannot answer for this desk', async () => {
-  const other = canonicalReader({ ...MOVED_ANSWER, game: 'magic' });
-  await assert.rejects(() => other.fetchCanonicalPath('406727', { lang: 'en' }), /did not match/);
-  const foreign = canonicalReader({ cardId: '813454', canonicalPath: '/magic/marketplace/en/cards/813454/x' });
-  await assert.rejects(() => foreign.fetchCanonicalPath('406727', { lang: 'en' }), /did not match/);
-  // No path, or this card's own: nothing to follow.
+test('the moved decision ends on the canonical desk with the visitor query and hash', () => {
+  assert.equal(movedCardLocation('406727', MOVED_PATH, { gameId: 'pokemon' }), MOVED_PATH);
+  assert.equal(
+    movedCardLocation('406727', MOVED_PATH, { gameId: 'pokemon', search: '?x=1', hash: '#y' }),
+    `${MOVED_PATH}?x=1#y`,
+  );
+  // The same card is not a move: the desk is already there, so it navigates nowhere.
+  assert.equal(movedCardLocation('813454', MOVED_PATH, { gameId: 'pokemon' }), '');
+  assert.equal(movedCardLocation('813454', `${MOVED_PATH}/`, { gameId: 'pokemon' }), '');
   assert.equal(movedCardLocation('406727', '', { gameId: 'pokemon' }), '');
   assert.equal(movedCardLocation('406727', '/marketplace/search', { gameId: 'pokemon' }), '');
-  // A satellite desk reaches the new card under its own game.
+  // A slug-less desk path is still this origin's desk of another card.
   assert.equal(
-    movedCardLocation('598560', '/marketplace/en/cards/700000/luffy', { gameId: 'one_piece', hash: '#x' }),
-    '/one-piece/marketplace/en/cards/700000/luffy#x',
+    movedCardLocation('406727', '/marketplace/en/cards/813454', { gameId: 'pokemon' }),
+    '/marketplace/en/cards/813454',
   );
+  // A satellite desk reaches the new card under exactly the prefix publicGamePath gives.
+  const desk = '/marketplace/en/cards/700000/luffy';
+  assert.equal(
+    movedCardLocation('598560', desk, { gameId: 'one_piece', hash: '#x' }),
+    `${publicGamePath(desk, 'one_piece')}#x`,
+  );
+  assert.equal(movedCardLocation('598560', desk, { gameId: 'one_piece' }), '/one-piece/marketplace/en/cards/700000/luffy');
+});
+
+test('the moved decision never leaves this origin', () => {
+  const off = [
+    'https://evil.example/marketplace/en/cards/1/x',
+    '//evil.example/marketplace/en/cards/1/x',
+    '/\\evil.example/cards/1',
+    '/marketplace/en/cards/1/x /../../',
+    '/marketplace/en/cards/1/x\n',
+    '/marketplace/en/cards/1\nx',
+    'marketplace/en/cards/1/x',
+    '/marketplace/en/cards/0813454/x',
+    '/marketplace/cards/813454/x',
+  ];
+  for (const path of off) {
+    assert.equal(movedCardLocation('406727', path, { gameId: 'pokemon' }), '', path);
+    assert.equal(
+      movedCardLocation('406727', path, { gameId: 'pokemon', search: '?a=1', hash: '#b' }),
+      '',
+      `${path} with query`,
+    );
+  }
+});
+
+test('a document reached by following a move does not hop again', () => {
+  const options = { gameId: 'pokemon', viaMove: true };
+  assert.equal(movedCardLocation('406727', MOVED_PATH, options), '');
+  // Without the flag the same answer does move, so it is the guard and not the path.
+  assert.equal(movedCardLocation('406727', MOVED_PATH, { gameId: 'pokemon' }), MOVED_PATH);
 });

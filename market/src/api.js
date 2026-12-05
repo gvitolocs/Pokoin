@@ -635,6 +635,10 @@ export function peekCard(cardId, { lang = 'en' } = {}) {
 
 const canonicalPathCache = new Map();
 const canonicalPathInflight = new Map();
+// An alias read is kept apart from the maps above: `peekCanonicalPath(oldId)` and every
+// default caller must never hand out another card's path.
+const movedPathCache = new Map();
+const movedPathInflight = new Map();
 
 function canonicalPathKey(cardId, lang = 'en') {
   return cardCacheKey(cardId, lang);
@@ -649,15 +653,26 @@ export function peekCanonicalPath(cardId, { lang = 'en' } = {}) {
   return canonicalPathCache.get(canonicalPathKey(cardId, lang)) || '';
 }
 
-export function fetchCanonicalPath(cardId, { lang = 'en' } = {}) {
+/**
+ * The desk path of a card. The strict read (every existing caller) refuses an answer
+ * that names another card than the id it was asked for: `card_identity_mismatch`, and
+ * nothing cached.
+ * `moved: true` is the desk's 404 read only. `marketplace-card-url` answers the id a
+ * card has now, so an id the catalog moved comes back naming a newer card (card_url.rs
+ * joins on ct_id and public_number too); this variant accepts that, requires the path to
+ * carry the id the answer names, and caches it only in its own map.
+ */
+export function fetchCanonicalPath(cardId, { lang = 'en', moved = false } = {}) {
   const id = String(cardId || '');
-  const known = peekCanonicalPath(id, { lang });
+  const key = canonicalPathKey(id, lang);
+  const cache = moved ? movedPathCache : canonicalPathCache;
+  const inflight = moved ? movedPathInflight : canonicalPathInflight;
+  const known = moved ? (cache.get(key) || '') : peekCanonicalPath(id, { lang });
   if (known) {
     return Promise.resolve(known);
   }
-  const key = canonicalPathKey(id, lang);
-  if (canonicalPathInflight.has(key)) {
-    return canonicalPathInflight.get(key);
+  if (inflight.has(key)) {
+    return inflight.get(key);
   }
   const params = new URLSearchParams({ cardId: id });
   if (lang) {
@@ -665,22 +680,18 @@ export function fetchCanonicalPath(cardId, { lang = 'en' } = {}) {
   }
   const pending = getJson(`/api/marketplace-card-url?${params}`).then((data) => {
     const path = data?.canonicalPath || data?.canonical_path || '';
-    // The endpoint answers the id a card has now, so an old one the catalog moved
-    // comes back with the newer `cardId` (card_url.rs joins on ct_id as well).
-    // Identity therefore binds the path to the card the answer names; a row for
-    // another card or another catalog still fails.
     const announced = String(data?.cardId || data?.card_id || id);
-    if (path) assertCardPageIdentity(announced, { card: { id: announced }, game: data?.game, canonicalPath: path }, { gameId: game().id });
+    if (path) assertCardPageIdentity(moved ? announced : id, { card: { id: announced }, game: data?.game, canonicalPath: path }, { gameId: game().id });
     if (path) {
-      rememberMap(canonicalPathCache, key, path, 48);
+      rememberMap(cache, key, path, 48);
     }
-    canonicalPathInflight.delete(key);
+    inflight.delete(key);
     return path;
   }, (err) => {
-    canonicalPathInflight.delete(key);
+    inflight.delete(key);
     throw err;
   });
-  canonicalPathInflight.set(key, pending);
+  inflight.set(key, pending);
   return pending;
 }
 
