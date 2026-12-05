@@ -3,9 +3,10 @@
 #
 #   scripts/deploy-cardtrader-dump.sh            # from a clean checkout of origin/main
 #
-# nezopt: /home/nez/pokoin-cardtrader/releases/<commit>/ + `current` symlink, which
+# nezopt: /home/nez/services/pokoin-cardtrader/releases/<commit>/ + `current` symlink, which
 #   scripts/run-all-cardtrader-daily.sh runs when present (else the Python dump); the release
 #   also carries pokoin-newset, which the nightly newset stage runs.
+#   POKOIN_CT_DUMP_HOME overrides the directory.
 # Oracle: /home/ubuntu/bin/pokoin-cardtrader-bridge (x86_64, needs glibc >= 2.34),
 #   replaced atomically; a run already using the old binary keeps it until it exits.
 set -euo pipefail
@@ -13,7 +14,7 @@ die() { echo "deploy-cardtrader-dump: $*" >&2; exit 1; }
 REPO="$(git rev-parse --show-toplevel)"
 COMMIT="$(git -C "$REPO" rev-parse HEAD)"
 ORACLE="${ORACLE_HOST:-pokoin-marketplace}"
-BASE="${POKOIN_CT_DUMP_HOME:-/home/nez/pokoin-cardtrader}"
+BASE="${POKOIN_CT_DUMP_HOME:-/home/nez/services/pokoin-cardtrader}"
 git -C "$REPO" fetch -q origin
 [[ "$COMMIT" == "$(git -C "$REPO" rev-parse origin/main)" ]] || die "deploy only the exact origin/main commit"
 git -C "$REPO" diff --quiet HEAD -- || die "tracked changes must be committed before deployment"
