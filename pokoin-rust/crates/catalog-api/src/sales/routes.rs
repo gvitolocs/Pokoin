@@ -1264,3 +1264,39 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+mod condition_tests {
+    use super::*;
+
+    /// Which `tcgplayerConditions` status makes the whole answer undeployable to the
+    /// cache: a facet the table cannot plot, a card with no product and a table that
+    /// is not migrated yet are facts about the data, and only a database that could
+    /// not be asked is an outage the next request may not repeat.
+    #[test]
+    fn only_an_unreachable_condition_source_degrades_the_answer() {
+        let rates = history_sources::FxRates::default();
+        for (status, failed) in [
+            ("ok", false),
+            ("no_condition_data", false),
+            ("empty", false),
+            ("unsupported_game", false),
+            ("unsupported_language", false),
+            ("unsupported_condition", false),
+            ("unavailable", true),
+            ("unconfigured", true),
+        ] {
+            let block = history_sources::tcgplayer_conditions_source(
+                &[],
+                Some(status),
+                "NM",
+                "EN",
+                false,
+                "2026-11-30",
+                &rates,
+            );
+            assert_eq!(block["status"], json!(status), "{status}");
+            assert_eq!(status_failed(&block), failed, "{status}");
+        }
+    }
+}

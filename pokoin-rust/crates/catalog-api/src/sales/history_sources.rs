@@ -4247,3 +4247,461 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+mod condition_tests {
+    use super::*;
+
+    /// One `TCG_CONDITION_HISTORY_SQL` row as `pool_rows` hands it: the `INT8`
+    /// product id as the string node-pg gave, the `INT2`/`INT4` cells as numbers
+    /// and the day as the `::text` cast asks for. The language is the one the desk
+    /// asks by default, and the sale window and the transaction count ride on the
+    /// cells they are read from — a test that needs them apart says so.
+    fn condition_row(
+        product: &str,
+        variant: &str,
+        bucket: i64,
+        day: &str,
+        cents: Option<i64>,
+        sold: Option<i64>,
+    ) -> Value {
+        json!({
+            "day": day, "variant": variant, "language": "English", "bucket_days": bucket,
+            "market_cents": cents, "quantity_sold": sold, "transaction_count": sold,
+            "low_sale_cents": cents, "high_sale_cents": cents, "product_id": product,
+        })
+    }
+
+    /// `YYYY-MM-DD,marketPkn,quantitySold` of every day of a block, so that one
+    /// assertion reads like the line the desk draws.
+    fn plotted(block: &Value) -> String {
+        block["days"]
+            .as_array()
+            .map(|days| {
+                days.iter()
+                    .map(|day| {
+                        format!(
+                            "{},{},{}",
+                            day["day"].as_str().unwrap_or(""),
+                            day["marketPkn"],
+                            day["quantitySold"]
+                        )
+                    })
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            })
+            .unwrap_or_default()
+    }
+
+    /// `day:bucket` of every day of a chosen series, so that one assertion reads
+    /// like the line the leg draws.
+    fn series_days(series: &TcgConditionSeries) -> Vec<String> {
+        series
+            .days
+            .iter()
+            .map(|row| format!("{}:{}", row.day, row.bucket_days))
+            .collect()
+    }
+
+    /// The keys of an object in the order the answer states them.
+    fn field_order(value: &Value) -> String {
+        value
+            .as_object()
+            .map(|map| map.keys().cloned().collect::<Vec<_>>().join(","))
+            .unwrap_or_default()
+    }
+
+    /// EUR→USD of 1.2 through 2026 and 1.1 from December, so that a USD price of
+    /// 60 is 10 000 PKN and none of the fixtures' days is `fxApprox`.
+    fn rates() -> FxRates {
+        FxRates::from_rows(&[
+            json!({ "day": "2026-01-01", "rate": 1.2 }),
+            json!({ "day": "2026-12-01", "rate": 1.1 }),
+        ])
+    }
+
+    /// The rows of one ask: the deep `Holofoil` printing of product 662185 — two
+    /// weekly points, one of them inside the recent history — beside a thin
+    /// printing of another product and a reverse-holo one of the same product.
+    fn asked_rows() -> Vec<Value> {
+        vec![
+            condition_row("662185", "Holofoil", 7, "2026-10-05", Some(12000), Some(9)),
+            condition_row("662185", "Holofoil", 1, "2026-11-01", Some(6000), Some(1)),
+            condition_row("662185", "Holofoil", 1, "2026-11-20", Some(6000), Some(2)),
+            condition_row("662185", "Holofoil", 1, "2026-11-30", None, Some(3)),
+            condition_row(
+                "662185",
+                "Holofoil",
+                7,
+                "2026-11-25",
+                Some(11000),
+                Some(100),
+            ),
+            condition_row("662186", "Normal", 1, "2026-11-20", Some(5000), Some(1)),
+        ]
+    }
+
+    /// The chips, both ways: the five grades the desk holds and the three language
+    /// asks the table can answer, with nothing else accepted.
+    #[test]
+    fn the_chips_name_a_tcgplayer_grade_and_language() {
+        for (chip, name) in TCG_CONDITION_NAMES {
+            assert_eq!(tcg_condition_of(chip), Some(name), "{chip}");
+            assert_eq!(tcg_condition_of(&chip.to_lowercase()), Some(name), "{chip}");
+            assert_eq!(tcg_condition_of(&format!(" {chip} ")), Some(name), "{chip}");
+        }
+        assert_eq!(TCG_CONDITION_NAMES.map(|(chip, _)| chip), CM_OFFER_FLOORS);
+        assert_eq!(tcg_condition_of("Mint"), None);
+        assert_eq!(tcg_condition_of(""), None);
+        assert_eq!(
+            tcg_condition_of("Lightly Played"),
+            None,
+            "the table's name is not a chip"
+        );
+        for (chip, language) in [
+            ("EN", TcgConditionLanguage::English),
+            ("en", TcgConditionLanguage::English),
+            ("JP", TcgConditionLanguage::Japanese),
+            ("*", TcgConditionLanguage::Any),
+        ] {
+            assert_eq!(tcg_condition_language(chip), Some(language), "{chip}");
+        }
+        // A chip of the desk's own vocabulary that is not one of the three, and a
+        // word that is not a chip at all, are both the leg having no answer.
+        for chip in ["DE", "IT", "ZH", "", "English"] {
+            assert_eq!(tcg_condition_language(chip), None, "{chip}");
+        }
+        assert_eq!(TcgConditionLanguage::English.column(), Some("English"));
+        assert_eq!(TcgConditionLanguage::Japanese.column(), Some("Japanese"));
+        assert_eq!(TcgConditionLanguage::Any.column(), None);
+    }
+
+    /// The reverse chip is a filter, not a preference: with it the leg plots the
+    /// reverse printing even where the plain one has a deeper line, and without it
+    /// the reverse printing is not a candidate at all.
+    #[test]
+    fn the_reverse_chip_picks_the_printing() {
+        let mut rows = asked_rows();
+        rows.push(condition_row(
+            "662185",
+            "Reverse Holofoil",
+            1,
+            "2026-11-20",
+            Some(7500),
+            Some(4),
+        ));
+        let plain = chosen_condition_series(&rows, false).expect("a plain printing is plotted");
+        assert_eq!(plain.variant, "Holofoil");
+        assert_eq!(plain.product_id, 662185);
+        assert_eq!(
+            series_days(&plain),
+            [
+                "2026-10-05:7",
+                "2026-11-01:1",
+                "2026-11-20:1",
+                "2026-11-30:1"
+            ],
+            "no reverse day of another printing rides on the plain line"
+        );
+        let reverse =
+            chosen_condition_series(&rows, true).expect("the reverse printing is plotted");
+        assert_eq!(reverse.variant, "Reverse Holofoil");
+        assert_eq!(reverse.days.len(), 1, "only the reverse group's day");
+        // The chip has no line of its own to fall back to: a card watched in plain
+        // printings only says so rather than plotting a different finish.
+        assert_eq!(
+            chosen_condition_series(&asked_rows(), true),
+            None,
+            "no reverse row is no data, not the plain line"
+        );
+    }
+
+    /// The deepest line wins, and a tie is broken by the lower product id and then
+    /// the variant name — both of which the statement's own order leads with, so
+    /// the choice never depends on how the rows happened to arrive.
+    #[test]
+    fn the_deepest_line_is_plotted_and_a_tie_is_broken() {
+        // 662186 has the deeper line here, so the product id does not decide it.
+        let rows = vec![
+            condition_row("662185", "Holofoil", 1, "2026-11-01", Some(6000), Some(1)),
+            condition_row("662186", "Normal", 1, "2026-11-01", Some(6000), Some(1)),
+            condition_row("662186", "Normal", 1, "2026-11-02", Some(6000), Some(1)),
+        ];
+        let chosen = chosen_condition_series(&rows, false).expect("a group is plotted");
+        assert_eq!(
+            (chosen.product_id, chosen.variant.as_str()),
+            (662186, "Normal")
+        );
+        // A tie on depth goes to the lower product id, whatever the variant names.
+        let rows = vec![
+            condition_row("662186", "Holofoil", 1, "2026-11-01", Some(6000), Some(1)),
+            condition_row("662185", "Normal", 1, "2026-11-01", Some(6000), Some(1)),
+        ];
+        let chosen = chosen_condition_series(&rows, false).expect("a group is plotted");
+        assert_eq!(
+            (chosen.product_id, chosen.variant.as_str()),
+            (662185, "Normal"),
+            "the lower product id breaks the tie"
+        );
+        // Inside one product, the alphabetically first variant name.
+        let rows = vec![
+            condition_row("662185", "Normal", 1, "2026-11-01", Some(6000), Some(1)),
+            condition_row("662185", "Holofoil", 1, "2026-11-01", Some(6000), Some(1)),
+        ];
+        let chosen = chosen_condition_series(&rows, false).expect("a group is plotted");
+        assert_eq!(
+            chosen.variant, "Holofoil",
+            "the variant name breaks the rest"
+        );
+        // Two languages of one printing are two groups; the row order the statement
+        // gives — `order by … language` — decides between them.
+        let mut japanese =
+            condition_row("662185", "Holofoil", 1, "2026-11-01", Some(6000), Some(1));
+        japanese["language"] = json!("Japanese");
+        let rows = vec![
+            condition_row("662185", "Holofoil", 1, "2026-11-01", Some(6000), Some(1)),
+            japanese,
+        ];
+        let chosen = chosen_condition_series(&rows, false).expect("a group is plotted");
+        assert_eq!(chosen.language, "English", "the first language of the rows");
+    }
+
+    /// A daily point is the recent history; a weekly one is older and joins the
+    /// line only ahead of the first daily day, never after or among them.
+    #[test]
+    fn weekly_points_join_only_before_the_daily_line() {
+        let chosen = chosen_condition_series(&asked_rows(), false).expect("a group is plotted");
+        assert_eq!(
+            series_days(&chosen),
+            [
+                "2026-10-05:7",
+                "2026-11-01:1",
+                "2026-11-20:1",
+                "2026-11-30:1"
+            ],
+            "the 25 Nov weekly point sits inside the daily line and is left out"
+        );
+        // A printing the loader only has weekly history of is a line of its own.
+        let rows = vec![
+            condition_row("662185", "Holofoil", 7, "2025-03-05", Some(2000), Some(1)),
+            condition_row("662185", "Holofoil", 7, "2025-03-12", Some(2100), Some(2)),
+        ];
+        let only_weekly = chosen_condition_series(&rows, false).expect("weekly history is plotted");
+        assert_eq!(only_weekly.days.len(), 2, "no daily point to cut at");
+        assert_eq!(
+            chosen_condition_series(&[], false),
+            None,
+            "no rows at all is no line"
+        );
+    }
+
+    /// The full block: the chosen printing, the chips echoed back, the day in PKN
+    /// beside the USD it is quoted in and the counts the row carries.
+    #[test]
+    fn the_ok_block_answers_the_chosen_printing() {
+        let mut rows = asked_rows();
+        rows[1]["low_sale_cents"] = json!(4000);
+        rows[1]["high_sale_cents"] = json!(9000);
+        rows[1]["transaction_count"] = json!(7);
+        let block =
+            tcgplayer_conditions_source(&rows, None, "SP", "EN", false, "2026-11-30", &rates());
+        assert_eq!(
+            field_order(&block),
+            "source,currency,metric,status,productId,variant,language,condition,conditionIsFloor,soldLast30Days,days"
+        );
+        assert_eq!(block["source"], json!("tcgplayer/conditions"));
+        assert_eq!(block["currency"], json!("PKN"));
+        assert_eq!(block["metric"], json!("marketPrice"));
+        assert_eq!(block["status"], json!("ok"));
+        assert_eq!(
+            block["productId"],
+            json!(662185),
+            "a number, not the string cell"
+        );
+        assert_eq!(block["variant"], json!("Holofoil"));
+        assert_eq!(
+            block["language"],
+            json!("EN"),
+            "the chip, not the table's name"
+        );
+        assert_eq!(block["condition"], json!("SP"));
+        assert_eq!(block["conditionIsFloor"], json!(false));
+        assert_eq!(block["soldLast30Days"], json!(6));
+        assert_eq!(
+            field_order(&block["days"][0]),
+            "day,marketPkn,marketUsd,quantitySold,transactionCount,lowSaleUsd,highSaleUsd,bucketDays"
+        );
+        assert_eq!(
+            block["days"][1],
+            json!({
+                "day": "2026-11-01", "marketPkn": 10000, "marketUsd": 60,
+                "quantitySold": 1, "transactionCount": 7,
+                "lowSaleUsd": 40, "highSaleUsd": 90, "bucketDays": 1,
+            }),
+            "the sale window and the count are read from their own cells"
+        );
+        assert_eq!(
+            block["days"][3],
+            json!({
+                "day": "2026-11-30", "marketPkn": Value::Null, "marketUsd": Value::Null,
+                "quantitySold": 3, "transactionCount": 3,
+                "lowSaleUsd": Value::Null, "highSaleUsd": Value::Null, "bucketDays": 1,
+            }),
+            "a day without a price is still a day that sold"
+        );
+        assert_eq!(
+            block["days"][0]["bucketDays"],
+            json!(7),
+            "the older weekly point says so"
+        );
+    }
+
+    /// The sold window is 30 days ending at the last day of the range, daily points
+    /// only — a weekly point stands for a whole week and would count its days again.
+    #[test]
+    fn sold_last_30_days_counts_daily_points_of_the_window() {
+        // The fixture's daily days are 1, 20 and 30 November, with 1 unit on the
+        // first, 2 on the second and 3 on the third; its weekly ones carry 9 and
+        // 100 units, which are never counted.
+        let sold = |last_day: &str| {
+            let block = tcgplayer_conditions_source(
+                &asked_rows(),
+                None,
+                "NM",
+                "*",
+                false,
+                last_day,
+                &rates(),
+            );
+            block["soldLast30Days"].clone()
+        };
+        assert_eq!(
+            sold("2026-11-30"),
+            json!(6),
+            "the window starts on 1 Nov, inclusive"
+        );
+        assert_eq!(sold("2026-12-01"), json!(5), "1 Nov falls out on 2 Dec");
+        assert_eq!(sold("2026-11-21"), json!(3), "only 1 and 20 Nov are inside");
+        assert_eq!(
+            sold("2026-11-19"),
+            json!(1),
+            "the daily line has one day only"
+        );
+        assert_eq!(
+            sold("2026-10-31"),
+            json!(0),
+            "a window ahead of the daily line is no sold units, not the weekly point"
+        );
+        assert_eq!(sold(""), json!(0), "no last day is no window");
+    }
+
+    /// Every status the leg can answer, and the shape it answers in: the chips and
+    /// the `days` array are there whatever happened, so the desk never reads a
+    /// missing field, and only a printing actually chosen carries an id and a
+    /// sold count.
+    #[test]
+    fn every_other_status_still_names_the_facet_and_has_no_days() {
+        for status in [
+            "no_condition_data",
+            "empty",
+            "unconfigured",
+            "unavailable",
+            "unsupported_game",
+            "unsupported_language",
+            "unsupported_condition",
+        ] {
+            let block = tcgplayer_conditions_source(
+                &[],
+                Some(status),
+                "MP",
+                "JP",
+                true,
+                "2026-11-30",
+                &rates(),
+            );
+            assert_eq!(
+                field_order(&block),
+                "source,currency,metric,status,language,condition,conditionIsFloor,days",
+                "{status}"
+            );
+            assert_eq!(block["source"], json!("tcgplayer/conditions"), "{status}");
+            assert_eq!(block["currency"], json!("PKN"), "{status}");
+            assert_eq!(block["metric"], json!("marketPrice"), "{status}");
+            assert_eq!(block["status"], json!(status), "{status}");
+            assert_eq!(block["language"], json!("JP"), "{status}");
+            assert_eq!(block["condition"], json!("MP"), "{status}");
+            assert_eq!(block["conditionIsFloor"], json!(false), "{status}");
+            assert_eq!(block["days"], json!([]), "{status}");
+            for absent in ["productId", "variant", "soldLast30Days"] {
+                assert!(block.get(absent).is_none(), "{absent} of {status}");
+            }
+        }
+        // Rows that reach the table but leave no printing of the asked finish are
+        // the leg's own status, not the caller's.
+        let block = tcgplayer_conditions_source(
+            &asked_rows(),
+            None,
+            "NM",
+            "EN",
+            true,
+            "2026-11-30",
+            &rates(),
+        );
+        assert_eq!(block["status"], json!("no_condition_data"));
+        assert_eq!(block["days"], json!([]));
+    }
+
+    /// `fields=graph` keeps the header and the two numbers the desk plots, drops a
+    /// day it cannot price and thins per ISO week over a long span exactly as
+    /// `cardmarketOffers` is.
+    #[test]
+    fn the_graph_answer_keeps_the_price_and_the_volume() {
+        let rows = vec![
+            condition_row("662185", "Holofoil", 1, "2026-11-09", Some(900), Some(1)),
+            condition_row("662185", "Holofoil", 1, "2026-11-12", Some(1200), Some(2)),
+            condition_row("662185", "Holofoil", 1, "2026-11-13", None, Some(5)),
+            condition_row("662185", "Holofoil", 1, "2026-11-16", Some(1500), Some(3)),
+        ];
+        let block =
+            tcgplayer_conditions_source(&rows, None, "NM", "EN", false, "2026-11-16", &rates());
+        let body = json!({
+            "game": "pokemon", "cardId": "662185", "ctId": "119662",
+            "from": "2026-11-01", "to": "2026-11-16",
+            "printing": { "name": "Charizard" },
+            "cardmarketOffers": { "source": "cardmarket_offers", "status": "empty", "series": [] },
+            "tcgplayerConditions": block.clone(),
+        });
+        let graph = graph_answer(&body, false, "NM");
+        assert_eq!(graph["bucket"], json!("day"));
+        let kept = &graph["tcgplayerConditions"];
+        assert_eq!(
+            field_order(kept),
+            field_order(&block),
+            "the header is the full one"
+        );
+        assert_eq!(
+            field_order(&kept["days"][0]),
+            "day,marketPkn,quantitySold",
+            "the day is trimmed to what is plotted"
+        );
+        assert_eq!(
+            plotted(kept),
+            "2026-11-09,1500,1 2026-11-12,2000,2 2026-11-16,2500,3",
+            "13 Nov quotes no market price and draws nothing"
+        );
+        let mut long = body;
+        long["from"] = json!("2025-01-01");
+        let weekly = graph_answer(&long, false, "NM");
+        assert_eq!(weekly["bucket"], json!("week"));
+        assert_eq!(
+            plotted(&weekly["tcgplayerConditions"]),
+            "2026-11-12,2000,2 2026-11-16,2500,3",
+            "9 and 12 Nov are one ISO week: its last priced day stands"
+        );
+        assert_eq!(
+            field_order(&weekly),
+            "game,cardId,ctId,from,to,bucket,printing,cardmarketOffers,tcgplayerConditions",
+            "the new block is keyed where the full answer puts it"
+        );
+    }
+}

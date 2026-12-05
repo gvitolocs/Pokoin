@@ -522,6 +522,94 @@ pub async fn read_tcgplayer_conditions(
 }
 
 #[cfg(test)]
+mod condition_tests {
+    use super::*;
+
+    /// The leg's statement, every value of its facet bound: a literal product id,
+    /// condition, language or day would be a query shaped by the request.
+    #[test]
+    fn the_condition_statement_binds_its_facet() {
+        let sql = history_sources::TCG_CONDITION_HISTORY_SQL;
+        // Five parameters, six `$`: the language is bound twice, once to test for
+        // null and once to compare.
+        assert_eq!(sql.matches('$').count(), 6, "{sql}");
+        assert!(sql.contains("product_id = any($1)"), "{sql}");
+        assert!(sql.contains("condition = $2"), "{sql}");
+        assert!(sql.contains("($3::text is null or language = $3)"), "{sql}");
+        assert!(sql.contains("day between $4::date and $5::date"), "{sql}");
+        assert!(
+            sql.contains("order by product_id, variant, language, bucket_days, day"),
+            "{sql}"
+        );
+        assert!(sql.starts_with("select day::text as day"), "{sql}");
+        for column in [
+            "variant",
+            "language",
+            "bucket_days",
+            "market_cents",
+            "quantity_sold",
+            "transaction_count",
+            "low_sale_cents",
+            "high_sale_cents",
+            "product_id",
+        ] {
+            assert!(sql.contains(column), "{column} is not read: {sql}");
+        }
+        assert_eq!(
+            history_sources::TCG_CONDITION_TABLE,
+            "public.tcg_condition_daily"
+        );
+    }
+
+    /// The statuses the leg can fail into, and which of them keep the response out
+    /// of the cache: only a database that could not be asked is an outage.
+    #[test]
+    fn a_condition_failure_names_its_status() {
+        for (failure, expected) in [
+            (TcgConditionFailure::UnsupportedGame, "unsupported_game"),
+            (
+                TcgConditionFailure::UnsupportedLanguage,
+                "unsupported_language",
+            ),
+            (
+                TcgConditionFailure::UnsupportedCondition,
+                "unsupported_condition",
+            ),
+            (TcgConditionFailure::Unconfigured, "unconfigured"),
+            (TcgConditionFailure::NoProduct, "empty"),
+            (TcgConditionFailure::MissingTable, "empty"),
+            (TcgConditionFailure::ProbeFailed, "unavailable"),
+        ] {
+            assert_eq!(failure.status(), expected, "{expected}");
+        }
+    }
+
+    /// A game that is not Pokémon and a chip the table has no name for are each a
+    /// status, and none of them reaches the pool: the leg answers the same way with
+    /// no database to ask, which is why it needs no `TCGCSV_DATABASE_URL` here.
+    #[tokio::test]
+    async fn the_leg_refuses_a_facet_it_cannot_plot() {
+        for ((game, condition, language), expected) in [
+            (("magic", "NM", "EN"), "unsupported_game"),
+            (("pokemon", "NM", "DE"), "unsupported_language"),
+            (("pokemon", "Mint", "EN"), "unsupported_condition"),
+        ] {
+            let rows = read_tcgplayer_conditions(
+                game,
+                "662185",
+                condition,
+                language,
+                "2026-11-01",
+                "2026-12-01",
+            )
+            .await;
+            let failure = rows.expect_err("a facet the leg cannot answer is a status");
+            assert_eq!(failure.status(), expected, "{game}/{condition}/{language}");
+        }
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
