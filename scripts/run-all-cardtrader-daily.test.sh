@@ -174,10 +174,10 @@ runner="$tmp/repo/scripts/run-all-cardtrader-daily.sh"
 # The games the sold stage replays in its own scope, in one argument, exactly as the script
 # defaults them; magic is not in the list because it is the stage after it.
 sold_games_first=palworld,union_arena,cyberpunk,sorcery,vanguard,gundam,star_wars,digimon,dragon_ball_super,flesh_and_blood,lorcana,riftbound,one_piece,yugioh
-# The measured MemoryMax of each stage, as of 2026-12-02: peak + 25%, and magic at the 14G scope
+# The measured MemoryMax of each stage, as of 2026-12-04: peak + 25%, and magic at the 14G scope
 # its 11.9G measurement was taken in.
-stage_caps=("preflight 512M" "catalog 1G" "dump 5G" "pictures 512M" "picture-sync 256M"
-  "artwork 4800M" "cards 6G" "prices 1800M" "sold 8G" "sold-magic 14G")
+stage_caps=("preflight 512M" "catalog 3G" "dump 5G" "pictures 512M" "picture-sync 384M"
+  "artwork 4800M" "cards 512M" "prices 2G" "sold 8G" "sold-magic 14G")
 
 # 3. Every stage is started through the helper, in its own capped scope, with the command
 #    line (binaries, arguments, environment) it had before: one systemd-run line per stage.
