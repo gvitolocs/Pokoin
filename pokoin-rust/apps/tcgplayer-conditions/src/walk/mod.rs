@@ -809,7 +809,6 @@ async fn terminated() {
         match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
             Ok(mut stream) => {
                 let _ = stream.recv().await;
-                return;
             }
             // No way to listen for it: ctrl_c still covers an interrupt.
             Err(_) => std::future::pending::<()>().await,
@@ -1118,11 +1117,13 @@ mod tests {
 
     #[test]
     fn a_test_page_says_what_it_found_and_an_answer_ends_the_halt() {
-        let mut guard = state::Guard::default();
-        guard.halt_kind = Some(state::STATUS_CHECK_PAGE.to_string());
-        guard.halt_since = Some(state::fmt_time(
-            state::parse_time("2026-12-05T10:00:00Z").unwrap(),
-        ));
+        let mut guard = state::Guard {
+            halt_kind: Some(state::STATUS_CHECK_PAGE.to_string()),
+            halt_since: Some(state::fmt_time(
+                state::parse_time("2026-12-05T10:00:00Z").unwrap(),
+            )),
+            ..Default::default()
+        };
         assert!(
             ends_halt(Status::Ok) && ends_halt(Status::NoHistory) && ends_halt(Status::NotFound)
         );
@@ -1144,8 +1145,10 @@ mod tests {
     #[test]
     fn the_test_page_is_the_one_that_halted() {
         let list = vec![listed(7), listed(8)];
-        let mut guard = state::Guard::default();
-        guard.halt_product = Some(8);
+        let mut guard = state::Guard {
+            halt_product: Some(8),
+            ..Default::default()
+        };
         assert_eq!(
             tested(&guard, &list, &[]).map(|one| one.product_id),
             Some(8)
