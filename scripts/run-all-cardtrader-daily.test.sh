@@ -872,7 +872,7 @@ pokemon_at="$(grep -n -- '--unit=pokoin-daily-sold-pokemon-[0-9]' "$log" | head 
   || fail "pokemon stage: want sold, sold-magic, sold-pokemon in that order (sold=$games_at magic=$magic_at pokemon=$pokemon_at)"
 for once in "sold stage" "sold-magic stage"; do
   [[ "$(grep -cxF "$once" "$log")" == 1 ]] \
-    || fail "pokemon stage: '$once' ran $((grep -cxF "$once" "$log")) times, want exactly once"
+    || fail "pokemon stage: '$once' ran $(grep -cxF "$once" "$log") times, want exactly once"
 done
 notify_line="$(grep 'cardtrader-daily-notify.py' "$log")"
 [[ "$notify_line" == *"sold-pokemon=0"* && "$notify_line" == *"--exit-code 0"* ]] \
@@ -903,7 +903,7 @@ notify_line="$(grep 'cardtrader-daily-notify.py' "$log")"
   || fail "pokemon empty cap: summary $notify_line"
 for once in "sold stage" "sold-magic stage"; do
   [[ "$(grep -cxF "$once" "$log")" == 1 ]] \
-    || fail "pokemon empty cap: '$once' ran $((grep -cxF "$once" "$log")) times, want exactly once"
+    || fail "pokemon empty cap: '$once' ran $(grep -cxF "$once" "$log") times, want exactly once"
 done
 for bad in yesterday 2026-10-2 20260102 "2026/10/20"; do
   : >"$log"
@@ -921,7 +921,7 @@ for bad in yesterday 2026-10-2 20260102 "2026/10/20"; do
     || fail "pokemon bad day $bad: summary $notify_line"
   for once in "sold stage" "sold-magic stage"; do
     [[ "$(grep -cxF "$once" "$log")" == 1 ]] \
-      || fail "pokemon bad day $bad: '$once' ran $((grep -cxF "$once" "$log")) times, want exactly once"
+      || fail "pokemon bad day $bad: '$once' ran $(grep -cxF "$once" "$log") times, want exactly once"
   done
 done
 # POKOIN_CT_SOLD=off skips the whole sold family, and says nothing about a stage it was not run.

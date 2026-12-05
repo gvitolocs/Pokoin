@@ -194,8 +194,10 @@ the other writer keeps whatever it stored there. The bound cuts the write only:
 the replay still reads every night up to the newest, because a sale of the last
 written day is confirmed by the absences of the nights after it. `--write-from`
 below the replay's own floor is raised to it, and a `--write-to` under that floor
-writes nothing: the run says so on stderr, reports `writeFrom`/`writeTo`/
-`writeRange` empty in `sold-status.json` and exits 0.
+writes nothing: one stderr line says so, and one only; `sold-status.json` leaves
+`writeFrom` and `writeTo` null at the top and `writeRange` null inside that
+game's entry, because the range is a per-database fact. Such a run opens no
+write transaction at all, and exits 0.
 
 A night whose dump did not fetch the whole catalog is a partial night. It is
 judged per game against that night's `_expansions-all.json`, the list the dump

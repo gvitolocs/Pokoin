@@ -463,8 +463,9 @@ if [[ "${POKOIN_CT_SOLD:-on}" != off ]]; then
     run_stage sold-magic "$POKOIN_DAILY_MEM_SOLD_MAGIC" -- "$SOLD_BIN" --game magic || sold_magic_result=$?
     if [[ -n "$POKOIN_CT_SOLD_POKEMON_FROM" ]]; then
       sold_pokemon_result=0
-      # A date the tool cannot parse would fail inside the scope after the whole replay of every
-      # other game; the runner knows the shape, so it says so here instead.
+      # The tool parses its dates before it reads a book, so a bad value fails at once inside its
+      # scope. The runner refuses it before it starts one: same answer, no unit, no cgroup, and
+      # the line names the variable that was set wrong.
       if [[ ! "$POKOIN_CT_SOLD_POKEMON_FROM" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}$ ]]; then
         echo "run-all-cardtrader-daily: sold-pokemon: POKOIN_CT_SOLD_POKEMON_FROM is not YYYY-MM-DD: $POKOIN_CT_SOLD_POKEMON_FROM" >&2
         sold_pokemon_result=2
