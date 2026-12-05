@@ -6,8 +6,10 @@
 # Where each script stops (fake wrangler records whether CLOUDFLARE_API_TOKEN was non-empty, one line per call):
 #   publish-web.sh               `--promote <id>`: stops after wrangler `versions list` and `versions deploy`
 #   publish-news.sh              runs to the end of an upload (node and wrangler are fakes)
-#   refresh-site-map.sh          stops after its first wrangler call (`deployments list`); its child publish-web.sh is
-#                                a fake that prints an upload result and does not load anything itself
+#   refresh-site-map.sh          runs its whole pull request flow against a fake gh (branch push, open, checks,
+#                                squash merge, merge commit) and then stops after its first wrangler call
+#                                (`deployments list`); its child publish-web.sh is a fake that prints an upload
+#                                result and does not load anything itself
 #   create-pokoin-news-tunnel.sh stops at the credential check, or at the fake python3 when the credentials exist
 #   install-hypemeter-a1.sh      same; with the credentials present it stops at `need oci`
 # shellcheck disable=SC2016  # the single-quoted bash -c bodies expand in the child shell
@@ -66,11 +68,45 @@ cat > "$t/bin/python3" << FAKE
 echo "python3 \$*" >> "$t/python-calls"
 exit 0
 FAKE
+# gh: the site map job opens, checks, merges and reads back a pull request. The
+# real gh has no credentials in the gate test, so every call is answered here: the
+# pull request number is 1, its required check passes and its merge commit is a
+# plain 40-hex sha. Any call that asks to bypass the branch rules is refused, and
+# a subcommand this fake does not know exits non-zero so the job stops.
+cat > "$t/bin/gh" << FAKE
+#!/bin/sh
+echo "gh \$*" >> "$t/gh-calls"
+case " \$* " in
+  *" --admin "*) echo "gh: the branch rules are not to be bypassed" >&2; exit 1 ;;
+esac
+case "\$1 \$2" in
+  "pr create") echo "https://github.com/gvitolocs/pokoin/pull/1" ;;
+  "pr checks") echo "required-check  pass  https://github.com/gvitolocs/pokoin/actions" ;;
+  "pr merge") echo "Merge performed successfully" ;;
+  "pr view")
+    case " \$* " in
+      *" mergeCommit "*) echo "a1b2c3d4e5f60718293a4b5c6d7e8f9012345678" ;;
+      *) echo "gh \$*: not faked" >&2; exit 1 ;;
+    esac ;;
+  *) echo "gh \$*: not faked" >&2; exit 1 ;;
+esac
+exit 0
+FAKE
 chmod +x "$t/bin/"*
 STUBPATH="$t/bin:/usr/bin:/bin"
 
-# reset_records: forget what the fakes saw
-reset_records() { rm -f "$t/wrangler-token" "$t/wrangler-calls" "$t/python-calls"; }
+# reset_records: forget what the fakes saw, and forget the timestamp branch the
+# previous site map case pushed. Its name is one second wide and the two site map
+# cases run back to back, so a leftover branch of the same name would make this
+# case's push a non-fast-forward. The origin is a temp fixture; the ref goes with it.
+reset_records() {
+  rm -f "$t/wrangler-token" "$t/wrangler-calls" "$t/python-calls" "$t/gh-calls"
+  [ -d "$t/map-origin.git" ] || return 0
+  local r
+  while read -r r; do
+    if [ -n "$r" ]; then gitq --git-dir="$t/map-origin.git" update-ref -d "$r" 2> /dev/null || true; fi
+  done < <(gitq --git-dir="$t/map-origin.git" for-each-ref --format='%(refname)' 'refs/heads/site-map-refresh/' 2> /dev/null || true)
+}
 # first_token: the first recorded wrangler token state
 first_token() { head -1 "$t/wrangler-token" 2> /dev/null || echo none; }
 # no_dummy_in <file> <what>: the dummy value never shows up in captured output
@@ -279,13 +315,20 @@ for h in with without; do
   no_dummy_in "$t/err" "publish-news.sh ($h file)"
   ok "env -i publish-news.sh, file $h: wrangler saw $want"
 
-  run_in map "$t/home-$h" TMPDIR="$t/tmp" -- bash scripts/refresh-site-map.sh
+  run_in map "$t/home-$h" TMPDIR="$t/tmp" POKOIN_SITE_MAP_CHECKS_APPEAR_S=0 POKOIN_SITE_MAP_CHECKS_POLL_S=0 \
+    -- bash scripts/refresh-site-map.sh
   [ "$rc" = 0 ] || fail "refresh-site-map.sh ($h file): exit $rc: $(cat "$t/err") $(cat "$t/out")"
   [ "$(first_token)" = "$want" ] || fail "refresh-site-map.sh ($h file): first wrangler call saw $(first_token), wanted $want"
   no_unbound "$t/err" "refresh-site-map.sh ($h file)"
   no_dummy_in "$t/out" "refresh-site-map.sh ($h file)"
   no_dummy_in "$t/err" "refresh-site-map.sh ($h file)"
-  ok "env -i refresh-site-map.sh, file $h: wrangler saw $want"
+  # the flow the run owes GitHub: branch pushed, pull request opened, checked,
+  # merged without admin rights, and its merge commit read back before publishing
+  grep -q '^gh pr merge 1 ' "$t/gh-calls" || fail "refresh-site-map.sh ($h file): the pull request was never merged: $(cat "$t/gh-calls")"
+  grep -q '^gh pr view 1 .*mergeCommit' "$t/gh-calls" || fail "refresh-site-map.sh ($h file): the merge commit was never read: $(cat "$t/gh-calls")"
+  pushed="$(gitq --git-dir="$t/map-origin.git" for-each-ref --format='%(refname)' 'refs/heads/site-map-refresh/' | head -1)"
+  [ -n "$pushed" ] || fail "refresh-site-map.sh ($h file): the origin holds no site-map-refresh branch: $(cat "$t/gh-calls")"
+  ok "env -i refresh-site-map.sh, file $h: wrangler saw $want, $(basename "$pushed") merged"
 done
 
 run_in web "$t/home-with" LANE_WORKER=1 -- bash scripts/publish-web.sh --promote 99999999-8888-7777-6666-555555555555
