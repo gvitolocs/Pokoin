@@ -101,6 +101,24 @@ function mergeTile(prev, next) {
   return applyTilePrice(merged);
 }
 
+const TREND_FIELDS = ['trendPct', 'trendRecentDays', 'trendBaselineDays', 'trendFacet'];
+
+/** Merge an authoritative rail card, replacing the cached trend as one group. */
+function mergeHomeRailTile(prev, next) {
+  const merged = mergeTile(prev, next);
+  if (!merged || !prev) {
+    return merged;
+  }
+  for (const field of TREND_FIELDS) {
+    if (next[field] == null) {
+      delete merged[field];
+    } else {
+      merged[field] = next[field];
+    }
+  }
+  return merged;
+}
+
 function collapseTiles(cards) {
   const byId = new Map();
   for (const card of asCards(cards)) {
@@ -197,7 +215,7 @@ export function mergeHomeRail(payload, rail) {
   }
   for (const card of collapseTiles(asHomeCards(rail.cards))) {
     const id = cardId(card);
-    const merged = mergeTile(byId.get(id), card);
+    const merged = mergeHomeRailTile(byId.get(id), card);
     if (merged) {
       byId.set(id, merged);
     }

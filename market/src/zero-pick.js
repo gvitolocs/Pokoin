@@ -355,28 +355,82 @@ export function pickTaken(line, listingId = '') {
 }
 
 /**
+ * Whether an offered copy can satisfy the whole line. The list's `taken` flag
+ * only says other lines have the box's copies (`Refusal::CopyAlreadyPicked`);
+ * a box that simply holds fewer copies than the line is offered unflagged and
+ * the pick handler refuses it with `insufficient_quantity`. So a short box is
+ * never an alternate the picker can take. An unknown count is no refusal: only
+ * the server answers for it.
+ */
+export function copyCoversLine(copy, quantity) {
+  const available = copy?.quantityAvailable == null ? null : Number(copy.quantityAvailable);
+  return available == null || !Number.isFinite(available) || available >= Math.max(1, quantity);
+}
+
+/**
+ * Whether the list may state that a line has no other copy: it read the stock,
+ * so the line names its own count and its copies are the named ones. A failed
+ * listing read leaves `quantityAvailable` null and no copy marked, and a list
+ * that cannot see the inventory must not call a box empty — it says "no other
+ * copy is listed", never "is available".
+ */
+export function availabilityKnown(line) {
+  return line?.quantityAvailable != null && Array.isArray(line?.candidates);
+}
+
+/**
+ * What the chooser says when a line's own box is off and nothing else covers it,
+ * so the picker is never told to "choose another box" when there is none. The
+ * reason is named: copies other lines took (undoing one frees a box) or boxes
+ * that hold too few.
+ */
+export function noOtherCopyText(line, choices = []) {
+  if (!availabilityKnown(line)) {
+    return 'No other copy of this card is listed, so this line has no other box to pick from.';
+  }
+  if (!choices.length) return 'This card is in no other box, so this line has nowhere else to pick from.';
+  const taken = choices.filter((entry) => entry.taken).length;
+  const short = choices.filter((entry) => !entry.taken && entry.short).length;
+  const reasons = [];
+  if (taken) reasons.push(`${taken} ${taken === 1 ? 'copy is' : 'copies are'} already picked for another line`);
+  if (short) reasons.push(`${short} ${short === 1 ? 'box holds' : 'boxes hold'} fewer copies than this line`);
+  if (!reasons.length) return 'No other copy of this card is available.';
+  return `No other copy of this card is available: ${reasons.join(' and ')}.`;
+}
+
+/** The `missing` issue "Mark unavailable" saves: it reports, it never picks. */
+export const UNAVAILABLE_ISSUE = Object.freeze({ type: 'missing', note: 'No copy available for this line.' });
+
+/**
  * The chooser's own decision table: what the "other copies" of a line offers,
  * and what happens when one is clicked. Pure, so the enable/disable/label rules
  * are testable without a DOM.
  *
  * - `choices`: the line's other boxes in the order they are shown, one entry
- *   each `{ listingId, label, quantityAvailable, taken, isOwn }`. Read-only,
- *   undone or a line the list gave no `candidates` array for has nothing to
- *   choose between — the server named no other box, and offering one would offer
- *   a box the pick handler refuses. The line's own box is never a choice: its
- *   main button, label and undo already are it.
+ *   each `{ listingId, label, quantityAvailable, taken, short, eligible, isOwn }`.
+ *   Read-only, undone or a line the list gave no `candidates` array for has
+ *   nothing to choose between — the server named no other box, and offering one
+ *   would offer a box the pick handler refuses. The line's own box is never a
+ *   choice: its main button, label and undo already are it.
  * - `label` is the copy's location, `No location` when it has none. Copies that
  *   would read alike — two identical listings in one box — are numbered (`· copy 2`,
  *   `· copy 3`) so no two buttons of one line say the same thing. Their finish is
  *   never the disambiguator: the list offers only copies of the line's own finish.
- * - `taken` is the server's flag for that box; the own box is off for
- *   the whole line through `pickLine`.
+ * - `taken` is the server's flag for that box; `short` is a box that holds fewer
+ *   copies than the line; `eligible` is neither, and `offers` is the eligible
+ *   subset — the alternate pick actions a view may show. Taken and short boxes
+ *   stay in `choices` so they read struck through next to a free one, never as a
+ *   button that does nothing.
  * - `pickLine` is whether the line's own button is off, `ownBox` the label the
  *   tile shows for the box this line was allocated.
+ * - `blocked` is a line nothing can pick any more: its own box is off and no
+ *   other copy covers it. `notice` then says why, and the views offer the
+ *   `missing` report (`UNAVAILABLE_ISSUE`) instead of a box to choose.
  */
 export function pickChoices(line, options = {}) {
   const enabled = options.enabled !== false;
   const own = String(line?.listingId || '');
+  const quantity = lineQuantity(line);
   const ownTaken = pickTaken(line);
   // The line's own box is never a choice, but its label is what the tile shows in
   // the chooser and the picked-from line: `homeLocation` when a pick emptied the
@@ -384,7 +438,17 @@ export function pickChoices(line, options = {}) {
   const ownLabel = (line?.homeLocation || line?.location || '').trim();
   const ownBox = { listingId: own, label: ownLabel, disabled: ownTaken, isOwn: true };
   if (!enabled || !Array.isArray(line?.candidates) || line.candidates.length === 0) {
-    return { choices: [], disabled: true, pickLine: ownTaken, ownBox };
+    // A blocked default box with no `candidates` answer still has to say so.
+    const blocked = enabled && ownTaken;
+    return {
+      choices: [],
+      offers: [],
+      disabled: true,
+      pickLine: ownTaken,
+      ownBox,
+      blocked,
+      notice: blocked ? noOtherCopyText(line, []) : '',
+    };
   }
   const named = lineChoices(line).filter((copy) => String(copy.listingId || '') !== own);
   const labelText = (copy) => (copy.location || '').trim() || 'No location';
@@ -403,19 +467,28 @@ export function pickChoices(line, options = {}) {
       shown.set(label, nth);
       if (nth > 1) text = `${label} · copy ${nth}`;
     }
+    const taken = Boolean(copy.taken);
+    const short = !copyCoversLine(copy, quantity);
     choices.push({
       listingId: String(copy.listingId || ''),
       label: text,
       quantityAvailable: copy.quantityAvailable,
-      taken: Boolean(copy.taken),
+      taken,
+      short,
+      eligible: !taken && !short,
       isOwn: false,
     });
   }
+  const offers = choices.filter((entry) => entry.eligible);
+  const blocked = ownTaken && offers.length === 0;
   return {
     choices,
-    disabled: choices.every((entry) => entry.taken),
+    offers,
+    disabled: offers.length === 0,
     pickLine: ownTaken,
     ownBox,
+    blocked,
+    notice: blocked ? noOtherCopyText(line, choices) : '',
   };
 }
 

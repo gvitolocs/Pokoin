@@ -390,7 +390,7 @@ pub async fn update_unique_username(
     claim_exact_username(firestore, uid, &clean, &display, &email, &previous).await
 }
 
-/// `updateDisplayName`: write the profile + handle index in one batch, then
+/// `updateDisplayName`: write the profile + handle index in one transaction, then
 /// best-effort mirror to the Firebase Auth display name.
 pub async fn update_display_name(
     firestore: &Firestore,
@@ -399,37 +399,49 @@ pub async fn update_display_name(
     desired_name: &str,
 ) -> Result<String> {
     let clean = assert_display_name(desired_name)?;
-    let user_ref = firestore.doc(format!("users/{uid}"));
-    let user = user_ref.get().await?;
-    let username = user
-        .map(|document| document.get_str("username").trim().to_ascii_lowercase())
-        .unwrap_or_default();
-
-    let mut writes = user_ref.set_writes(
-        &DocData::new()
-            .string("displayName", clean.clone())
-            .server_timestamp("updatedAt"),
-        true,
-    )?;
-    let valid_username = (3..=32).contains(&username.len())
-        && username
-            .bytes()
-            .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit());
-    if valid_username {
-        let username_ref = firestore.doc(format!("usernames/{username}"));
-        let mut extra = username_ref.set_writes(
-            &DocData::new()
-                .string("displayName", clean.clone())
-                .string("displayNameSearch", display_name_search_key(&clean))
-                .server_timestamp("updatedAt"),
-            true,
-        )?;
-        writes.append(&mut extra);
-    }
-    firestore.commit_batch(writes).await?;
+    let uid_owned = uid.to_owned();
+    firestore
+        .run_transaction(|transaction| {
+            let uid = uid_owned.clone();
+            let display_name = clean.clone();
+            Box::pin(async move {
+                let user_ref = transaction.doc(&format!("users/{uid}"));
+                let user = transaction.get_doc(&user_ref).await?;
+                let username = user
+                    .map(|doc| doc.get_str("username").trim().to_ascii_lowercase())
+                    .unwrap_or_default();
+                let valid_username = (3..=32).contains(&username.len())
+                    && username
+                        .bytes()
+                        .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit());
+                if valid_username {
+                    let username_ref = transaction.doc(&format!("usernames/{username}"));
+                    let handle = transaction.get_doc(&username_ref).await?;
+                    if handle.is_some_and(|doc| doc.get_str("uid") == uid) {
+                        transaction.set(
+                            &username_ref,
+                            DocData::new()
+                                .string("displayName", display_name.clone())
+                                .string("displayNameSearch", display_name_search_key(&display_name))
+                                .server_timestamp("updatedAt"),
+                            true,
+                        )?;
+                    }
+                }
+                transaction.set(
+                    &user_ref,
+                    DocData::new()
+                        .string("displayName", display_name)
+                        .server_timestamp("updatedAt"),
+                    true,
+                )?;
+                Ok(())
+            })
+        })
+        .await?;
 
     // Node logs and continues when the Auth mirror fails.
-    if let Err(error) = auth
+    if auth
         .update_user(
             uid,
             crate::identity::UpdateUser {
@@ -438,8 +450,9 @@ pub async fn update_display_name(
             },
         )
         .await
+        .is_err()
     {
-        tracing::warn!(%error, "display name auth update failed");
+        tracing::warn!("display name auth update failed");
     }
     Ok(clean)
 }

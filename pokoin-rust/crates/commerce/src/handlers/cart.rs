@@ -1030,7 +1030,11 @@ pub async fn marketplace_event(
             .collect();
         object.insert("source".into(), Value::String(source));
     }
-    let metadata = clean_metadata(&metadata_source);
+    let mut metadata = clean_metadata(&metadata_source);
+    // The three journey keys are the journey route's keys and they ride its switch:
+    // while no steps are stored there is nothing to read a card gesture next to, so
+    // a card event carries its own metadata only.
+    super::ux_events::drop_journey_keys(&mut metadata, super::ux_events::ux_events_enabled());
     let weight = event_weight(&event_type).unwrap_or(0);
     let uid = claims.map(|claims| claims.uid);
 
@@ -1248,6 +1252,35 @@ mod tests {
         assert!(refused.get("visitorId").is_none(), "{refused}");
         assert!(refused.get("path").is_none(), "{refused}");
         assert_eq!(refused["name"], json!("Mewtwo ex"));
+    }
+
+    /// The switch's half of the same pairing: `clean_metadata` is the rule and
+    /// stays the rule, and what the route composes with it is the journey switch.
+    /// A card event built while no steps are stored keeps its own keys only.
+    #[test]
+    fn a_card_event_without_journey_storage_loses_the_three_borrowed_keys() {
+        let pair = "0f2c".repeat(8);
+        let mut stored = clean_metadata(&json!({
+            "sessionId": pair,
+            "visitorId": pair,
+            "path": "/marketplace/:lang/cards/:cardId",
+            "name": "Mewtwo ex",
+            "query": "mewtwo",
+        }));
+        crate::handlers::ux_events::drop_journey_keys(&mut stored, false);
+        for field in crate::handlers::ux_events::UX_JOURNEY_FIELDS {
+            assert!(stored.get(*field).is_none(), "{field} outlived the switch");
+        }
+        assert_eq!(stored["name"], json!("Mewtwo ex"), "the event survives");
+        assert_eq!(stored["query"], json!("mewtwo"));
+
+        let mut paired = clean_metadata(&json!({ "sessionId": pair, "name": "Mewtwo ex" }));
+        crate::handlers::ux_events::drop_journey_keys(&mut paired, true);
+        assert_eq!(
+            paired["sessionId"],
+            json!(pair),
+            "steps are stored to pair with"
+        );
     }
 
     /// The journey route refuses an address as a search query; this allowlist kept

@@ -69,6 +69,8 @@ import {
   cleanPath,
   canUseNativeShare,
   catalogPrintings,
+  canonicalCondition,
+  canonicalLanguage,
   CONDITIONS,
   copyText,
   DEAL_CONDS,
@@ -1172,6 +1174,60 @@ function CardDesk(props) {
     language: shownLang(),
     reverse: dealReverse(),
   });
+  // PH-C051 D9: a quote-tile "Bid" press deep-links here with `?sell=1` plus the
+  // best buy offer's OWN facet (`&condition=`/`&language=`) so Quick Sell opens
+  // against THAT offer, not whatever facet the desk happens to show. Wait until
+  // the book has answered (`known`), then fire once. With no buyer offer for the
+  // carried facet it still opens against Pokoin's starting offer, so the sell
+  // prompt always shows (including signed out).
+  let sellDeepLinkFired = false;
+  createEffect(
+    () => [String(searchParams.sell), buy.known()],
+    ([sell, bookKnown]) => {
+      if (sellDeepLinkFired || sell !== '1' || !bookKnown) return;
+      // PH-C051 N5: the URL facet is mapped to a CANONICAL desk code by exact,
+      // trimmed, case-insensitive match against the desk's own condition / language
+      // codes. "NM ZZZ" / "ENXYZ" are not codes, so they are ignored (never fed raw).
+      const cond = canonicalCondition(searchParams.condition);
+      const lang = canonicalLanguage(searchParams.language);
+      const target = untrack(() => {
+        if (cond || lang) {
+          const facets = {
+            condition: cond || shownCond(),
+            language: lang || shownLang(),
+            reverse: dealReverse(),
+          };
+          return sellTarget(sellableBid(buy.book(), buy.mine(), facets) || { house: true }, facets)
+            || untrack(sellNowTarget);
+        }
+        return untrack(sellNowTarget);
+      });
+      if (!target) return;
+      sellDeepLinkFired = true;
+      untrack(() => buy.pickSell(target));
+    },
+  );
+  // PH-C051: a CardTrader-cheapest Ask tile links here with `?buy=1` (and that
+  // offer's facet when the tile knows it) so the desk opens the BUY flow on it.
+  let buyDeepLinkFired = false;
+  createEffect(
+    () => [String(searchParams.buy), offersReady()],
+    ([buy, ready]) => {
+      if (buyDeepLinkFired || buy !== '1' || !ready) return;
+      buyDeepLinkFired = true;
+      // PH-C051 N5: same canonical exact-match URL validation on the buy side — a
+      // value that is not a desk condition / language code is ignored, the desk opens
+      // on its own default facet.
+      const cond = canonicalCondition(searchParams.condition);
+      const lang = canonicalLanguage(searchParams.language);
+      if (!cond && !lang) return;
+      untrack(() => {
+        if (lang) pickDealLang(lang);
+        if (cond) pickDealCond(cond);
+        document.querySelector('.desk-band .buy-btn')?.scrollIntoView({ block: 'center', behavior: 'smooth' });
+      });
+    },
+  );
   /**
    * The facets Quick Sell lets the seller change: the desk's own condition and
    * language chips, and Reverse / 1st Ed. where this printing has them. Each pick

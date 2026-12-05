@@ -111,17 +111,23 @@ export function SwapDialog(props) {
         {props.line.name} · sold copy in {props.line.homeLocation || lineLocation(props.line) || 'No location'}. Pick the box the copy actually came from:
         that copy leaves your inventory and the sold one goes back on sale.
       </p>
-      <div class="zero-swap-list">
-        <For each={props.copies}>
-          {(copy) => (
-            <button class="btn ghost" type="button" disabled={props.busy || copy.taken} onClick={() => props.onChoose(copy.listingId)}>
-              {copy.label}
-              <Show when={copy.quantityAvailable != null}> · {copy.quantityAvailable} available</Show>
-              <Show when={copy.taken}> · taken</Show>
-            </button>
-          )}
-        </For>
-      </div>
+      <Show
+        when={props.copies.length}
+        fallback={<p class="zero-no-other" role="status">{props.notice || 'No other copy of this card is available for this line.'}</p>}
+      >
+        <div class="zero-swap-list">
+          <For each={props.copies}>
+            {(copy) => (
+              <button class="btn ghost" type="button" disabled={props.busy || !copy.eligible} onClick={() => props.onChoose(copy.listingId)}>
+                {copy.label}
+                <Show when={copy.quantityAvailable != null}> · {copy.quantityAvailable} available</Show>
+                <Show when={copy.taken}> · taken</Show>
+                <Show when={!copy.taken && copy.short}> · too few</Show>
+              </button>
+            )}
+          </For>
+        </div>
+      </Show>
       <div class="modal-actions">
         <button class="btn ghost" type="button" onClick={props.onClose}>Cancel</button>
       </div>

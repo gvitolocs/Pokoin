@@ -1,0 +1,461 @@
+//! Command line: `pokoin-newset <verb> [<sub>] [flags]`, hand-rolled like the
+//! other one-shot apps in this workspace.
+
+use std::path::PathBuf;
+
+use chrono::NaiveDate;
+
+pub const NAME: &str = "pokoin-newset";
+
+pub const USAGE: &str = concat!(
+    "usage: pokoin-newset worklist ocr --mode full|footer --out FILE \
+     [--set NAME]... [--limit N] [--apply]\n",
+    "       pokoin-newset worklist layout --out FILE [--set NAME]... [--limit N]\n",
+    "       pokoin-newset artists [--ocr-jsonl FILE]... [--from-table] \
+     [--set NAME]... [--limit N] [--apply]\n",
+    "       pokoin-newset report [--set NAME]... [--since YYYY-MM-DD] [--json]\n",
+    "\n",
+    "worklist ocr  writes the nine-column CSV scripts/western-gpu-ocr.py --csv\n",
+    "              reads. --mode full is western/american/french singles never\n",
+    "              OCR'd, --mode footer is every other nationality with no artist.\n",
+    "              --apply also notes a blueprint with no stored picture.\n",
+    "              A missing-text note re-lists its card after thirty days; an\n",
+    "              unknown name waits for a human and a missing picture for a scan.\n",
+    "worklist layout  one ct_id per line: a version with no stored art layout.\n",
+    "artists     assigns artists from OCR credit lines: the longest run of leading\n",
+    "              credit tokens the artist book already agrees on is written, in\n",
+    "              the book's spelling, and every card left over is noted.\n",
+    "              --ocr-jsonl may be repeated; --from-table also reads\n",
+    "              marketplace_card_ocr. Writes nothing without --apply.\n",
+    "report      per-set readiness counts; exit 1 when a single has neither an\n",
+    "              artist nor an artist note.\n",
+    "\n",
+    "--limit N cuts the printed work list after ordering (0 is no cut).\n",
+    "The database URL comes from the environment (MARKETPLACE_WRITER_DATABASE_URL,\n",
+    "or NEWSET_TEST_DATABASE_URL when that is unset) and never from here.",
+);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Mode {
+    /// Western, American and French singles with no OCR row, or one whose note has
+    /// aged past the thirty-day expiry.
+    Full,
+    /// Every other nationality with no artist row and no live `artist` note.
+    Footer,
+}
+
+impl Mode {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Full => "full",
+            Self::Footer => "footer",
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Command {
+    Help,
+    Version,
+    WorklistOcr {
+        mode: Mode,
+        out: PathBuf,
+        sets: Vec<String>,
+        limit: Option<i64>,
+        apply: bool,
+    },
+    WorklistLayout {
+        out: PathBuf,
+        sets: Vec<String>,
+        limit: Option<i64>,
+    },
+    Artists {
+        jsonl: Vec<PathBuf>,
+        from_table: bool,
+        sets: Vec<String>,
+        limit: Option<i64>,
+        apply: bool,
+    },
+    Report {
+        sets: Vec<String>,
+        since: NaiveDate,
+        json: bool,
+    },
+}
+
+impl Command {
+    /// The `<subcommand>` of the final summary line.
+    pub fn summary_key(&self) -> &'static str {
+        match self {
+            Self::Help | Self::Version => "help",
+            Self::WorklistOcr { .. } => "worklist-ocr",
+            Self::WorklistLayout { .. } => "worklist-layout",
+            Self::Artists { .. } => "artists",
+            Self::Report { .. } => "report",
+        }
+    }
+
+    pub fn writes(&self) -> bool {
+        match self {
+            Self::WorklistOcr { apply, .. } | Self::Artists { apply, .. } => *apply,
+            _ => false,
+        }
+    }
+}
+
+/// True for anything that reads like a connection string: the URL must come from
+/// the environment, so a token that looks like one is refused, not ignored.
+fn looks_like_url(token: &str) -> bool {
+    let lower = token.to_ascii_lowercase();
+    lower.contains("://")
+        || lower.starts_with("postgres:")
+        || lower.starts_with("postgresql:")
+        || (lower.contains('@') && lower.contains(':'))
+        || lower.contains("dbname=")
+        || lower.contains("sslmode=")
+}
+
+/// `YYYY-MM-DD`, the only shape `--since` takes.
+fn parse_date(value: &str) -> Result<NaiveDate, String> {
+    NaiveDate::parse_from_str(value.trim(), "%Y-%m-%d")
+        .map_err(|_| format!("--since needs YYYY-MM-DD, got {value}"))
+}
+
+/// The default report window: the last 60 days, as the brief defines it.
+pub const DEFAULT_WINDOW_DAYS: i64 = 60;
+
+pub fn default_since(today: NaiveDate) -> NaiveDate {
+    today - chrono::Duration::days(DEFAULT_WINDOW_DAYS)
+}
+
+fn needed<'a>(flag: &str, next: Option<&'a String>) -> Result<&'a str, String> {
+    next.map(String::as_str)
+        .ok_or_else(|| format!("{flag} needs a value"))
+}
+
+fn parse_limit(flag: &str, value: &str) -> Result<Option<i64>, String> {
+    let parsed: i64 = value
+        .trim()
+        .parse()
+        .map_err(|_| format!("{flag} needs a whole number, got {value}"))?;
+    if parsed < 0 {
+        return Err(format!("{flag} needs a whole number, got {value}"));
+    }
+    // 0 means "no cut", the way the OCR programs read their own --limit.
+    Ok(if parsed == 0 { None } else { Some(parsed) })
+}
+
+pub fn parse(argv: Vec<String>) -> Result<Command, String> {
+    for token in &argv {
+        if looks_like_url(token) {
+            return Err(
+                "a database URL does not belong on the command line: it comes from \
+                 MARKETPLACE_WRITER_DATABASE_URL (or NEWSET_TEST_DATABASE_URL)"
+                    .to_string(),
+            );
+        }
+    }
+    let mut words = argv.iter();
+    let Some(verb) = words.next() else {
+        return Err(USAGE.to_string());
+    };
+    match verb.as_str() {
+        "--help" | "-h" | "help" => Ok(Command::Help),
+        "--version" | "version" => Ok(Command::Version),
+        "worklist" => {
+            let Some(kind) = words.next() else {
+                return Err("worklist needs ocr or layout".to_string());
+            };
+            // The verb is checked before the flags: `worklist nothing --out X`
+            // must say the list is not one of the two, not complain about --out.
+            if !matches!(kind.as_str(), "ocr" | "layout") {
+                return Err(format!("worklist is ocr or layout, not {kind}"));
+            }
+            let (mut out, mut sets, mut limit, mut apply, mut mode) =
+                (None, Vec::new(), None, false, None);
+            while let Some(word) = words.next() {
+                match word.as_str() {
+                    "--out" => out = Some(PathBuf::from(needed(word, words.next())?)),
+                    "--set" => sets.push(needed(word, words.next())?.to_string()),
+                    "--limit" => limit = parse_limit(word, needed(word, words.next())?)?,
+                    "--apply" => apply = true,
+                    "--mode" => {
+                        mode = Some(match needed(word, words.next())? {
+                            "full" => Mode::Full,
+                            "footer" => Mode::Footer,
+                            other => return Err(format!("--mode is full or footer, got {other}")),
+                        })
+                    }
+                    other => return Err(format!("unknown flag for worklist {kind}: {other}")),
+                }
+            }
+            let out = out.ok_or("worklist needs --out FILE")?;
+            match kind.as_str() {
+                "ocr" => {
+                    let mode = mode.ok_or("worklist ocr needs --mode full|footer")?;
+                    Ok(Command::WorklistOcr {
+                        mode,
+                        out,
+                        sets,
+                        limit,
+                        apply,
+                    })
+                }
+                "layout" => {
+                    if apply {
+                        return Err(
+                            "worklist layout writes no notes, so it takes no --apply".to_string()
+                        );
+                    }
+                    if mode.is_some() {
+                        return Err("worklist layout has no --mode".to_string());
+                    }
+                    Ok(Command::WorklistLayout { out, sets, limit })
+                }
+                other => Err(format!("worklist is ocr or layout, not {other}")),
+            }
+        }
+        "artists" => {
+            let (mut jsonl, mut from_table, mut sets, mut limit, mut apply) =
+                (Vec::new(), false, Vec::new(), None, false);
+            while let Some(word) = words.next() {
+                match word.as_str() {
+                    "--ocr-jsonl" => {
+                        jsonl.push(PathBuf::from(needed(word, words.next())?));
+                    }
+                    "--from-table" => from_table = true,
+                    "--set" => sets.push(needed(word, words.next())?.to_string()),
+                    "--limit" => limit = parse_limit(word, needed(word, words.next())?)?,
+                    "--apply" => apply = true,
+                    other => return Err(format!("unknown flag for artists: {other}")),
+                }
+            }
+            if jsonl.is_empty() && !from_table {
+                return Err(
+                    "artists needs at least one --ocr-jsonl FILE, or --from-table".to_string(),
+                );
+            }
+            Ok(Command::Artists {
+                jsonl,
+                from_table,
+                sets,
+                limit,
+                apply,
+            })
+        }
+        "report" => {
+            let (mut sets, mut since, mut json) = (Vec::new(), None, false);
+            while let Some(word) = words.next() {
+                match word.as_str() {
+                    "--set" => sets.push(needed(word, words.next())?.to_string()),
+                    "--since" => since = Some(parse_date(needed(word, words.next())?)?),
+                    "--json" => json = true,
+                    other => return Err(format!("unknown flag for report: {other}")),
+                }
+            }
+            let since = match since {
+                Some(value) => value,
+                None => default_since(chrono::Utc::now().date_naive()),
+            };
+            Ok(Command::Report { sets, since, json })
+        }
+        other => Err(format!(
+            "unknown command {other}\n\n{USAGE}\nhint: did you mean 'lane exec {NAME} {other}'?"
+        )),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn words(rest: &[&str]) -> Vec<String> {
+        rest.iter().map(|w| (*w).to_string()).collect()
+    }
+
+    #[test]
+    fn worklist_ocr_takes_its_mode_and_out() {
+        assert_eq!(
+            parse(words(&[
+                "worklist",
+                "ocr",
+                "--mode",
+                "footer",
+                "--out",
+                "out/footer.csv"
+            ])),
+            Ok(Command::WorklistOcr {
+                mode: Mode::Footer,
+                out: PathBuf::from("out/footer.csv"),
+                sets: vec![],
+                limit: None,
+                apply: false,
+            })
+        );
+    }
+
+    #[test]
+    fn sets_repeat_and_limit_and_apply_are_kept() {
+        let parsed = parse(words(&[
+            "worklist",
+            "ocr",
+            "--mode",
+            "full",
+            "--out",
+            "/dev/null",
+            "--set",
+            "Sun & Moon",
+            "--set",
+            "Paldean Wonders",
+            "--limit",
+            "50",
+            "--apply",
+        ]))
+        .unwrap();
+        match parsed {
+            Command::WorklistOcr {
+                mode,
+                ref sets,
+                limit,
+                apply,
+                ..
+            } => {
+                assert_eq!(mode, Mode::Full);
+                assert_eq!(
+                    *sets,
+                    vec!["Sun & Moon".to_string(), "Paldean Wonders".to_string()]
+                );
+                assert_eq!(limit, Some(50));
+                assert!(apply);
+                assert!(parsed.writes());
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_limit_of_zero_is_no_cut() {
+        let parsed = parse(words(&[
+            "worklist",
+            "layout",
+            "--out",
+            "layout.txt",
+            "--limit",
+            "0",
+        ]))
+        .unwrap();
+        match parsed {
+            Command::WorklistLayout { limit, .. } => assert_eq!(limit, None),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn ocr_demands_a_mode() {
+        let error = parse(words(&["worklist", "ocr", "--out", "x.csv"])).unwrap_err();
+        assert!(
+            error.contains("--mode is full or footer") || error.contains("needs --mode"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn layout_refuses_a_mode_and_apply() {
+        let error = parse(words(&[
+            "worklist", "layout", "--out", "x", "--mode", "full",
+        ]))
+        .unwrap_err();
+        assert!(error.contains("no --mode"), "{error}");
+        let error = parse(words(&["worklist", "layout", "--out", "x", "--apply"])).unwrap_err();
+        assert!(error.contains("writes no notes"), "{error}");
+    }
+
+    #[test]
+    fn artists_needs_a_source() {
+        let error = parse(words(&["artists"])).unwrap_err();
+        assert!(error.contains("--ocr-jsonl"), "{error}");
+        assert!(matches!(
+            parse(words(&["artists", "--from-table", "--apply"])),
+            Ok(Command::Artists {
+                from_table: true,
+                apply: true,
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn ocr_jsonl_repeats() {
+        match parse(words(&[
+            "artists",
+            "--ocr-jsonl",
+            "a.jsonl",
+            "--ocr-jsonl",
+            "b.jsonl",
+            "--set",
+            "X",
+        ]))
+        .unwrap()
+        {
+            Command::Artists { jsonl, sets, .. } => {
+                assert_eq!(
+                    jsonl,
+                    vec![PathBuf::from("a.jsonl"), PathBuf::from("b.jsonl")]
+                );
+                assert_eq!(sets, vec!["X".to_string()]);
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn report_since_is_a_plain_date() {
+        match parse(words(&["report", "--since", "2026-10-01", "--json"])).unwrap() {
+            Command::Report { since, json, .. } => {
+                assert_eq!(since.to_string(), "2026-10-01");
+                assert!(json);
+            }
+            other => panic!("{other:?}"),
+        }
+        let error = parse(words(&["report", "--since", "last tuesday"])).unwrap_err();
+        assert!(error.contains("YYYY-MM-DD"), "{error}");
+        assert!(!parse(words(&["report"])).unwrap().writes());
+    }
+
+    #[test]
+    fn the_default_window_is_sixty_days_back() {
+        let today = NaiveDate::from_ymd_opt(2026, 12, 2).unwrap();
+        assert_eq!(
+            default_since(today).to_string(),
+            "2026-10-03",
+            "60 days before 2026-12-02"
+        );
+    }
+
+    #[test]
+    fn an_url_on_the_command_line_is_refused() {
+        for argv in [
+            words(&["report", "--set", "postgres://u:p@h/pokoin_marketplace"]),
+            words(&["artists", "--ocr-jsonl", "postgres://u:p@h/db"]),
+        ] {
+            let error = parse(argv).unwrap_err();
+            assert!(
+                error.contains("does not belong on the command line"),
+                "{error}"
+            );
+        }
+    }
+
+    #[test]
+    fn unknown_words_are_refused_with_usage() {
+        assert!(parse(Vec::new()).unwrap_err().contains("usage:"));
+        let error = parse(words(&["worklist", "nothing"])).unwrap_err();
+        assert!(error.contains("worklist is ocr or layout"), "{error}");
+        let error = parse(words(&["artists", "--nope"])).unwrap_err();
+        assert!(error.contains("unknown flag"), "{error}");
+        let error = parse(words(&["artists", "--limit", "-3"])).unwrap_err();
+        assert!(error.contains("--limit needs a whole number"), "{error}");
+        let error = parse(words(&["artists", "--ocr-jsonl"])).unwrap_err();
+        assert!(error.contains("needs a value"), "{error}");
+    }
+}

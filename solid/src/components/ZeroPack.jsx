@@ -17,6 +17,7 @@ import {
   pickActionBody,
   pickedFromText,
   pickingOrdersMatch,
+  pickChoices,
   pickTaken,
   pickSaveBody,
   readPickCache,
@@ -25,6 +26,7 @@ import {
   setPickEntry,
   sortByPtOrder,
   takeLegacyPicked,
+  UNAVAILABLE_ISSUE,
   undoListingIds,
   writePickCache,
   zeroPickCsv,
@@ -87,8 +89,22 @@ const PICK_ERRORS = {
   pick_changed: 'That pick changed meanwhile; reload and try again.',
 };
 
+/** Pick refusals that mean the list this pack renders is older than the server's. */
+const PICK_STALE_CODES = new Set(['copy_already_picked', 'insufficient_quantity', 'line_already_picked']);
+
 function pickErrorMessage(err) {
   return PICK_ERRORS[err?.body?.code] || err?.message || 'the server refused this change.';
+}
+
+/**
+ * The refusal of a copy the list already marked taken. It says "choose another
+ * box" only while another box is offered: with nothing eligible left the choice
+ * does not exist, so the picker reads why and reports the line instead.
+ */
+function pickRefusalMessage(line) {
+  const chooser = pickChoices(line, { enabled: true });
+  if (chooser.offers.length) return PICK_ERRORS.copy_already_picked;
+  return chooser.notice || PICK_ERRORS.copy_already_picked;
 }
 
 function DropRow(props) {
@@ -129,6 +145,7 @@ function DropRow(props) {
                         onUndo={props.onUndo}
                         onSwap={props.onSwap}
                         onIssue={props.onIssue}
+                        onUnavailable={props.onUnavailable}
                         onClearIssue={props.onClearIssue}
                         onPointerDown={(event, payload) => props.onPointerDown?.(event, payload, props.zone)}
                         onPointerMove={props.onPointerMove}
@@ -279,6 +296,16 @@ export function ShipmentPanel(props) {
   }
 
   /**
+   * "Mark unavailable": the `missing` report of a line no box can cover, saved
+   * through the issue path. It credits no pick — the line stays to pick, and the
+   * report is editable and clearable like any other.
+   */
+  const markUnavailable = (line) => {
+    setError(lineKeyOf(line), '');
+    setIssue(line, { ...UNAVAILABLE_ISSUE });
+  };
+
+  /**
    * Pick (or undo) a whole line. `listingId` is the copy physically taken:
    * empty = the line's own listing; another identical copy = a swap.
    */
@@ -288,7 +315,7 @@ export function ShipmentPanel(props) {
     // Every way in (buttons, drag, keyboard, single image) stops here when the
     // server said that box is taken; the server refuses it anyway.
     if (action === 'pick' && pickTaken(line, listingId)) {
-      setError(key, `Not saved: ${PICK_ERRORS.copy_already_picked}`);
+      setError(key, `Not saved: ${pickRefusalMessage(line)}`);
       return;
     }
     const body = pickActionBody(untrack(order), line, action, listingId);
@@ -328,9 +355,13 @@ export function ShipmentPanel(props) {
       // Other lines' boxes may be taken (or free again) now: the server says which.
       props.onChanged?.();
     } catch (err) {
-      setError(key, `Not saved: ${pickErrorMessage(err)}`);
-      // A box taken meanwhile, or an undo that reversed only some copies: reload the server's state.
-      if (err?.body?.code === 'copy_already_picked' || sent > 0) props.onChanged?.();
+      // A taken box is the one refusal whose advice depends on the list: the
+      // picker is told to choose another box only when another box is offered.
+      const refusal = err?.body?.code === 'copy_already_picked' ? pickRefusalMessage(line) : pickErrorMessage(err);
+      setError(key, `Not saved: ${refusal}`);
+      // A box taken or emptied meanwhile, or an undo that reversed only some
+      // copies: reload so the taken flags and the copy counts are the server's.
+      if (PICK_STALE_CODES.has(err?.body?.code) || sent > 0) props.onChanged?.();
       // A pick of another key form (the same line reloaded as a bare item id): the same reload.
       if (err?.body?.code === 'pick_changed') props.onChanged?.();
     } finally {
@@ -440,6 +471,7 @@ export function ShipmentPanel(props) {
     onUndo,
     onSwap: (line) => setSwapKey(lineKeyOf(line)),
     onIssue: (line) => setIssueKey(lineKeyOf(line)),
+    onUnavailable: markUnavailable,
     onClearIssue: (line) => setIssue(line, null),
   };
 
@@ -569,6 +601,9 @@ export function ShipmentPanel(props) {
           errorOf={(line) => errors()[lineKeyOf(line)]}
           onSetPicked={setPicked}
           onPick={onPick}
+          onUnavailable={markUnavailable}
+          onIssue={(line) => setIssueKey(lineKeyOf(line))}
+          onClearIssue={(line) => setIssue(line, null)}
           pickedFromOf={rowProps.pickedFromOf}
           onClose={() => {}}
         />
@@ -588,15 +623,19 @@ export function ShipmentPanel(props) {
         )}
       </Show>
       <Show when={swapKey() && lineByKey(swapKey())}>
-        {(line) => (
-          <Loading fallback={null}><SwapDialog
-            line={line()}
-            copies={pickChoices(line(), { enabled: true }).choices}
-            busy={isBusy(line())}
-            onChoose={(listingId) => { setSwapKey(''); onPick(line(), listingId); }}
-            onClose={() => setSwapKey('')}
-          /></Loading>
-        )}
+        {(line) => {
+          const chooser = () => pickChoices(line(), { enabled: true });
+          return (
+            <Loading fallback={null}><SwapDialog
+              line={line()}
+              copies={chooser().offers}
+              notice={chooser().notice}
+              busy={isBusy(line())}
+              onChoose={(listingId) => { setSwapKey(''); onPick(line(), listingId); }}
+              onClose={() => setSwapKey('')}
+            /></Loading>
+          );
+        }}
       </Show>
     </div>
   );

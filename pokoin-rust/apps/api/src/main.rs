@@ -92,6 +92,9 @@ async fn main() -> anyhow::Result<()> {
     stall_watchdog::start();
     let config = Config::from_env();
     tracing::info!(phase = "config", elapsed_ms = elapsed_ms(booted), "startup");
+    // The journey storage switch is read here, once, and said out loud: which
+    // ceiling this process runs under must be readable from its own boot log.
+    pokoin_commerce::handlers::ux_events::log_ux_events_switch();
     let state = new_state(config.clone(), booted)?;
     let warm = state.clone();
     tokio::spawn(async move {
@@ -760,6 +763,7 @@ fn commerce_fallback_router() -> Router {
         "/api/marketplace-shipping-options",
         "/api/marketplace-checkout-quote",
         "/api/marketplace-orders",
+        "/api/marketplace-wallet-activity",
         "/api/marketplace-native-sales",
         "/api/stripe-connect-onboard",
         "/api/create-order-checkout-session",

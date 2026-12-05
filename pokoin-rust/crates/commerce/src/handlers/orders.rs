@@ -576,7 +576,9 @@ pub async fn marketplace_orders_post(
     });
 
     let order_document = json!({
+        "uid": claims.uid,
         "buyerUid": claims.uid,
+        "sellerUids": crate::handlers::mobile_activity::seller_ids(items.iter().map(|item| item.seller_uid.as_str())),
         "channel": "pkn",
         "settlementModel": crate::domain::settlement::MODEL,
         "paymentStatus": "paid",
@@ -681,7 +683,7 @@ fn buyer_owns_order(order: &Value, uid: &str) -> bool {
 }
 
 /// Seller present on any of the order's items or shipments (`sellerOnOrder`).
-fn seller_on_order(order: &Value, uid: &str) -> bool {
+pub(super) fn seller_on_order(order: &Value, uid: &str) -> bool {
     let in_items = order
         .get("items")
         .and_then(Value::as_array)
@@ -1256,18 +1258,22 @@ async fn order_sold_history(
     Ok(private_json(json!({ "sales": sales })))
 }
 
-/// `GET /api/marketplace-orders?action=sold-history` — the Node handler also
-/// serves the seller's sold history over GET.
+/// Signed-in order history and detail, plus the existing seller sales action.
 pub async fn marketplace_orders_get(
     State(state): State<DomainState>,
     AuthedUser(claims): AuthedUser,
     Query(query): Query<HashMap<String, String>>,
 ) -> Result<Response, ApiError> {
-    let action = query.get("action").cloned().unwrap_or_default();
-    if action != "sold-history" {
-        return Err(ApiError::method_not_allowed("GET, POST"));
+    match query.get("action").map(String::as_str) {
+        Some("sold-history") => order_sold_history(&state, &claims, &query).await,
+        Some("mine") => Ok(super::mobile_activity::activity_response(
+            super::mobile_activity::order_history(&state, &claims.uid, &query).await,
+        )),
+        Some("detail") => Ok(super::mobile_activity::activity_response(
+            super::mobile_activity::order_detail(&state, &claims.uid, &query).await,
+        )),
+        _ => Err(ApiError::method_not_allowed("GET, POST")),
     }
-    order_sold_history(&state, &claims, &query).await
 }
 
 // ---------------------------------------------------------------------------
@@ -3411,6 +3417,7 @@ pub async fn create_order_checkout_session(
         let order_document = json!({
             "uid": claims.uid,
             "buyerUid": claims.uid,
+            "sellerUids": crate::handlers::mobile_activity::seller_ids(items.iter().map(|item| item.seller_uid.as_str())),
             "channel": "eur",
             "currency": "EUR",
             "paymentMethod": "stripe",

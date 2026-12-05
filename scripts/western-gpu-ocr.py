@@ -6,6 +6,9 @@ PaddlePaddle/en_PP-OCRv5_mobile_rec_onnx (same family as CPU Paddle).
 ROCMExecutionProvider first — not MIGraphX (PP-OCR rec is dynamic width).
 MIOpen JIT needs ~/.local/rocm/include (rocrand + Triton's hip_runtime.h);
 there is no /opt/rocm on this box.
+
+--device cpu skips all of that and runs the same two ONNX models on the
+installed CPU-only onnxruntime, for a few hundred cards a night.
 """
 from __future__ import annotations
 
@@ -18,11 +21,8 @@ import sys
 import time
 from pathlib import Path
 
-os.environ.setdefault("HIP_VISIBLE_DEVICES", "0")
-os.environ.setdefault("HSA_OVERRIDE_GFX_VERSION", "11.0.0")
-os.environ.setdefault("OMP_NUM_THREADS", "4")
-
 ORT = "/tmp/pokoin-ort-rocm"
+ORT_ENV_VAR = "POKOIN_ORT_ROCM_DIR"
 ROCM_HOME = str(Path.home() / ".local/rocm")
 SONAMES = str(Path.home() / ".local/lib/rocm-sonames")
 TORCH_LIB = "/home/nez/Projects/AI/ai-toolkit/venv/lib/python3.12/site-packages/torch/lib"
@@ -41,20 +41,110 @@ PARITY_HELP = {
     "odd": "only odd ct_id",
 }
 PARITY_CHOICES = tuple(PARITY_HELP)
+DEVICES = ("gpu", "cpu")
+ENGINES = {"gpu": "ppocrv5-onnx-rocm", "cpu": "ppocrv5-onnx-cpu"}
+DEFAULT_THREADS = 4
+THREADS_MIN = 1
+THREADS_MAX = 64
+CPU_COUNT = os.cpu_count()
 
-os.environ.setdefault("ROCM_PATH", ROCM_HOME)
-os.environ.setdefault("HIP_PATH", ROCM_HOME)
-inc = str(Path(ROCM_HOME) / "include")
-os.environ["CPATH"] = inc + os.pathsep + os.environ.get("CPATH", "")
-os.environ["CPLUS_INCLUDE_PATH"] = inc + os.pathsep + os.environ.get(
-    "CPLUS_INCLUDE_PATH", ""
-)
-ld = [p for p in (SONAMES, TORCH_LIB) if Path(p).is_dir()]
-os.environ["LD_LIBRARY_PATH"] = os.pathsep.join(
-    ld + ([os.environ["LD_LIBRARY_PATH"]] if os.environ.get("LD_LIBRARY_PATH") else [])
-)
-if ORT not in sys.path:
-    sys.path.insert(0, ORT)
+
+def thread_count(value: str) -> int:
+    """argparse type: --threads must land inside 1..64."""
+    try:
+        threads = int(value)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"--threads needs an integer, got {value!r}")
+    if not THREADS_MIN <= threads <= THREADS_MAX:
+        raise argparse.ArgumentTypeError(
+            f"--threads must be {THREADS_MIN}..{THREADS_MAX}, got {threads}"
+        )
+    return threads
+
+
+def resolve_threads(value: int | None) -> tuple[int, bool]:
+    """(threads, given on the command line) — unset keeps the old default of 4."""
+    if value is None:
+        return DEFAULT_THREADS, False
+    return value, True
+
+
+def effective_threads(threads: int, given: bool, env: dict) -> int:
+    """The one thread count both OMP_NUM_THREADS and the session hint must use:
+    --threads when given, else an exported OMP_NUM_THREADS that parses, else 4."""
+    if given:
+        return threads
+    try:
+        return int(str(env.get("OMP_NUM_THREADS", "")).strip())
+    except ValueError:
+        return threads
+
+
+def clamp_threads(threads: int, cpus: int | None) -> tuple[int, bool]:
+    """rapidocr_onnxruntime drops an intra_op_num_threads above the CPU count."""
+    if cpus and threads > cpus:
+        return cpus, True
+    return threads, False
+
+
+def use_rocm_patch(device: str) -> bool:
+    """Only gpu asks rapidocr for ROCMExecutionProvider; cpu takes the default."""
+    return device == "gpu"
+
+
+def apply_threads(env: dict, threads: int, given: bool) -> int:
+    """Export OMP_NUM_THREADS before the heavy imports and return the effective
+    count; an unset --threads must not clobber a value the caller exported."""
+    effective = effective_threads(threads, given, env)
+    if given or "OMP_NUM_THREADS" not in env:
+        env["OMP_NUM_THREADS"] = str(effective)
+    return effective
+
+
+def prepare_runtime(args: argparse.Namespace, env: dict, path_entries: list) -> None:
+    """Threads on both devices, args.threads becoming the effective count; the
+    ROCm environment only for --device gpu."""
+    args.threads = apply_threads(env, args.threads, args.threads_given)
+    if args.device == "gpu":
+        prepare_gpu_env(env, path_entries)
+
+
+def ort_runtime_dir(env: dict) -> str:
+    """The onnxruntime-rocm build directory; /tmp does not survive a reboot."""
+    return env.get(ORT_ENV_VAR) or ORT
+
+
+def require_ort_runtime_dir(env: dict) -> str:
+    location = ort_runtime_dir(env)
+    if not Path(location).is_dir():
+        usage_error(
+            f"{location}: no onnxruntime-rocm build there (--device gpu reads it "
+            f"from {ORT_ENV_VAR}, default {ORT}): restore it, point the variable "
+            "at it, or run --device cpu"
+        )
+    return location
+
+
+def prepare_gpu_env(env: dict, path_entries: list) -> None:
+    """ROCm environment plus the private onnxruntime-rocm build.
+
+    This ran at module import; moving it here keeps importing the file free of
+    side effects, and main() still runs it before the heavy imports.
+    """
+    location = require_ort_runtime_dir(env)
+    env.setdefault("HIP_VISIBLE_DEVICES", "0")
+    env.setdefault("HSA_OVERRIDE_GFX_VERSION", "11.0.0")
+    env.setdefault("ROCM_PATH", ROCM_HOME)
+    env.setdefault("HIP_PATH", ROCM_HOME)
+    inc = str(Path(ROCM_HOME) / "include")
+    env["CPATH"] = inc + os.pathsep + env.get("CPATH", "")
+    env["CPLUS_INCLUDE_PATH"] = inc + os.pathsep + env.get("CPLUS_INCLUDE_PATH", "")
+    ld = [p for p in (SONAMES, TORCH_LIB) if Path(p).is_dir()]
+    if env.get("LD_LIBRARY_PATH"):
+        ld.append(env["LD_LIBRARY_PATH"])
+    env["LD_LIBRARY_PATH"] = os.pathsep.join(ld)
+    if location not in path_entries:
+        path_entries.insert(0, location)
 
 
 def load_cpu_mod():
@@ -177,6 +267,33 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     )
     parser.add_argument("--also-done", action="append", default=None)
     parser.add_argument(
+        "--device",
+        choices=DEVICES,
+        default="gpu",
+        help=(
+            "gpu = the 7900 XTX through ROCmExecutionProvider, the default. "
+            "cpu = the installed CPU-only onnxruntime with CPUExecutionProvider: "
+            "no ROCm environment, no onnxruntime-rocm build, records tagged "
+            f"{ENGINES['cpu']}. Works with --footer-only, --retry-junk-footer "
+            "and every other mode. gpu reads the onnxruntime-rocm build from "
+            f"{ORT} unless {ORT_ENV_VAR} names another directory; that directory "
+            "is lost on reboot, so point the variable at one that survives."
+        ),
+    )
+    parser.add_argument(
+        "--threads",
+        type=thread_count,
+        default=None,
+        metavar="N",
+        help=(
+            f"CPU threads the OCR uses, {THREADS_MIN}..{THREADS_MAX} "
+            f"(default {DEFAULT_THREADS}); without it an exported OMP_NUM_THREADS "
+            "wins over the default. Sets OMP_NUM_THREADS and the OCR session "
+            f"threads, which rapidocr_onnxruntime ignores above the CPU count "
+            f"({CPU_COUNT} here), so a larger value is clamped to it and printed."
+        ),
+    )
+    parser.add_argument(
         "--parity",
         choices=PARITY_CHOICES,
         default="even",
@@ -201,6 +318,7 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
         ),
     )
     args = parser.parse_args(argv)
+    args.threads, args.threads_given = resolve_threads(args.threads)
     if args.footer_only and args.retry_junk_footer:
         parser.error("--footer-only cannot be combined with --retry-junk-footer")
     if not args.csv:
@@ -222,17 +340,28 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
 def main() -> None:
     args = parse_args(sys.argv[1:])
 
+    prepare_runtime(args, os.environ, sys.path)
+
     import numpy as np
     import onnxruntime as ort
     from PIL import Image
     from rapidocr_onnxruntime import RapidOCR
 
-    print("ort", ort.__version__, "providers", ort.get_available_providers(), flush=True)
-    if "ROCMExecutionProvider" not in ort.get_available_providers():
-        raise SystemExit("ROCMExecutionProvider missing")
+    print(
+        args.device,
+        ENGINES[args.device],
+        "ort",
+        ort.__version__,
+        "providers",
+        ort.get_available_providers(),
+        flush=True,
+    )
+    if use_rocm_patch(args.device):
+        if "ROCMExecutionProvider" not in ort.get_available_providers():
+            raise SystemExit("ROCMExecutionProvider missing")
+        patch_rapidocr_rocm()
 
-    patch_rapidocr_rocm()
-    ocr = RapidOCR(
+    ocr_kwargs = dict(
         use_cls=False,
         det_model_path=DET_ONNX,
         rec_model_path=REC_ONNX,
@@ -246,6 +375,15 @@ def main() -> None:
         det_box_thresh=0.6,
         det_unclip_ratio=1.5,
     )
+    if args.device == "cpu":
+        # The explicit session value outranks OMP_NUM_THREADS, so it has to carry
+        # the effective count prepare_runtime settled on; rapidocr caps it at
+        # os.cpu_count(), silently, so clamp and say so.
+        hinted, clamped = clamp_threads(args.threads, CPU_COUNT)
+        if clamped:
+            print(f"threads: {args.threads} clamped to {hinted} CPUs", flush=True)
+        ocr_kwargs["intra_op_num_threads"] = hinted
+    ocr = RapidOCR(**ocr_kwargs)
     print(
         "ppocrv5-onnx ready",
         "det_ep",
@@ -291,7 +429,7 @@ def main() -> None:
     if args.limit:
         todo = todo[: args.limit]
     print(
-        f"gpu ppocrv5-onnx-rocm todo {len(todo)} resume {len(done)} "
+        f"{args.device} {ENGINES[args.device]} todo {len(todo)} resume {len(done)} "
         f"parity={parity} footer={args.retry_junk_footer} footer_only={args.footer_only} "
         f"dup_dropped={dup_dropped}",
         flush=True,
@@ -313,7 +451,7 @@ def main() -> None:
                 "ct_id": int(row["ct_id"]),
                 "name": row["name"],
                 "num": row["num"],
-                "engine": "ppocrv5-onnx-rocm",
+                "engine": ENGINES[args.device],
             }
             record["crop"] = (
                 "footer"
@@ -385,7 +523,8 @@ def main() -> None:
                 elapsed = time.time() - started
                 rate = index / elapsed if elapsed else 0
                 print(
-                    f"gpu {index}/{len(todo)} ok={ok} junk={junk} fail={fail} "
+                    f"{args.device} {index}/{len(todo)} "
+                    f"ok={ok} junk={junk} fail={fail} "
                     f"{rate:.2f}/s last={record.get('s')}s "
                     f"eta={(len(todo)-index)/rate/60 if rate else 0:.1f}m",
                     flush=True,

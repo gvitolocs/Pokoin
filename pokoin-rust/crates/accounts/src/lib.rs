@@ -65,6 +65,8 @@ use axum::Router;
 
 /// `(method, path)` pairs this crate implements natively today.
 pub const PORTED_ROUTES: &[&str] = &[
+    "GET /api/account-me",
+    "POST /api/change-display-name",
     "POST /api/auth-login",
     "POST /api/cardrails-authorize",
     "POST /api/cardrails-token",
@@ -136,6 +138,15 @@ pub const EXTERNAL_ROUTES: &[&str] = &[
 /// carry the `/api/...` prefix, matching the live route manifest.
 pub fn router(state: DomainState) -> Router {
     Router::new()
+        .route(
+            "/api/account-me",
+            get(handlers::account_profile::account_me),
+        )
+        .route(
+            "/api/change-display-name",
+            post(handlers::account_profile::change_display_name)
+                .layer(axum::extract::DefaultBodyLimit::max(4096)),
+        )
         .route(
             "/api/auth-login",
             post(handlers::auth::auth_login).options(handlers::preflight),
@@ -308,9 +319,9 @@ mod tests {
 
     #[test]
     fn every_assigned_route_is_accounted_for() {
-        // 44 ported + 0 unported = the 44 (method, path) pairs assigned to this
-        // worker; 9 more belong to the external photos/R2/social assistant worker.
-        assert_eq!(PORTED_ROUTES.len(), 44);
+        // 46 account methods are mounted; nine more belong to external
+        // photos, media, social and assistant handlers.
+        assert_eq!(PORTED_ROUTES.len(), 46);
         assert_eq!(UNPORTED_ROUTES.len(), 0);
         assert_eq!(EXTERNAL_ROUTES.len(), 9);
     }

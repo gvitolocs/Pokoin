@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { pickCartOffer } from './cart-offer.js';
+import { cartAddable, cheapestAvailableListing, pickCartOffer } from './cart-offer.js';
 
 const row = (pricePkn, condition, language, extra = {}) => ({
   id: `${language}-${condition}-${pricePkn}`,
@@ -45,4 +45,16 @@ test('a graded slab and an empty stack are not the cart pick', () => {
     row(40, 'Near Mint', 'EN', { quantityAvailable: 0 }),
     row(75, 'Near Mint', 'EN'),
   ]).id, 'EN-Near Mint-75');
+});
+
+// PH-C051 N3: the client Ask universe is cartAddable; the server view mirrors this
+// exact exclusion in scripts/sql/151_marketplace_tile_quote.sql.
+test('a reserve-only listing is not cartAddable, so it is never the ask pick', () => {
+  assert.equal(cartAddable({ id: 'r', reserveAvailable: true }), false);
+  assert.equal(cartAddable({ id: 'n' }), true);
+  const cheapest = cheapestAvailableListing([
+    row(3, 'Near Mint', 'EN', { reserveAvailable: true }),
+    row(9, 'Near Mint', 'EN'),
+  ]);
+  assert.equal(cheapest.pricePkn, 9, 'the reserve row is skipped even though it is cheaper');
 });

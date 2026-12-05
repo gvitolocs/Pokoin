@@ -118,3 +118,157 @@ test('the opened pile prices a card the way the tiles behind it do', () => {
   assert.match(pile, /import \{ buyerFormat \} from '\.\.\/stores\/buyer\.js';/);
   assert.doesNotMatch(pile, /formatPkn\(/);
 });
+
+test('PH-C051: a single-card grid tile becomes a stock quote (ask / bid / trend)', () => {
+  const css = read('../../../market/src/styles.css');
+  const landing = read('../../../home/home.css');
+
+  // ONE decision gates the text-free quote: a single card in the grid/rail.
+  assert.match(tile, /const quote = \(\) => !list\(\) && !cut\(\) && isSingleKind\(card\(\)\)/);
+  assert.match(tile, /import \{ displayName, isSingleKind, printingIdentity \} from '@market\/identity\.js'/);
+  assert.match(tile, /import \{ askHalf, bidFromCard, buyQuery, quoteAmount, sellQuery, trendFromCard \} from '@market\/tile-quote\.js'/);
+  // PKN is opt-in only; the tile reads the viewer store and prefers local by default.
+  assert.match(tile, /const preferPkn = \(\) => priceUnit\(\) === 'pkn'/);
+  assert.match(tile, /import \{ priceUnit \} from '\.\.\/stores\/price-unit\.js'/);
+
+  // D4: the tile uses NO router hook, so it renders on the router-less landing.
+  assert.doesNotMatch(tile, /useGameNavigate|useNavigate|@solidjs\/router/);
+
+  // A real Ask button (keyboard reachable, never nested inside the tile link).
+  assert.match(tile, /<button[\s\S]*?class=\{\['quote-ask', \{ 'is-busy': busy\(\) \}\][\s\S]*?disabled=\{busy\(\)\}[\s\S]*?onClick=\{onAsk\}[\s\S]*?aria-label=\{askName\(\)\}/);
+  const linkOpen = tile.indexOf('class="tile-link"');
+  const linkClose = tile.indexOf('</a>', linkOpen);
+  const askBtn = tile.indexOf("'quote-ask'");
+  assert.ok(linkOpen > 0 && linkClose > linkOpen && askBtn > linkClose,
+    'the ask button must be a sibling after the link, not inside it');
+  // An ask press never bubbles into navigation.
+  assert.match(tile, /async function onAsk\(event\) \{[\s\S]*?event\.stopPropagation\(\)/);
+
+  // D1: Ask is ONE concrete listing — the cheapest. Its face is a compact Buy pill
+  // (label + price + currency on one line); the count and the facet live in the
+  // accessible name, not on the picture.
+  assert.match(tile, /import \{ createAskFlow \} from '@market\/cart-add\.js'/);
+  assert.match(tile, /const askFlow = createAskFlow\(\{ onAdd: addCartItem \}\)/);
+  assert.match(tile, /await askFlow\.run\(quoteCard\(\)\)/);
+  assert.match(tile, /<span class="quote-tag">\{note\(\) === 'Added' \? 'Added' : 'Buy'\}<\/span>\s*<Show when=\{askView\(\)\.hasAmount\}>\s*<span class="quote-amt">\{askView\(\)\.amount\}<\/span>\s*<span class="quote-cur">\{askView\(\)\.code\}<\/span>/);
+  assert.doesNotMatch(tile, /Ask × \{askView\(\)\.offers\}/, 'the offer count is off the face');
+  assert.doesNotMatch(tile, /class="quote-facet">\{askView\(\)\.facet\}/, 'the ask facet is off the face');
+  assert.match(tile, /track\(Action\.buyIntent, card\(\)/);
+  // D2: success shows a short "Added" state on the button; D1 failure flashes a note.
+  assert.match(tile, /'Added' \? 'Added' : 'Buy'/);
+  assert.match(tile, /Price changed: \$\{shown\.amount\} \$\{shown\.code\}/);
+  assert.match(tile, /<span class="quote-note" role="status">\{note\(\)\}<\/span>/);
+  // D3: the button is disabled while a request is in flight (a second click is a no-op).
+  assert.match(tile, /if \(busy\(\)\) return;/);
+  // D1: no listing → NOT a button, reads "Last sold" / "No offers".
+  assert.match(tile, /<Show when=\{askView\(\)\.kind === 'ask'\} fallback=\{/);
+  assert.match(tile, /class="quote-ask is-static"[\s\S]*?Last sold/);
+  assert.match(tile, /<span class="quote-tag">No offers<\/span>/);
+  // PH-C051 Also/N1: a CardTrader-cheapest price with no facet is TEXT labelled
+  // "CardTrader" (never a bare buy=1 link) drawn in the static half, and its
+  // accessible name says "on CardTrader".
+  assert.match(tile, /<Show when=\{askView\(\)\.kind === 'cardtrader'\}>[\s\S]*?<span class="quote-tag">CardTrader<\/span>/);
+  assert.match(tile, /view\.kind === 'cardtrader' && view\.hasAmount[\s\S]*?Cheapest on CardTrader/);
+  // Item 2 (PH-C051): a cheaper CardTrader-live offer is a LINK to the desk buy
+  // flow (buyQuery), NOT an add button and NOT "Last sold".
+  assert.match(tile, /const askHref = \(\) => `\$\{deskUrl\(\)\}\$\{buyQuery\(askView\(\)\)\}`/);
+  assert.match(tile, /<Show when=\{askView\(\)\.kind === 'link'\} fallback=\{/);
+  assert.match(tile, /<a[\s\S]*?class=\{\['quote-ask', 'is-link'\]\}[\s\S]*?href=\{askHref\(\)\}[\s\S]*?onClick=\{onAskLink\}[\s\S]*?aria-label=\{askName\(\)\}/);
+  // The link face reads "Buy" like the native button; CardTrader stays in the
+  // accessible name/title, not on the visible label.
+  assert.match(tile, /class=\{\['quote-ask', 'is-link'\]\}[\s\S]*?<span class="quote-tag">Buy<\/span>/);
+  assert.match(tile, /function onAskLink\(\) \{[\s\S]*?track\(Action\.buyIntent, card\(\)/);
+
+  // D9: Bid is a real link (no router) carrying the best buy offer's own facet.
+  assert.match(tile, /const sellHref = \(\) => `\$\{deskUrl\(\)\}\$\{sellQuery\(bidView\(\) \|\| \{\}\)\}`/);
+  assert.match(tile, /<a[\s\S]*?class="quote-bid"[\s\S]*?href=\{sellHref\(\)\}[\s\S]*?onClick=\{onBidSideEffects\}[\s\S]*?aria-label=\{bidName\(\)\}/);
+  assert.match(tile, /track\(Action\.sell, card\(\)/);
+  assert.match(tile, /Bid × \{bidView\(\)\.bids\}<\/span>[\s\S]*?class="quote-facet">\{bidView\(\)\.facet\}/);
+
+  // Accessible names carry amount, unit, offer count AND the concrete facet.
+  assert.match(tile, /Buy from \$\{view\.amount\} \$\{view\.code\}, \$\{view\.offers\} offers, \$\{view\.facet \|\| 'any condition'\}/);
+  assert.match(tile, /Sell to best offer \$\{amount\.amount\} \$\{amount\.code\}, \$\{bid\.bids\} offers, \$\{bid\.facet \|\| 'any condition'\}/);
+  // The dropped name/rarity/number/set stay reachable via the link + sr-only text.
+  assert.match(tile, /aria-label=\{hiddenIdentity\(\)\}[\s\S]*?title=\{hiddenIdentity\(\)\}/);
+  assert.match(tile, /<span class="sr-only">\{hiddenIdentity\(\)\}<\/span>/);
+
+  // Trend chip: only where the tile carries its sold-day evidence (trendFromCard),
+  // drawn for a non-zero move, coloured up / down.
+  assert.match(tile, /const showTrend = \(\) => trend\(\) != null/);
+  assert.match(tile, /class=\{\['quote-trend', trend\(\)\.dir === 'up' \? 'is-up' : 'is-down'\]\}/);
+  assert.match(tile, /class="quote-trend-value"/);
+
+  // The bar is a ROW OF CONTROLS at the bottom inset, never a full-width strip.
+  assert.match(css, /\.tile-quote \.quote-bar \{[^}]*position: absolute;[^}]*bottom: 0/);
+  assert.match(css, /\.tile-quote \.quote-bar \{[^}]*justify-content: space-between/);
+  assert.doesNotMatch(css, /\.tile-quote \.quote-bar\.is-full \.quote-ask \{ flex-basis: 100%; \}/);
+  assert.match(css, /\.tile-quote \.quote-bar\.is-full \.quote-ask \{ flex: 0 0 auto; \}/);
+  assert.match(css, /\.tile-quote \.quote-ask,[\s\S]*?background: rgb\(0 0 0 \/ 0\.55\)/);
+  assert.match(css, /\.tile-quote \.quote-bar \{[^}]*pointer-events: none/);
+  assert.match(css, /\.tile-quote \.quote-ask,[\s\S]*?pointer-events: auto/);
+  // Buy is compact, red, ONE line and AA-legible; Bid keeps its dark caption.
+  assert.match(css, /\.tile-quote \.quote-ask \{[^}]*flex-direction: row;[^}]*white-space: nowrap;[^}]*background: #d0202a/);
+  assert.match(css, /\.tile-quote \.quote-ask:hover,[\s\S]*?background: #b3161f/);
+  assert.match(css, /\.tile-quote \.quote-ask\.is-static \{[^}]*background: rgb\(0 0 0 \/ 0\.55\)/);
+  assert.match(css, /\.tile-quote \.quote-bid:hover,[\s\S]*?background: rgb\(0 0 0 \/ 0\.74\)/);
+  // Bid price sits one size class below the ask amount.
+  assert.match(css, /\.tile-quote \.quote-amt \{[^}]*font-size: 0\.95rem/);
+  assert.match(css, /\.tile-quote \.quote-bid \.quote-amt \{[^}]*font-size: 0\.8rem/);
+  // D7: the trend chip background is OPAQUE so the text reaches 4.5:1 on any card.
+  assert.match(css, /\.tile-quote \.quote-trend \{[\s\S]*?background: #161d29;/);
+  assert.match(css, /\.tile-quote \.quote-trend\.is-up \{ color: #3dcf74; \}/);
+  assert.match(css, /\.tile-quote \.quote-trend\.is-down \{ color: #ff7a7a; \}/);
+  // The chip inherits `.tile-art` line-height: 0 — so it sets its own, stays on one
+  // line and ellipsises an extreme figure inside the art instead of overflowing.
+  assert.match(css, /\.tile-quote \.quote-trend \{[^}]*line-height: 1\.25;[^}]*white-space: nowrap;[^}]*max-width: calc\(100% - 0\.9rem\)/);
+  assert.match(css, /\.tile-quote \.quote-trend-value \{[^}]*text-overflow: ellipsis/);
+  assert.match(landing, /\.landing-rail \.tile-quote \.quote-trend \{[^}]*line-height: 1\.25;[^}]*white-space: nowrap;/);
+  assert.match(landing, /\.landing-rail \.tile-quote \.quote-trend-value \{[^}]*text-overflow: ellipsis/);
+  // D8: focus-within (not focus-visible on the div) drives the keyboard zoom + rings.
+  assert.match(css, /\.tile-quote:focus-within > \.tile-art:has\(> img\) \{[\s\S]*?transform: scale\(1\.12\)/);
+  assert.match(css, /\.tile-quote \.tile-link:focus-visible,[\s\S]*?outline: 2px solid var\(--yellow\)/);
+  // The landing rails use the same quote DOM, so home.css carries the mirror.
+  assert.match(landing, /\.landing-rail \.tile-quote > \.tile-art \{/);
+  assert.match(landing, /\.landing-rail \.tile-quote \.quote-bar \{/);
+  assert.match(landing, /\.landing-rail \.tile-quote \.quote-ask \{[^}]*white-space: nowrap;[^}]*background: #d0202a/);
+  assert.match(landing, /\.landing-rail \.tile-quote \.quote-bar\.is-full \.quote-ask \{ flex: 0 0 auto; \}/);
+  assert.match(landing, /\.landing-rail \.tile-quote \.quote-trend \{[\s\S]*?background: #161d29;/);
+  assert.match(landing, /\.landing-rail \.tile-quote \.quote-trend\.is-up \{ color: #3dcf74; \}/);
+});
+
+test('PH-C051: tile identity survives for search engines and no-script readers', () => {
+  // (B) Tiles — quote tiles included — are only ever rendered by client scripts.
+  // There is no server render in the repo, and the landing rail is mounted by the
+  // island's `render`, so the first HTML a no-JS crawler receives carries no tile.
+  assert.doesNotMatch(tile, /renderToString|@solidjs\/server/);
+  const island = read('../landing/island.jsx');
+  assert.match(island, /import \{ render \} from '@solidjs\/web'/);
+  assert.doesNotMatch(island, /renderToString/);
+  const landingHtml = read('../../../index.html');
+  assert.match(landingHtml, /data-landing-rail="bestSellers"/);
+  assert.doesNotMatch(landingHtml, /tile-quote|tile-art|tile-link|CardTile/);
+
+  // The shared identity strings the tile and every image alt are built from keep
+  // name + number + set — exactly what the quote redesign dropped from the visible
+  // footer — so they survive for JS crawlers, screen readers and the DOM.
+  const identityModule = read('../../../market/src/identity.js');
+  assert.match(identityModule, /tileLine: \[rarity, number, set\]\.filter\(Boolean\)\.join\(' · '\)/);
+  const seo = read('../../../market/src/seo.js');
+  assert.match(seo, /\[displayName\(card\), identity\.set, identity\.number, label\]/);
+
+  // Inside the quote tile that identity is REAL text (visually hidden) on the link
+  // and in the alt of the card image.
+  const quoteRegion = tile.slice(tile.indexOf("'tile-quote'"), tile.indexOf("class={['quote-bar'"));
+  assert.match(tile, /const hiddenIdentity = \(\) => \{[\s\S]*?displayName\(card\(\)\), line[\s\S]*?join\(' · '\);/);
+  assert.match(quoteRegion, /<span class="sr-only">\{hiddenIdentity\(\)\}<\/span>/);
+  assert.match(quoteRegion, /aria-label=\{hiddenIdentity\(\)\}/);
+  assert.match(quoteRegion, /alt=\{cardImageAlt\(card\(\)\)\}/);
+
+  // The only crawler-first card HTML that exists is the OG page, and it keeps the
+  // identity as real heading text and image alt (name · set · number) too.
+  const cardOg = read('../../../workers/marketplace-card-og.js');
+  assert.match(cardOg, /imageCaption = \[payload\.name, payload\.setName, payload\.number, cardLabel\]/);
+  assert.match(cardOg, /<img src="\$\{image\}" alt="\$\{imageAlt\}" \/>/);
+  assert.match(cardOg, /<h1>\$\{h1\}<\/h1>/);
+});
+

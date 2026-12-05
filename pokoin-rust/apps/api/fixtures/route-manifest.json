@@ -643,10 +643,11 @@
  {
   "path": "/api/marketplace-orders",
   "methods": [
+   "GET",
    "POST"
   ],
-  "file": "marketplace-orders.js",
-  "purpose": "Create paid marketplace orders, decrement listings, credit sellers, and send seller notifications."
+  "file": "crates/commerce/src/handlers/orders.rs",
+  "purpose": "Create and manage marketplace orders, list the caller's purchases and sales, and read order detail."
  },
  {
   "path": "/api/marketplace-search-page",
@@ -807,6 +808,22 @@
   "purpose": "Server-sent change stream for one Scan Batch (rows, defaults, session) with cursor replay; closes after 55 s."
  },
  {
+  "path": "/api/account-me",
+  "methods": [
+   "GET"
+  ],
+  "file": "crates/accounts/src/handlers/account_profile.rs",
+  "purpose": "Read the caller's profile and PKN balances."
+ },
+ {
+  "path": "/api/change-display-name",
+  "methods": [
+   "POST"
+  ],
+  "file": "crates/accounts/src/handlers/account_profile.rs",
+  "purpose": "Set the caller's display name."
+ },
+ {
   "path": "/api/ensure-username",
   "methods": [
    "POST"
@@ -884,6 +901,14 @@
   ],
   "file": "trainingai-card-classify.js",
   "purpose": "Proxy card image classification requests to the Pokoin TrainingAI Oracle classifier or Hugging Face Space fallback."
+ },
+ {
+  "path": "/api/marketplace-wallet-activity",
+  "methods": [
+   "GET"
+  ],
+  "file": "crates/commerce/src/handlers/mobile_activity.rs",
+  "purpose": "Read a page of the caller's PKN wallet activity."
  },
  {
   "path": "/api/transfer-account-balance",
