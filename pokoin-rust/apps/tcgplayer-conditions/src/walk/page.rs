@@ -1,0 +1,929 @@
+//! One product page: open it, tell what kind of page came back, press the two
+//! range buttons the price history chart offers, and write down what the page
+//! itself received.
+//!
+//! The walk sends no request of its own to TCGplayer. It navigates, it scrolls,
+//! and it clicks a point the page reported — that is the whole set of things it
+//! does to the site. It never reads, sets or clears a cookie, never touches a
+//! header or a user agent, never runs script that changes the page beyond the
+//! scroll, and never clicks anything outside the Market Price History section,
+//! so a check page can only ever be reported to a person, never answered.
+//!
+//! The history the walk records arrives as the browser's own `Network` events:
+//! the page asked for `range=month` because a button was pressed, and the walk
+//! reads that answer out of the tab with `Network.getResponseBody`.
+
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use chrono::Utc;
+use serde_json::{json, Value};
+
+use crate::walk::cdp::{Cdp, Matcher};
+use crate::walk::state::{
+    fmt_time, parse_time, utc_day, Product, Time, STATUS_CHECK_PAGE, STATUS_ERROR,
+    STATUS_NOT_FOUND, STATUS_NO_HISTORY, STATUS_OK, STATUS_REFUSED,
+};
+
+/// Where the product pages live.
+pub const PRODUCT_BASE: &str = "https://www.tcgplayer.com/product";
+
+/// Where the page's own chart asks for its history.
+pub const API_BASE: &str = "https://infinite-api.tcgplayer.com/price/history";
+
+/// The heading of the section that holds the graph, and the only place the walk
+/// is allowed to click.
+pub const SECTION: &str = "Market Price History";
+
+/// The two buttons worth pressing: thirty daily buckets, and fifty-two weekly ones.
+pub const MONTH_LABEL: &str = "1M";
+pub const ANNUAL_LABEL: &str = "1Y";
+pub const RANGE_MONTH: &str = "month";
+pub const RANGE_ANNUAL: &str = "annual";
+
+/// Titles that mean a person has to look at the browser.
+pub const CHECK_TITLES: [&str; 4] = [
+    "just a moment",
+    "attention required",
+    "access denied",
+    "verify",
+];
+
+/// Titles that mean the product page is not there.
+pub const MISSING_TITLES: [&str; 2] = ["page not found", "404"];
+
+/// The document codes that mean TCGplayer refused this visit rather than failing it.
+pub const REFUSAL_CODES: [u16; 3] = [403, 429, 503];
+
+/// How long one page gets for each of its three waits (item 8).
+pub struct Limits {
+    /// The document itself.
+    pub load: Duration,
+    /// The Market Price History section, once the document is there.
+    pub section: Duration,
+    /// A range request the page was made to send.
+    pub capture: Duration,
+}
+
+impl Default for Limits {
+    fn default() -> Self {
+        Limits {
+            load: Duration::from_secs(45),
+            section: Duration::from_secs(30),
+            capture: Duration::from_secs(20),
+        }
+    }
+}
+
+/// What a page turned out to be.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Status {
+    /// The history is in the raw file.
+    Ok,
+    /// The page answered, and the product has no history.
+    NoHistory,
+    /// TCGplayer says there is no such product.
+    NotFound,
+    /// 403, 429 or 503 on the document.
+    Refused,
+    /// A check page: someone has to look at the browser.
+    CheckPage,
+    /// A page the walk opened and could not read an answer out of.
+    Error,
+}
+
+impl Status {
+    /// The word the raw file, the queue and the log line carry.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Status::Ok => STATUS_OK,
+            Status::NoHistory => STATUS_NO_HISTORY,
+            Status::NotFound => STATUS_NOT_FOUND,
+            Status::Refused => STATUS_REFUSED,
+            Status::CheckPage => STATUS_CHECK_PAGE,
+            Status::Error => STATUS_ERROR,
+        }
+    }
+
+    /// Item 10: only these two stop the walk at once.
+    pub fn halts(self) -> bool {
+        matches!(self, Status::Refused | Status::CheckPage)
+    }
+}
+
+impl std::fmt::Display for Status {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(self.as_str())
+    }
+}
+
+/// What one page produced.
+pub struct Visit {
+    pub status: Status,
+    /// Daily buckets read from the month answer.
+    pub month: Option<usize>,
+    /// Weekly buckets, when the annual capture was asked for and worked.
+    pub annual: Option<usize>,
+    pub seconds: f64,
+    pub note: Option<String>,
+}
+
+/// Everything a page visit needs that is not the product.
+pub struct Desk<'a> {
+    pub cdp: &'a Cdp,
+    pub raw: &'a RawWriter,
+    pub limits: &'a Limits,
+    pub stop: &'a AtomicBool,
+}
+
+/// Where the walk puts the day's lines (item 9).
+pub struct RawWriter {
+    pub dir: PathBuf,
+}
+
+impl RawWriter {
+    pub fn new(dir: PathBuf) -> RawWriter {
+        RawWriter { dir }
+    }
+
+    /// Item 9: `<raw-dir>/<UTC date of observedAt>.jsonl`, one `write` per line so
+    /// a reader never sees half of one.
+    pub fn append(&self, line: &str, at: Time) -> anyhow::Result<()> {
+        use std::io::Write;
+        let path = self.dir.join(format!("{}.jsonl", utc_day(at)));
+        let mut file = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&path)?;
+        let whole = format!("{line}\n");
+        file.write_all(whole.as_bytes())
+    }
+}
+
+/// Item 9: the line itself. `history` is the parsed body, and only ever present
+/// on an `ok` line: a page that did not answer has nothing to record.
+pub fn raw_line(
+    product: &Product,
+    at: Time,
+    status: Status,
+    range: &str,
+    http: Option<u16>,
+    history: Option<&Value>,
+    note: Option<&str>,
+) -> String {
+    json!({
+        "productId": product.product_id,
+        "cardId": product.card_id,
+        "observedAt": fmt_time(at),
+        "status": status.as_str(),
+        "range": range,
+        "httpStatus": http,
+        "history": history,
+        "note": note,
+    })
+    .to_string()
+}
+
+/// Item 8: what the document already says. The status of the document outranks
+/// the title, because a 403 with a friendly title is still a refusal.
+pub fn classify(title: &str, document: Option<u16>) -> Option<Status> {
+    if let Some(code) = document {
+        if REFUSAL_CODES.contains(&code) {
+            return Some(Status::Refused);
+        }
+        if code == 404 {
+            return Some(Status::NotFound);
+        }
+    }
+    if missing_title(title) {
+        return Some(Status::NotFound);
+    }
+    if check_title(title) {
+        return Some(Status::CheckPage);
+    }
+    None
+}
+
+/// A title that means a person is needed.
+pub fn check_title(title: &str) -> bool {
+    let title = title.to_ascii_lowercase();
+    CHECK_TITLES.iter().any(|phrase| title.contains(phrase))
+}
+
+/// A title that means the product is not there.
+pub fn missing_title(title: &str) -> bool {
+    let title = title.to_ascii_lowercase();
+    MISSING_TITLES.iter().any(|phrase| title.contains(phrase))
+}
+
+/// The endpoint the chart asks, for one product.
+pub fn history_prefix(product: i64) -> String {
+    format!("{API_BASE}/{product}/detailed")
+}
+
+/// Is this URL the page asking for one range of this product's history?
+pub fn is_history_url(url: &str, product: i64, range: &str) -> bool {
+    url.starts_with(&history_prefix(product)) && url.contains(&format!("range={range}"))
+}
+
+/// The events to wait for: one range's response, oldest of the page's own asks.
+pub fn history_matcher(product: i64, range: &str) -> Matcher {
+    let range = range.to_string();
+    Arc::new(move |event: &Value| {
+        let params = &event["params"];
+        event["method"].as_str() == Some("Network.responseReceived")
+            && params["response"]["url"]
+                .as_str()
+                .is_some_and(|url| is_history_url(url, product, &range))
+    })
+}
+
+/// The document's own response, which carries the status the walk classifies.
+pub fn document_matcher() -> Matcher {
+    Arc::new(|event: &Value| {
+        event["method"].as_str() == Some("Network.responseReceived")
+            && event["params"]["type"].as_str() == Some("Document")
+    })
+}
+
+fn response_status(event: &Value) -> Option<u16> {
+    Some(u16::try_from(event["params"]["response"]["status"].as_u64()?).ok()?)
+}
+
+fn request_id(event: &Value) -> Option<&str> {
+    event["params"]["requestId"].as_str()
+}
+
+/// Item 8: the answer to a range request. A 200 whose `result` is an array is
+/// history, an empty array says the product has none, and anything else is a
+/// page the walk could not read.
+pub fn capture_status(
+    http: Option<u16>,
+    body: Option<&Value>,
+) -> (Status, Option<usize>, Option<String>) {
+    match (http, body) {
+        (Some(200), Some(body)) => match body["result"].as_array() {
+            Some(buckets) if buckets.is_empty() => (Status::NoHistory, Some(0), None),
+            Some(buckets) => (Status::Ok, Some(buckets.len()), None),
+            None => (
+                Status::Error,
+                None,
+                Some("the answer carried no result array".to_string()),
+            ),
+        },
+        (Some(200), None) => (
+            Status::Error,
+            None,
+            Some("the answer was not json".to_string()),
+        ),
+        (Some(code), _) => (Status::Error, None, Some(format!("http {code}"))),
+        (None, _) => (
+            Status::Error,
+            None,
+            Some("the page made no such request".to_string()),
+        ),
+    }
+}
+
+/// Item 6: the Cardmarket collector's activity file. A run that asked for a page
+/// within the last five minutes, and has not said it stopped since, still holds
+/// the browser.
+pub fn cm_busy(doc: &Value, at: Time) -> bool {
+    let Some(last) = doc["lastRequestAt"].as_str().and_then(parse_time) else {
+        return false;
+    };
+    if at.timestamp() - last.timestamp() > 300 {
+        return false;
+    }
+    match doc["stoppedAt"].as_str().and_then(parse_time) {
+        Some(stopped) => stopped.timestamp() <= last.timestamp(),
+        None => true,
+    }
+}
+
+/// Item 6: the yield endpoint's answer. Any non-null `cmRunning` is a scan in
+/// progress, and an answer the walk cannot read is no answer at all: not running.
+pub fn healthz_running(body: &Value) -> bool {
+    body.get("cmRunning").is_some_and(|value| !value.is_null())
+}
+
+/// What the page reported about one range button.
+pub struct Probe {
+    pub title: String,
+    /// The Market Price History heading is on the page.
+    pub heading: bool,
+    /// Its button is on the page, on screen, and this is where it is.
+    pub found: bool,
+    pub x: f64,
+    pub y: f64,
+    pub reason: String,
+}
+
+/// A JSON string is a JavaScript string literal, and that is the only value this
+/// script is built from.
+fn js_string(value: &str) -> String {
+    serde_json::to_string(value).unwrap_or_else(|_| "\"\"".to_string())
+}
+
+/// The script that finds the section, scrolls it into view and reports the
+/// centre of one of its range buttons. Reading a bounding box changes nothing;
+/// the `scrollIntoView` is the only thing the walk does to the page.
+pub fn button_script(section: &str, label: &str) -> String {
+    let section = js_string(section);
+    let label = js_string(label);
+    BUTTON_TEMPLATE
+        .replace("__SECTION__", &section)
+        .replace("__LABEL__", &label)
+}
+
+const BUTTON_TEMPLATE: &str = r#"(() => {
+  const section = __SECTION__;
+  const label = __LABEL__;
+  const text = (node) => (node.textContent || '').replace(/\s+/g, ' ').trim();
+  const heading = Array.from(document.querySelectorAll('h1,h2,h3,h4,h5,div,span,p'))
+    .filter((node) => text(node) === section)
+    .reduce((inner, node) => (!inner || inner.contains(node) ? node : inner), null);
+  if (!heading) {
+    return { title: document.title, heading: false, found: false, x: 0, y: 0, reason: 'no section' };
+  }
+  let scope = heading;
+  let button = null;
+  for (let depth = 0; depth < 6 && scope && !button; depth += 1) {
+    button = Array.from(scope.querySelectorAll('button,a,[role="button"]')).find((node) => text(node) === label) || null;
+    if (!button) { scope = scope.parentElement; }
+  }
+  if (!button) {
+    return { title: document.title, heading: true, found: false, x: 0, y: 0, reason: 'no button' };
+  }
+  heading.scrollIntoView({ block: 'center', inline: 'nearest' });
+  const box = button.getBoundingClientRect();
+  const x = (box.left + box.right) / 2;
+  const y = (box.top + box.bottom) / 2;
+  if (box.width < 1 || box.height < 1) {
+    return { title: document.title, heading: true, found: false, x: 0, y: 0, reason: 'no size' };
+  }
+  if (x < 0 || y < 0 || x > window.innerWidth || y > window.innerHeight) {
+    return { title: document.title, heading: true, found: false, x: 0, y: 0, reason: 'off screen' };
+  }
+  return { title: document.title, heading: true, found: true, x, y, reason: '' };
+})()
+"#;
+
+fn probe_of(value: &Value) -> Probe {
+    Probe {
+        title: value["title"].as_str().unwrap_or("").to_string(),
+        heading: value["heading"].as_bool().unwrap_or(false),
+        found: value["found"].as_bool().unwrap_or(false),
+        x: value["x"].as_f64().unwrap_or(0.0),
+        y: value["y"].as_f64().unwrap_or(0.0),
+        reason: value["reason"].as_str().unwrap_or("").to_string(),
+    }
+}
+
+/// Ask the page for one of its range buttons until it answers, the section is
+/// there and the button can be reached, the wait is over, or the page turns out
+/// to be a check page.
+async fn find_button(desk: &Desk<'_>, label: &str, timeout: Duration) -> anyhow::Result<Probe> {
+    let script = button_script(SECTION, label);
+    let deadline = tokio::time::Instant::now() + timeout;
+    let mut last = anyhow::anyhow!("the page never answered");
+    loop {
+        if desk.stop.load(Ordering::Relaxed) {
+            return Err(anyhow::anyhow!("stopped before pressing {label}"));
+        }
+        match desk.cdp.evaluate(&script).await {
+            Ok(value) => {
+                let probe = probe_of(&value);
+                if classify(&probe.title, None).is_some()
+                    || (probe.heading && (probe.found || label != MONTH_LABEL))
+                {
+                    return Ok(probe);
+                }
+                last = anyhow::anyhow!("the page has no {SECTION} section");
+            }
+            Err(error) => last = error,
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return Err(last);
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+}
+
+/// One capture: the request the page made after the press, and its body.
+struct Capture {
+    status: Status,
+    http: Option<u16>,
+    buckets: Option<usize>,
+    history: Option<Value>,
+    note: Option<String>,
+}
+
+/// Press a range button and take the answer the page got for it.
+async fn press(
+    desk: &Desk<'_>,
+    product: &Product,
+    probe: &Probe,
+    range: &str,
+) -> anyhow::Result<Capture> {
+    desk.cdp.click_point(probe.x, probe.y).await?;
+    let events = desk
+        .cdp
+        .take_events(
+            desk.limits.capture,
+            desk.stop,
+            history_matcher(product.product_id, range),
+        )
+        .await?;
+    let Some(event) = events.last() else {
+        return Ok(Capture {
+            status: Status::Error,
+            http: None,
+            buckets: None,
+            history: None,
+            note: Some(format!(
+                "no {range} answer in {} s",
+                desk.limits.capture.as_secs()
+            )),
+        });
+    };
+    let http = response_status(event);
+    let body = match request_id(event) {
+        Some(id) => desk.cdp.response_body(id).await.ok(),
+        None => None,
+    };
+    let parsed = body.and_then(|text| serde_json::from_str::<Value>(&text).ok());
+    let (status, buckets, note) = capture_status(http, parsed.as_ref());
+    Ok(Capture {
+        status,
+        http,
+        buckets,
+        history: if status == Status::Ok { parsed } else { None },
+        note,
+    })
+}
+
+fn finish(
+    status: Status,
+    month: Option<usize>,
+    annual: Option<usize>,
+    started: Instant,
+    note: Option<String>,
+) -> Visit {
+    let seconds = started.elapsed().as_secs_f64();
+    Visit {
+        status,
+        month,
+        annual,
+        seconds: (seconds * 10.0).round() / 10.0,
+        note,
+    }
+}
+
+/// Item 8: the whole visit. Returns the outcome; the raw lines were written on
+/// the way, one per capture and one for a page that never got that far.
+pub async fn visit(desk: &Desk<'_>, product: &Product, want_annual: bool) -> Visit {
+    let started = Instant::now();
+    let url = format!("{}/{}", PRODUCT_BASE, product.product_id);
+    if let Err(error) = desk.cdp.navigate(&url, desk.limits.load, desk.stop).await {
+        return closed(
+            desk,
+            product,
+            started,
+            Status::Error,
+            None,
+            format!("load: {error}"),
+        );
+    }
+    let documents = desk.cdp.events_now(document_matcher()).await;
+    let document = documents.last().and_then(response_status);
+    let title = desk
+        .cdp
+        .evaluate("document.title")
+        .await
+        .ok()
+        .and_then(|value| value.as_str().map(str::to_string))
+        .unwrap_or_default();
+    if let Some(status) = classify(&title, document) {
+        return closed(
+            desk,
+            product,
+            started,
+            status,
+            document,
+            format!("the document answered {title}"),
+        );
+    }
+    let month_probe = match find_button(desk, MONTH_LABEL, desk.limits.section).await {
+        Ok(probe) => probe,
+        Err(error) => {
+            return closed(
+                desk,
+                product,
+                started,
+                Status::Error,
+                None,
+                error.to_string(),
+            )
+        }
+    };
+    if let Some(status) = classify(&month_probe.title, document) {
+        return closed(
+            desk,
+            product,
+            started,
+            status,
+            document,
+            format!("the page says {}", month_probe.title),
+        );
+    }
+    if !month_probe.heading {
+        return closed(
+            desk,
+            product,
+            started,
+            Status::CheckPage,
+            document,
+            format!("no {SECTION} section"),
+        );
+    }
+    if !month_probe.found {
+        return closed(
+            desk,
+            product,
+            started,
+            Status::Error,
+            document,
+            month_probe.reason.clone(),
+        );
+    }
+    let month = match press(desk, product, &month_probe, RANGE_MONTH).await {
+        Ok(capture) => capture,
+        Err(error) => {
+            return closed(
+                desk,
+                product,
+                started,
+                Status::Error,
+                None,
+                error.to_string(),
+            )
+        }
+    };
+    wrote(desk, product, &month, RANGE_MONTH);
+    if month.status != Status::Ok {
+        return finish(
+            month.status,
+            month.buckets,
+            None,
+            started,
+            month.note.clone(),
+        );
+    }
+    if !want_annual {
+        return finish(Status::Ok, month.buckets, None, started, None);
+    }
+    let annual_probe = match find_button(desk, ANNUAL_LABEL, desk.limits.capture).await {
+        Ok(probe) if probe.found => probe,
+        Ok(probe) => return annual_missed(desk, product, started, month.buckets, probe.reason),
+        Err(error) => {
+            return annual_missed(desk, product, started, month.buckets, error.to_string())
+        }
+    };
+    let annual = match press(desk, product, &annual_probe, RANGE_ANNUAL).await {
+        Ok(capture) => capture,
+        Err(error) => {
+            return annual_missed(desk, product, started, month.buckets, error.to_string())
+        }
+    };
+    wrote(desk, product, &annual, RANGE_ANNUAL);
+    if annual.status == Status::Ok {
+        return finish(Status::Ok, month.buckets, annual.buckets, started, None);
+    }
+    finish(
+        month.status,
+        month.buckets,
+        None,
+        started,
+        annual.note.clone(),
+    )
+}
+
+/// Item 8: a failed annual capture does not undo the month. The product stays
+/// due for its annual sweep on the next cycle, and the month is already recorded.
+fn annual_missed(
+    desk: &Desk<'_>,
+    product: &Product,
+    started: Instant,
+    month: Option<usize>,
+    reason: String,
+) -> Visit {
+    let note = format!("annual: {reason}");
+    if desk.stop.load(Ordering::Relaxed) {
+        return finish(Status::Ok, month, None, started, Some(note));
+    }
+    let at = Utc::now();
+    if let Err(error) = desk.raw.append(
+        &raw_line(
+            product,
+            at,
+            Status::Error,
+            RANGE_ANNUAL,
+            None,
+            None,
+            Some(&note),
+        ),
+        at,
+    ) {
+        eprintln!("walk: the raw file refused the annual line: {error}");
+    }
+    finish(Status::Ok, month, None, started, Some(note))
+}
+
+/// A page that never reached a capture still gets its one line (item 9).
+fn closed(
+    desk: &Desk<'_>,
+    product: &Product,
+    started: Instant,
+    status: Status,
+    http: Option<u16>,
+    note: String,
+) -> Visit {
+    if desk.stop.load(Ordering::Relaxed) {
+        return finish(status, None, None, started, Some(note));
+    }
+    let at = Utc::now();
+    if let Err(error) = desk.raw.append(
+        &raw_line(product, at, status, RANGE_MONTH, http, None, Some(&note)),
+        at,
+    ) {
+        eprintln!("walk: the raw file refused the page line: {error}");
+    }
+    finish(status, None, None, started, Some(note))
+}
+
+/// Item 9: one line per capture. A line is never written for a capture that did
+/// not happen, and the failure of the write is said out loud rather than hidden.
+fn wrote(desk: &Desk<'_>, product: &Product, capture: &Capture, range: &str) {
+    let at = Utc::now();
+    let line = raw_line(
+        product,
+        at,
+        capture.status,
+        range,
+        capture.http,
+        capture.history.as_ref(),
+        capture.note.as_deref(),
+    );
+    if let Err(error) = desk.raw.append(&line, at) {
+        eprintln!("walk: the raw file refused a {range} line: {error}");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::walk::state::parse_time;
+
+    fn product() -> Product {
+        Product {
+            product_id: 662185,
+            card_id: Some("713832".to_string()),
+            reason: "listed".to_string(),
+            rank: 1,
+        }
+    }
+
+    fn at(text: &str) -> Time {
+        parse_time(text).expect("the test timestamp parses")
+    }
+
+    #[test]
+    fn a_refusal_outranks_a_friendly_title() {
+        assert_eq!(
+            classify("Charizard, price history", Some(429)),
+            Some(Status::Refused)
+        );
+        assert_eq!(classify("Charizard", Some(503)), Some(Status::Refused));
+        assert_eq!(classify("Charizard", Some(403)), Some(Status::Refused));
+        assert_eq!(classify("Charizard", Some(404)), Some(Status::NotFound));
+        // A 200 whose title is a challenge is a check page, and a 200 that
+        // announces a missing page is not a product.
+        assert_eq!(
+            classify("Just a moment...", Some(200)),
+            Some(Status::CheckPage)
+        );
+        assert_eq!(
+            classify("Attention Required! | Cloudflare", None),
+            Some(Status::CheckPage)
+        );
+        assert_eq!(classify("Access Denied", None), Some(Status::CheckPage));
+        assert_eq!(
+            classify("Verify you are human", Some(200)),
+            Some(Status::CheckPage)
+        );
+        assert_eq!(
+            classify("Page Not Found", Some(200)),
+            Some(Status::NotFound)
+        );
+        assert_eq!(classify("Error 404", Some(200)), Some(Status::NotFound));
+        assert_eq!(classify("Charizard, price history", Some(200)), None);
+        assert_eq!(classify("", None), None);
+    }
+
+    #[test]
+    fn the_titles_are_read_without_case() {
+        assert!(check_title("JUST A MOMENT"));
+        assert!(check_title("Please Verify"));
+        assert!(!check_title("Charizard price history"));
+        assert!(missing_title("404 — no such card"));
+        assert!(missing_title("Page not found"));
+        assert!(!missing_title("Charizard price history"));
+    }
+
+    #[test]
+    fn only_a_two_hundred_with_a_result_array_is_history() {
+        let body = json!({"result": [{"condition": "NM"}, {"condition": "EX"}]});
+        assert_eq!(
+            capture_status(Some(200), Some(&body)),
+            (Status::Ok, Some(2), None)
+        );
+        assert_eq!(
+            capture_status(Some(200), Some(&json!({"result": []}))),
+            (Status::NoHistory, Some(0), None)
+        );
+        assert_eq!(
+            capture_status(Some(200), Some(&json!({"result": null}))),
+            (
+                Status::Error,
+                None,
+                Some("the answer carried no result array".to_string())
+            )
+        );
+        assert_eq!(
+            capture_status(Some(200), None),
+            (
+                Status::Error,
+                None,
+                Some("the answer was not json".to_string())
+            )
+        );
+        assert_eq!(
+            capture_status(Some(403), None),
+            (Status::Error, None, Some("http 403".to_string()))
+        );
+        assert_eq!(
+            capture_status(None, None),
+            (
+                Status::Error,
+                None,
+                Some("the page made no such request".to_string())
+            )
+        );
+    }
+
+    #[test]
+    fn the_history_url_is_the_pages_own_one() {
+        let month = "https://infinite-api.tcgplayer.com/price/history/662185/detailed?range=month";
+        assert!(is_history_url(month, 662185, RANGE_MONTH));
+        assert!(!is_history_url(month, 662185, RANGE_ANNUAL));
+        assert!(!is_history_url(month, 662186, RANGE_MONTH));
+        assert!(!is_history_url(
+            "https://www.tcgplayer.com/product/662185",
+            662185,
+            RANGE_MONTH
+        ));
+        assert!(is_history_url(
+            "https://infinite-api.tcgplayer.com/price/history/662185/detailed?currency=USD&range=annual",
+            662185,
+            RANGE_ANNUAL
+        ));
+    }
+
+    #[test]
+    fn a_raw_line_carries_the_product_the_range_and_the_body() {
+        let body = json!({"result": [{"condition": "NM"}]});
+        let line = raw_line(
+            &product(),
+            at("2026-12-05T18:20:11Z"),
+            Status::Ok,
+            RANGE_MONTH,
+            Some(200),
+            Some(&body),
+            None,
+        );
+        assert_eq!(
+            line,
+            concat!(
+                r#"{"productId":662185,"cardId":"713832","observedAt":"2026-12-05T18:20:11Z","#,
+                r#""status":"ok","range":"month","httpStatus":200,"history":{"result":[{"condition":"NM"}]},"note":null}"#
+            )
+        );
+        let failed = raw_line(
+            &product(),
+            at("2026-12-05T18:20:11Z"),
+            Status::CheckPage,
+            RANGE_MONTH,
+            Some(200),
+            None,
+            Some("no Market Price History section"),
+        );
+        let value: Value = serde_json::from_str(&failed).expect("the line is json");
+        assert_eq!(value["status"], json!("check_page"));
+        assert_eq!(value["history"], Value::Null);
+        assert_eq!(value["range"], json!("month"));
+        assert_eq!(value["note"], json!("no Market Price History section"));
+        // A product the mapping step gave no card id for still names itself.
+        let bare = Product {
+            card_id: None,
+            ..product()
+        };
+        let line = raw_line(
+            &bare,
+            at("2026-12-05T18:20:11Z"),
+            Status::NotFound,
+            RANGE_MONTH,
+            Some(404),
+            None,
+            None,
+        );
+        assert!(line.contains(r#""cardId":null"#));
+        assert!(line.contains(r#""httpStatus":404"#));
+    }
+
+    #[test]
+    fn a_raw_line_is_exactly_one_line() {
+        let line = raw_line(
+            &product(),
+            at("2026-12-05T18:20:11Z"),
+            Status::Ok,
+            RANGE_MONTH,
+            Some(200),
+            Some(&json!({"result": []})),
+            None,
+        );
+        assert!(!line.contains('\n'));
+        assert!(line.starts_with("{\"productId\":662185"));
+    }
+
+    #[test]
+    fn a_recent_cardmarket_request_holds_the_browser() {
+        let now = at("2026-12-05T18:20:00Z");
+        let running = json!({"pid": 42, "startedAt": "2026-12-05T18:00:00Z", "lastRequestAt": "2026-12-05T18:18:00Z"});
+        assert!(cm_busy(&running, now));
+        // The same run, saying it stopped: the browser is free.
+        let stopped = json!({"pid": 42, "lastRequestAt": "2026-12-05T18:18:00Z", "stoppedAt": "2026-12-05T18:19:00Z"});
+        assert!(!cm_busy(&stopped, now));
+        // A stop that happened before the last request is a file being reused.
+        let restarted = json!({"pid": 42, "lastRequestAt": "2026-12-05T18:19:30Z", "stoppedAt": "2026-12-05T18:19:00Z"});
+        assert!(cm_busy(&restarted, now));
+        // Five minutes and one second of silence is not a run holding the browser.
+        let idle = json!({"pid": 42, "lastRequestAt": "2026-12-05T18:14:58Z"});
+        assert!(!cm_busy(&idle, now));
+        assert!(!cm_busy(&json!({}), now));
+        assert!(!cm_busy(&json!({"lastRequestAt": "yesterday"}), now));
+        assert!(!cm_busy(&json!("not an object"), now));
+    }
+
+    #[test]
+    fn the_yield_endpoint_reports_a_scan_or_nothing() {
+        assert!(healthz_running(&json!({"cmRunning": {"pid": 7}})));
+        assert!(healthz_running(&json!({"cmRunning": true})));
+        assert!(!healthz_running(&json!({"cmRunning": null})));
+        assert!(!healthz_running(&json!({})));
+    }
+
+    #[test]
+    fn the_script_asks_for_the_section_and_the_button_by_their_own_words() {
+        let script = button_script(SECTION, MONTH_LABEL);
+        assert!(script.contains("\"Market Price History\""));
+        assert!(script.contains("\"1M\""));
+        assert!(script.contains("scrollIntoView"));
+        assert!(!script.contains("__SECTION__"));
+        assert!(!script.contains("__LABEL__"));
+    }
+
+    #[test]
+    fn a_probe_is_read_from_what_the_page_returned() {
+        let probe = probe_of(
+            &json!({"title": "Charizard", "heading": true, "found": true, "x": 12.5, "y": 300.0, "reason": ""}),
+        );
+        assert!(probe.heading && probe.found);
+        assert_eq!((probe.x, probe.y), (12.5, 300.0));
+        let missing = probe_of(&json!({"title": "Just a moment..."}));
+        assert!(!missing.heading && !missing.found);
+        assert!(classify(&missing.title, None).is_some());
+    }
+
+    #[test]
+    fn a_status_says_what_it_did_in_one_word() {
+        assert_eq!(Status::Ok.as_str(), STATUS_OK);
+        assert_eq!(Status::CheckPage.as_str(), STATUS_CHECK_PAGE);
+        assert_eq!(Status::Refused.as_str(), STATUS_REFUSED);
+        assert!(Status::Refused.halts() && Status::CheckPage.halts());
+        assert!(!Status::Error.halts() && !Status::NotFound.halts());
+        assert_eq!(format!("{}", Status::NoHistory), "no_history");
+    }
+}
