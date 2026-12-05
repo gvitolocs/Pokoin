@@ -36,24 +36,40 @@ pub type Matcher = Arc<dyn Fn(&Value) -> bool + Send + Sync + 'static>;
 
 /// True for a host the walk is allowed to drive: its own machine.
 pub fn is_loopback(host: &str) -> bool {
-    LOOPBACK_HOSTS.contains(&host.trim_matches(&['[', ']'][..]).to_ascii_lowercase().as_str())
+    LOOPBACK_HOSTS.contains(
+        &host
+            .trim_matches(&['[', ']'][..])
+            .to_ascii_lowercase()
+            .as_str(),
+    )
 }
 
 /// The host of any URL, lower-cased and without IPv6 brackets.
 fn host_of(url: &str) -> Option<String> {
     let parsed = reqwest::Url::parse(url).ok()?;
-    Some(parsed.host_str()?.trim_matches(&['[', ']'][..]).to_ascii_lowercase())
+    Some(
+        parsed
+            .host_str()?
+            .trim_matches(&['[', ']'][..])
+            .to_ascii_lowercase(),
+    )
 }
 
 /// A `--cdp` value is accepted only when it is an http endpoint on this machine.
 pub fn cdp_endpoint(value: &str) -> anyhow::Result<reqwest::Url> {
-    let parsed = reqwest::Url::parse(value).map_err(|error| anyhow::anyhow!("{value} is not a URL: {error}"))?;
+    let parsed = reqwest::Url::parse(value)
+        .map_err(|error| anyhow::anyhow!("{value} is not a URL: {error}"))?;
     if parsed.scheme() != "http" {
-        return Err(anyhow::anyhow!("refusing a {value} endpoint: it is not plain http on loopback"));
+        return Err(anyhow::anyhow!(
+            "refusing a {value} endpoint: it is not plain http on loopback"
+        ));
     }
     let host = parsed.host_str().unwrap_or("");
     if !is_loopback(host) {
-        return Err(anyhow::anyhow!("refusing cdp host {host}: only {} answer", LOOPBACK_HOSTS.join(", ")));
+        return Err(anyhow::anyhow!(
+            "refusing cdp host {host}: only {} answer",
+            LOOPBACK_HOSTS.join(", ")
+        ));
     }
     Ok(parsed)
 }
@@ -61,7 +77,9 @@ pub fn cdp_endpoint(value: &str) -> anyhow::Result<reqwest::Url> {
 /// The websocket of a tab is connected to only when its host is loopback.
 pub fn ensure_loopback(url: &str) -> anyhow::Result<()> {
     if url.starts_with("wss://") {
-        return Err(anyhow::anyhow!("refusing websocket {url}: a remote debugger"));
+        return Err(anyhow::anyhow!(
+            "refusing websocket {url}: a remote debugger"
+        ));
     }
     if !url.starts_with("ws://") {
         return Err(anyhow::anyhow!("refusing websocket {url}: not ws://"));
@@ -81,8 +99,15 @@ fn http_client() -> anyhow::Result<reqwest::Client> {
 
 /// Item 7: is a Chrome answering on this endpoint? Five seconds, no launch.
 pub async fn version_ok(base: &str) -> bool {
-    let Ok(client) = http_client() else { return false };
-    match client.get(format!("{base}/json/version")).timeout(Duration::from_secs(5)).send().await {
+    let Ok(client) = http_client() else {
+        return false;
+    };
+    match client
+        .get(format!("{base}/json/version"))
+        .timeout(Duration::from_secs(5))
+        .send()
+        .await
+    {
         Ok(response) => response.status().is_success(),
         Err(_) => false,
     }
@@ -104,20 +129,35 @@ pub async fn open_tab(base: &str) -> anyhow::Result<Tab> {
         .await
         .map_err(|error| anyhow::anyhow!("opening a tab at {base}: {error}"))?;
     if !response.status().is_success() {
-        return Err(anyhow::anyhow!("opening a tab at {base}: http {}", response.status()));
+        return Err(anyhow::anyhow!(
+            "opening a tab at {base}: http {}",
+            response.status()
+        ));
     }
-    let body: Value = response.json().await.map_err(|error| anyhow::anyhow!("the new tab answered no json: {error}"))?;
+    let body: Value = response
+        .json()
+        .await
+        .map_err(|error| anyhow::anyhow!("the new tab answered no json: {error}"))?;
     let id = body["id"].as_str().unwrap_or("").to_string();
-    let websocket = body["webSocketDebuggerUrl"].as_str().unwrap_or("").to_string();
+    let websocket = body["webSocketDebuggerUrl"]
+        .as_str()
+        .unwrap_or("")
+        .to_string();
     if id.is_empty() || websocket.is_empty() {
-        return Err(anyhow::anyhow!("the new tab answered without an id or a websocket"));
+        return Err(anyhow::anyhow!(
+            "the new tab answered without an id or a websocket"
+        ));
     }
     Ok(Tab { id, websocket })
 }
 
 pub async fn close_tab(base: &str, id: &str) {
     let Ok(client) = http_client() else { return };
-    let _ = client.get(format!("{base}/json/close/{id}")).timeout(Duration::from_secs(5)).send().await;
+    let _ = client
+        .get(format!("{base}/json/close/{id}"))
+        .timeout(Duration::from_secs(5))
+        .send()
+        .await;
 }
 
 enum Command {
@@ -155,7 +195,8 @@ impl Cdp {
         });
         let cdp = Cdp { tx, alive };
         cdp.call("Page.enable", json!({})).await?;
-        cdp.call("Page.setLifecycleEventsEnabled", json!({"enabled": true})).await?;
+        cdp.call("Page.setLifecycleEventsEnabled", json!({"enabled": true}))
+            .await?;
         cdp.call("Runtime.enable", json!({})).await?;
         cdp.call("Network.enable", json!({})).await?;
         Ok(cdp)
@@ -187,7 +228,9 @@ impl Cdp {
     }
 
     pub async fn clear_events(&self) -> anyhow::Result<()> {
-        self.tx.send(Command::ClearEvents).map_err(|_| anyhow::anyhow!("browser connection closed"))
+        self.tx
+            .send(Command::ClearEvents)
+            .map_err(|_| anyhow::anyhow!("browser connection closed"))
     }
 
     pub async fn evaluate(&self, expression: &str) -> anyhow::Result<Value> {
@@ -198,13 +241,23 @@ impl Cdp {
             )
             .await?;
         if response["result"]["exceptionDetails"].is_object() {
-            let text = response["result"]["exceptionDetails"]["text"].as_str().unwrap_or("evaluate failed");
+            let text = response["result"]["exceptionDetails"]["text"]
+                .as_str()
+                .unwrap_or("evaluate failed");
             return Err(anyhow::anyhow!(text));
         }
-        Ok(response["result"]["result"].get("value").cloned().unwrap_or(Value::Null))
+        Ok(response["result"]["result"]
+            .get("value")
+            .cloned()
+            .unwrap_or(Value::Null))
     }
 
-    pub async fn navigate(&self, url: &str, load: Duration, stop: &AtomicBool) -> anyhow::Result<()> {
+    pub async fn navigate(
+        &self,
+        url: &str,
+        load: Duration,
+        stop: &AtomicBool,
+    ) -> anyhow::Result<()> {
         self.clear_events().await?;
         self.call("Page.navigate", json!({"url": url})).await?;
         self.wait_for_load(load, stop).await
@@ -218,23 +271,37 @@ impl Cdp {
         let deadline = tokio::time::Instant::now() + load;
         loop {
             if stop.load(Ordering::Relaxed) {
-                return Err(anyhow::anyhow!("stopped while waiting for the page to load"));
+                return Err(anyhow::anyhow!(
+                    "stopped while waiting for the page to load"
+                ));
             }
             match tokio::time::timeout_at(deadline, &mut reply_rx).await {
                 Ok(Ok(result)) => return result.map_err(|error| anyhow::anyhow!(error)),
                 Ok(Err(_)) => return Err(anyhow::anyhow!("browser connection closed")),
-                Err(_) => return Err(anyhow::anyhow!("the page did not load in {} s", load.as_secs())),
+                Err(_) => {
+                    return Err(anyhow::anyhow!(
+                        "the page did not load in {} s",
+                        load.as_secs()
+                    ))
+                }
             }
         }
     }
 
     /// Hand over every queued event the matcher accepts, oldest first, and keep
     /// the rest queued. Polls until the deadline or the stop flag.
-    pub async fn take_events(&self, timeout: Duration, stop: &AtomicBool, matcher: Matcher) -> anyhow::Result<Vec<Value>> {
+    pub async fn take_events(
+        &self,
+        timeout: Duration,
+        stop: &AtomicBool,
+        matcher: Matcher,
+    ) -> anyhow::Result<Vec<Value>> {
         let deadline = tokio::time::Instant::now() + timeout;
         loop {
             if stop.load(Ordering::Relaxed) {
-                return Err(anyhow::anyhow!("stopped while waiting for the page's own requests"));
+                return Err(anyhow::anyhow!(
+                    "stopped while waiting for the page's own requests"
+                ));
             }
             let found = self.drain(matcher.clone()).await?;
             if !found.is_empty() {
@@ -251,7 +318,10 @@ impl Cdp {
     async fn drain(&self, matcher: Matcher) -> anyhow::Result<Vec<Value>> {
         let (reply_tx, reply_rx) = oneshot::channel();
         self.tx
-            .send(Command::TakeEvents { matcher, reply: reply_tx })
+            .send(Command::TakeEvents {
+                matcher,
+                reply: reply_tx,
+            })
             .map_err(|_| anyhow::anyhow!("browser connection closed"))?;
         match tokio::time::timeout(CALL_TIMEOUT, reply_rx).await {
             Ok(Ok(events)) => Ok(events),
@@ -261,9 +331,14 @@ impl Cdp {
 
     /// `Network.getResponseBody` for a request the page made.
     pub async fn response_body(&self, request_id: &str) -> anyhow::Result<String> {
-        let response = self.call("Network.getResponseBody", json!({"requestId": request_id})).await?;
+        let response = self
+            .call("Network.getResponseBody", json!({"requestId": request_id}))
+            .await?;
         let body = response["result"]["body"].as_str().unwrap_or("");
-        if response["result"]["base64Encoded"].as_bool().unwrap_or(false) {
+        if response["result"]["base64Encoded"]
+            .as_bool()
+            .unwrap_or(false)
+        {
             return Err(anyhow::anyhow!("the history response came base64 encoded"));
         }
         Ok(body.to_string())
@@ -297,7 +372,9 @@ fn is_load(event: &Value) -> bool {
 }
 
 async fn session(
-    stream: tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>,
+    stream: tokio_tungstenite::WebSocketStream<
+        tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+    >,
     mut rx: mpsc::UnboundedReceiver<Command>,
 ) {
     let (mut write, mut read) = stream.split();
