@@ -1,8 +1,8 @@
 import { rewriteCatalogLang } from './locale.js';
-import { PROVISIONAL_PUBLIC_OFFSET, isPublicCardId, leftoverCdnId, realPublicCardId } from './card-id.js';
+import { PROVISIONAL_PUBLIC_OFFSET, isPublicCardId, leftoverCdnId, realPublicCardId, routeCardId } from './card-id.js';
 import { catalogImagePrefix, game } from './game.js';
 
-export { PROVISIONAL_PUBLIC_OFFSET, isPublicCardId, leftoverCdnId, realPublicCardId };
+export { PROVISIONAL_PUBLIC_OFFSET, isPublicCardId, leftoverCdnId, realPublicCardId, routeCardId };
 
 /** First paint for a card desk from the URL. Do not wait on marketplace-card-page. */
 
