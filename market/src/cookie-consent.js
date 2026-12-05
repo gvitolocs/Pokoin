@@ -95,9 +95,31 @@ export function isEmbeddedMarketplace(win = globalThis) {
   }
 }
 
-export function shouldShowCookieBanner(storage, win = globalThis, cookieSource) {
-  if (isEmbeddedMarketplace(win)) {
+/**
+ * The banner is open while no answer exists, and again once the visitor asks to
+ * change the answer they gave. An embedded frame cannot answer, so there it
+ * never opens.
+ */
+export function cookieBannerVisible({ hasAnswer, requested = false, embedded = false }) {
+  if (embedded) {
     return false;
   }
-  return !hasCookieConsent(storage, cookieSource);
+  return requested || !hasAnswer;
+}
+
+export function shouldShowCookieBanner(storage, win = globalThis, cookieSource, requested = false) {
+  return cookieBannerVisible({
+    hasAnswer: hasCookieConsent(storage, cookieSource),
+    requested,
+    embedded: isEmbeddedMarketplace(win),
+  });
+}
+
+/** What the stored answer says, spelled out for the reopened banner: '' before any. */
+export function cookieChoiceLabel(storage, cookieSource) {
+  const value = storedConsent(storage, cookieSource);
+  if (!isAnsweredValue(value)) {
+    return '';
+  }
+  return isAcceptedValue(value) ? 'all cookies' : 'essential only';
 }

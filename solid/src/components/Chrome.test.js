@@ -27,6 +27,22 @@ test('the cookie banner publishes its height so the chat button sits above Accep
   assert.match(banner, /new ResizeObserver\(sync\)/);
 });
 
+test('the footer reopens the cookie banner so a made answer can be changed', () => {
+  const banner = read('./CookieBanner.jsx');
+  assert.match(chrome, /import \{ openCookieSettings \} from '\.\/CookieBanner\.jsx'/);
+  assert.match(chrome, /<button type="button" class="cookie-settings" onClick=\{\(\) => openCookieSettings\(\)\}>Cookie settings<\/button>/);
+  const privacy = chrome.indexOf('<AppLink to={APP.privacy}>Privacy</AppLink>');
+  assert.ok(privacy > -1 && privacy < chrome.indexOf('class="cookie-settings"'));
+  assert.match(banner, /export function openCookieSettings\(\)/);
+  assert.match(banner, /const \[settingsOpen, setSettingsOpen\] = createSignal\(false\)/);
+  // A first visit is still answered by the shared rule, not by the request.
+  assert.match(banner, /const \[answered, setAnswered\] = createSignal\(!shouldShowCookieBanner\(\)\)/);
+  assert.match(banner, /requested: settingsOpen\(\)/);
+  // Withdrawing "Accept all" takes Google's store badge down with it.
+  assert.match(banner, /const withdraws = hasFullCookieConsent\(\);/);
+  assert.match(banner, /if \(withdraws\)[\s\S]{0,160}?removeReviewsBadge\(\)/);
+});
+
 test('extension side-panel desk clips chrome and skips the origin-down page', () => {
   assert.match(app, /classList\.toggle\('is-extension-desk', framed\)/);
   assert.match(app, /const framed = framedByChromeExtension\(\)/);

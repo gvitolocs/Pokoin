@@ -1209,6 +1209,11 @@ h1, h2 { margin: 0 0 0.85rem; }
   font-size: 0.92rem;
   line-height: 1.4;
 }
+/* The reopened banner names the choice on screen, on its own line under the copy. */
+.cookie-banner p.cookie-current {
+  flex: 1 1 100%;
+  color: #aab6ba;
+}
 .cookie-banner a {
   color: #fff;
   text-decoration: underline;
@@ -8493,6 +8498,19 @@ dialog.zoom:not([open]) {
 }
 
 .foot-grid a, .foot-grid p { display: block; margin: 0.3rem 0; }
+
+/* "Cookie settings" opens the banner instead of navigating, so it is a button;
+   in the footer it has to read like the links around it. */
+.foot-grid button.cookie-settings {
+  display: block;
+  margin: 0.3rem 0;
+  padding: 0;
+  border: 0;
+  background: none;
+  text-align: start;
+  cursor: pointer;
+}
+.foot-grid button.cookie-settings:hover { text-decoration: underline; }
 
 @media (min-width: 720px) {
   .rail-wrap {

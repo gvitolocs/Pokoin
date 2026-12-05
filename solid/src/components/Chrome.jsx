@@ -18,6 +18,7 @@ import { desktopItems } from '../stores/desktop.js';
 import { searchLang } from '../stores/locale.js';
 import AppLink from './AppLink.jsx';
 import Avatar from './Avatar.jsx';
+import { openCookieSettings } from './CookieBanner.jsx';
 import PokoinWordmark from './PokoinWordmark.jsx';
 import SearchBox from './SearchBox.jsx';
 import BuySellIcon from './buysell/BuySellIcon.jsx';
@@ -466,6 +467,8 @@ function Footer(props) {
           <AppLink to="/sitemap">Site map</AppLink>
           <AppLink to={APP.careers}>Careers</AppLink>
           <AppLink to={APP.privacy}>Privacy</AppLink>
+          {/* A choice already made has to be changeable from the page itself. */}
+          <button type="button" class="cookie-settings" onClick={() => openCookieSettings()}>Cookie settings</button>
           <AppLink to={APP.emailPreferences}>Email preferences</AppLink>
           <AppLink to={APP.protection}>Buyer protection</AppLink>
           <AppLink to="/flex">Pokoin Flex</AppLink>
