@@ -44,7 +44,7 @@ fn worker_response(reply: WorkerReply) -> Response {
     let mut response = Response::builder()
         .status(status)
         .header("Content-Type", reply.content_type)
-        .header("X-Scan-Worker", reply.worker)
+        .header("X-Scan-Worker", reply.worker.as_str())
         .body(axum::body::Body::from(reply.body))
         .unwrap_or_else(|_| json_response(502, json!({ "error": "Recognition worker reply failed." })));
     set_cors_open(&mut response);
