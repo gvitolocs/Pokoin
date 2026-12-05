@@ -16,7 +16,7 @@ use serde_json::{json, Value};
 
 use crate::db;
 use crate::engine::{Day, Engine, Night};
-use crate::listing::{Raw, Rules, Shaper};
+use crate::listing::{Listing, Raw, Rules, Shaper};
 use crate::nights::{self, date_of, day_of, parse_date, Game, RunDir};
 use crate::sold::{sold_rows_guarded, SoldRow};
 
@@ -253,6 +253,9 @@ async fn run_game(
     let mut night_reports = Vec::new();
     // One row per night of this game's book, the evidence the completeness rule reads.
     let mut evidence: Vec<nights::NightBooks> = Vec::new();
+    // The blueprints each night observed, for as long as it can still turn out partial (see
+    // the decode loop). A partial night's write replaces exactly these rows.
+    let mut observed: BTreeMap<Day, BTreeSet<i64>> = BTreeMap::new();
     for run in runs {
         let night_started = Instant::now();
         let night = Night::new(run.day);
@@ -272,6 +275,8 @@ async fn run_game(
         // the engine still takes them one by one in expansion order.
         let Shaper { strings, rules } = &mut shaper;
         let engine_ref = &mut engine;
+        let observed = &mut observed;
+        let night_day = run.day;
         decode_in_order(
             &books,
             sellers.as_ref(),
@@ -283,7 +288,15 @@ async fn run_game(
                 let (expansion, path) = &books[index];
                 match result {
                     Ok(raws) => {
-                        let rows = raws.into_iter().map(|raw| strings.listing(raw)).collect();
+                        let rows: Vec<Listing> =
+                            raws.into_iter().map(|raw| strings.listing(raw)).collect();
+                        note_observed(
+                            observed,
+                            night_day,
+                            known,
+                            read as usize + 1,
+                            rows.iter().map(|row| row.blueprint),
+                        );
                         engine_ref.expansion(night, *expansion, rows);
                         read += 1;
                     }
@@ -340,15 +353,14 @@ async fn run_game(
             night_started.elapsed().as_secs_f64()
         );
     }
-    // What this pass can say about each night: the ones whose book covers the game's
+    // What this pass can say about each night: the ones whose book covers the game's own
     // expansions, from the first of them it can judge. `write_window` starts the roll
     // WARMUP_NIGHTS after the replay, because the nights before it only build the book:
     // a listing first seen on the opening night looks brand new, 101 keeps a listing
     // under three days old out of sales, and 093 needs three complete absences before a
-    // vanished stack counts. A night the dump could not finish is left out of that set
-    // for the same reason a night with no book is: its fifth of the catalog makes every
-    // other expansion look sold, and rewriting the day would delete the sales the
-    // earlier complete night recorded.
+    // vanished stack counts. A night whose book covers part of the catalog is not thrown
+    // away with that part: it is written, scoped to the blueprints it saw, so the day's other
+    // rows keep what an earlier complete night left on them.
     let booked: Vec<Day> = nights::complete_nights(&evidence).into_iter().collect();
     let partial: BTreeSet<Day> = evidence
         .iter()
@@ -360,7 +372,7 @@ async fn run_game(
     report["partialNights"] = json!(partial_rows);
     for row in &partial_rows {
         eprintln!(
-            "pokoin-cardtrader-sold: {} {} is a partial night: {} of {} expansions, {} — its stored rows stay",
+            "pokoin-cardtrader-sold: {} {} is a partial night: {} of {} expansions, {} — only its observed blueprints are rewritten",
             game.slug,
             row["day"].as_str().unwrap_or(""),
             row["books"].as_i64().unwrap_or(0),
@@ -371,13 +383,21 @@ async fn run_game(
             row["why"].as_str().unwrap_or(""),
         );
     }
+    // Every per-night row says what the pass made of that night, and a partial one how far
+    // the book went.
+    stamp_verdicts(
+        &mut night_reports,
+        &evidence,
+        &booked.iter().copied().collect(),
+    );
     let mut judge_from = write_from;
-    let (rewrite, thin) = rewrite_days(&booked, write_from, to);
-    // A night the folder has a book for is not a gap; it is partial, and reported apart.
-    let gaps: Vec<Day> = thin
-        .into_iter()
-        .filter(|day| !partial.contains(day))
-        .collect();
+    let plan = write_plan(&booked, &observed, write_from, to);
+    let scoped = plan
+        .iter()
+        .filter(|(_, scope)| scope.blueprints().is_some())
+        .count();
+    let rewrite: Vec<Day> = plan.keys().copied().collect();
+    let gaps = gap_days(&plan, &partial, write_from, to);
     if let Some(first) = rewrite.first() {
         judge_from = *first;
     }
@@ -400,7 +420,7 @@ async fn run_game(
         None => None,
     };
     eprintln!(
-        "pokoin-cardtrader-sold: {}: books {}..{} on {} nights, first night it can judge is {} (the {} before it build the book), rewriting {} nights {}",
+        "pokoin-cardtrader-sold: {}: books {}..{} on {} nights, first night it can judge is {} (the {} before it build the book), rewriting {} nights {} ({} whole, {} scoped)",
         game.slug,
         booked.first().map_or_else(|| "-".to_string(), |day| date_of(*day).to_string()),
         booked.last().map_or_else(|| "-".to_string(), |day| date_of(*day).to_string()),
@@ -416,7 +436,9 @@ async fn run_game(
                 date_of(rewrite[0]),
                 date_of(rewrite[rewrite.len() - 1])
             )
-        }
+        },
+        rewrite.len() - scoped,
+        scoped,
     );
     if !gaps.is_empty() {
         eprintln!(
@@ -431,7 +453,7 @@ async fn run_game(
     }
     if let Some(span) = &untouched {
         eprintln!(
-            "pokoin-cardtrader-sold: {} stored days older than {} stay as an earlier run left them: {} rows over {} days {}..{} ({} rows inside the window are replaced)",
+            "pokoin-cardtrader-sold: {} stored days older than {} stay as an earlier run left them: {} rows over {} days {}..{} ({} rows inside the window, replaced where the plan reaches)",
             game.slug,
             date_of(write_from),
             span["olderRows"].as_i64().unwrap_or(0),
@@ -447,11 +469,22 @@ async fn run_game(
     report["bookNights"] = json!(booked.len());
     report["judgeFrom"] = json!(date_of(judge_from).to_string());
     report["rewriteNights"] = json!(rewrite.len());
+    report["rewriteWholeNights"] = json!(rewrite.len() - scoped);
+    report["rewriteScopedNights"] = json!(scoped);
+    report["rewriteScopedBlueprints"] = json!(plan
+        .values()
+        .map(|scope| scope.blueprints().map_or(0, BTreeSet::len))
+        .sum::<usize>());
+    // `rewriteGaps` is what it always named: window nights this game has no book for at all,
+    // so nothing here prices them and their stored rows stay. It is not the list of partial
+    // nights — those are in `partialNights`, each with its verdict, and the write replaces the
+    // blueprints they did observe.
     report["rewriteGaps"] = json!(gaps
         .iter()
         .map(|day| date_of(*day).to_string())
         .collect::<Vec<_>>());
-    // `partialNights` (day, book count, denominator, reason) is set above, before the write.
+    // `partialNights` (day, book count, denominator, reason, observed, missing) is set above,
+    // before the write.
     // What the per-night reference of the cap costs the process: one (night, facet, price)
     // record per facet per night it lost a sale, kept for the whole replay.
     let floor_count = engine.floors().len();
@@ -530,8 +563,7 @@ async fn run_game(
         // parity check prints: a measuring pass that says nothing is a measuring pass
         // nobody can review.
         if args.compare || args.dry_run {
-            let rewritten: BTreeSet<Day> = rewrite.iter().copied().collect();
-            match compare(game, &rows, &rewritten, &partial, write_from, to, login).await {
+            match compare(game, &rows, &plan, &partial, write_from, to, login).await {
                 Ok(value) => {
                     report["compare"] = value.clone();
                     eprintln!(
@@ -558,23 +590,34 @@ async fn run_game(
             }
         }
         if !args.dry_run {
-            // Only the complete nights this pass measured: the delete and the insert
-            // cover exactly them, and so does the ownership claim.
-            let rewritten: BTreeSet<Day> = rewrite.iter().copied().collect();
+            // Exactly what the plan replaces: a whole day for a complete night, the observed
+            // blueprints of the day for a partial one. The insert covers the same rows the
+            // delete does, and so does the ownership claim.
             let mine: Vec<SoldRow> = rows
                 .iter()
-                .filter(|row| rewritten.contains(&row.key.day))
+                .filter(|row| in_scope(&plan, row.key.day, row.key.blueprint))
                 .cloned()
                 .collect();
-            // What the rewrite leaves as an earlier run left it, split by why: a partial
-            // night is a killed dump, a gap is a night the folder never had a book for.
+            // What the rewrite leaves as an earlier run left it, split by why: on a partial
+            // night, a blueprint whose expansion that night did not observe; a gap, a night
+            // the folder never had a book for.
             report["partialRows"] = json!(rows
                 .iter()
-                .filter(|row| partial.contains(&row.key.day))
+                .filter(|row| {
+                    partial.contains(&row.key.day)
+                        && in_scope(&plan, row.key.day, row.key.blueprint)
+                })
+                .count());
+            report["partialLeftAlone"] = json!(rows
+                .iter()
+                .filter(|row| {
+                    partial.contains(&row.key.day)
+                        && !in_scope(&plan, row.key.day, row.key.blueprint)
+                })
                 .count());
             report["unbookedRows"] = json!(rows.len() - mine.len());
             let written = match db::connect(&game.database, user, password, *port, false).await {
-                Ok(pool) => db::write_rows(&pool, &rewrite, &mine)
+                Ok(pool) => db::write_rows(&pool, &plan, &mine)
                     .await
                     .map_err(|error| db::redact(&error.to_string(), password)),
                 Err(error) => Err(error),
@@ -624,16 +667,106 @@ fn sample(engine: &Engine, shaper: &Shaper, rows: &[SoldRow], blueprint: i64) ->
     json!({"blueprint": blueprint, "liveListings": live, "episodes": episodes, "soldRows": sold})
 }
 
-/// The window days that have a book, and the ones that do not. A night the replay never
-/// measured — or one measured by a dump that failed — has no book, and rewriting it from
-/// the nights around it would replace stored prices with none. Those days stay exactly as
-/// an earlier run left them, which is what makes a gap in the archive safe.
-fn rewrite_days(booked: &[Day], from: Day, to: Day) -> (Vec<Day>, Vec<Day>) {
-    let have: std::collections::BTreeSet<Day> = booked.iter().copied().collect();
-    (
-        (from..=to).filter(|day| have.contains(day)).collect(),
-        (from..=to).filter(|day| !have.contains(day)).collect(),
-    )
+/// What the replay remembers of a night while it decodes it: the blueprints of the books that
+/// came in, because those are the rows a partial night's write is allowed to replace.
+///
+/// A night whose folder names the game's expansion count and whose decodes have already reached
+/// the complete share cannot end partial — a book that does not decode only lowers the count,
+/// and this one is over the line — so its list is dropped rather than kept: that day is
+/// rewritten whole, and holding a blueprint list for every complete night of a replay is holding
+/// a copy of the catalog for each of them. A night whose folder names no count keeps its list,
+/// because nothing can promise it will end complete.
+fn note_observed(
+    observed: &mut BTreeMap<Day, BTreeSet<i64>>,
+    night: Day,
+    total: Option<usize>,
+    decoded: usize,
+    blueprints: impl Iterator<Item = i64>,
+) {
+    if total.is_some_and(|total| !nights::book_is_short(decoded, total as f64)) {
+        observed.remove(&night);
+    } else {
+        observed.entry(night).or_default().extend(blueprints);
+    }
+}
+
+/// Each per-night row of the report carries the verdict the pass reached for that night, and a
+/// partial one carries how far its book went: `observed` expansions in it, `missing` out of the
+/// count the folder names. Without the verdict a row that says `books 129` is indistinguishable
+/// from a night that was skipped, and the review of a run cannot tell a rewrite from a skip.
+fn stamp_verdicts(rows: &mut [Value], evidence: &[nights::NightBooks], booked: &BTreeSet<Day>) {
+    let mut verdicts: BTreeMap<String, Value> = BTreeMap::new();
+    for night in evidence {
+        let missing = night
+            .expansions
+            .map_or(0, |total| total.saturating_sub(night.books));
+        verdicts.insert(
+            date_of(night.day).to_string(),
+            json!({"verdict": if booked.contains(&night.day) { "complete" } else { "partial" },
+                  "observed": night.books, "missing": missing}),
+        );
+    }
+    for row in rows {
+        let Some(verdict) = verdicts.get(row["day"].as_str().unwrap_or("")) else {
+            continue;
+        };
+        for (field, value) in verdict.as_object().into_iter().flat_map(|map| map.iter()) {
+            row[field.as_str()] = value.clone();
+        }
+    }
+}
+
+/// What the write of one pass covers: each day it replaces, and how far into it.
+///
+/// A complete night is that day's whole book, so the day is `Whole` and every stored row of it
+/// goes. A partial night is a sample of the day — the expansions whose books did not decode are
+/// simply not observed — so it owns only `observed`, the blueprints its own books carried: the
+/// rows of the expansions it did not see keep whatever an earlier complete night left on them,
+/// and nothing here invents a price for them. A night with no book at all is in neither set and
+/// is not in the plan, which is what makes a hole in the archive safe: rewriting it from the
+/// nights around it would replace stored prices with none.
+fn write_plan(
+    booked: &[Day],
+    observed: &BTreeMap<Day, BTreeSet<i64>>,
+    from: Day,
+    to: Day,
+) -> BTreeMap<Day, db::DayScope> {
+    let complete: BTreeSet<Day> = booked.iter().copied().collect();
+    let mut plan = BTreeMap::new();
+    for day in from..=to {
+        if complete.contains(&day) {
+            plan.insert(day, db::DayScope::Whole);
+        } else if let Some(blueprints) = observed.get(&day) {
+            if !blueprints.is_empty() {
+                plan.insert(day, db::DayScope::Blueprints(blueprints.clone()));
+            }
+        }
+    }
+    plan
+}
+
+/// The window nights the write leaves alone because this game has no book for them at all:
+/// not in the plan, and not one of the `partial` nights reported with its own reason. A night
+/// that only decoded part of its book is not a gap — it is in the plan, scoped — which is what
+/// `rewriteGaps` names, and always named.
+fn gap_days(
+    plan: &BTreeMap<Day, db::DayScope>,
+    partial: &BTreeSet<Day>,
+    from: Day,
+    to: Day,
+) -> Vec<Day> {
+    (from..=to)
+        .filter(|day| !plan.contains_key(day) && !partial.contains(day))
+        .collect()
+}
+
+/// Whether the plan replaces the rows of one blueprint on one day.
+fn in_scope(plan: &BTreeMap<Day, db::DayScope>, day: Day, blueprint: i64) -> bool {
+    match plan.get(&day) {
+        None => false,
+        Some(db::DayScope::Whole) => true,
+        Some(db::DayScope::Blueprints(blueprints)) => blueprints.contains(&blueprint),
+    }
 }
 
 /// What a rewrite would do to the stored rows: how many are there before and after, how
@@ -685,14 +818,15 @@ fn reverse_only(stored: &[SoldRow], ours: &[SoldRow]) -> Value {
     json!({"rows": rows, "examples": examples})
 }
 
-/// Our rows against the stored ones (the Pokémon parity check). `rewritten` is the set of
-/// days this pass would actually replace: a difference on a night the replay has no book
-/// for is reported as such rather than blamed on a rule. `partial` is the nights whose
-/// book covers only part of the catalog, which the check counts apart from both.
+/// Our rows against the stored ones (the Pokémon parity check). `plan` is the write plan of
+/// this pass: a difference on a day it does not name — or on a blueprint of a day it names
+/// only in part — is reported as such rather than blamed on a rule, because the write would
+/// not touch it. `partial` is the nights whose book covers only part of the catalog, which
+/// the check counts apart from both.
 async fn compare(
     game: &Game,
     rows: &[SoldRow],
-    rewritten: &BTreeSet<Day>,
+    plan: &BTreeMap<Day, db::DayScope>,
     partial: &BTreeSet<Day>,
     from: Day,
     to: Day,
@@ -764,7 +898,19 @@ async fn compare(
         }
     }
     let stored_rows = stored.iter().map(SoldRow::from_json).collect::<Vec<_>>();
-    let diff = compare_diff(&stored_rows, rows, 20);
+    // Rule 2 decides what the rewrite is allowed to claim, so the measure counts only the rows
+    // it would actually replace: a stored row the plan leaves alone, and the engine row that
+    // would have overwritten it, both stay out of `changedRows`, `medianSumChange` and
+    // `largestChanges`. Otherwise a dry run reports a price change that is not coming.
+    let scoped = |row: &SoldRow| in_scope(plan, row.key.day, row.key.blueprint);
+    let touched: Vec<SoldRow> = stored_rows
+        .iter()
+        .filter(|row| scoped(row))
+        .cloned()
+        .collect();
+    let ours: Vec<SoldRow> = rows.iter().filter(|row| scoped(row)).cloned().collect();
+    let diff = compare_diff(&touched, &ours, 20);
+    let rewritten: BTreeSet<Day> = plan.keys().copied().collect();
     // The one column whose Pokémon meaning this engine changed: rows that pair up on every
     // other key field and disagree only on `reverse`. Counted per database so a dry run
     // shows what the rule moves before anything is written.
@@ -772,7 +918,7 @@ async fn compare(
     // Which keys disagree, not just how many: the row-count difference is the sum of
     // these buckets, and each one says whether to read the engine or the SQL.
     let (only_stored, only_ours) =
-        crate::sold::key_diff(&stored_rows, rows, rewritten, partial, 10);
+        crate::sold::key_diff(&stored_rows, rows, &rewritten, partial, 10);
     let buckets = |map: &BTreeMap<String, crate::sold::DiffBucket>| {
         let total = map.values().map(|bucket| bucket.count).sum::<usize>();
         let mut list = map
@@ -1020,6 +1166,8 @@ fn round(seconds: f64) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::{date_of, write_window, WARMUP_NIGHTS};
+    use crate::sold::SoldRow;
+    use serde_json::json;
 
     const FIRST: i32 = 740_000;
     const LAST: i32 = FIRST + 15;
@@ -1047,25 +1195,39 @@ mod tests {
 
     #[test]
     fn a_day_without_a_book_is_left_out_of_the_rewrite() {
-        use super::rewrite_days;
-        // Nights 0,1,2,3 and 6 are measured; 4 and 5 are a hole in the archive. The
-        // rewrite covers the measured days only, so the hole keeps what an earlier run
-        // stored rather than being deleted and left empty.
+        use super::{gap_days, write_plan};
+        use std::collections::BTreeMap;
+        // Nights 0,1,2,3 and 6 are measured; 4 and 5 are a hole in the archive. The rewrite
+        // covers the measured days only, so the hole keeps what an earlier run stored rather
+        // than being deleted and left empty.
         let booked: Vec<i32> = vec![FIRST, FIRST + 1, FIRST + 2, FIRST + 3, FIRST + 6];
-        let (rewrite, gaps) = rewrite_days(&booked, FIRST + 2, FIRST + 6);
-        assert_eq!(rewrite, vec![FIRST + 2, FIRST + 3, FIRST + 6]);
-        assert_eq!(gaps, vec![FIRST + 4, FIRST + 5]);
+        let plan = write_plan(&booked, &BTreeMap::new(), FIRST + 2, FIRST + 6);
+        assert_eq!(
+            plan.keys().copied().collect::<Vec<_>>(),
+            vec![FIRST + 2, FIRST + 3, FIRST + 6]
+        );
+        // A complete night owns its whole day, so no blueprint list is needed for it.
+        assert!(plan.values().all(|scope| scope.blueprints().is_none()));
+        let empty = std::collections::BTreeSet::new();
+        assert_eq!(
+            gap_days(&plan, &empty, FIRST + 2, FIRST + 6),
+            vec![FIRST + 4, FIRST + 5]
+        );
         // The warm-up nights below the window are not gaps: they were never candidates.
-        let (all, none) = rewrite_days(&[], FIRST + 2, FIRST + 3);
-        assert!(all.is_empty() && none == vec![FIRST + 2, FIRST + 3]);
+        let none = write_plan(&[], &BTreeMap::new(), FIRST + 2, FIRST + 3);
+        assert!(
+            none.is_empty()
+                && gap_days(&none, &empty, FIRST + 2, FIRST + 3) == vec![FIRST + 2, FIRST + 3]
+        );
     }
 
-    /// The six nights the lead read off production through the rule and into the rewrite:
-    /// the four killed dumps are neither rewritten nor counted as gaps. The folder did
-    /// have a book for them; the dump just never finished it.
+    /// The six production nights, through the completeness rule and into the write plan: the
+    /// four short nights are written too, scoped to the blueprints their own books carried, so
+    /// they are neither skipped nor counted as gaps. `complete_nights` still calls only the 863
+    /// and the 864 whole — the verdict is unchanged, the reach of the write is what widens.
     #[test]
-    fn a_partial_night_is_neither_rewritten_nor_a_gap() {
-        use super::rewrite_days;
+    fn a_partial_night_is_rewritten_for_what_it_observed() {
+        use super::{gap_days, write_plan};
         use crate::nights::{complete_nights, NightBooks, POKEMON_GAME_ID};
         let evidence: Vec<NightBooks> = [863usize, 129, 234, 234, 212, 864]
             .iter()
@@ -1081,18 +1243,222 @@ mod tests {
             .collect();
         let booked: Vec<i32> = complete_nights(&evidence).into_iter().collect();
         assert_eq!(booked, vec![FIRST, FIRST + 5]);
-        let (rewrite, thin) = rewrite_days(&booked, FIRST, FIRST + 5);
-        assert_eq!(rewrite, vec![FIRST, FIRST + 5]);
+        // The four short nights each observed one expansion.
+        let observed: std::collections::BTreeMap<i32, std::collections::BTreeSet<i64>> = (1..5)
+            .map(|index| (FIRST + index, [100 + index as i64].into_iter().collect()))
+            .collect();
+        let plan = write_plan(&booked, &observed, FIRST, FIRST + 5);
+        assert_eq!(
+            plan.keys().copied().collect::<Vec<_>>(),
+            (FIRST..FIRST + 6).collect::<Vec<_>>()
+        );
+        assert_eq!(plan[&FIRST], crate::db::DayScope::Whole);
+        assert_eq!(plan[&(FIRST + 5)], crate::db::DayScope::Whole);
+        for index in 1..5 {
+            assert_eq!(
+                plan[&(FIRST + index)]
+                    .blueprints()
+                    .map_or(0, |set| set.len()),
+                1,
+                "night {index} is scoped to the one expansion it observed"
+            );
+        }
         let partial: std::collections::BTreeSet<i32> = evidence
             .iter()
             .filter(|night| !booked.contains(&night.day))
             .map(|night| night.day)
             .collect();
-        let gaps: Vec<i32> = thin
-            .into_iter()
-            .filter(|day| !partial.contains(day))
-            .collect();
+        let gaps = gap_days(&plan, &partial, FIRST, FIRST + 5);
         assert!(gaps.is_empty(), "{gaps:?}");
+    }
+
+    /// A night whose folder names the count stops being worth a blueprint list the moment its
+    /// decodes reach the complete share: from there it can only grow, and a complete day is
+    /// rewritten whole. A night whose folder names no count keeps its list, because nothing can
+    /// promise it ends whole.
+    #[test]
+    fn a_complete_night_drops_its_blueprint_list() {
+        use super::note_observed;
+        let mut observed: std::collections::BTreeMap<i32, std::collections::BTreeSet<i64>> =
+            std::collections::BTreeMap::new();
+        for index in 1..4 {
+            note_observed(
+                &mut observed,
+                FIRST,
+                Some(4),
+                index,
+                std::iter::once(index as i64),
+            );
+        }
+        // 3 of 4 is 75%, under the share, so the list is still being kept.
+        assert_eq!(observed.get(&FIRST).map_or(0, |set| set.len()), 3);
+        note_observed(&mut observed, FIRST, Some(4), 4, std::iter::once(4));
+        assert!(!observed.contains_key(&FIRST));
+        // A book that fails to decode is never handed to `note_observed` at all, which is what
+        // makes its expansions unobserved rather than the night partial.
+        note_observed(&mut observed, FIRST + 1, None, 1, std::iter::once(7));
+        assert_eq!(observed.get(&(FIRST + 1)).map_or(0, |set| set.len()), 1);
+    }
+
+    /// The per-night row of the report carries the verdict, and a partial one how far the book
+    /// went — otherwise a night that was written from a fifth of the catalog reads in the
+    /// report exactly like a night that was skipped.
+    #[test]
+    fn each_night_row_carries_its_verdict() {
+        use super::stamp_verdicts;
+        use crate::nights::{NightBooks, POKEMON_GAME_ID};
+        let evidence: Vec<NightBooks> = [(863usize, Some(863)), (129, Some(863)), (500, None)]
+            .iter()
+            .enumerate()
+            .map(|(index, &(books, expansions))| NightBooks {
+                day: FIRST + index as i32,
+                game: POKEMON_GAME_ID,
+                books,
+                failed: 0,
+                expansions,
+                dump: Default::default(),
+            })
+            .collect();
+        let mut rows: Vec<serde_json::Value> = (0..3)
+            .map(|index| json!({"day": date_of(FIRST + index).to_string(), "books": 1}))
+            .collect();
+        let booked: std::collections::BTreeSet<i32> = [FIRST, FIRST + 2].into_iter().collect();
+        stamp_verdicts(&mut rows, &evidence, &booked);
+        assert_eq!(rows[0]["verdict"], json!("complete"));
+        assert_eq!(rows[0]["observed"], json!(863));
+        assert_eq!(rows[0]["missing"], json!(0));
+        assert_eq!(rows[1]["verdict"], json!("partial"));
+        assert_eq!(rows[1]["observed"], json!(129));
+        assert_eq!(rows[1]["missing"], json!(734));
+        // A night with no denominator has no count to be missing from.
+        assert_eq!(rows[2]["verdict"], json!("complete"));
+        assert_eq!(rows[2]["missing"], json!(0));
+    }
+
+    /// What the write does to the table, modelled from the two deletes of `db::write_rows` —
+    /// no test in this crate opens a database, so this proves the plan and the scoping, and the
+    /// SQL only in the shape the consts state. A `Whole` day loses every stored row of it; a
+    /// `Blueprints` day loses only those blueprints. An insert that would collide with a row
+    /// the delete left behind is a unique violation in production, so it is a panic here.
+    fn apply(
+        plan: &std::collections::BTreeMap<i32, crate::db::DayScope>,
+        stored: &[(i64, i32, i64)],
+        written: &[(i64, i32, i64)],
+    ) -> Vec<(i64, i32, i64)> {
+        let mut kept = stored
+            .iter()
+            .filter(|(blueprint, day, _)| match plan.get(day) {
+                None => true,
+                Some(crate::db::DayScope::Whole) => false,
+                Some(crate::db::DayScope::Blueprints(set)) => !set.contains(blueprint),
+            })
+            .copied()
+            .collect::<Vec<_>>();
+        for (blueprint, day, price) in written {
+            assert!(
+                !kept
+                    .iter()
+                    .any(|(old, day_, _)| (old, day_) == (blueprint, day)),
+                "the write would insert {blueprint} on {day} over a stored row it did not delete"
+            );
+            kept.push((*blueprint, *day, *price));
+        }
+        kept.sort_by_key(|row| (row.1, row.0));
+        kept
+    }
+
+    /// Rule 2 on the table: the observed expansion's rows are replaced by the engine's, the
+    /// unobserved one's are byte-identical, a second run changes nothing further, and a day
+    /// with no stored rows at all gets the observed rows rather than a hole.
+    #[test]
+    fn a_partial_day_rewrites_what_it_observed_and_leaves_the_rest() {
+        use super::{in_scope, write_plan};
+        let booked = vec![FIRST];
+        let observed: std::collections::BTreeMap<i32, std::collections::BTreeSet<i64>> =
+            [(FIRST + 1, [10i64, 11].into_iter().collect())]
+                .into_iter()
+                .collect();
+        let plan = write_plan(&booked, &observed, FIRST, FIRST + 1);
+        // Expansion A is blueprints 10 and 11, observed on both nights; expansion B is 20,
+        // which night FIRST + 1 never had a book for.
+        let stored = [
+            (10, FIRST, 90),
+            (20, FIRST, 70),
+            (10, FIRST + 1, 100),
+            (11, FIRST + 1, 110),
+            (20, FIRST + 1, 200),
+        ];
+        let engine = [
+            (10, FIRST, 95),
+            (20, FIRST, 71),
+            (10, FIRST + 1, 105),
+            (11, FIRST + 1, 115),
+            (20, FIRST + 1, 9_000),
+        ];
+        let mine = engine
+            .iter()
+            .copied()
+            .filter(|(blueprint, day, _)| in_scope(&plan, *day, *blueprint))
+            .collect::<Vec<_>>();
+        let after = apply(&plan, &stored, &mine);
+        assert_eq!(
+            after,
+            vec![
+                (10, FIRST, 95),      // the complete night replaced
+                (20, FIRST, 71),      //  ...all of it
+                (10, FIRST + 1, 105), // the partial night's observed blueprints replaced
+                (11, FIRST + 1, 115),
+                (20, FIRST + 1, 200), // and the expansion it never saw left exactly as it was
+            ]
+        );
+        // The same plan again is the same table: a rewrite is idempotent, which is what lets a
+        // killed run be restarted at any night.
+        assert_eq!(apply(&plan, &after, &mine), after);
+        // A database with nothing stored for these days still gets every in-scope row, so a
+        // partial night leaves no hole behind.
+        assert_eq!(apply(&plan, &[], &mine), mine);
+        assert_eq!(mine.len(), 4);
+    }
+
+    /// Rule 5 on the measure: `compare_diff` of a dry run counts the rows the write would
+    /// touch and nothing else, so a price the rewrite will not move cannot be reported as a
+    /// change the run is going to make.
+    #[test]
+    fn the_compare_counts_only_the_rows_the_write_would_touch() {
+        use super::{compare_diff, in_scope, write_plan};
+        let booked = vec![FIRST];
+        let observed: std::collections::BTreeMap<i32, std::collections::BTreeSet<i64>> =
+            [(FIRST + 1, [10i64].into_iter().collect())]
+                .into_iter()
+                .collect();
+        let plan = write_plan(&booked, &observed, FIRST, FIRST + 1);
+        let stored = vec![
+            row(10, FIRST, 90.0),
+            row(10, FIRST + 1, 100.0),
+            row(20, FIRST + 1, 200.0),
+        ];
+        let ours = vec![
+            row(10, FIRST, 95.0),
+            row(10, FIRST + 1, 105.0),
+            row(20, FIRST + 1, 9_000.0),
+        ];
+        let scoped = |rows: &[SoldRow]| -> Vec<SoldRow> {
+            rows.iter()
+                .filter(|row| in_scope(&plan, row.key.day, row.key.blueprint))
+                .cloned()
+                .collect()
+        };
+        let diff = compare_diff(&scoped(&stored), &scoped(&ours), 20);
+        assert_eq!(diff["rowsBefore"], json!(2));
+        assert_eq!(diff["rowsAfter"], json!(2));
+        assert_eq!(diff["changedRows"], json!(2));
+        assert_eq!(diff["medianSumChange"], json!(10));
+        assert_eq!(diff["largestChanges"].as_array().map_or(0, Vec::len), 2);
+        // Unscoped, the same two lists claim a third changed row and an 8 810 PKN move that the
+        // write will not make.
+        let all = compare_diff(&stored, &ours, 20);
+        assert_eq!(all["changedRows"], json!(3));
+        assert_eq!(all["medianSumChange"], json!(8_810));
     }
 
     fn row(blueprint: i64, day: i32, median: f64) -> crate::sold::SoldRow {

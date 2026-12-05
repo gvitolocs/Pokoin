@@ -5,7 +5,7 @@
 //! `cardtrader_sold_daily_owner` (migration 150), which this job fills for every day
 //! it writes so the Oracle SQL rebuild keeps its hands off them.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use serde_json::{json, Value};
 use sqlx::postgres::{PgConnectOptions, PgPoolOptions, PgSslMode};
@@ -143,19 +143,59 @@ pub const SOLD_DAY_LOCK_CLASS: i32 = 20_260_150;
 /// the SQL name the same lock and not two keys that only look alike.
 const LOCK_DAY: &str = "select pg_advisory_xact_lock($1::int, ($2::date - date '2000-01-01')::int)";
 
-/// Replaces the rows of exactly the days it is given, in one transaction, and claims them
-/// for this engine in `cardtrader_sold_daily_owner` when that table is there (migration
-/// 150), so the Oracle SQL rebuild leaves the days this job prices alone. A day the replay
-/// has no book for is not passed here, so it keeps what an earlier run wrote. Each day is
-/// locked for the transaction first, in date order, so a concurrent Oracle finalize of the
-/// same day waits rather than interleaving.
-pub async fn write_rows(pool: &PgPool, days: &[i32], rows: &[SoldRow]) -> Result<u64, sqlx::Error> {
-    let mut nights: Vec<String> = days.iter().map(|day| date_of(*day).to_string()).collect();
-    nights.sort();
+/// One day of a write: the whole day, or only the blueprints the night observed.
+///
+/// A complete night is the day's whole book, so `Whole` replaces everything stored for it. A
+/// partial night is a sample of it — the expansions that failed to decode are simply not
+/// observed — and the rows of those expansions are what the previous run wrote, so replacing
+/// the day would delete rows nothing has priced since. `Blueprints` is exactly the set whose
+/// expansion the night did observe: the rows of the expansions it did not stay as they are.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DayScope {
+    Whole,
+    Blueprints(BTreeSet<i64>),
+}
+
+impl DayScope {
+    pub fn blueprints(&self) -> Option<&BTreeSet<i64>> {
+        match self {
+            DayScope::Whole => None,
+            DayScope::Blueprints(set) => Some(set),
+        }
+    }
+}
+
+/// The day-level delete: a complete night is that day's whole book.
+pub const DELETE_DAY: &str =
+    "delete from public.cardtrader_sold_daily where observed_day = any($1::date[])";
+
+/// The scoped delete: a partial night only stands for the blueprints of the expansions it
+/// observed, one day at a time.
+pub const DELETE_DAY_BLUEPRINTS: &str = "
+    delete from public.cardtrader_sold_daily
+      where observed_day = $1::date and blueprint_id = any($2::bigint[])";
+
+/// Replaces the days of the plan, in one transaction, and claims them for this engine in
+/// `cardtrader_sold_daily_owner` when that table is there (migration 150), so the Oracle SQL
+/// rebuild keeps its hands off the days this job prices. Each day is locked for the
+/// transaction first, in date order, so a concurrent Oracle finalize of the same day waits
+/// rather than interleaving.
+///
+/// A day the plan does not name is not touched at all, so a night the replay has no book for
+/// keeps what an earlier run wrote. The claim follows the same split as the rows: it is per day
+/// in the ledger, so a partial night claims the day whose rows it wrote — leaving it unclaimed
+/// would have the Oracle rebuild re-derive rows this engine priced from the same ledger.
+pub async fn write_rows(
+    pool: &PgPool,
+    plan: &BTreeMap<i32, DayScope>,
+    rows: &[SoldRow],
+) -> Result<u64, sqlx::Error> {
+    let nights: Vec<String> = plan.keys().map(|day| date_of(*day).to_string()).collect();
     let mut tx = pool.begin().await?;
     sqlx::query("set local statement_timeout = 0")
         .execute(&mut *tx)
         .await?;
+    // `plan.keys()` is already in date order: it is a BTreeMap.
     for night in &nights {
         sqlx::query(LOCK_DAY)
             .bind(SOLD_DAY_LOCK_CLASS)
@@ -173,11 +213,37 @@ pub async fn write_rows(pool: &PgPool, days: &[i32], rows: &[SoldRow]) -> Result
         sqlx::query(CREATE_TABLE).execute(&mut *tx).await?;
         sqlx::query(CREATE_INDEX).execute(&mut *tx).await?;
     }
-    sqlx::query("delete from public.cardtrader_sold_daily where observed_day = any($1::date[])")
-        .bind(&nights)
-        .execute(&mut *tx)
-        .await?;
+    let mut whole: Vec<String> = Vec::new();
+    for (day, scope) in plan {
+        match scope.blueprints() {
+            None => whole.push(date_of(*day).to_string()),
+            Some(blueprints) => {
+                let blueprints: Vec<i64> = blueprints.iter().copied().collect();
+                for chunk in blueprints.chunks(BATCH) {
+                    sqlx::query(DELETE_DAY_BLUEPRINTS)
+                        .bind(date_of(*day).to_string())
+                        .bind(chunk)
+                        .execute(&mut *tx)
+                        .await?;
+                }
+            }
+        }
+    }
+    if !whole.is_empty() {
+        sqlx::query(DELETE_DAY)
+            .bind(&whole)
+            .execute(&mut *tx)
+            .await?;
+    }
     let mut written = 0;
+    // The delete above and the insert below must cover the same rows: a row outside its day's
+    // scope would land on the stored row the delete left behind and raise a unique violation
+    // inside the transaction.
+    debug_assert!(rows.iter().all(|row| match plan.get(&row.key.day) {
+        None => false,
+        Some(DayScope::Whole) => true,
+        Some(DayScope::Blueprints(blueprints)) => blueprints.contains(&row.key.blueprint),
+    }));
     for chunk in rows.chunks(BATCH) {
         let body = Value::Array(chunk.iter().map(row_json).collect());
         let result = sqlx::query(
@@ -304,7 +370,10 @@ pub async fn has_owner_ledger(pool: &PgPool) -> Result<bool, sqlx::Error> {
 
 #[cfg(test)]
 mod tests {
-    use super::{row_json, stored_price, LOCK_DAY, SOLD_DAY_LOCK_CLASS};
+    use super::{
+        row_json, stored_price, DayScope, DELETE_DAY, DELETE_DAY_BLUEPRINTS, LOCK_DAY,
+        SOLD_DAY_LOCK_CLASS,
+    };
     use crate::sold::{SoldKey, SoldRow};
     use serde_json::json;
 
@@ -376,6 +445,30 @@ mod tests {
         assert_eq!(written["median_pkn"], json!(1000));
         // The dearest is floored too, so the three columns stay ordered.
         assert_eq!(written["max_pkn"], json!(1000));
+    }
+
+    /// The two deletes of the write: a whole day is deleted by day, and a partial day only by
+    /// the blueprints its night observed. The row-level split has to be in the SQL, not only in
+    /// the plan, or a partial night would clear the rows of the expansions it never saw.
+    #[test]
+    fn a_partial_day_deletes_only_the_blueprints_it_observed() {
+        assert_eq!(
+            DELETE_DAY.trim(),
+            "delete from public.cardtrader_sold_daily where observed_day = any($1::date[])"
+        );
+        assert!(!DELETE_DAY.contains("blueprint_id"));
+        assert!(DELETE_DAY_BLUEPRINTS.contains("observed_day = $1::date"));
+        assert!(DELETE_DAY_BLUEPRINTS.contains("blueprint_id = any($2::bigint[])"));
+        // The scope carries the split: a whole day names no blueprints, a partial one names
+        // exactly the set the replay collected.
+        assert_eq!(DayScope::Whole.blueprints(), None);
+        let scope = DayScope::Blueprints([7i64, 3].into_iter().collect());
+        assert_eq!(
+            scope.blueprints().map(|set| set.len()),
+            Some(2),
+            "the scoped day keeps both blueprints"
+        );
+        assert!(scope.blueprints().is_some_and(|set| set.contains(&7)));
     }
 
     /// The engine's lock and migration 150's guard have to name the same advisory lock, or a
