@@ -1,0 +1,68 @@
+{
+  "name": "pokoin-marketplace-postgres-15t",
+  "image_id": "sha256:18cfe3ef5e6815560c98237d6216d1e5119702fb0f3894c8785dd58b8bbe5d73",
+  "image_ref": "postgres@sha256:18cfe3ef5e6815560c98237d6216d1e5119702fb0f3894c8785dd58b8bbe5d73",
+  "entrypoint": [
+    "postgres"
+  ],
+  "cmd": [
+    "-D",
+    "/var/lib/postgresql/data",
+    "-c",
+    "max_connections=200",
+    "-c",
+    "shared_buffers=256MB",
+    "-c",
+    "hot_standby=on",
+    "-c",
+    "hot_standby_feedback=on",
+    "-c",
+    "wal_level=replica",
+    "-c",
+    "max_wal_senders=8",
+    "-c",
+    "max_replication_slots=8"
+  ],
+  "user": "1000:1000",
+  "stop_signal": "SIGINT",
+  "restart": "unless-stopped",
+  "memory": 4294967296,
+  "memory_swap": 4294967296,
+  "shm_size": 67108864,
+  "ports": [
+    {
+      "container": "5432/tcp",
+      "host_ip": "127.0.0.1",
+      "host_port": "25433"
+    },
+    {
+      "container": "5432/tcp",
+      "host_ip": "192.168.178.55",
+      "host_port": "25433"
+    }
+  ],
+  "mounts": [
+    {
+      "type": "bind",
+      "source": "/home/nez/data/pokoin-marketplace-postgres-t2/data",
+      "destination": "/var/lib/postgresql/data",
+      "rw": true
+    },
+    {
+      "type": "bind",
+      "source": "/home/nez/data/pokoin-marketplace-postgres-t2/run",
+      "destination": "/var/run/postgresql",
+      "rw": true
+    }
+  ],
+  "networks": [
+    {
+      "name": "bridge",
+      "ip": null
+    },
+    {
+      "name": "pokoin-overflow",
+      "ip": "172.31.250.10"
+    }
+  ]
+}
