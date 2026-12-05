@@ -51,6 +51,30 @@ export function ownerGameLocation(err, options) {
   return ownerGameChoice(err, options).location;
 }
 
+/** One desk path of this catalog, on this origin only: `/marketplace/<lang>/cards/<id>`. */
+const MOVED_DESK = /^\/marketplace\/[^/]+\/cards\/([1-9]\d*)(?:\/[^/?#]*)?$/;
+
+/**
+ * Where a desk goes when the id it was asked for has no card page because the catalog
+ * moved it: the answer of the moved read (`marketplace-card-url`, asked with `moved`) is
+ * the desk path of the card which took the id. The result goes to `location.replace`, so
+ * nothing but a same-origin desk path may come out: one leading slash, no scheme or
+ * `//host`, no backslash, whitespace or control character, and the `/cards/<id>` segment
+ * of the catalog shape — digits, no leading zero — naming a card other than the asked one.
+ * The same card is not a move, so the answer is then ''; the desk calls the card missing.
+ * `viaMove` says this document was itself reached by following a move: there is no second
+ * hop, so two ids pointing at each other cannot loop. Query and hash ride along.
+ */
+export function movedCardLocation(cardId, path, { gameId = 'pokemon', search = '', hash = '', viaMove = false } = {}) {
+  const raw = String(path || '');
+  if (viaMove || !raw || raw.includes('\\') || /[^\x21-\x7e]/.test(raw)) return '';
+  const desk = raw.split(/[?#]/)[0].replace(/\/$/, '');
+  const moved = desk.match(MOVED_DESK);
+  if (!moved || moved[1] === String(cardId || '').trim()) return '';
+  const next = publicGamePath(desk, gameId);
+  return next ? `${next}${search}${hash}` : '';
+}
+
 export function cardPageMatchesId(cardId, data, { gameId = 'pokemon' } = {}) {
   const expected = String(cardId || '').trim();
   const actual = String(data?.card?.id || data?.card?.card_id || '').trim();
