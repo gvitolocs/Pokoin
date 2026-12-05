@@ -110,6 +110,24 @@ test('set browse list view is one column with compact row tiles', () => {
   assert.match(css, /\.tile-row \.art-cut \{[^}]*width:\s*5\.6rem/);
 });
 
+test('an off-screen set desk grid tile reserves the quote height, not a list row', () => {
+  const base = css.match(/\n\.set-desk \.grid > \.tile \{([^}]*)\}/);
+  const grid = css.match(/\n\.set-desk \.grid:not\(\.is-list\) > \.tile \{([^}]*)\}/);
+  assert.ok(base, 'off-screen tiles still skip layout and paint');
+  assert.match(base[1], /content-visibility:\s*auto/);
+  assert.match(base[1], /contain-intrinsic-size:\s*auto 360px/);
+  assert.ok(grid, 'the grid reserves its own height');
+  assert.match(grid[1], /contain-intrinsic-size:\s*auto 237px/);
+  assert.equal(grid[1].includes('content-visibility'), false, 'the grid rule only changes the reserve');
+  assert.ok(css.indexOf('.set-desk .grid:not(.is-list) > .tile {') > css.indexOf('.set-desk .grid > .tile {'));
+  // The list-mode class the :not() keys on is the one the set desk sets.
+  const expansion = readFileSync(
+    join(dirname(fileURLToPath(import.meta.url)), '../../solid/src/pages/Expansion.jsx'),
+    'utf8',
+  );
+  assert.match(expansion, /class=\{view\(\) === 'list' \? 'grid is-list' : 'grid'\}/);
+});
+
 test('unpriced CardTile copy is Out of stock, not an em dash (CSS)', () => {
   assert.match(css, /\.tile-meta \.oos \{[^}]*font-size:\s*0\.72rem/);
 });

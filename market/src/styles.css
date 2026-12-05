@@ -12434,6 +12434,13 @@ html:has(.wallet-page) .brand span {
   contain-intrinsic-size: auto 360px;
 }
 
+/* A grid tile is a quote: the 63:88 scan and the bar over it, no caption line.
+   The 360px row guess is a list row's, and it leaves a gap the loaded tiles
+   close, shifting the page while a set scrolls in. */
+.set-desk .grid:not(.is-list) > .tile {
+  contain-intrinsic-size: auto 237px;
+}
+
 /* content-visibility carries paint containment, which would slice the hovered
    enlargement off at the tile box. */
 .set-desk .grid > .tile:hover,
