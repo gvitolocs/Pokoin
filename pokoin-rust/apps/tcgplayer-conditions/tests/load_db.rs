@@ -24,6 +24,7 @@ use std::future::Future;
 use std::str::FromStr;
 use std::time::Duration;
 
+use chrono::{DateTime, Utc};
 use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
 use sqlx::{Connection, PgConnection, PgPool, Postgres};
 
@@ -275,7 +276,11 @@ async fn run(scratch: &Scratch) {
     );
 
     // A file read after the newest one does move it, which is what makes the rule
-    // above the observation time rather than a table that stopped taking writes.
+    // above the observation time rather than a table that stopped taking writes. The
+    // arrival time of that same row is read first, because a row that moved without
+    // `loaded_at` moving with it is a freshness check that lies about the feed.
+    let arrived = stored("Near Mint", 1, "2026-12-01", "loaded_at");
+    let loaded_before: DateTime<Utc> = scalar(&pool, &arrived).await;
     let fresher = FIXTURE
         .replace("2026-12-05T18:20:1", "2026-12-06T18:20:1")
         .replace("\"174.92\"", "\"200.00\"");
@@ -292,6 +297,12 @@ async fn run(scratch: &Scratch) {
         scalar::<Option<i32>>(&pool, &price).await,
         Some(20_000),
         "{price} moved with the newer walk"
+    );
+    let loaded_after: DateTime<Utc> = scalar(&pool, &arrived).await;
+    assert!(
+        loaded_after > loaded_before,
+        "{arrived} moves with a write the observation rule allowed: {loaded_before:?} \
+         was the load that first landed it, {loaded_after:?} the one that rewrote it"
     );
 
     // Four loads, still six rows: the key holds and a day the response did not carry
@@ -332,6 +343,33 @@ async fn run(scratch: &Scratch) {
     assert_eq!(sku, Some(8_996_311), "the weekly row kept its sku");
     let variant: String = scalar(&pool, &stored("Near Mint", 7, "2026-11-30", "variant")).await;
     assert_eq!(variant, "Non-holo", "the facet is TCGplayer's own spelling");
+
+    // The annual week that sold seven is the fixture's one bucket whose two counts
+    // differ from each other and whose two sale prices differ too, which is what makes
+    // it the row that pins the order the stage binds them in: swapped, seven sold and
+    // six transactions become six and seven, and a low sale of 101 beside no high one
+    // becomes no low one beside a high of 101. Every other row read above is an equal
+    // or a null pair, so no other one of them can tell the two columns apart.
+    let sold_week = stored("Near Mint", 7, "2026-11-30", "quantity_sold");
+    let count_week = stored("Near Mint", 7, "2026-11-30", "transaction_count");
+    let low_week = stored("Near Mint", 7, "2026-11-30", "low_sale_cents");
+    let high_week = stored("Near Mint", 7, "2026-11-30", "high_sale_cents");
+    assert_eq!(scalar::<i32>(&pool, &sold_week).await, 7, "{sold_week}");
+    assert_eq!(
+        scalar::<i32>(&pool, &count_week).await,
+        6,
+        "{count_week} is the transaction count, not the seven above"
+    );
+    assert_eq!(
+        scalar::<Option<i32>>(&pool, &low_week).await,
+        Some(101),
+        "{low_week} is `1.005` rounded half up, not the null of the high price"
+    );
+    assert_eq!(
+        scalar::<Option<i32>>(&pool, &high_week).await,
+        None,
+        "{high_week} is the null the response carried"
+    );
 
     pool.close().await;
 }
