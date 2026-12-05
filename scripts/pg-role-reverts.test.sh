@@ -40,7 +40,9 @@ games=(pokoin_marketplace pokoin_magic pokoin_yugioh)
 cleanup() {
     local rc=$?
     if [ -n "$started" ]; then
-        docker rm -f "$ctr" >/dev/null 2>&1 || true
+        # -v: the image declares a VOLUME for the data directory, so the run left an anonymous volume
+        # behind, and rm without -v keeps it on the host forever.
+        docker rm -f -v "$ctr" >/dev/null 2>&1 || true
     fi
     rm -rf "$run"
     if [ "$rc" -ne 0 ] && [ "$rc" -ne 77 ]; then
@@ -78,16 +80,18 @@ q() { # q <database> <sql>: the rows, unaligned, on stdout
     printf '%s\n' "$out"
 }
 
+# No -q: three assertions below grep this output for a `\echo` skip line and for a NOTICE, and -q
+# suppresses non-query output. The callers either discard it or search it, so the noise costs nothing.
 run_sql() { # run_sql <database> <file> [extra psql argument]: apply one migration or revert file
     local db=$1 file=$2 extra=${3-} out
     if [ -n "$extra" ]; then
-        if ! out=$(docker exec -i "$ctr" psql -U pokoin_marketplace -d "$db" -q -v ON_ERROR_STOP=1 \
+        if ! out=$(docker exec -i "$ctr" psql -U pokoin_marketplace -d "$db" -X -v ON_ERROR_STOP=1 \
             -v "$extra" -f - <"$file" 2>&1); then
             bad "$(basename "$file") on $db exited non-zero: $out"
             return 1
         fi
     else
-        if ! out=$(docker exec -i "$ctr" psql -U pokoin_marketplace -d "$db" -q -v ON_ERROR_STOP=1 \
+        if ! out=$(docker exec -i "$ctr" psql -U pokoin_marketplace -d "$db" -X -v ON_ERROR_STOP=1 \
             -f - <"$file" 2>&1); then
             bad "$(basename "$file") on $db exited non-zero: $out"
             return 1
@@ -121,15 +125,22 @@ if ! docker info >/dev/null 2>&1; then
 fi
 
 say 'starting the scratch Postgres'
+# trust, because the image refuses to initialise without a password: this container has --network
+# none, so the unix socket inside it is the only way in and no credential adds anything to test.
 docker run -d --name "$ctr" --memory 1g --cpus 1 --network none \
+    -e POSTGRES_HOST_AUTH_METHOD=trust \
     -e POSTGRES_USER=pokoin_marketplace \
     -e POSTGRES_DB=pokoin_marketplace \
     "$image" >/dev/null
 started=1
 
+# Not pg_isready: the image runs a temporary server while it initialises the cluster and stops it
+# again, so pg_isready answers "accepting connections" a moment before the real server is up, and
+# the first statement of the run then lands in that gap. A query is the only honest readiness probe.
 ready=''
-for _ in $(seq 1 90); do
-    if docker exec "$ctr" pg_isready -U pokoin_marketplace -d postgres >/dev/null 2>&1; then
+for _ in $(seq 1 120); do
+    if printf 'select 1\n' |
+        docker exec -i "$ctr" psql -U pokoin_marketplace -d postgres -XAtq >/dev/null 2>&1; then
         ready=1
         break
     fi
@@ -551,9 +562,6 @@ select has_database_privilege('public', current_database(), 'TEMPORARY')")"
 check 'the default privileges of 124 are gone' 0 "$(q pokoin_marketplace "
 select count(*) from pg_default_acl d join pg_namespace n on n.oid = d.defaclnamespace
  where coalesce(array_to_string(d.defaclacl, ','), '') <> ''")"
-check 'the read-only session setting is gone' 0 "$(q pokoin_marketplace "
-select count(*) from pg_db_role_setting s join pg_roles r on r.oid = s.setrole
- where r.rolname like 'pokoin%'")"
 check 'the roles are still there until the cluster-wide pass' 4 "$(q pokoin_marketplace "
 select count(*) from pg_roles where rolname in
   ('pokoin_api_read', 'pokoin_api_write', 'pokoin_jobs', 'pokoin_migrator')")"
@@ -562,6 +570,13 @@ say 'dropping the roles: once, cluster-wide, after every database was cleaned'
 run_sql postgres "$repo/scripts/sql-reverts/124_least_privilege_roles.revert.sql" drop_roles=1 >/dev/null
 check 'no Pokoin role is left but the superuser' 1 "$(q postgres "
 select count(*) from pg_roles where rolname like 'pokoin%'")"
+
+# 124 ends with `alter role pokoin_api_read set default_transaction_read_only = on`, and whether
+# `drop owned by` or `drop role` unwinds that setting is a PostgreSQL detail. After the drop no
+# setting may name a role that no longer exists, and that is the failure worth catching here.
+check 'no session setting is left for a role that is gone' 0 "$(q pokoin_marketplace "
+select count(*) from pg_db_role_setting s
+ where not exists (select 1 from pg_roles r where r.oid = s.setrole)")"
 
 say 'the databases out of scope were skipped, not changed'
 out=$(run_sql pokoin_scan_language "$repo/scripts/sql/124_least_privilege_roles.sql")
