@@ -92,7 +92,7 @@ import {
   rarityVersions,
   versionOptionLabel,
 } from '@market/card-versions.js';
-import { ownerGameChoice } from '@market/card-response.js';
+import { movedCardLocation, ownerGameChoice } from '@market/card-response.js';
 import { cartItemFromOffer } from '@market/cart-rows.js';
 import { bundleReference, preloadDragImage, writeListingDrag } from '@market/chat-listing.js';
 import { buyOfferSellable, dealBookRows } from '@market/deal-book.js';
@@ -480,9 +480,27 @@ function CardDesk(props) {
           window.location.replace(owner.location);
           return;
         }
-        setOwnerChoices(owner.choices);
-        setPage(null);
-        setError(err.message || 'Card not found.');
+        const missing = () => {
+          if (disposed) return;
+          setOwnerChoices(owner.choices);
+          setPage(null);
+          setError(err.message || 'Card not found.');
+        };
+        // Or this catalog moved the id to a newer card, and the URL read is the one
+        // that says so: the card counts as missing only once it names no other desk.
+        fetchCanonicalPath(cardId, { lang }).then((path) => {
+          if (disposed) return;
+          const moved = movedCardLocation(cardId, path, { gameId: game().id, search, hash });
+          if (!moved) {
+            missing();
+            return;
+          }
+          // The boot script rewrites the address bar without a navigation
+          // (market/public/card-url-boot.js), so the router can be behind the URL the
+          // page is at: when that URL already is the desk to end on, load the document.
+          if (cleanPath(window.location.pathname) === cleanPath(moved)) window.location.replace(moved);
+          else replaceToCanonical(path);
+        }).catch(missing);
         return;
       }
       if (!cached && !untrack(stubCard)) setError(err.message || 'Card not found.');

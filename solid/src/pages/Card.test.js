@@ -877,3 +877,31 @@ test('a deep link honours only a known URL condition / language (PH-C051 N5)', (
   assert.doesNotMatch(page, /listingLanguageCode\(raw/);
   assert.doesNotMatch(page, /const cond = String\(searchParams\.condition \|\| ''\)\.toUpperCase\(\);/);
 });
+
+test('a 404 desk follows a moved card id before it says the card is missing', () => {
+  const notFound = page.slice(
+    page.indexOf('.catch((err) => {'),
+    page.indexOf('if (!cached && !untrack(stubCard)) setError('),
+  );
+  assert.ok(notFound.includes('err.status === 404'), 'the 404 branch is the one under test');
+  // The read that knows the catalog moved the id runs before any not-found state.
+  assert.match(notFound, /fetchCanonicalPath\(cardId, \{ lang \}\)\.then\(\(path\) => \{/);
+  assert.match(notFound, /const moved = movedCardLocation\(cardId, path, \{ gameId: game\(\)\.id, search, hash \}\);/);
+  // The only setError on this path sits inside missing(), so it is reached when the
+  // read says there is no other desk: after the fetch, never before it.
+  assert.equal(notFound.split('setError(').length - 1, 1);
+  const missingBlock = notFound.match(/const missing = \(\) => \{[\s\S]*?\n        \};/)[0];
+  assert.match(missingBlock, /setOwnerChoices\(owner\.choices\);/);
+  assert.match(missingBlock, /setPage\(null\);/);
+  assert.match(missingBlock, /setError\(err\.message \|\| 'Card not found\.'\);/);
+  const asked = notFound.indexOf('fetchCanonicalPath(cardId, { lang })');
+  const after = notFound.slice(asked);
+  assert.ok(after.includes('missing();') && after.includes('.catch(missing);'), 'both not-found exits follow the read');
+  assert.match(notFound, /if \(!moved\) \{\n            missing\(\);/);
+  assert.match(notFound, /\.catch\(missing\);/);
+  // The boot rewrites the address bar without a navigation, so a bar already at the
+  // target must reload the document; otherwise the router moves in place.
+  assert.match(notFound, /if \(cleanPath\(window\.location\.pathname\) === cleanPath\(moved\)\) window\.location\.replace\(moved\);/);
+  assert.match(notFound, /else replaceToCanonical\(path\);/);
+  assert.match(page, /import \{ movedCardLocation, ownerGameChoice \} from '@market\/card-response\.js';/);
+});
