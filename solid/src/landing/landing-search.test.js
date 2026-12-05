@@ -104,6 +104,25 @@ test('landing history: Pokémon searches keep the unprefixed URL and tab params'
   assert.deepEqual(loads, ['/marketplace/search?q=mimikyu+gx&tab=product']);
 });
 
+test('the idle warm is the first Popular chip only', () => {
+  // A warm costs the engine plus that query's pages. Paying it for the whole
+  // row, on every landing load, is weight spent on chips most visitors never
+  // tap; the first one is the one the eye reaches.
+  assert.match(island, /const firstChip = chips\[0\];/);
+  assert.match(
+    island,
+    /if \(firstChip && canWarmAtIdle\(\)\) \{\s*whenIdle\(\(\) => \{\s*warm\(firstChip\.getAttribute\('data-landing-query'\) \|\| '', false\)/,
+  );
+  assert.doesNotMatch(island, /chips\s*\.reduce\(/);
+  // Intent paths are unchanged: a chip still warms its own thumbs on hover,
+  // focus, touch and on click before the box is filled.
+  assert.match(island, /chip\.addEventListener\('pointerenter', warmThumbs, \{ once: true \}\);/);
+  assert.match(island, /chip\.addEventListener\('focus', warmThumbs, \{ once: true \}\);/);
+  assert.match(island, /chip\.addEventListener\('touchstart', warmThumbs, \{ once: true, passive: true \}\);/);
+  assert.match(island, /warm\(query, true\)\.catch\(\(\) => \{\}\);/);
+  assert.match(island, /landing\.warmPopular\(query, \{ thumbs: true \}\)/);
+});
+
 test('the title-language picker does not navigate away from the landing', () => {
   for (const lang of ['jp', 'it', 'en']) {
     assert.equal(searchLanguageNavigationPath('/marketplace', lang), '/marketplace');
