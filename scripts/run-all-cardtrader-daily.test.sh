@@ -177,7 +177,7 @@ sold_games_first=palworld,union_arena,cyberpunk,sorcery,vanguard,gundam,star_war
 # The measured MemoryMax of each stage, as of 2026-12-04: peak + 25%, and magic at the 14G scope
 # its 11.9G measurement was taken in.
 stage_caps=("preflight 512M" "catalog 3G" "dump 5G" "pictures 512M" "picture-sync 384M"
-  "artwork 4800M" "cards 512M" "prices 2G" "sold 8G" "sold-magic 14G")
+  "artwork 4800M" "cards 6G" "prices 2G" "sold 8G" "sold-magic 14G")
 
 # 3. Every stage is started through the helper, in its own capped scope, with the command
 #    line (binaries, arguments, environment) it had before: one systemd-run line per stage.

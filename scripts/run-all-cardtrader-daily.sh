@@ -11,8 +11,10 @@ result=0
 # Per-stage MemoryMax, set from measured peaks plus about 25% on 2026-12-02 and revised on
 # 2026-12-04. Catalog measured 750.8M in a 3G scope: node sizes its heap at about half the cgroup
 # limit, and a 1G cap stopped it at a 510 MB heap on 2026-12-03. Picture-sync peaked at its 256M
-# cap on 2026-12-03 and 2026-12-04. Cards measured 122.3M, the stage mostly waits. Prices
-# measured 1.5G. Preflight is not yet measured: systemd logged no peak for its scope.
+# cap on 2026-12-03 and 2026-12-04. Cards stays at 6G, not yet measured on a night that embeds:
+# its two measured nights (152.5M and 122.3M) embedded nothing, under 1 s CPU in 8 to 16 minutes.
+# Lower it only after a peak from a night that embedded new cards. Prices measured 1.5G. Preflight
+# is not yet measured: systemd logged no peak for its scope.
 # Every stage runs in its own systemd scope below, which is outside this unit's cgroup, so the
 # only thing bounding that stage is its own cap: on 2026-11-28 the listing dump grew to 3.9 GB of
 # the unit's 4 GB, the kernel killed the artwork stage and then the dump, and every stage after
@@ -26,7 +28,7 @@ POKOIN_DAILY_MEM_DUMP="${POKOIN_DAILY_MEM_DUMP-5G}"
 POKOIN_DAILY_MEM_PICTURES="${POKOIN_DAILY_MEM_PICTURES-512M}"
 POKOIN_DAILY_MEM_PICTURE_SYNC="${POKOIN_DAILY_MEM_PICTURE_SYNC-384M}"
 POKOIN_DAILY_MEM_ARTWORK="${POKOIN_DAILY_MEM_ARTWORK-4800M}"
-POKOIN_DAILY_MEM_CARDS="${POKOIN_DAILY_MEM_CARDS-512M}"
+POKOIN_DAILY_MEM_CARDS="${POKOIN_DAILY_MEM_CARDS-6G}"
 POKOIN_DAILY_MEM_PRICES="${POKOIN_DAILY_MEM_PRICES-2G}"
 POKOIN_DAILY_MEM_SOLD="${POKOIN_DAILY_MEM_SOLD-8G}"
 # Magic: measured 11.9G on 2026-12-02 in a 14G scope; lower it once the sold tool bounds its memory.
