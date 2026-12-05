@@ -533,10 +533,13 @@ proof = ["pokoin-rust/crates/accounts/src/email.rs", "pokoin-rust/crates/commerc
 status = "partial"
 
 # PH-C051: a single-card grid/rail tile is the picture plus a compact red Buy pill, the Bid half and a trend chip.
-# The chip ships with its evidence: TREND_MIN_DAYS (2) distinct positive near-mint sale days in EACH 30-day
-# window, measured in one language (EN, JP or ZH) and named by trendFacet (30d:NM:EN, 30d:NM:JP, 30d:NM:ZH),
-# counted by scripts/sync-marketplace-rails.py and re-checked by market/src/tile-quote.js, which drops the chip
-# rather than trusting a percentage with no such facet and no day counts beside it.
+# The chip ships with its evidence: TREND_MIN_DAYS (2) distinct positive sale days in EACH 30-day window, measured
+# in one language (EN, JP or ZH) near mint and named by trendFacet (30d:NM:EN, 30d:NM:JP, 30d:NM:ZH). A card with
+# no near-mint month that qualifies falls back to the same month over every condition and language (30d:ALL),
+# which always loses to a near-mint figure however thin; the chip prints that facet beside the figure, so a
+# fallback never looks like a near-mint one. Counted by scripts/sync-marketplace-rails.py and re-checked by
+# market/src/tile-quote.js, which drops the chip rather than trusting a percentage with no known facet and no day
+# counts beside it.
 [[flow]]
 id = "card-tile-quote"
 name = "Card tile shows a stock quote: buy, bid and trend over the art"
