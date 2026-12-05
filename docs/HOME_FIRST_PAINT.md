@@ -64,7 +64,9 @@ GET rails vector  (no Firebase wait)
         │  onError → same leftover key .jpg
         ▼
 (after paint) leftover recents → GET /api/marketplace-card-tiles
-             (only ids not already in compact cache)
+             (names / prices: ids missing from the compact cache; every rail id in
+              one request once that copy is older than 10 min. A stored tile keeps
+              the Ask / Bid the desk visit wrote until a read answers the quote.)
              (999 stamp ids remap to leftover × 2; still-missing or nameless → card-page)
 (after paint) missing tile PKN → last-day sold median (`marketplace-card-sales`)
 (after ready)  syncRemoteRecentCardIds() 15T merge
