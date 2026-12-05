@@ -95,19 +95,6 @@ enum Cmd {
         #[arg(long = "env-file", value_name = "PATH")]
         env_files: Vec<PathBuf>,
     },
-    /// Print the commands that recreate the writer Postgres container from its record; runs no docker command.
-    WriterRun {
-        #[arg(long, value_name = "PATH")]
-        expected: Option<PathBuf>,
-        /// Named in the printed docker run only; the record holds no environment value.
-        #[arg(long = "env-file", value_name = "PATH", default_value = "<ENV_FILE>")]
-        env_file: String,
-    },
-    /// Compare the live writer Postgres container with its record: 1 on a difference, 2 when the record or docker inspect failed.
-    WriterCheck {
-        #[arg(long, value_name = "PATH")]
-        expected: Option<PathBuf>,
-    },
     #[command(subcommand)]
     Backup(BackupCmd),
     #[command(subcommand)]

@@ -54,7 +54,7 @@ impl NezCfg {
                 .unwrap_or_else(|| env::home().join(".config/pokoin/expected-active.txt")),
             writer_record: env::get("POKOIN_SENTINEL_WRITER_EXPECTED")
                 .map(PathBuf::from)
-                .unwrap_or_else(writer::default_record),
+                .unwrap_or_else(crate::writer::default_record),
             forwards,
             k3s_container: env::get_or("POKOIN_K3S_CONTAINER", "pokoin-k3s"),
             k3s_namespace: env::get_or("POKOIN_K3S_NAMESPACE", "pokoin-overflow"),
