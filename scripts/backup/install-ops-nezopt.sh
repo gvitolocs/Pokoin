@@ -116,17 +116,20 @@ backups() {
   mkdir -p "$POKOIN_BACKUP_DIR/dumps"
   ssh -o BatchMode=yes pi-home true || die "nezopt cannot ssh to pi-home"
   for f in pokoin-pgdump.service pokoin-pgdump.timer pokoin-backup-mirror.service pokoin-backup-mirror.timer \
-           pokoin-restore-test.service pokoin-restore-test.timer; do
+           pokoin-restore-test.service pokoin-restore-test.timer \
+           pokoin-restore-verify.service pokoin-restore-verify.timer; do
     vinstall -m 644 "$ops/$f" "$units/"
   done
   systemctl --user daemon-reload
   systemctl --user enable --now pokoin-pgdump.timer
   if [[ -x "${POKOIN_WALG:-$HOME/.local/bin/wal-g}" && -f "${POKOIN_WALG_MIRROR_ENV:-$cfg/walg-mirror.env}" ]]; then
+    # restore-test runs backup verify too, so the verify-only timer stays off: one restore test a week.
     systemctl --user enable --now pokoin-backup-mirror.timer pokoin-restore-test.timer
   else
     say "wal-g mirror not configured yet: pokoin-backup-mirror and pokoin-restore-test stay disabled"
+    systemctl --user enable --now pokoin-restore-verify.timer
   fi
-  systemctl --user list-timers 'pokoin-pgdump*' 'pokoin-backup-mirror*' 'pokoin-restore-test*' --no-pager
+  systemctl --user list-timers 'pokoin-pgdump*' 'pokoin-backup-mirror*' 'pokoin-restore-test*' 'pokoin-restore-verify*' --no-pager
 }
 
 # Units that need the Pi: they skip while it is offline (ExecCondition), and pokoin-pi-health

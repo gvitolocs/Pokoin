@@ -3,6 +3,10 @@
 
 use std::path::{Path, PathBuf};
 
+/// Tests that mutate the process environment take this so they cannot race each other.
+#[cfg(test)]
+pub static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 pub fn home() -> PathBuf {
     std::env::var_os("HOME").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("/root"))
 }

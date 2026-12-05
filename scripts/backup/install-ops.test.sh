@@ -182,6 +182,35 @@ grep -Eq "^install -D -m 644 $root_re/ct-alerts.conf " "$LOG" || fail "oracle: a
 ! grep -Eq "^install .* $stage_re/" "$LOG" || fail "oracle: installed from the user staging directory"
 no_stage_left oracle
 
+# nezopt backups: with wal-g absent the verify-only timer is enabled and restore-test is not;
+# with wal-g present restore-test is enabled and verify is not (restore-test already runs verify).
+t_backups() { # <scripts dir>
+  local d="$1"
+  good_cfg
+  mkdir -p "$home/.config/pokoin"
+  printf 'POKOIN_BACKUP_DIR=%s/mnt/mybook/pokoin-backups\nPOKOIN_BACKUP_REQUIRE_MOUNT=%s/mnt/mybook\n' \
+    "$home" "$home" >"$home/.config/pokoin/backup.env"
+  # wal-g absent: the binary is not on PATH (the stubs directory has no wal-g) and no mirror env file.
+  rm -f "$home/.local/bin/wal-g" "$home/.config/pokoin/walg-mirror.env"
+  run "$d/install-ops-nezopt.sh" backups
+  [[ "$rc_out" == 0 ]] || fail "nezopt backups (no wal-g): a stubbed install must pass ($(cat "$tmp/out"))"
+  grep -Eq "^systemctl --user enable --now pokoin-pgdump.timer$" "$LOG" || fail "nezopt backups: the dump timer was not enabled"
+  grep -q "^systemctl --user enable --now pokoin-restore-verify.timer$" "$LOG" || fail "nezopt backups (no wal-g): the verify timer was not enabled"
+  ! grep -Eq 'enable .*pokoin-restore-test\.timer' "$LOG" || fail "nezopt backups (no wal-g): restore-test must stay disabled"
+  ! grep -Eq 'enable .*pokoin-backup-mirror\.timer' "$LOG" || fail "nezopt backups (no wal-g): the mirror timer must stay disabled"
+  no_stage_left "nezopt backups (no wal-g)"
+  # wal-g present: an executable binary and a mirror env file.
+  printf '#!/usr/bin/env bash\nexit 0\n' >"$home/.local/bin/wal-g"; chmod +x "$home/.local/bin/wal-g"
+  printf 'MARKER_WALG=marker-walg\n' >"$home/.config/pokoin/walg-mirror.env"
+  run "$d/install-ops-nezopt.sh" backups
+  [[ "$rc_out" == 0 ]] || fail "nezopt backups (wal-g): a stubbed install must pass ($(cat "$tmp/out"))"
+  grep -Eq "^systemctl --user enable --now pokoin-backup-mirror\.timer pokoin-restore-test\.timer$" "$LOG" || \
+    fail "nezopt backups (wal-g): mirror and restore-test timers were not enabled"
+  ! grep -Eq 'enable .*pokoin-restore-verify\.timer' "$LOG" || fail "nezopt backups (wal-g): the verify timer must stay disabled"
+  no_stage_left "nezopt backups (wal-g)"
+}
+t_backups "$sd"
+
 # The Pi wal-g step stages and verifies its files too.
 walg_bin="$tmp/walg-bin"; printf 'walg-marker-bytes' >"$walg_bin"
 walg_sha="$(sha256sum "$walg_bin" | cut -d' ' -f1)"
