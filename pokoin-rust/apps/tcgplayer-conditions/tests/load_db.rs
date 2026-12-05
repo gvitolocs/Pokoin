@@ -76,7 +76,7 @@ impl Scratch {
 
     fn options(&self) -> PgConnectOptions {
         match PgConnectOptions::from_str(&self.url) {
-            Ok(options) => options.connect_timeout(WAIT),
+            Ok(options) => options,
             Err(error) => panic!("{ENV} is not a postgres url: {error}"),
         }
     }
@@ -84,9 +84,10 @@ impl Scratch {
     /// A connection that sees the whole database, for statements that name the
     /// schema themselves.
     async fn plain(&self) -> PgConnection {
-        match PgConnection::connect_with(&self.options()).await {
-            Ok(conn) => conn,
-            Err(error) => panic!("{ENV}: {error}"),
+        match tokio::time::timeout(WAIT, PgConnection::connect_with(&self.options())).await {
+            Ok(Ok(conn)) => conn,
+            Ok(Err(error)) => panic!("{ENV}: {error}"),
+            Err(_) => panic!("{ENV}: no answer in {} s", WAIT.as_secs()),
         }
     }
 
@@ -98,6 +99,7 @@ impl Scratch {
             .options([("search_path", self.schema.as_str())]);
         match PgPoolOptions::new()
             .max_connections(1)
+            .acquire_timeout(WAIT)
             .connect_with(options)
             .await
         {
@@ -129,20 +131,33 @@ impl Drop for Scratch {
         // that panics on a URL the run already accepted would turn one failure into
         // an abort and leave the schema behind with no message at all.
         let options = match PgConnectOptions::from_str(&self.url) {
-            Ok(options) => options.connect_timeout(WAIT),
+            Ok(options) => options,
             Err(error) => {
                 eprintln!("load_db: {ENV}: {error}");
                 return;
             }
         };
         let statement = format!("drop schema if exists {} cascade", self.schema);
-        let result = self.runtime.block_on(async move {
-            let mut conn = PgConnection::connect_with(&options).await?;
-            sqlx::raw_sql(&statement).execute(&mut conn).await?;
-            Ok::<(), sqlx::Error>(())
-        });
-        if let Err(error) = result {
-            eprintln!("load_db: {} left behind: {error}", self.schema);
+        let cleanup = async move {
+            let mut conn = PgConnection::connect_with(&options)
+                .await
+                .map_err(|error| error.to_string())?;
+            sqlx::raw_sql(&statement)
+                .execute(&mut conn)
+                .await
+                .map_err(|error| error.to_string())?;
+            Ok::<(), String>(())
+        };
+        // The whole cleanup is bounded: a database that stopped answering must not
+        // be the reason a finished test run never ends.
+        match self.runtime.block_on(tokio::time::timeout(WAIT, cleanup)) {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => eprintln!("load_db: {} left behind: {error}", self.schema),
+            Err(_) => eprintln!(
+                "load_db: {} left behind: no answer in {} s",
+                self.schema,
+                WAIT.as_secs()
+            ),
         }
     }
 }
@@ -157,7 +172,7 @@ fn test_url() -> Option<String> {
 
 async fn scalar<T>(pool: &PgPool, statement: &str) -> T
 where
-    T: for<'a> sqlx::Decode<'a, Postgres> + sqlx::Type<Postgres>,
+    T: for<'a> sqlx::Decode<'a, Postgres> + sqlx::Type<Postgres> + Send + Unpin,
 {
     match sqlx::query_scalar::<_, T>(statement).fetch_one(pool).await {
         Ok(value) => value,
