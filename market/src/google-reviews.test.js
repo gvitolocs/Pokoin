@@ -9,6 +9,8 @@ import {
   showReviewsOptIn,
   GCR_BADGE_SRC,
   GCR_BADGE_SCRIPT_ID,
+  GCR_BADGE_WRAPPER_ID,
+  removeReviewsBadge,
   showReviewsBadge,
 } from './google-reviews.js';
 
@@ -276,5 +278,27 @@ test('store badge stays out of frames (extension side panel) and survives a miss
   win.top = win;
   assert.equal(showReviewsBadge({ win, doc }), true);
   assert.doesNotThrow(() => scripts[0].fire('load'));
+});
+
+/** The page after the badge loaded: our script tag, and the wrapper the widget built. */
+function badgePage() {
+  const removed = [];
+  const node = (id, children = []) => ({ id, children, remove: () => removed.push(id) });
+  const byId = new Map([
+    [GCR_BADGE_SCRIPT_ID, node(GCR_BADGE_SCRIPT_ID)],
+    [GCR_BADGE_WRAPPER_ID, node(GCR_BADGE_WRAPPER_ID, [node('merchantwidgetiframe')])],
+  ]);
+  return { doc: { getElementById: (id) => byId.get(id) || null }, removed };
+}
+
+test('withdrawing consent takes the badge script and the widget wrapper off the page', () => {
+  const { doc, removed } = badgePage();
+  assert.equal(removeReviewsBadge({ doc }), true);
+  assert.deepEqual(removed, [GCR_BADGE_SCRIPT_ID, GCR_BADGE_WRAPPER_ID]);
+});
+
+test('withdrawing consent with no badge on the page removes nothing', () => {
+  assert.equal(removeReviewsBadge({ doc: { getElementById: () => null } }), false);
+  assert.equal(removeReviewsBadge({ doc: {} }), false);
 });
 

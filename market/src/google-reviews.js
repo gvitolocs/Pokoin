@@ -163,3 +163,24 @@ export function showReviewsBadge({ win = window, doc = document } = {}) {
   return true;
 }
 
+/** The wrapper div merchantwidget.js appends to body; it holds the badge iframe. */
+export const GCR_BADGE_WRAPPER_ID = 'google-merchantwidget-iframe-wrapper';
+
+/**
+ * Take the store badge off the page after a consent withdrawal: the loader
+ * script we injected, and the wrapper the widget built from it — the badge
+ * iframe `merchantwidgetiframe` is inside that wrapper, so it goes with it.
+ * Returns true when either came off.
+ */
+export function removeReviewsBadge({ doc = document } = {}) {
+  if (typeof doc?.getElementById !== 'function') return false;
+  let removed = false;
+  for (const node of [doc.getElementById(GCR_BADGE_SCRIPT_ID), doc.getElementById(GCR_BADGE_WRAPPER_ID)]) {
+    if (node && typeof node.remove === 'function') {
+      node.remove();
+      removed = true;
+    }
+  }
+  return removed;
+}
+
