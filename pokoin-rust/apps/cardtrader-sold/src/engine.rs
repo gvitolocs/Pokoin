@@ -252,6 +252,17 @@ impl Engine {
         self.seq
     }
 
+    /// Every blueprint this expansion is known by: the ones its books listed on any night
+    /// of the replay, this one included. [`Engine::expansion`] scopes its own work to exactly
+    /// this set, so a night that rewrites an expansion has to answer for it too — a card whose
+    /// last copy left has no row in that night's book to name it.
+    pub fn known_blueprints(&self, expansion: i64) -> impl Iterator<Item = i64> + '_ {
+        self.expansion_blueprints
+            .get(&expansion)
+            .into_iter()
+            .flat_map(|known| known.iter().copied())
+    }
+
     /// One expansion book of one night (`refresh_cardtrader_market_listing_snapshots`
     /// with a complete book, `archiveMissing` and no per-step finalize).
     pub fn expansion(&mut self, night: Night, expansion: i64, rows: Vec<Listing>) {
