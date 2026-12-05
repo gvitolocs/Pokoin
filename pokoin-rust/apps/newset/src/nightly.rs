@@ -431,21 +431,19 @@ fn added_records(before: usize, after: usize) -> usize {
     after.saturating_sub(before)
 }
 
-/// The rows the import put in `marketplace_card_ocr`: its own `done written=N`. A
-/// run without `--apply` writes nothing at all, which is a count rather than an
-/// unknown; an applied run that never said it wrote is unknown.
-fn imported_count(output: &str, apply: bool) -> Option<usize> {
+/// The rows the import put in `marketplace_card_ocr`: its own `done written=N`, which it
+/// prints only when it wrote. A run without `--apply` stops at `dry-run only` before
+/// that line, so its count is unknown rather than zero — `imported=-`, because the night
+/// reported what it did not do.
+fn imported_count(output: &str) -> Option<usize> {
     let head = "done written=";
-    match output.rfind(head) {
-        Some(at) => output[at + head.len()..]
-            .chars()
-            .take_while(char::is_ascii_digit)
-            .collect::<String>()
-            .parse::<usize>()
-            .ok(),
-        None if apply => None,
-        None => Some(0),
-    }
+    let at = output.rfind(head)?;
+    output[at + head.len()..]
+        .chars()
+        .take_while(char::is_ascii_digit)
+        .collect::<String>()
+        .parse::<usize>()
+        .ok()
 }
 
 /// The ct_ids tonight's list actually holds: the only cards the artist step may
@@ -780,7 +778,7 @@ async fn execute(options: &Options, summary: &mut Summary) -> Vec<String> {
     if !ocr_dead && read > 0 {
         let step = import_step(options);
         match run_child(&step, options) {
-            Ok(()) => summary.imported = imported_count(&read_log(&step.log), options.apply),
+            Ok(()) => summary.imported = imported_count(&read_log(&step.log)),
             Err(error) => {
                 died(summary, &mut failures, STEP_IMPORT, error);
                 ocr_dead = true;
@@ -1120,19 +1118,18 @@ mod tests {
     #[test]
     fn the_import_count_comes_from_its_own_last_line() {
         let applied = "rows_ready=5 footer_skipped=1 from x\nupserted 5/5\ndone written=5\n";
-        assert_eq!(imported_count(applied, true), Some(5));
+        assert_eq!(imported_count(applied), Some(5));
         assert_eq!(
-            imported_count("upserted 500/1200\ndone written=1200\n", true),
+            imported_count("upserted 500/1200\ndone written=1200\n"),
             Some(1200)
         );
-        // A dry run writes nothing: that is a count, not a guess.
-        assert_eq!(
-            imported_count("rows_ready=5\ndry-run only\n", false),
-            Some(0)
-        );
-        // An applied run that never said it wrote is unknown.
-        assert_eq!(imported_count("rows_ready=5\n", true), None);
-        assert_eq!(imported_count("done written=\n", true), None);
+        // A dry run stops at `dry-run only`, before the line that counts a write, so the
+        // night has no number to stand behind: `imported=-`, not a zero that would read
+        // as an import that ran and found nothing.
+        assert_eq!(imported_count("rows_ready=5\ndry-run only\n"), None);
+        // A run that never said it wrote is unknown, and so is a line with no figure.
+        assert_eq!(imported_count("rows_ready=5\n"), None);
+        assert_eq!(imported_count("done written=\n"), None);
     }
 
     #[test]
