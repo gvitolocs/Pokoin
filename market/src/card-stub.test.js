@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { cardStubFromRoute, leftoverCdnId, leftoverUrlFromCard, mergeDeskCard, parseMarketplaceCardSlug, preferCatalogName, preferCatalogNumber, realPublicCardId, expandProvisionalCardIds, normalizeRecentCardIds, rewriteCanonicalCardPath } from './card-stub.js';
+import { cardStubFromRoute, leftoverCdnId, leftoverUrlFromCard, mergeDeskCard, parseMarketplaceCardSlug, preferCatalogName, preferCatalogNumber, isPublicCardId, provisionalPublicCardId, realPublicCardId, expandProvisionalCardIds, normalizeRecentCardIds, rewriteCanonicalCardPath } from './card-stub.js';
 
 test('SVP promo slug keeps Pikachu, not Illustration Contest in the title', () => {
   const parsed = parseMarketplaceCardSlug(
@@ -343,4 +343,20 @@ test('999 Storm Emeralda placeholders rewrite to leftover × 2', () => {
     ),
     '/marketplace/en/cards/806370/card-zinnia-s-trust-ultra-rare-102-076-storm-emeralda',
   );
+});
+
+test('only a value that can be a public card id reaches a desk', () => {
+  assert.equal(isPublicCardId('0'), false, 'zero is not a card');
+  assert.equal(isPublicCardId('999999999'), false, 'not a doubled leftover, so not a stamp');
+  assert.equal(isPublicCardId('999000000'), false, 'the offset alone maps to zero');
+  assert.equal(isPublicCardId('806370'), true);
+  assert.equal(isPublicCardId(''), false);
+  assert.equal(isPublicCardId('nope'), false);
+  const stamped = provisionalPublicCardId('806370');
+  assert.equal(stamped, '999806370');
+  assert.equal(isPublicCardId(stamped), true, 'a real provisional id still counts');
+  assert.equal(realPublicCardId(stamped), '806370');
+  assert.equal(cardStubFromRoute({ cardId: '0' }), null, 'a zero route paints no stub');
+  assert.equal(cardStubFromRoute({ cardId: '999999999' }), null);
+  assert.equal(cardStubFromRoute({ cardId: '806370' }).id, '806370');
 });

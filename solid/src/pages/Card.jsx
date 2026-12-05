@@ -83,7 +83,7 @@ import {
   pricedOffers,
   sortOffers,
 } from '@market/card-desk.js';
-import { cardStubFromRoute, mergeDeskCard, realPublicCardId } from '@market/card-stub.js';
+import { cardStubFromRoute, isPublicCardId, mergeDeskCard, realPublicCardId } from '@market/card-stub.js';
 import {
   deskClipCandidates,
   deskSetShortcuts,
@@ -248,6 +248,9 @@ export default function Card() {
     const raw = String(untrack(() => params.cardId));
     const real = String(untrack(cardId));
     if (raw === real) return;
+    // Only a real stamp moves the bar. A value that cannot be a card id keeps
+    // the URL the visitor asked for, and the desk below says it is not found.
+    if (!isPublicCardId(raw)) return;
     const path = untrack(() => location.pathname);
     navigate(`${path.replace(`/cards/${raw}`, `/cards/${real}`)}${untrack(() => location.search)}`, {
       replace: true,
@@ -316,7 +319,15 @@ function CardDesk(props) {
     offers: offerCopies(listedKnown ? listed.listings : (stored ? stored.rows : (cached?.offers || []))),
   });
   const [offersReady, setOffersReady] = createSignal(listedKnown || Boolean(stored));
-  const [error, setError] = createSignal('');
+  // A listings read that never landed is not a card nobody is selling: the cell
+  // says the read failed and retries, and `offersReady` keeps meaning `answered
+  // or given up on`, exactly as before. `?mypokoinPreview` never sets this.
+  const [listingsFailed, setListingsFailed] = createSignal(false);
+  const [listingsPending, setListingsPending] = createSignal(false);
+  // A route id that cannot be a card is not-found at once: `cardStubFromRoute`
+  // paints nothing for it, so the desk would otherwise hold its skeleton while a
+  // read for an impossible id is out.
+  const [error, setError] = createSignal(isPublicCardId(cardId) ? '' : 'Card not found.');
   // Same-id cards of other games, offered when a game-less link cannot pick one.
   const [ownerChoices, setOwnerChoices] = createSignal([]);
   const [zoom, setZoom] = createSignal(false);
@@ -360,6 +371,9 @@ function CardDesk(props) {
   const [namePrintings, setNamePrintings] = createSignal(mergePrintingRows(catalogPrintings(cached?.rarities), storedVersions));
   const [artPrintings, setArtPrintings] = createSignal(rowsFrom(cached?.versions));
   const [salesSlices, setSalesSlices] = createSignal(peekCardSales(cardId)?.slices ?? null);
+  // The sold read failing is not a card that never sold: the graph says the
+  // prices are unavailable and retries, while an empty series keeps its own line.
+  const [salesFailed, setSalesFailed] = createSignal(false);
   const [salesCondition, setSalesCondition] = createSignal('');
   const [salesLanguage, setSalesLanguage] = createSignal('');
   const [salesReverse, setSalesReverse] = createSignal(false);
@@ -397,7 +411,22 @@ function CardDesk(props) {
       if (rows.length || !shop.offers.length || paintedFromStore) setOffers(rows);
       paintedFromStore = false;
       setOffersReady(true);
+      setListingsFailed(false);
     });
+  }
+
+  /** The cell's `Try again`: the same read, and the label stays until it answers. */
+  function retryListings() {
+    listingsSeq += 1;
+    const seq = listingsSeq;
+    setListingsPending(true);
+    return refreshListings(seq).then(
+      () => setListingsPending(false),
+      () => {
+        setListingsPending(false);
+        if (!disposed) setListingsFailed(true);
+      },
+    );
   }
 
   function replaceToCanonical(path) {
@@ -480,7 +509,9 @@ function CardDesk(props) {
     });
   } else {
     refreshListings(listingsSeq, PREFETCH_FRESH_MS).catch(() => {
-      if (!disposed) setOffersReady(true);
+      if (disposed) return;
+      setOffersReady(true);
+      setListingsFailed(true);
     });
   }
   // Not painted from a peek: a stored copy of any age paints at once, and the
@@ -495,7 +526,9 @@ function CardDesk(props) {
     .then(showCard)
     .catch((err) => {
       if (disposed) return;
-      if (err.status === 404) {
+      // A 400 says the id is not a card id at all: the same desk answer as a
+      // 404, and the moved-id hop below is what tells the two apart.
+      if (err.status === 404 || err.status === 400) {
         // Another TCG's card behind a game-less link: reload under its slug
         // (the router basename changes), never "Card market not found."
         const { pathname, search, hash } = window.location;
@@ -660,19 +693,24 @@ function CardDesk(props) {
   function showSalesSlices(slices) {
     setSalesSlices((prev) => (sameSoldSlices(prev, slices) ? prev : slices));
   }
-  fetchCardSales(cardId, { slices: true }).then((data) => {
-    if (disposed) return;
-    if (!Array.isArray(data?.slices)) {
-      if (!peekCardSales(cardId)) showSalesSlices([]);
-      return;
-    }
-    saveCardSales(cardId, data.slices);
-    showSalesSlices(data.slices);
-  }).catch(() => {
-    if (disposed || peekCardSales(cardId)) return;
-    const stale = rememberStaleCardSales(cardId);
-    showSalesSlices(stale?.slices ?? []);
-  });
+  function readSales() {
+    fetchCardSales(cardId, { slices: true }).then((data) => {
+      if (disposed) return;
+      setSalesFailed(false);
+      if (!Array.isArray(data?.slices)) {
+        if (!peekCardSales(cardId)) showSalesSlices([]);
+        return;
+      }
+      saveCardSales(cardId, data.slices);
+      showSalesSlices(data.slices);
+    }).catch(() => {
+      if (disposed || peekCardSales(cardId)) return;
+      const stale = rememberStaleCardSales(cardId);
+      showSalesSlices(stale?.slices ?? []);
+      setSalesFailed(true);
+    });
+  }
+  readSales();
   function showVersionSet(data) {
     if (disposed) return;
     const rows = rowsFrom(data?.printings);
@@ -725,12 +763,22 @@ function CardDesk(props) {
       // them there too, a step away and back paints what the channel replaced.
       rememberListingRows(cardId, next);
     });
+    // A read that failed on a dead connection gets one more shot when the browser
+    // says it is back — the sections in their failed state, each once, and an
+    // answer clears the flag whether it brought rows or not.
+    const retryFailedSections = () => {
+      if (listingsFailed()) void retryListings();
+      if (salesFailed()) readSales();
+      if (buy.error()) void buy.reload({ fresh: true });
+    };
+    window.addEventListener('online', retryFailedSections);
     return () => {
       disposed = true;
       cancelAnimationFrame(laterFrame);
       window.clearTimeout(laterTimer);
       unsubscribe?.();
       window.clearTimeout(copiedTimer);
+      window.removeEventListener('online', retryFailedSections);
     };
   });
 
@@ -964,6 +1012,7 @@ function CardDesk(props) {
     return { ...series, days: [], soldQty: 0, sampleCount: 0 };
   };
   const graphEmptyLabel = () => {
+    if (salesFailed()) return 'Sold prices unavailable.';
     if (graphMissing().length) return `No ${graphMissing().join(' · ')} sales yet`;
     // The grade and the language both sold, just never together.
     return pickedCond() || pickedLang() ? `No ${pickedLabel()} sales yet` : '';
@@ -1457,6 +1506,7 @@ function CardDesk(props) {
     <Switch>
       <Match when={error() && !page()?.card}>
         <div class={ownerChoices().length ? 'status owner-games' : 'status error'}>
+          <SeoHead title="Card not found | Pokoin" description="This card is not on Pokoin." noindex />
           <Show when={ownerChoices().length} fallback={<p>We couldn't find this card. <a href={gameHref('/marketplace/search')}>Search cards</a></p>}>
             <p>Card #{cardId} exists in several games. Which one did you mean?</p>
             <ul>
@@ -1799,6 +1849,19 @@ function CardDesk(props) {
                   }}
                 />
                 <NativeSales cardId={cardId} />
+                {/* The graph says `Sold prices unavailable.` in its own empty line;
+                    this is the hand back: the same sold read, asked again. */}
+                <Show when={salesFailed()}>
+                  <button
+                    type="button"
+                    class="linkish sold-graph-retry"
+                    aria-label="Retry the sold prices read"
+                    data-testid="desk-sales-retry"
+                    onClick={readSales}
+                  >
+                    Try again
+                  </button>
+                </Show>
               </div>
 
               <div class="desk-form">
@@ -1994,6 +2057,9 @@ function CardDesk(props) {
                 rows={nativeLive()}
                 card={card()}
                 ready={offersReady()}
+                failed={listingsFailed()}
+                pending={listingsPending()}
+                onRetry={retryListings}
                 marketPrice={salesSeries()?.lastMedianPkn}
                 max={deskRows()}
                 open={shopOpen()}

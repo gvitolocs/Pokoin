@@ -24,6 +24,18 @@ test('the Buy offers cell paints Pokoin line with nothing known about the book',
   assert.match(cells, /props\.buy\.askOffer\(\)/);
 });
 
+test('a book read that failed says so in the cell and asks again', () => {
+  // An error used to be indistinguishable from a card nobody buys.
+  assert.match(cells, /const failed = \(\) => Boolean\(props\.buy\.error\(\)\);/);
+  assert.match(cells, /<Show when=\{!failed\(\)\}>\s*<span class="cell-count">/);
+  assert.match(cells, /when=\{rows\(\)\.length\}\s+fallback=\{\(\s*<p class="cell-empty">\s*<Show\n\s*when=\{failed\(\)\}/);
+  assert.match(cells, /Buy offers unavailable\./);
+  assert.match(cells, /data-testid="desk-buyoffers-retry"[\s\S]*?props\.buy\.reload\(\{ fresh: true \}\)/);
+  assert.match(cells, /Try again/);
+  // The house line is the empty answer, not the failed one.
+  assert.match(cells, /fallback=\{\(\s*<>\n\s*\{\/\* Never an empty cell/);
+});
+
 test('one offer row replaces that line without changing the cell height', () => {
   // The line and the row are the same box, and the cell body is at least that box
   // from the first frame — so neither the answer nor the wait can move the pair.
@@ -37,4 +49,18 @@ test('the offer bar and the sell strip wait for the flag, never for rows that ar
   assert.match(bar, /class=\{\['offer-wrap', \{ 'is-above': props\.above, 'is-loading': loading\(\) \}\]\}/);
   // The bar is mounted whatever the book says: it used to mount only once it answered.
   assert.doesNotMatch(bar, /<Show when=\{book\(\)\}>/);
+});
+
+test('a failed book read never makes the bar claim nobody is buying', () => {
+  // The cell says "unavailable"; the bar has to say the same thing rather than
+  // the true-looking lie "No offers yet", which is a statement about the market.
+  assert.match(bar, /const readFailed = \(\) => Boolean\(buy\.error\(\)\);/);
+  const none = bar.slice(bar.indexOf('<span class="offer-bar-none">'), bar.indexOf('<span class="offer-bar-label">'));
+  assert.match(none, /\{readFailed\(\) \? 'Offers unavailable' : 'No offers yet'\}/);
+  assert.match(none, /\{readFailed\(\) \? 'Unavailable' : 'No offers'\}/);
+  // The bar stays usable: Pokoin's own offer is a client constant, so Sell and
+  // the gear do not depend on a read that happened to fail.
+  const sellBtn = bar.slice(bar.indexOf('class="offer-bar-btn"'), bar.indexOf('class="offer-bar-gear"'));
+  assert.match(sellBtn, /disabled=\{busy\(\) \|\| loading\(\)\}/);
+  assert.doesNotMatch(sellBtn, /readFailed/);
 });

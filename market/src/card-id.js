@@ -19,6 +19,36 @@ export function realPublicCardId(cardId) {
   return id;
 }
 
+/**
+ * Can this route value name a card desk? Anything else is a typed-in number,
+ * and the desk says so instead of rewriting the address bar and reading a card
+ * that cannot exist. Ids below the offset keep the plain digit rule they always
+ * had; a 999 stamp is only real when it is the offset plus a leftover-doubled
+ * public id, which is the form `provisionalPublicCardId` writes.
+ */
+export function isPublicCardId(value) {
+  const id = String(value ?? '').trim();
+  if (!/^\d+$/.test(id)) {
+    return false;
+  }
+  const digits = Number(id);
+  if (!Number.isSafeInteger(digits) || digits <= 0) {
+    return false;
+  }
+  if (digits < PROVISIONAL_PUBLIC_OFFSET) {
+    return true;
+  }
+  const real = realPublicCardId(id);
+  if (!/^\d+$/.test(real)) {
+    return false;
+  }
+  const realValue = Number(real);
+  if (realValue <= 0 || realValue >= PROVISIONAL_PUBLIC_OFFSET || realValue % 2 !== 0) {
+    return false;
+  }
+  return String(realValue + PROVISIONAL_PUBLIC_OFFSET) === id;
+}
+
 /** Leftover dump id: public card id / 2. Desk paths stay public; image keys do not. */
 export function leftoverCdnId(cardId) {
   const id = realPublicCardId(cardId);

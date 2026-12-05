@@ -4,6 +4,7 @@ import { useGameNavigate } from '../lib/game-navigate.js';
 import { gameBasename, gameHref } from '@market/game.js';
 import { shortlinkCardPath } from '@market/shortlink.js';
 import { EmptyDesk } from '../components/Desk.jsx';
+import SeoHead from '../components/SeoHead.jsx';
 
 /**
  * Any path no route matches (React UnknownPath): a numeric short link
@@ -30,6 +31,7 @@ export default function UnknownPath() {
       )}
     >
       <div class="page desk">
+        <SeoHead title="Page not found | Pokoin" description="This page is not on Pokoin." noindex />
         <EmptyDesk title="Page not found" lede={`Nothing lives at ${path()}. Search for a card or browse the marketplace.`}>
           <a class="btn" href={gameHref('/marketplace/search')}>Search cards</a>
           <a class="btn ghost" href={gameHref('/marketplace')}>Go to the marketplace</a>

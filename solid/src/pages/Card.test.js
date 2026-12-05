@@ -923,3 +923,83 @@ test('a 404 desk hops once onto a moved card id before it says the card is missi
   assert.equal((page.match(/window\.sessionStorage/g) || []).length, 3, 'no unguarded storage read');
   assert.match(page, /import \{ movedCardLocation, ownerGameChoice \} from '@market\/card-response\.js';/);
 });
+
+test('a listings read that rejects fails the cell, not the market', () => {
+  // The old catch only said `ready`, so a refused read painted "No listings yet."
+  // — a sentence about the market, from a page that never asked it.
+  assert.match(page, /const \[listingsFailed, setListingsFailed\] = createSignal\(false\);/);
+  const mount = page.slice(
+    page.indexOf('refreshListings(listingsSeq, PREFETCH_FRESH_MS).catch('),
+    page.indexOf('refreshListings(listingsSeq, PREFETCH_FRESH_MS).catch(') + 220,
+  );
+  assert.match(mount, /setOffersReady\(true\);\n\s*setListingsFailed\(true\);/);
+  // The preview pile is the desk's own fixture, so it has nothing to fail.
+  const previewArm = page.slice(page.indexOf('if (deskPreview) {'), page.indexOf('} else {\n    refreshListings('));
+  assert.doesNotMatch(previewArm, /setListingsFailed/);
+  // An answer, empty or not, clears the failure.
+  assert.match(page, /setOffersReady\(true\);\n\s*setListingsFailed\(false\);/);
+  const retry = page.slice(page.indexOf('function retryListings()'), page.indexOf('function replaceToCanonical('));
+  assert.match(retry, /listingsSeq \+= 1;/);
+  assert.match(retry, /refreshListings\(seq\)/);
+  assert.match(retry, /setListingsPending\(true\);/);
+  assert.match(retry, /setListingsPending\(false\);/);
+  assert.match(page, /<CheapestListings\n[\s\S]*?failed=\{listingsFailed\(\)\}\s*pending=\{listingsPending\(\)\}\s*onRetry=\{retryListings\}/);
+});
+
+test('the listings cell distinguishes an empty market from a read that failed', () => {
+  const rows = fs.readFileSync(new URL('../components/deal/CheapestListings.jsx', import.meta.url), 'utf8');
+  const cell = rows.slice(rows.indexOf('when={rows().length}'), rows.indexOf('<div class="cell-rows">'));
+  // The failed arm comes first, and the empty answer keeps its old sentence.
+  assert.match(cell, /props\.failed/);
+  assert.ok(cell.indexOf('Listings unavailable.') < cell.indexOf('No listings yet.'), 'failure before the empty line');
+  assert.match(cell, /data-testid="desk-listings-retry"/);
+  assert.match(cell, /disabled=\{Boolean\(props\.pending\)\}/);
+  assert.match(cell, /onClick=\{\(\) => props\.onRetry\(\)\}/);
+  assert.match(cell, /Try again/);
+  // Both still wait for `ready`, so a read in flight says neither sentence.
+  assert.match(cell, /when=\{props\.ready\} fallback=\{<p class="status"> <\/p>\}/);
+});
+
+test('a sold read that fails says the prices are out, not that the card never sold', () => {
+  // The read is a function now, because the desk has to be able to ask it again.
+  assert.match(page, /function readSales\(\) \{/);
+  assert.match(page, /readSales\(\);/);
+  const read = page.slice(page.indexOf('function readSales()'), page.indexOf('function showVersionSet'));
+  assert.match(read, /if \(disposed \|\| peekCardSales\(cardId\)\) return;\n\s*const stale = rememberStaleCardSales\(cardId\);\n\s*showSalesSlices\(stale\?\.slices \?\? \[\]\);\n\s*setSalesFailed\(true\);/);
+  assert.match(read, /setSalesFailed\(false\);\n\s*if \(!Array\.isArray\(data\?\.slices\)\)/);
+  const label = page.slice(page.indexOf('const graphEmptyLabel = () => {'), page.indexOf('const graphEmptyLabel = () => {') + 400);
+  assert.match(label, /if \(salesFailed\(\)\) return 'Sold prices unavailable\.';/);
+  // A real empty series keeps the sentences it always had, below the failure arm.
+  assert.match(label, /return `No \$\{graphMissing\(\)\.join\(' · '\)\} sales yet`;/);
+  assert.match(label, /`No \$\{pickedLabel\(\)\} sales yet`/);
+  const graph = page.slice(page.indexOf('<SoldPriceGraph'), page.indexOf('<div class="desk-form">'));
+  assert.match(graph, /<Show when=\{salesFailed\(\)\}>[\s\S]*?data-testid="desk-sales-retry"[\s\S]*?onClick=\{readSales\}/);
+});
+
+test('coming back online retries the failed sections once, and the listener leaves', () => {
+  const settled = page.slice(page.indexOf('const unsubscribe = subscribeListingLive('), page.indexOf('// Print nationality of the expansion'));
+  assert.match(settled, /window\.addEventListener\('online', retryFailedSections\)/);
+  assert.match(settled, /window\.removeEventListener\('online', retryFailedSections\)/);
+  assert.equal((settled.match(/addEventListener\('online'/g) || []).length, 1, 'one listener for the desk');
+  const handler = settled.slice(settled.indexOf('const retryFailedSections = () => {'), settled.indexOf("window.addEventListener('online'"));
+  assert.match(handler, /if \(listingsFailed\(\)\) void retryListings\(\);/);
+  assert.match(handler, /if \(salesFailed\(\)\) readSales\(\);/);
+  assert.match(handler, /if \(buy\.error\(\)\) void buy\.reload\(\{ fresh: true \}\);/);
+  // It waits for the failure: a healthy desk does not re-read on a blip.
+  assert.match(handler, /if \(listingsFailed\(\)\)/);
+  assert.ok(settled.indexOf('window.addEventListener') < settled.indexOf('return () => {'), 'the listener is added before its cleanup');
+});
+
+test('a route id that cannot be a card keeps its URL and is not found', () => {
+  // No address-bar rewrite for a value that is not a card id: `/cards/0` and a
+  // made-up 999 stamp stay exactly where the visitor put them.
+  const redirect = page.slice(page.indexOf('const idKey = createMemo('), page.indexOf('onSettled(() => () => {'));
+  assert.match(redirect, /if \(raw === real\) return;\n\s*\/\/[^\n]*\n\s*\/\/[^\n]*\n\s*if \(!isPublicCardId\(raw\)\) return;/);
+  // The desk is not-found from the first frame, because no stub paints for it.
+  assert.match(page, /const \[error, setError\] = createSignal\(isPublicCardId\(cardId\) \? '' : 'Card not found\.'\);/);
+  // A 400 is the API saying the same thing a 404 does.
+  assert.match(page, /if \(err\.status === 404 \|\| err\.status === 400\) \{/);
+  // The not-found branch is a page a crawler must not keep.
+  const missing = page.slice(page.indexOf('<Match when={error() && !page()?.card}>'), page.indexOf('<Match when={!page()?.card && !stubCard()}>'));
+  assert.match(missing, /<SeoHead[^>]*noindex/);
+});

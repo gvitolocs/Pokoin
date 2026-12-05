@@ -361,7 +361,7 @@ id = "search-page"
 name = "Visitor searches the marketplace"
 money = false
 entry = ["solid/src/pages/Search.jsx", "solid/src/routes/browse.js", "market/src/api.js"]
-proof = ["pokoin-rust/apps/api/src/search_page.rs", "pokoin-rust/crates/search/src/page.rs", "market/src/search-recall-core.test.js", "market/src/search-hot.test.js", "market/src/suggest-two-word-names.test.js"]
+proof = ["pokoin-rust/apps/api/src/search_page.rs", "pokoin-rust/crates/search/src/page.rs", "market/src/search-recall-core.test.js", "market/src/search-hot.test.js", "market/src/suggest-two-word-names.test.js", "solid/src/pages/Search.test.js"]
 status = "partial"
 
 [[flow]]
@@ -376,8 +376,8 @@ status = "partial"
 id = "card-page"
 name = "Visitor opens a card desk with listings, sold data and versions"
 money = false
-entry = ["solid/src/pages/Card.jsx", "market/src/api.js"]
-proof = ["pokoin-rust/apps/api/src/catalog_api.rs", "pokoin-rust/crates/catalog-api/tests/graded_versions_flow.rs", "market/src/card-response.test.js", "market/src/card-url-alias.test.js", "market/src/listings-cache.test.js", "market/src/api-listings-window.test.js", "market/src/card-arrows-heights.test.js", "solid/src/lib/buy-book.test.js", "solid/src/components/deal-panels.test.js", "market/src/card-desk-warm.test.js", "market/src/card-arrows-trace.test.js", "solid/src/lib/desk-warm.test.js", "market/src/native-sales-cache.test.js", "solid/src/components/desk/native-sales-panel.test.js", "solid/src/pages/Card.test.js"]
+entry = ["solid/src/pages/Card.jsx", "solid/src/components/deal/CheapestListings.jsx", "solid/src/components/deal/BuyOffers.jsx", "solid/src/components/desk/OfferBar.jsx", "solid/src/pages/UnknownPath.jsx", "market/src/api.js"]
+proof = ["pokoin-rust/apps/api/src/catalog_api.rs", "pokoin-rust/crates/catalog-api/tests/graded_versions_flow.rs", "market/src/card-response.test.js", "market/src/card-url-alias.test.js", "market/src/card-stub.test.js", "market/src/listings-cache.test.js", "market/src/api-listings-window.test.js", "market/src/card-arrows-heights.test.js", "solid/src/lib/buy-book.test.js", "solid/src/components/deal-panels.test.js", "market/src/card-desk-warm.test.js", "market/src/card-arrows-trace.test.js", "solid/src/lib/desk-warm.test.js", "market/src/native-sales-cache.test.js", "solid/src/components/desk/native-sales-panel.test.js", "solid/src/pages/Card.test.js", "solid/src/pages/not-found-seo.test.js"]
 status = "partial"
 
 [[flow]]

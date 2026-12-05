@@ -5156,6 +5156,33 @@ html:root:root .card-page.flutter-page .card-desk .desk-cell {
   pointer-events: none;
 }
 
+/* The hand back for a sold read that failed, under the panel that says
+   `Sold prices unavailable.` The graph takes `flex: 1 1 auto` above it, so the
+   line is paid for by the plot and not by the desk row: a failure does not move
+   the sections under the graph. */
+.sold-graph-retry {
+  align-self: flex-start;
+  margin: 0;
+  height: 1.7rem;
+  display: inline-flex;
+  align-items: center;
+  background: rgb(16 14 26 / 0.92);
+  border: 1px solid rgb(255 255 255 / 0.14);
+  border-radius: 7px;
+  padding: 0 0.55rem;
+  font-size: 0.72rem;
+  font-weight: 700;
+  line-height: 1.15;
+  color: var(--muted);
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.sold-graph-retry:hover {
+  color: var(--text);
+  border-color: var(--yellow);
+}
+
 .sold-graph svg {
   display: block;
   width: 100%;
