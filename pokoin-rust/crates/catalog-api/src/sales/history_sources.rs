@@ -1046,6 +1046,32 @@ pub fn tcgplayer_conditions_source(
     Value::Object(out)
 }
 
+/// The graph day of the condition leg: the plotted price and what the day sold.
+/// A day TCGplayer quotes no market price for draws nothing and is left out, as
+/// the `tcgplayer` day is, so the weekly thinning sees valued days only.
+fn tcg_condition_graph_day(day: &Value) -> Option<Value> {
+    let price = day.get("marketPkn").filter(|price| !price.is_null())?;
+    Some(json!({
+        "day": day_of(day.get("day")), "marketPkn": price,
+        "quantitySold": day.get("quantitySold").cloned().unwrap_or(Value::Null),
+    }))
+}
+
+/// The `tcgplayerConditions` block of the graph answer: its header as the full one
+/// states it, and its days trimmed to the two numbers the desk plots, thinned per
+/// ISO week over a long span exactly as `cardmarketOffers` is.
+fn tcgplayer_conditions_graph(block: &Value, weekly: bool) -> Value {
+    with_field(
+        block,
+        "days",
+        Value::Array(graph_day_rows(
+            block.get("days").and_then(Value::as_array),
+            weekly,
+            tcg_condition_graph_day,
+        )),
+    )
+}
+
 /// The grade words the desk's condition chip holds — `CONDITIONS` without its
 /// "Any condition" row (`market/src/card-desk.js:16`) — in the spelling the desk
 /// stores them in. `Poor` is a grade of its own, not a code, and both spellings
@@ -1945,6 +1971,7 @@ pub fn graph_answer_with_fx(
             "tcgplayer" => tcgplayer_graph(block, reverse, weekly, rates),
             "cardmarket" => cardmarket_graph(block, weekly),
             "cardmarketOffers" => cardmarket_offers_graph(block, cm_condition, weekly),
+            "tcgplayerConditions" => tcgplayer_conditions_graph(block, weekly),
             _ => block.clone(),
         };
         out.insert(key.clone(), block);
