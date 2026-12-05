@@ -775,6 +775,166 @@ pub fn tcg_condition_language(cm_language: &str) -> Option<TcgConditionLanguage>
     }
 }
 
+/// A whole-number cell as `i64`: `pool_rows` hands an `INT8` as the string
+/// node-pg gave and an `INT2`/`INT4` as a number, and both are read from the same
+/// cell here. `None` for a null, a fraction or anything not a number at all.
+fn integer_of(value: Option<&Value>) -> Option<i64> {
+    number_of(value)
+        .filter(|value| value.fract() == 0.0 && value.abs() < 9.0e15)
+        .map(|value| value as i64)
+}
+
+/// One `TCG_CONDITION_HISTORY_SQL` row: one day of one printing of one product,
+/// priced in the USD cents TCGplayer quotes.
+#[derive(Clone, Debug, PartialEq)]
+pub struct TcgConditionRow {
+    pub product_id: i64,
+    pub variant: String,
+    pub language: String,
+    pub day: String,
+    /// `1` is a daily point, anything else one of the weekly points of the older
+    /// history.
+    pub bucket_days: i64,
+    pub market_cents: Option<i64>,
+    pub quantity_sold: Option<i64>,
+    pub transaction_count: Option<i64>,
+    pub low_sale_cents: Option<i64>,
+    pub high_sale_cents: Option<i64>,
+}
+
+impl TcgConditionRow {
+    /// The row as the database answers it; a day that is not a day or a product
+    /// that cannot be read is not a point of any line.
+    fn from_row(row: &Value) -> Option<TcgConditionRow> {
+        let day = day_of(row.get("day"));
+        let product_id = integer_of(row.get("product_id"))?;
+        if day.is_empty() {
+            return None;
+        }
+        Some(TcgConditionRow {
+            product_id,
+            variant: js::string_or_empty(row.get("variant")),
+            language: js::string_or_empty(row.get("language")),
+            day,
+            bucket_days: integer_of(row.get("bucket_days")).unwrap_or(1),
+            market_cents: integer_of(row.get("market_cents")),
+            quantity_sold: integer_of(row.get("quantity_sold")),
+            transaction_count: integer_of(row.get("transaction_count")),
+            low_sale_cents: integer_of(row.get("low_sale_cents")),
+            high_sale_cents: integer_of(row.get("high_sale_cents")),
+        })
+    }
+
+    /// The printing the reverse chip asks for: its TCGplayer name says `Reverse`,
+    /// however either side spelled it, as [`is_reverse_series`] reads the subtype.
+    fn is_reverse(&self) -> bool {
+        self.variant.to_lowercase().contains("reverse")
+    }
+
+    /// A point of every day rather than one of the weekly older history.
+    fn is_daily(&self) -> bool {
+        self.bucket_days == 1
+    }
+}
+
+/// The printing the leg plots: one product's rows of one variant and language,
+/// reduced to the days it draws.
+#[derive(Clone, Debug, PartialEq)]
+pub struct TcgConditionSeries {
+    pub product_id: i64,
+    pub variant: String,
+    pub language: String,
+    pub days: Vec<TcgConditionRow>,
+}
+
+/// One candidate printing: the rows of one `TCG_CONDITION_HISTORY_SQL` group and
+/// what says whether the group is the one to plot.
+struct ConditionGroup {
+    product_id: i64,
+    variant: String,
+    language: String,
+    rows: Vec<TcgConditionRow>,
+}
+
+impl ConditionGroup {
+    /// The rows that carry a market price: how deep a line the group can draw.
+    fn priced(&self) -> usize {
+        self.rows
+            .iter()
+            .filter(|row| row.market_cents.is_some())
+            .count()
+    }
+
+    /// The order the choice puts the groups in: the deepest line first, and inside
+    /// a tie the lower product id and then the variant name first, so the winner is
+    /// one the statement's own order would have led with.
+    fn rank(&self) -> (usize, std::cmp::Reverse<i64>, std::cmp::Reverse<&str>) {
+        (
+            self.priced(),
+            std::cmp::Reverse(self.product_id),
+            std::cmp::Reverse(self.variant.as_str()),
+        )
+    }
+}
+
+/// The printing the `tcgplayerConditions` line plots, chosen as [`chosen_series`]
+/// chooses the TCGplayer one: of the groups of `rows` whose variant answers the
+/// reverse chip — a name containing `Reverse` with it, every other name without —
+/// the one with the most rows carrying a market price, the lower product id and
+/// then the variant name breaking a tie. Its days are the daily points, with the
+/// weekly points of the older history only ahead of the first daily one; `None`
+/// when the chip leaves no group, which is the `no_condition_data` answer.
+pub fn chosen_condition_series(rows: &[Value], reverse: bool) -> Option<TcgConditionSeries> {
+    let mut groups: Vec<ConditionGroup> = Vec::new();
+    for row in rows.iter().filter_map(TcgConditionRow::from_row) {
+        if row.is_reverse() != reverse {
+            continue;
+        }
+        // An index rather than an `iter_mut().find`: the arms move or clone `row`,
+        // and a borrow of `groups` held across the match would block the push.
+        let seen = groups.iter().position(|group| {
+            group.product_id == row.product_id
+                && group.variant == row.variant
+                && group.language == row.language
+        });
+        match seen {
+            Some(index) => groups[index].rows.push(row),
+            None => groups.push(ConditionGroup {
+                product_id: row.product_id,
+                variant: row.variant.clone(),
+                language: row.language.clone(),
+                rows: vec![row],
+            }),
+        }
+    }
+    let mut chosen: Option<&ConditionGroup> = None;
+    for group in &groups {
+        if chosen.is_none_or(|seen| group.rank() > seen.rank()) {
+            chosen = Some(group);
+        }
+    }
+    let group = chosen?;
+    let first_daily = group
+        .rows
+        .iter()
+        .filter(|row| row.is_daily())
+        .map(|row| row.day.as_str())
+        .min();
+    let mut days: Vec<TcgConditionRow> = group
+        .rows
+        .iter()
+        .filter(|row| row.is_daily() || first_daily.is_none_or(|first| row.day.as_str() < first))
+        .cloned()
+        .collect();
+    days.sort_by(|a, b| a.day.cmp(&b.day));
+    Some(TcgConditionSeries {
+        product_id: group.product_id,
+        variant: group.variant.clone(),
+        language: group.language.clone(),
+        days,
+    })
+}
+
 /// The grade words the desk's condition chip holds — `CONDITIONS` without its
 /// "Any condition" row (`market/src/card-desk.js:16`) — in the spelling the desk
 /// stores them in. `Poor` is a grade of its own, not a code, and both spellings
