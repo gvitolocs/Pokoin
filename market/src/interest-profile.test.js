@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
 import test from 'node:test';
 import {
   INTEREST_MAX,
@@ -262,4 +263,10 @@ test('a profile an accepted visit left behind predicts nothing after a switch to
   const paint = () => groups;
   assert.equal(personalPopup(paint, 'lu', buildInterestProfile([], { now: NOW, eraOf }), { eraOf, limit: 3, pool: 6 }), groups);
   assert.deepEqual(view(store, 'x1', 'Mew', 'Fossil', 'western'), [], 'and the switch stops the writes too');
+});
+
+test('the essential-only button forgets the profile next to the journey ids', () => {
+  const banner = fs.readFileSync(new URL('../../solid/src/components/CookieBanner.jsx', import.meta.url), 'utf8');
+  assert.match(banner, /import \{ dropInterestProfile \} from '@market\/interest-profile\.js'/);
+  assert.match(banner, /acceptCookieConsent\(undefined, COOKIE_CONSENT_ESSENTIAL\);[\s\S]{0,320}?dropJourneyIds\(\);[\s\S]{0,240}?dropInterestProfile\(\);/);
 });
