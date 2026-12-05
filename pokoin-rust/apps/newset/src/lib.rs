@@ -27,6 +27,7 @@ pub mod artists;
 pub mod csvout;
 pub mod db;
 pub mod illus;
+pub mod nightly;
 pub mod notes;
 pub mod report;
 pub mod worklist;
@@ -80,6 +81,24 @@ pub async fn run(command: &Command) -> Result<i32, String> {
             apply,
         } => run_artists(jsonl, *from_table, sets, *limit, *apply).await,
         Command::Report { sets, since, json } => run_report(sets, *since, *json).await,
+        Command::Nightly {
+            run_root,
+            repo,
+            python,
+            device,
+            limit,
+            apply,
+        } => {
+            let options = nightly::Options {
+                run_root: run_root.clone(),
+                repo: repo.clone(),
+                python: python.clone(),
+                device: device.clone(),
+                limit: *limit,
+                apply: *apply,
+            };
+            nightly::run(&options).await
+        }
     }
 }
 

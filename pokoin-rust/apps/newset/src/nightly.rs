@@ -1,0 +1,969 @@
+//! `pokoin-newset nightly`: the one run that takes a new set from "imported" to
+//! "OCR'd, named and laid out", so nobody has to remember the order.
+//!
+//! The order is the one the two work lists already describe: the OCR list feeds
+//! `scripts/western-gpu-ocr.py`, that jsonl feeds
+//! `scripts/import-marketplace-card-ocr.py` and the artist names, and the layout
+//! list feeds `scripts/artwork-layout.py`. Nothing here reimplements a step: the
+//! work lists come from [`worklist`], the names from [`artists`], and the two
+//! Python programs run as children with their own arguments and their own log. A
+//! step that exits non-zero stops the steps after it *in its own chain* — the
+//! layout list never waits on an OCR run — and the run ends non-zero naming the
+//! step that died.
+//!
+//! `--apply` is the only thing that lets a write reach the database, and it
+//! reaches exactly the import, the artist names and the layout: `worklist ocr`
+//! would also note a blueprint with no picture, and a nightly that notes on its
+//! own is a nightly whose `no_picture` count means two different things. Every
+//! file the run makes stays under `--run-root`, which is also where the logs go.
+//!
+//! The plan is built apart from the running of it ([`plan`], [`surviving`],
+//! [`summary_line`]) so the unit tests can read the commands and the skip rules
+//! without a database or a Python on PATH.
+
+use std::collections::{BTreeSet, HashMap};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::process::{Command as OsCommand, Stdio};
+
+use crate::args::Mode;
+use crate::{artists, db::Db, worklist};
+
+/// The step names, in the order they run. Each is also the name of its log.
+pub const STEP_WORKLIST_OCR: &str = "worklist-ocr";
+pub const STEP_OCR: &str = "ocr";
+pub const STEP_IMPORT: &str = "import";
+pub const STEP_ARTISTS: &str = "artists";
+pub const STEP_WORKLIST_LAYOUT: &str = "worklist-layout";
+pub const STEP_LAYOUT: &str = "layout";
+
+/// The list, the OCR run, the import and the names: one after the other because
+/// each reads what the step before it wrote.
+pub const CHAIN_OCR: &str = "ocr";
+/// The layout list and the classifier over it: never waits on the OCR chain.
+pub const CHAIN_LAYOUT: &str = "layout";
+
+/// What the run was told, already parsed. Every path and argument below is derived
+/// from these six values and nothing else, which is what makes [`plan`] pure.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Options {
+    /// Where every file this run writes goes: lists, jsonl, logs.
+    pub run_root: PathBuf,
+    /// The checkout `scripts/` lives in, and the children's working directory —
+    /// `artwork-layout.py` writes its proposals under `scripts/out`.
+    pub repo: PathBuf,
+    pub python: PathBuf,
+    /// `cpu` or `gpu`, the two `western-gpu-ocr.py --device` accepts.
+    pub device: String,
+    pub limit: Option<i64>,
+    pub apply: bool,
+}
+
+impl Options {
+    pub fn csv(&self) -> PathBuf {
+        self.run_root.join("worklist-ocr.csv")
+    }
+
+    pub fn jsonl(&self) -> PathBuf {
+        self.run_root.join("ocr.jsonl")
+    }
+
+    pub fn layout_file(&self) -> PathBuf {
+        self.run_root.join("worklist-layout.txt")
+    }
+
+    pub fn log(&self, step: &str) -> PathBuf {
+        self.run_root.join(format!("{step}.log"))
+    }
+
+    fn script(&self, name: &str) -> String {
+        self.repo.join("scripts").join(name).display().to_string()
+    }
+
+    /// `--limit` goes to every step that has one, so the one number the caller
+    /// gave bounds the whole night rather than the first step of it.
+    fn push_limit(&self, args: &mut Vec<String>) {
+        if let Some(n) = self.limit {
+            args.push("--limit".to_string());
+            args.push(n.to_string());
+        }
+    }
+
+    fn push_apply(&self, args: &mut Vec<String>) {
+        if self.apply {
+            args.push("--apply".to_string());
+        }
+    }
+}
+
+/// Who runs the step: this binary itself, or a child process.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Program {
+    Internal(&'static str),
+    External(PathBuf),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Step {
+    pub name: &'static str,
+    /// The set a per-set call was made for, so a failure can name which one.
+    pub subject: Option<String>,
+    pub chain: &'static str,
+    pub log: PathBuf,
+    pub program: Program,
+    pub args: Vec<String>,
+}
+
+impl Step {
+    /// How the step is named: `artists Sun & Moon` for a per-set call, and every
+    /// other step on its own.
+    pub fn label(&self) -> String {
+        match &self.subject {
+            Some(set) => format!("{} {set}", self.name),
+            None => self.name.to_string(),
+        }
+    }
+}
+
+fn string(path: &Path) -> String {
+    path.display().to_string()
+}
+
+pub fn worklist_ocr_step(options: &Options) -> Step {
+    let mut args = vec![
+        "--mode".to_string(),
+        Mode::Full.name().to_string(),
+        "--out".to_string(),
+        string(&options.csv()),
+    ];
+    options.push_limit(&mut args);
+    // Never `--apply`, whatever the run was told: see the module document.
+    Step {
+        name: STEP_WORKLIST_OCR,
+        subject: None,
+        chain: CHAIN_OCR,
+        log: options.log(STEP_WORKLIST_OCR),
+        program: Program::Internal(STEP_WORKLIST_OCR),
+        args,
+    }
+}
+
+/// `western-gpu-ocr.py --csv <the list> --out <the jsonl> --device <cpu|gpu>`.
+///
+/// `--parity all` is not the script's default: it is `even`, which splits the book
+/// between two runs of it. A nightly is one run over a list that was just built,
+/// so the default would quietly OCR half of it every single night and the odd
+/// ct_ids would never be asked about again.
+pub fn ocr_step(options: &Options) -> Step {
+    let mut args = vec![
+        options.script("western-gpu-ocr.py"),
+        "--csv".to_string(),
+        string(&options.csv()),
+        "--out".to_string(),
+        string(&options.jsonl()),
+        "--device".to_string(),
+        options.device.clone(),
+        "--parity".to_string(),
+        "all".to_string(),
+    ];
+    options.push_limit(&mut args);
+    Step {
+        name: STEP_OCR,
+        subject: None,
+        chain: CHAIN_OCR,
+        log: options.log(STEP_OCR),
+        program: Program::External(options.python.clone()),
+        args,
+    }
+}
+
+pub fn import_step(options: &Options) -> Step {
+    let mut args = vec![
+        options.script("import-marketplace-card-ocr.py"),
+        "--jsonl".to_string(),
+        string(&options.jsonl()),
+    ];
+    options.push_limit(&mut args);
+    options.push_apply(&mut args);
+    Step {
+        name: STEP_IMPORT,
+        subject: None,
+        chain: CHAIN_OCR,
+        log: options.log(STEP_IMPORT),
+        program: Program::External(options.python.clone()),
+        args,
+    }
+}
+
+/// One in-process `artists` call per set on the work list, so the night names the
+/// cards that arrived instead of walking the whole artist-less book.
+pub fn artists_steps(options: &Options, sets: &[String]) -> Vec<Step> {
+    sets.iter()
+        .map(|set| {
+            let mut args = vec![
+                "--ocr-jsonl".to_string(),
+                string(&options.jsonl()),
+                "--set".to_string(),
+                set.clone(),
+            ];
+            options.push_limit(&mut args);
+            options.push_apply(&mut args);
+            Step {
+                name: STEP_ARTISTS,
+                subject: Some(set.clone()),
+                chain: CHAIN_OCR,
+                log: options.log(STEP_ARTISTS),
+                program: Program::Internal(STEP_ARTISTS),
+                args,
+            }
+        })
+        .collect()
+}
+
+pub fn worklist_layout_step(options: &Options) -> Step {
+    let mut args = vec!["--out".to_string(), string(&options.layout_file())];
+    options.push_limit(&mut args);
+    Step {
+        name: STEP_WORKLIST_LAYOUT,
+        subject: None,
+        chain: CHAIN_LAYOUT,
+        log: options.log(STEP_WORKLIST_LAYOUT),
+        program: Program::Internal(STEP_WORKLIST_LAYOUT),
+        args,
+    }
+}
+
+/// `artwork-layout.py --ct-id-file <one ct_id per line>`: the layout list is
+/// exactly the file shape that flag reads, so no id is passed on the command line.
+/// A run that was not told `gpu` also gets that script's own `--no-gpu`.
+pub fn layout_step(options: &Options) -> Step {
+    let mut args = vec![
+        options.script("artwork-layout.py"),
+        "--ct-id-file".to_string(),
+        string(&options.layout_file()),
+    ];
+    // `--gpu` is that script's own default, and a nightly must not want the card the
+    // Qwen load holds: the artwork stage of the nightly runner learned that the hard
+    // way, segfaulting in libamdhip64 every night from 2026-11-08. So the device the
+    // caller chose carries the layout pass too, and only `--device gpu` leaves the
+    // script on its default.
+    if options.device != "gpu" {
+        args.push("--no-gpu".to_string());
+    }
+    options.push_limit(&mut args);
+    options.push_apply(&mut args);
+    Step {
+        name: STEP_LAYOUT,
+        subject: None,
+        chain: CHAIN_LAYOUT,
+        log: options.log(STEP_LAYOUT),
+        program: Program::External(options.python.clone()),
+        args,
+    }
+}
+
+/// The steps a run would take, given what its two work lists turned out to hold.
+/// An empty OCR list drops the OCR run, the import and the names — there is
+/// nothing to read — and keeps the layout chain, which answers another question
+/// and is worth running on its own. An empty layout list drops the classifier.
+pub fn plan(
+    options: &Options,
+    ocr_cards: usize,
+    sets: &[String],
+    layout_cards: usize,
+) -> Vec<Step> {
+    let mut steps = vec![worklist_ocr_step(options)];
+    if ocr_cards > 0 {
+        steps.push(ocr_step(options));
+        steps.push(import_step(options));
+        steps.extend(artists_steps(options, sets));
+    }
+    steps.push(worklist_layout_step(options));
+    if layout_cards > 0 {
+        steps.push(layout_step(options));
+    }
+    steps
+}
+
+/// The steps that still run once the step named `failed` has exited non-zero: the
+/// later steps of its chain read what it was to write, so they stop; the other
+/// chain never waited for it. A name nothing was planned for stops everything,
+/// because the run cannot say what depended on it.
+pub fn surviving<'a>(steps: &'a [Step], failed: &str) -> Vec<&'a Step> {
+    let Some(at) = steps.iter().position(|step| step.label() == failed) else {
+        return Vec::new();
+    };
+    let chain = steps[at].chain;
+    steps
+        .iter()
+        .skip(at + 1)
+        .filter(|step| step.chain != chain)
+        .collect()
+}
+
+/// What the run did, one `Option` per count: a step that never ran has no number,
+/// and `None` prints `-` rather than a figure the run cannot stand behind.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Summary {
+    pub ocr_cards: Option<usize>,
+    pub ocr_rows: Option<usize>,
+    pub imported: Option<usize>,
+    pub artists_accepted: Option<usize>,
+    pub artists_noted: Option<usize>,
+    pub layout_cards: Option<usize>,
+    pub apply: bool,
+}
+
+fn count(value: Option<usize>) -> String {
+    value.map_or_else(|| "-".to_string(), |n| n.to_string())
+}
+
+/// The one line the nightly ends with, and the one the nightly report reads.
+pub fn summary_line(summary: &Summary) -> String {
+    format!(
+        "newset nightly: ocr_cards={} ocr_rows={} imported={} artists_accepted={} \
+         artists_noted={} layout_cards={} apply={}",
+        count(summary.ocr_cards),
+        count(summary.ocr_rows),
+        count(summary.imported),
+        count(summary.artists_accepted),
+        count(summary.artists_noted),
+        count(summary.layout_cards),
+        summary.apply,
+    )
+}
+
+/// The records a jsonl holds, counted from the file the step wrote instead of from
+/// what the step printed: the OCR program appends one record per card it opened,
+/// so the file is the count.
+fn count_records(path: &Path) -> Option<usize> {
+    let raw = std::fs::read(path).ok()?;
+    Some(
+        raw.split(|byte| *byte == b'\n')
+            .filter(|line| !line.iter().all(u8::is_ascii_whitespace))
+            .count(),
+    )
+}
+
+/// The rows the import put in `marketplace_card_ocr`: its own `done written=N`. A
+/// run without `--apply` writes nothing at all, which is a count rather than an
+/// unknown; an applied run that never said it wrote is unknown.
+fn imported_count(output: &str, apply: bool) -> Option<usize> {
+    let head = "done written=";
+    match output.rfind(head) {
+        Some(at) => output[at + head.len()..]
+            .chars()
+            .take_while(char::is_ascii_digit)
+            .collect::<String>()
+            .parse::<usize>()
+            .ok(),
+        None if apply => None,
+        None => Some(0),
+    }
+}
+
+/// The sets on the OCR list, once each in name order: the order the per-set
+/// `artists` calls are made in.
+fn distinct_sets(rows: &[worklist::Candidate]) -> Vec<String> {
+    rows.iter()
+        .map(|row| row.set_name.clone())
+        .collect::<BTreeSet<String>>()
+        .into_iter()
+        .collect()
+}
+
+/// The text of a step as it would be run, kept in its log so a run that died
+/// halfway says which command it died in.
+fn step_text(step: &Step) -> String {
+    let program = match &step.program {
+        Program::External(path) => string(path),
+        Program::Internal(name) => (*name).to_string(),
+    };
+    format!("$ {program} {}\n", step.args.join(" "))
+}
+
+fn run_child(step: &Step, cwd: &Path) -> Result<(), String> {
+    let Program::External(program) = &step.program else {
+        return Err(format!("{} is not a child step", step.label()));
+    };
+    let mut file = std::fs::File::create(&step.log)
+        .map_err(|error| format!("cannot write {}: {error}", step.log.display()))?;
+    file.write_all(step_text(step).as_bytes())
+        .map_err(|error| format!("cannot write {}: {error}", step.log.display()))?;
+    let errors = file
+        .try_clone()
+        .map_err(|error| format!("cannot share {}: {error}", step.log.display()))?;
+    let status = OsCommand::new(program)
+        .args(&step.args)
+        .current_dir(cwd)
+        .stdin(Stdio::null())
+        .stdout(Stdio::from(file))
+        .stderr(Stdio::from(errors))
+        .status()
+        .map_err(|error| {
+            format!(
+                "cannot start {}: {error} (see {})",
+                program.display(),
+                step.log.display()
+            )
+        })?;
+    if status.success() {
+        return Ok(());
+    }
+    Err(format!(
+        "exited {} (see {})",
+        status.code().unwrap_or(-1),
+        step.log.display()
+    ))
+}
+
+fn append_log(path: &Path, line: &str) -> Result<(), String> {
+    let mut file = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+        .map_err(|error| format!("cannot write {}: {error}", path.display()))?;
+    writeln!(file, "{line}").map_err(|error| format!("cannot write {}: {error}", path.display()))
+}
+
+fn read_log(path: &Path) -> String {
+    std::fs::read_to_string(path).unwrap_or_default()
+}
+
+/// The connection every step reads. `--apply` asks the writer's own rules first, so
+/// a nightly pointed at a database it may not write stops before its first read
+/// rather than after its first child.
+async fn open_db(apply: bool) -> Result<Db, String> {
+    let mut db = Db::open().await?;
+    if apply {
+        db.require_writable().await?;
+    }
+    Ok(db)
+}
+
+async fn step_worklist_ocr(options: &Options, db: &mut Db) -> Result<(usize, Vec<String>), String> {
+    let list = worklist::ocr(db, Mode::Full, &[], options.limit).await?;
+    let lines: Vec<String> = list.rows.iter().map(worklist::csv_line).collect();
+    worklist::write_out(&options.csv(), &lines)?;
+    let sets = distinct_sets(&list.rows);
+    append_log(
+        &options.log(STEP_WORKLIST_OCR),
+        &format!(
+            "newset worklist-ocr: mode={} singles={} no_picture={} notes=0 out={} apply=false",
+            Mode::Full.name(),
+            list.rows.len(),
+            list.no_picture.len(),
+            string(&options.csv()),
+        ),
+    )?;
+    Ok((list.rows.len(), sets))
+}
+
+async fn step_worklist_layout(options: &Options, db: &mut Db) -> Result<usize, String> {
+    let ids = worklist::layout(db, &[], options.limit).await?;
+    let lines: Vec<String> = ids.iter().map(|id| format!("{id}\n")).collect();
+    worklist::write_out(&options.layout_file(), &lines)?;
+    append_log(
+        &options.log(STEP_WORKLIST_LAYOUT),
+        &format!(
+            "newset worklist-layout: cards={} out={} apply=false",
+            ids.len(),
+            string(&options.layout_file()),
+        ),
+    )?;
+    Ok(ids.len())
+}
+
+/// The names for one set, run in this process rather than as a child of it: the
+/// plan the counts come from is what the `artists` subcommand returns.
+async fn step_artists(
+    options: &Options,
+    db: &mut Db,
+    texts: &mut HashMap<i64, artists::OcrText>,
+    set: &str,
+) -> Result<(usize, usize), String> {
+    let plan = artists::plan(db, texts, &[set.to_string()], options.limit, false).await?;
+    let mut refresh = 0u8;
+    if options.apply {
+        let inserted = artists::apply(db, &plan).await?;
+        refresh = artists::refresh_counts(db, inserted).await?;
+    } else {
+        plan.print_would_write();
+    }
+    append_log(
+        &options.log(STEP_ARTISTS),
+        &format!(
+            "newset artists: set={set} {} refresh={refresh}",
+            plan.summary(options.apply)
+        ),
+    )?;
+    Ok((plan.accepted.len(), plan.notes.len()))
+}
+
+/// The OCR text the names are read from. A jsonl that is not there is an empty
+/// book: the OCR run appended nothing because every card on the list already had
+/// a row, so there is no credit line to read.
+fn ocr_texts(options: &Options) -> HashMap<i64, artists::OcrText> {
+    let mut texts: HashMap<i64, artists::OcrText> = HashMap::new();
+    let Ok(raw) = std::fs::read_to_string(options.jsonl()) else {
+        return texts;
+    };
+    for (ct_id, text) in artists::jsonl_text(&raw) {
+        artists::merge(&mut texts, ct_id, text);
+    }
+    texts
+}
+
+/// `--run-root`, and nothing else, is where a nightly writes.
+fn prepare(options: &Options) -> Result<(), String> {
+    std::fs::create_dir_all(&options.run_root)
+        .map_err(|error| format!("cannot create {}: {error}", options.run_root.display()))?;
+    Ok(())
+}
+
+/// Run the nightly. The summary line always goes out last on stdout — a night that
+/// died halfway is still a night that has to be reported — and a step that failed
+/// comes back as the error, named.
+pub async fn run(options: &Options) -> Result<i32, String> {
+    prepare(options)?;
+    let mut summary = Summary {
+        apply: options.apply,
+        ..Summary::default()
+    };
+    let failures = execute(options, &mut summary).await;
+    println!("{}", summary_line(&summary));
+    if failures.is_empty() {
+        return Ok(0);
+    }
+    Err(format!(
+        "nightly: {}; the steps that read its output did not run",
+        failures.join("; ")
+    ))
+}
+
+async fn execute(options: &Options, summary: &mut Summary) -> Vec<String> {
+    let mut failures: Vec<String> = Vec::new();
+    // Both chains read the writer, so a connection that cannot be made is the two
+    // chain heads failing and nothing after either of them running.
+    let mut db = match open_db(options.apply).await {
+        Ok(db) => db,
+        Err(error) => {
+            failures.push(format!("step {STEP_WORKLIST_OCR}: {error}"));
+            failures.push(format!("step {STEP_WORKLIST_LAYOUT}: {error}"));
+            return failures;
+        }
+    };
+    // a: the OCR list. Its rows are what the names will later be asked about.
+    let mut sets: Vec<String> = Vec::new();
+    let mut ocr_dead = false;
+    match step_worklist_ocr(options, &mut db).await {
+        Ok((0, _)) => {
+            summary.ocr_cards = Some(0);
+            ocr_dead = true;
+        }
+        Ok((cards, found)) => {
+            summary.ocr_cards = Some(cards);
+            sets = found;
+        }
+        Err(error) => {
+            failures.push(format!("step {STEP_WORKLIST_OCR}: {error}"));
+            ocr_dead = true;
+        }
+    }
+    // b: the OCR run over that list.
+    if !ocr_dead {
+        if let Err(error) = run_child(&ocr_step(options), &options.repo) {
+            failures.push(format!("step {STEP_OCR}: {error}"));
+            ocr_dead = true;
+        }
+        summary.ocr_rows = count_records(&options.jsonl());
+    }
+    // c and d: the import feeds the artist book, and both read the same jsonl. A
+    // run that produced no record has nothing for either of them to read.
+    let rows = summary.ocr_rows.unwrap_or(0);
+    if !ocr_dead && rows > 0 {
+        let step = import_step(options);
+        match run_child(&step, &options.repo) {
+            Ok(()) => summary.imported = imported_count(&read_log(&step.log), options.apply),
+            Err(error) => {
+                failures.push(format!("step {STEP_IMPORT}: {error}"));
+                ocr_dead = true;
+            }
+        }
+        if !ocr_dead {
+            let mut texts = ocr_texts(options);
+            let mut accepted = 0usize;
+            let mut noted = 0usize;
+            for set in &sets {
+                match step_artists(options, &mut db, &mut texts, set).await {
+                    Ok((here, notes)) => {
+                        accepted += here;
+                        noted += notes;
+                    }
+                    Err(error) => {
+                        failures.push(format!("step {STEP_ARTISTS} ({set}): {error}"));
+                        break;
+                    }
+                }
+            }
+            summary.artists_accepted = Some(accepted);
+            summary.artists_noted = Some(noted);
+        }
+    }
+    // e and f: the other chain, run whatever the first one did.
+    match step_worklist_layout(options, &mut db).await {
+        Ok(cards) => {
+            summary.layout_cards = Some(cards);
+            if cards > 0 {
+                if let Err(error) = run_child(&layout_step(options), &options.repo) {
+                    failures.push(format!("step {STEP_LAYOUT}: {error}"));
+                }
+            }
+        }
+        Err(error) => failures.push(format!("step {STEP_WORKLIST_LAYOUT}: {error}")),
+    }
+    failures
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn options(apply: bool) -> Options {
+        Options {
+            run_root: PathBuf::from("/run/nightly"),
+            repo: PathBuf::from("/repo"),
+            python: PathBuf::from("python3"),
+            device: "cpu".to_string(),
+            limit: None,
+            apply,
+        }
+    }
+
+    fn names(steps: &[Step]) -> Vec<String> {
+        steps.iter().map(Step::label).collect()
+    }
+
+    // The same labels for the borrowed steps `surviving` hands back.
+    fn kept(steps: &[&Step]) -> Vec<String> {
+        steps.iter().map(|step| step.label()).collect()
+    }
+
+    fn step_for<'a>(steps: &'a [Step], label: &str) -> &'a Step {
+        steps
+            .iter()
+            .find(|step| step.label() == label)
+            .unwrap_or_else(|| panic!("no step {label} in {:?}", names(steps)))
+    }
+
+    fn candidate(set: &str, ct_id: i64) -> worklist::Candidate {
+        worklist::Candidate {
+            ct_id,
+            card_id: ct_id * 2,
+            name: "Pikachu".to_string(),
+            set_name: set.to_string(),
+            num: "1/102".to_string(),
+            expansion_id: 7,
+            code: "BS".to_string(),
+            nationality: "western".to_string(),
+            object_key: Some("leftovers/1.jpg".to_string()),
+        }
+    }
+
+    fn planned(apply: bool) -> Vec<Step> {
+        plan(&options(apply), 4, &["X".to_string(), "Y".to_string()], 2)
+    }
+
+    #[test]
+    fn apply_reaches_the_import_the_names_and_the_layout_only() {
+        let steps = planned(true);
+        for label in ["import", "artists X", "artists Y", "layout"] {
+            let step = step_for(&steps, label);
+            assert!(step.args.iter().any(|arg| arg == "--apply"), "{label}");
+        }
+        for label in [STEP_WORKLIST_OCR, STEP_OCR, STEP_WORKLIST_LAYOUT] {
+            let step = step_for(&steps, label);
+            assert!(
+                !step.args.iter().any(|arg| arg == "--apply"),
+                "{label} would write notes of its own: {:?}",
+                step.args
+            );
+        }
+        // Without it no step at all may write.
+        for step in planned(false) {
+            assert!(
+                !step.args.iter().any(|arg| arg == "--apply"),
+                "{:?}",
+                step.name
+            );
+        }
+    }
+
+    #[test]
+    fn the_children_run_the_repo_scripts_with_the_told_device() {
+        let steps = planned(true);
+        let ocr = step_for(&steps, STEP_OCR);
+        assert_eq!(ocr.program, Program::External(PathBuf::from("python3")));
+        assert_eq!(ocr.args[0], "/repo/scripts/western-gpu-ocr.py");
+        assert_eq!(ocr.args[1..3], ["--csv", "/run/nightly/worklist-ocr.csv"]);
+        assert_eq!(ocr.args[3..5], ["--out", "/run/nightly/ocr.jsonl"]);
+        assert_eq!(ocr.args[5..7], ["--device", "cpu"]);
+        // The script's own default is `even`, which would OCR half the list a
+        // night and never look at the other half again.
+        assert!(ocr.args.windows(2).any(|pair| pair == ["--parity", "all"]));
+        let import = step_for(&steps, STEP_IMPORT);
+        assert_eq!(
+            import.args[0],
+            "/repo/scripts/import-marketplace-card-ocr.py"
+        );
+        assert_eq!(import.args[1..3], ["--jsonl", "/run/nightly/ocr.jsonl"]);
+        let layout = step_for(&steps, STEP_LAYOUT);
+        assert_eq!(layout.args[0], "/repo/scripts/artwork-layout.py");
+        assert_eq!(
+            layout.args[1..3],
+            ["--ct-id-file", "/run/nightly/worklist-layout.txt"]
+        );
+        // Each step its own log, under the run root and nowhere else.
+        assert_eq!(ocr.log, PathBuf::from("/run/nightly/ocr.log"));
+        assert_eq!(import.log, PathBuf::from("/run/nightly/import.log"));
+        assert_eq!(layout.log, PathBuf::from("/run/nightly/layout.log"));
+        for step in &steps {
+            assert!(
+                step.log.starts_with("/run/nightly/"),
+                "{} logs outside the run root",
+                step.label()
+            );
+        }
+    }
+
+    #[test]
+    fn the_device_told_to_the_nightly_carries_the_layout_pass_too() {
+        // A cpu nightly must not become a GPU job at the last step: the artwork
+        // stage of the nightly runner segfaulted in libamdhip64 every night it
+        // asked for the card the Qwen load holds.
+        let steps = planned(true);
+        let layout = step_for(&steps, STEP_LAYOUT);
+        assert!(layout.args.iter().any(|arg| arg == "--no-gpu"));
+        // Asked for the GPU, the script keeps its own default and its own flag.
+        let mut gpu = options(true);
+        gpu.device = "gpu".to_string();
+        let steps = plan(&gpu, 4, &["X".to_string()], 2);
+        let layout = step_for(&steps, STEP_LAYOUT);
+        assert!(!layout.args.iter().any(|arg| arg == "--no-gpu"));
+        let ocr = step_for(&steps, STEP_OCR);
+        assert!(ocr
+            .args
+            .windows(2)
+            .any(|pair| pair == ["--device".to_string(), "gpu".to_string()]));
+    }
+
+    #[test]
+    fn an_empty_ocr_list_skips_the_run_the_import_and_the_names() {
+        let steps = plan(&options(true), 0, &["X".to_string()], 3);
+        assert_eq!(
+            names(&steps),
+            vec![STEP_WORKLIST_OCR, STEP_WORKLIST_LAYOUT, STEP_LAYOUT]
+        );
+        // The layout chain survives it, because it answers another question.
+        assert_eq!(step_for(&steps, STEP_LAYOUT).chain, CHAIN_LAYOUT);
+        // An empty layout list drops the classifier and nothing else.
+        assert_eq!(
+            names(&plan(&options(false), 0, &[], 0)),
+            vec![STEP_WORKLIST_OCR, STEP_WORKLIST_LAYOUT]
+        );
+    }
+
+    #[test]
+    fn the_names_are_called_once_per_set_on_the_list() {
+        let sets = distinct_sets(&[
+            candidate("Sun & Moon", 10),
+            candidate("Paldean Wonders", 12),
+            candidate("Sun & Moon", 14),
+        ]);
+        assert_eq!(
+            sets,
+            vec!["Paldean Wonders".to_string(), "Sun & Moon".to_string()]
+        );
+        let steps = artists_steps(&options(true), &sets);
+        assert_eq!(
+            names(&steps),
+            vec!["artists Paldean Wonders", "artists Sun & Moon"]
+        );
+        for step in &steps {
+            assert_eq!(step.program, Program::Internal(STEP_ARTISTS));
+            assert_eq!(step.args[0..2], ["--ocr-jsonl", "/run/nightly/ocr.jsonl"]);
+            assert_eq!(step.log, PathBuf::from("/run/nightly/artists.log"));
+            assert_eq!(step.chain, CHAIN_OCR);
+        }
+        assert_eq!(steps[0].args[2..4], ["--set", "Paldean Wonders"]);
+        // A list with no rows has no sets, so no call is made for it.
+        assert!(artists_steps(&options(true), &[]).is_empty());
+    }
+
+    #[test]
+    fn a_failure_stops_its_own_chain_and_leaves_the_other_one() {
+        let steps = planned(true);
+        assert_eq!(
+            names(&steps),
+            vec![
+                STEP_WORKLIST_OCR,
+                STEP_OCR,
+                STEP_IMPORT,
+                "artists X",
+                "artists Y",
+                STEP_WORKLIST_LAYOUT,
+                STEP_LAYOUT,
+            ]
+        );
+        // The OCR run died: the import and both name calls read its jsonl.
+        assert_eq!(
+            kept(&surviving(&steps, STEP_OCR)),
+            vec![STEP_WORKLIST_LAYOUT, STEP_LAYOUT]
+        );
+        // The import died, so did the names after it; the layout chain went.
+        assert_eq!(
+            kept(&surviving(&steps, STEP_IMPORT)),
+            vec![STEP_WORKLIST_LAYOUT, STEP_LAYOUT]
+        );
+        // A name call died: the next set is in the chain that broke, the layout
+        // half never was.
+        assert_eq!(
+            kept(&surviving(&steps, "artists X")),
+            vec![STEP_WORKLIST_LAYOUT, STEP_LAYOUT]
+        );
+        // The work list dying stops its whole chain and not the other one.
+        assert_eq!(
+            kept(&surviving(&steps, STEP_WORKLIST_OCR)),
+            vec![STEP_WORKLIST_LAYOUT, STEP_LAYOUT]
+        );
+        // Nothing runs after the layout list, and a step nobody planned stops the
+        // run rather than quietly passing.
+        assert!(surviving(&steps, STEP_WORKLIST_LAYOUT).is_empty());
+        assert!(surviving(&steps, "report").is_empty());
+    }
+
+    #[test]
+    fn the_summary_line_is_the_contract_the_nightly_prints() {
+        let mut summary = Summary {
+            ocr_cards: Some(120),
+            ocr_rows: Some(118),
+            imported: Some(110),
+            artists_accepted: Some(64),
+            artists_noted: Some(54),
+            layout_cards: Some(9),
+            apply: true,
+        };
+        assert_eq!(
+            summary_line(&summary),
+            "newset nightly: ocr_cards=120 ocr_rows=118 imported=110 \
+             artists_accepted=64 artists_noted=54 layout_cards=9 apply=true"
+        );
+        summary.apply = false;
+        summary.imported = None;
+        summary.artists_noted = None;
+        assert_eq!(
+            summary_line(&summary),
+            "newset nightly: ocr_cards=120 ocr_rows=118 imported=- \
+             artists_accepted=64 artists_noted=- layout_cards=9 apply=false"
+        );
+        // A run that got nowhere prints seven keys and `-` for all six counts.
+        assert_eq!(
+            summary_line(&Summary::default()),
+            "newset nightly: ocr_cards=- ocr_rows=- imported=- artists_accepted=- \
+             artists_noted=- layout_cards=- apply=false"
+        );
+    }
+
+    #[test]
+    fn the_import_count_comes_from_its_own_last_line() {
+        let applied = "rows_ready=5 footer_skipped=1 from x\nupserted 5/5\ndone written=5\n";
+        assert_eq!(imported_count(applied, true), Some(5));
+        assert_eq!(
+            imported_count("upserted 500/1200\ndone written=1200\n", true),
+            Some(1200)
+        );
+        // A dry run writes nothing: that is a count, not a guess.
+        assert_eq!(
+            imported_count("rows_ready=5\ndry-run only\n", false),
+            Some(0)
+        );
+        // An applied run that never said it wrote is unknown.
+        assert_eq!(imported_count("rows_ready=5\n", true), None);
+        assert_eq!(imported_count("done written=\n", true), None);
+    }
+
+    #[test]
+    fn the_record_count_is_read_off_the_file_the_step_wrote() {
+        let dir = Scratch::new("records");
+        let file = dir.path.join("ocr.jsonl");
+        std::fs::write(&file, b"{\"ct_id\":1}\n\n{\"ct_id\":2}\n").unwrap();
+        assert_eq!(count_records(&file), Some(2));
+        std::fs::write(&file, b"").unwrap();
+        assert_eq!(count_records(&file), Some(0));
+        // A jsonl the run never wrote is unknown, never read as zero cards.
+        assert_eq!(count_records(&dir.path.join("missing.jsonl")), None);
+    }
+
+    #[test]
+    fn the_limit_reaches_every_step_that_has_one() {
+        let mut opts = options(true);
+        opts.limit = Some(50);
+        let steps = plan(&opts, 4, &["X".to_string()], 2);
+        assert_eq!(steps.len(), 6);
+        for step in &steps {
+            let joined = step.args.join(" ");
+            assert!(joined.contains("--limit 50"), "{}: {joined}", step.label());
+        }
+        // No limit given is no limit passed: the steps run uncut.
+        for step in &planned(false) {
+            assert!(
+                !step.args.iter().any(|arg| arg == "--limit"),
+                "{}",
+                step.label()
+            );
+        }
+    }
+
+    #[test]
+    fn an_unplanned_step_names_nothing_and_writes_no_log() {
+        // The log a child step would have written lives under the run root, so a
+        // step whose list is empty leaves no file behind at all.
+        let steps = plan(&options(true), 0, &[], 0);
+        assert_eq!(names(&steps), vec![STEP_WORKLIST_OCR, STEP_WORKLIST_LAYOUT]);
+        // The two internal steps of that plan still carry their arguments.
+        assert_eq!(
+            step_for(&steps, STEP_WORKLIST_OCR).args[0..4],
+            ["--mode", "full", "--out", "/run/nightly/worklist-ocr.csv"]
+        );
+        assert_eq!(
+            step_for(&steps, STEP_WORKLIST_LAYOUT).args,
+            ["--out", "/run/nightly/worklist-layout.txt"]
+        );
+    }
+
+    /// A run-root directory that goes back the way it came: `Drop` runs on a
+    /// panicking assertion too, so a failed test leaves nothing under TMPDIR.
+    struct Scratch {
+        path: PathBuf,
+    }
+
+    impl Scratch {
+        fn new(kind: &str) -> Self {
+            let stamp = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |since| since.as_nanos());
+            let path = std::env::temp_dir().join(format!(
+                "newset-nightly-{kind}-{}-{stamp}",
+                std::process::id()
+            ));
+            std::fs::create_dir_all(&path).unwrap();
+            Self { path }
+        }
+    }
+
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.path);
+        }
+    }
+}

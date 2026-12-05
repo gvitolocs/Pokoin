@@ -14,6 +14,8 @@ pub const USAGE: &str = concat!(
     "       pokoin-newset artists [--ocr-jsonl FILE]... [--from-table] \
      [--set NAME]... [--limit N] [--apply]\n",
     "       pokoin-newset report [--set NAME]... [--since YYYY-MM-DD] [--json]\n",
+    "       pokoin-newset nightly --run-root DIR [--repo DIR] [--python PATH] \
+     [--device cpu|gpu] [--limit N] [--apply]\n",
     "\n",
     "worklist ocr  writes the nine-column CSV scripts/western-gpu-ocr.py --csv\n",
     "              reads. --mode full is western/american/french singles never\n",
@@ -29,6 +31,17 @@ pub const USAGE: &str = concat!(
     "              marketplace_card_ocr. Writes nothing without --apply.\n",
     "report      per-set readiness counts; exit 1 when a single has neither an\n",
     "              artist nor an artist note.\n",
+    "nightly     the whole queue in one run: the OCR work list, the OCR over it,\n",
+    "              that jsonl's import, the artists it implies and the artwork\n",
+    "              layout. Every file it writes — the two lists, the jsonl, one log\n",
+    "              per step — goes under --run-root. --repo is the checkout scripts/\n",
+    "              lives in (the current directory) and --python its interpreter\n",
+    "              (python3). --device is the OCR script's own and it carries the\n",
+    "              layout pass too (cpu asks that script for --no-gpu), because a\n",
+    "              nightly must not want the GPU the Qwen load holds. A step that\n",
+    "              exits non-zero stops the steps after it in its\n",
+    "              own chain — the layout list never waits on an OCR run — and the\n",
+    "              run ends non-zero naming it. Writes nothing without --apply.\n",
     "\n",
     "--limit N cuts the printed work list after ordering (0 is no cut).\n",
     "The database URL comes from the environment (MARKETPLACE_WRITER_DATABASE_URL,\n",
@@ -81,6 +94,16 @@ pub enum Command {
         since: NaiveDate,
         json: bool,
     },
+    /// The whole queue in one run; every option it has is described by
+    /// `crate::nightly`, which turns it into the steps.
+    Nightly {
+        run_root: PathBuf,
+        repo: PathBuf,
+        python: PathBuf,
+        device: String,
+        limit: Option<i64>,
+        apply: bool,
+    },
 }
 
 impl Command {
@@ -92,12 +115,15 @@ impl Command {
             Self::WorklistLayout { .. } => "worklist-layout",
             Self::Artists { .. } => "artists",
             Self::Report { .. } => "report",
+            Self::Nightly { .. } => "nightly",
         }
     }
 
     pub fn writes(&self) -> bool {
         match self {
-            Self::WorklistOcr { apply, .. } | Self::Artists { apply, .. } => *apply,
+            Self::WorklistOcr { apply, .. }
+            | Self::Artists { apply, .. }
+            | Self::Nightly { apply, .. } => *apply,
             _ => false,
         }
     }
@@ -119,6 +145,15 @@ fn looks_like_url(token: &str) -> bool {
 fn parse_date(value: &str) -> Result<NaiveDate, String> {
     NaiveDate::parse_from_str(value.trim(), "%Y-%m-%d")
         .map_err(|_| format!("--since needs YYYY-MM-DD, got {value}"))
+}
+
+/// The two devices `scripts/western-gpu-ocr.py --device` accepts, spelled as it
+/// spells them: the value goes to the child unchanged.
+fn parse_device(value: &str) -> Result<String, String> {
+    match value.trim() {
+        "cpu" | "gpu" => Ok(value.trim().to_string()),
+        other => Err(format!("--device is cpu or gpu, got {other}")),
+    }
 }
 
 /// The default report window: the last 60 days, as the brief defines it.
@@ -258,6 +293,37 @@ pub fn parse(argv: Vec<String>) -> Result<Command, String> {
                 None => default_since(chrono::Utc::now().date_naive()),
             };
             Ok(Command::Report { sets, since, json })
+        }
+        "nightly" => {
+            // The defaults are the nightly stage's own: this checkout's scripts,
+            // the interpreter on PATH, and the CPU, because a nightly that wanted
+            // the 7900 XTX would queue behind Qwen every morning.
+            let (mut run_root, mut repo, mut python) =
+                (None, PathBuf::from("."), PathBuf::from("python3"));
+            let (mut device, mut limit, mut apply) = ("cpu".to_string(), None, false);
+            while let Some(word) = words.next() {
+                match word.as_str() {
+                    // `pokoin-newset nightly --help` is how the nightly stage's own
+                    // options are read, so it prints them instead of refusing.
+                    "--help" | "-h" => return Ok(Command::Help),
+                    "--run-root" => run_root = Some(PathBuf::from(needed(word, words.next())?)),
+                    "--repo" => repo = PathBuf::from(needed(word, words.next())?),
+                    "--python" => python = PathBuf::from(needed(word, words.next())?),
+                    "--device" => device = parse_device(needed(word, words.next())?)?,
+                    "--limit" => limit = parse_limit(word, needed(word, words.next())?)?,
+                    "--apply" => apply = true,
+                    other => return Err(format!("unknown flag for nightly: {other}")),
+                }
+            }
+            let run_root = run_root.ok_or("nightly needs --run-root DIR")?;
+            Ok(Command::Nightly {
+                run_root,
+                repo,
+                python,
+                device,
+                limit,
+                apply,
+            })
         }
         other => Err(format!(
             "unknown command {other}\n\n{USAGE}\nhint: did you mean 'lane exec {NAME} {other}'?"
@@ -444,6 +510,86 @@ mod tests {
                 "{error}"
             );
         }
+    }
+
+    #[test]
+    fn nightly_needs_a_run_root_and_defaults_the_rest() {
+        let error = parse(words(&["nightly"])).unwrap_err();
+        assert!(error.contains("nightly needs --run-root"), "{error}");
+        match parse(words(&["nightly", "--run-root", "/run/nightly"])).unwrap() {
+            Command::Nightly {
+                run_root,
+                repo,
+                python,
+                device,
+                limit,
+                apply,
+            } => {
+                assert_eq!(run_root, PathBuf::from("/run/nightly"));
+                assert_eq!(repo, PathBuf::from("."), "the current directory");
+                assert_eq!(python, PathBuf::from("python3"));
+                assert_eq!(device, "cpu", "a nightly must not want the GPU");
+                assert_eq!(limit, None);
+                assert!(!apply);
+            }
+            other => panic!("{other:?}"),
+        }
+        // Only --run-root has no default, so a plan can be read from one line.
+        assert!(USAGE.contains("nightly --run-root DIR"));
+        // The stage's own options are readable from the binary it is run with.
+        assert_eq!(parse(words(&["nightly", "--help"])).unwrap(), Command::Help);
+        assert_eq!(
+            parse(words(&["nightly", "--run-root", "/x", "-h"])).unwrap(),
+            Command::Help
+        );
+    }
+
+    #[test]
+    fn nightly_keeps_the_repository_the_python_and_the_device() {
+        let parsed = parse(words(&[
+            "nightly",
+            "--run-root",
+            "/run/2026-12-05/newset",
+            "--repo",
+            "/srv/pokoin-web",
+            "--python",
+            "/home/nez/venv/bin/python",
+            "--device",
+            "gpu",
+            "--limit",
+            "400",
+            "--apply",
+        ]))
+        .unwrap();
+        match parsed {
+            Command::Nightly {
+                ref run_root,
+                ref repo,
+                ref python,
+                ref device,
+                limit,
+                apply,
+            } => {
+                assert_eq!(run_root, &PathBuf::from("/run/2026-12-05/newset"));
+                assert_eq!(repo, &PathBuf::from("/srv/pokoin-web"));
+                assert_eq!(python, &PathBuf::from("/home/nez/venv/bin/python"));
+                assert_eq!(device, "gpu");
+                assert_eq!(limit, Some(400));
+                assert!(apply);
+                assert!(parsed.writes());
+            }
+            other => panic!("{other:?}"),
+        }
+        let error = parse(words(&["nightly", "--run-root", "/x", "--device", "tpu"])).unwrap_err();
+        assert!(error.contains("--device is cpu or gpu"), "{error}");
+        let error = parse(words(&["nightly", "--run-root", "/x", "--nope"])).unwrap_err();
+        assert!(error.contains("unknown flag for nightly"), "{error}");
+        assert_eq!(
+            parse(words(&["nightly", "--run-root", "/x"]))
+                .unwrap()
+                .summary_key(),
+            "nightly"
+        );
     }
 
     #[test]
