@@ -65,8 +65,16 @@ id = "stripe-webhook-fulfillment"
 name = "Stripe reports payment and the order is fulfilled"
 money = true
 entry = []
-proof = ["pokoin-rust/crates/commerce/tests/firestore_flow.rs::versioned_paid_webhook_preserves_discount_economics_and_consumes_integer_pkn", "pokoin-rust/crates/commerce/tests/firestore_flow.rs::a_paid_report_on_an_ended_unversioned_order_leaves_its_discount_with_the_buyer", "pokoin-rust/crates/commerce/tests/firestore_flow.rs::a_paid_report_after_an_unversioned_discount_release_leaves_it_with_the_buyer", "pokoin-rust/crates/commerce/tests/firestore_flow.rs::a_paid_report_consumes_an_unversioned_held_discount", "pokoin-rust/crates/commerce/tests/firestore_flow.rs::a_paid_report_consumes_an_unversioned_discount_whose_release_was_never_recorded", "pokoin-rust/crates/commerce/tests/firestore_flow.rs::a_versioned_order_that_ended_answers_a_paid_report_with_a_conflict", "pokoin-rust/crates/commerce/tests/firestore_flow.rs::a_versioned_order_that_has_not_ended_accepts_the_same_paid_report", "pokoin-rust/crates/commerce/tests/firestore_flow.rs::a_failed_stripe_event_releases_its_claim_so_the_retry_runs", "pokoin-rust/crates/commerce/tests/firestore_flow.rs::an_abandoned_stripe_claim_is_handled_again"]
+proof = ["pokoin-rust/crates/commerce/tests/firestore_flow.rs::versioned_paid_webhook_preserves_discount_economics_and_consumes_integer_pkn", "pokoin-rust/crates/commerce/tests/firestore_flow.rs::a_paid_report_on_an_ended_unversioned_order_leaves_its_discount_with_the_buyer", "pokoin-rust/crates/commerce/tests/firestore_flow.rs::a_paid_report_after_an_unversioned_discount_release_leaves_it_with_the_buyer", "pokoin-rust/crates/commerce/tests/firestore_flow.rs::a_paid_report_consumes_an_unversioned_held_discount", "pokoin-rust/crates/commerce/tests/firestore_flow.rs::a_paid_report_consumes_an_unversioned_discount_whose_release_was_never_recorded", "pokoin-rust/crates/commerce/tests/firestore_flow.rs::a_versioned_order_that_ended_answers_a_paid_report_with_a_conflict", "pokoin-rust/crates/commerce/tests/firestore_flow.rs::a_versioned_order_that_has_not_ended_accepts_the_same_paid_report", "pokoin-rust/crates/commerce/tests/firestore_flow.rs::a_failed_stripe_event_releases_its_claim_so_the_retry_runs", "pokoin-rust/crates/commerce/tests/firestore_flow.rs::an_abandoned_stripe_claim_is_handled_again", "pokoin-rust/crates/commerce/tests/firestore_flow.rs::pkn_top_up_completed_but_unpaid_credits_nothing", "pokoin-rust/crates/commerce/tests/firestore_flow.rs::pkn_top_up_paid_credits_once", "pokoin-rust/crates/commerce/tests/firestore_flow.rs::pkn_top_up_async_success_credits_once_after_an_unpaid_completed"]
 status = "proved"
+
+[[flow]]
+id = "stripe-connect-onboarding"
+name = "Seller starts Stripe Connect onboarding and returns to Pokoin"
+money = true
+entry = ["market/src/api.js"]
+proof = ["pokoin-rust/crates/commerce/src/handlers/stripe.rs::connect_onboard_keeps_an_allowed_return_url", "pokoin-rust/crates/commerce/src/handlers/stripe.rs::connect_onboard_replaces_a_foreign_return_url", "pokoin-rust/crates/commerce/src/handlers/stripe.rs::connect_onboard_replaces_a_non_https_url"]
+status = "partial"
 
 [[flow]]
 id = "cart-sync"

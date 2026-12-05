@@ -3402,7 +3402,9 @@ pub async fn create_order_checkout_session(
             state.now_ms(),
         );
 
-        let session = stripe.create_checkout_session(form).await?;
+        let session = stripe
+            .create_checkout_session(form, &format!("order_checkout:{order_id}"))
+            .await?;
         let session_id = session
             .get("id")
             .and_then(Value::as_str)
