@@ -143,7 +143,7 @@ select 'pokoin_newset_writer' as role,
        (select rolsuper from pg_roles where rolname = 'pokoin_newset_writer') as superuser,
        (select rolconnlimit from pg_roles where rolname = 'pokoin_newset_writer') as connection_limit,
        (select rolpassword is null from pg_roles where rolname = 'pokoin_newset_writer') as no_password_yet,
-       pg_has_role('pokoin_newset_writer', current_database(), 'CONNECT') as can_connect,
+       has_database_privilege('pokoin_newset_writer', current_database(), 'CONNECT') as can_connect,
        (select string_agg(c.oid::regclass::text, ', ' order by c.oid::regclass::text)
           from pg_class c join pg_namespace n on n.oid = c.relnamespace
          where n.nspname = 'public' and c.relkind in ('r', 'p')
