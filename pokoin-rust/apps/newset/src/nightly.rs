@@ -341,16 +341,21 @@ pub fn summary_line(summary: &Summary) -> String {
     )
 }
 
-/// The records a jsonl holds, counted from the file the step wrote instead of from
-/// what the step printed: the OCR program appends one record per card it opened,
-/// so the file is the count.
-fn count_records(path: &Path) -> Option<usize> {
-    let raw = std::fs::read(path).ok()?;
-    Some(
-        raw.split(|byte| *byte == b'\n')
-            .filter(|line| !line.iter().all(u8::is_ascii_whitespace))
-            .count(),
-    )
+/// The records the OCR file holds that say the card was read: the script writes
+/// `ok: false` for a card it opened and could not OCR, and the artists step reads
+/// only the ones that say it worked. A count of every line would report work the
+/// night did not have.
+fn ok_records(path: &Path) -> usize {
+    artists::jsonl_records(path)
+        .map(|records| records.into_iter().filter(|(_, text)| text.ok).count())
+        .unwrap_or(0)
+}
+
+/// What this run added to the file: its records after the step less its records
+/// before it. The step appends and resumes from the same file, so the file's total
+/// is the book, not the night.
+fn added_records(before: usize, after: usize) -> usize {
+    after.saturating_sub(before)
 }
 
 /// The rows the import put in `marketplace_card_ocr`: its own `done written=N`. A
@@ -598,19 +603,21 @@ async fn execute(options: &Options, summary: &mut Summary) -> Vec<String> {
     let ids = listed_ids(&listed);
     // b: the OCR run over that list. An empty list is not a failure and opens
     // nothing, so the chain after it has nothing to read either.
+    let mut read = 0usize;
     if !ocr_dead && !listed.is_empty() {
-        let before = count_records(&options.jsonl()).unwrap_or(0);
+        let before = ok_records(&options.jsonl());
         match run_child(&ocr_step(options), &options.repo) {
             Ok(()) => {
-                summary.ocr_rows = count_records(&options.jsonl());
-                if summary.ocr_rows.unwrap_or(0) <= before {
+                read = ok_records(&options.jsonl());
+                summary.ocr_rows = Some(added_records(before, read));
+                if read == before {
                     // The script returns before opening `--out` when its resume book
                     // already holds every card on the list: a step that exited 0 and
                     // read nothing. Silent, until the night's report says so.
                     let why = format!(
-                        "newset {STEP_OCR}: {} card(s) listed, {before} record(s) already \
-                         in {} and none added, so the import and the names have nothing new \
-                         to read",
+                        "newset {STEP_OCR}: {} card(s) listed, {before} readable record(s) \
+                         already in {} and none added, so the import and the names have \
+                         nothing new to read",
                         listed.len(),
                         string(&options.jsonl()),
                     );
@@ -624,10 +631,9 @@ async fn execute(options: &Options, summary: &mut Summary) -> Vec<String> {
             }
         }
     }
-    // c and d: the import feeds the artist book, and both read the same jsonl. A
-    // run that produced no record has nothing for either of them to read.
-    let records = summary.ocr_rows.unwrap_or(0);
-    if !ocr_dead && records > 0 {
+    // c and d: the import feeds the artist book, and both read the whole jsonl —
+    // what the file holds, not only what this run added to it.
+    if !ocr_dead && read > 0 {
         let step = import_step(options);
         match run_child(&step, &options.repo) {
             Ok(()) => summary.imported = imported_count(&read_log(&step.log), options.apply),
@@ -958,15 +964,25 @@ mod tests {
     }
 
     #[test]
-    fn the_record_count_is_read_off_the_file_the_step_wrote() {
+    fn the_record_count_reads_the_file_and_only_the_records_that_read_a_card() {
         let dir = Scratch::new("records");
         let file = dir.path.join("ocr.jsonl");
-        std::fs::write(&file, b"{\"ct_id\":1}\n\n{\"ct_id\":2}\n").unwrap();
-        assert_eq!(count_records(&file), Some(2));
-        std::fs::write(&file, b"").unwrap();
-        assert_eq!(count_records(&file), Some(0));
-        // A jsonl the run never wrote is unknown, never read as zero cards.
-        assert_eq!(count_records(&dir.path.join("missing.jsonl")), None);
+        let lines = [
+            r#"{"ct_id":1,"ok":true,"text":"Illus. Kouki Saitou"}"#,
+            r#"{"ct_id":2,"ok":false,"text":""}"#,
+            r#"{"ct_id":3,"ok":true,"text":"Illus. Atsuko Nishida"}"#,
+            "not json at all",
+            r#"{"text":"a row the artists step cannot key"}"#,
+        ];
+        std::fs::write(&file, format!("{}\n", lines.join("\n"))).unwrap();
+        assert_eq!(ok_records(&file), 2);
+        // A file the run never wrote holds no readable record, which is a count and
+        // not an unknown: the step ran, and it read nothing.
+        assert_eq!(ok_records(&dir.path.join("missing.jsonl")), 0);
+        // The night is what the step added, so a resumed jsonl is not tonight's work.
+        assert_eq!(added_records(2, 5), 3);
+        assert_eq!(added_records(5, 5), 0);
+        assert_eq!(added_records(5, 4), 0);
     }
 
     #[test]
