@@ -208,6 +208,90 @@ pub(crate) fn apply_tile_quote(rows: &mut [Value], quotes: &[Value]) {
         }
     }
 }
+/// The batch quote group, as `marketplace_tile_quote` names its columns and as a
+/// tile names its keys. One list so the live read and the answer cannot drift.
+const TILE_QUOTE_FIELDS: [(&str, &str); 9] = [
+    ("ask_listing_id", "askListingId"),
+    ("ask_price_pkn", "askPricePkn"),
+    ("ask_condition", "askCondition"),
+    ("ask_language", "askLanguage"),
+    ("offers", "offers"),
+    ("bid_pkn", "bidPkn"),
+    ("bids", "bids"),
+    ("bid_condition", "bidCondition"),
+    ("bid_language", "bidLanguage"),
+];
+/// Whether the live read produced this card's quote group. [`apply_tile_quote`]
+/// drops a null, so any group key on the row proves the read succeeded; its
+/// absence is a failed read or a card with no book, and neither may be rendered
+/// as the zeros of "no listings".
+fn has_tile_quote(row: &Value) -> bool {
+    TILE_QUOTE_FIELDS
+        .iter()
+        .any(|(snake, _)| row.get(*snake).is_some_and(|v| !v.is_null()))
+}
+/// One live quote field in the shape a rail tile already carries: a facet the
+/// listing does not name is the empty string, a count without offers is 0 and a
+/// price nobody asked is null.
+fn tile_quote_field(row: &Value, key: &str) -> Value {
+    let live = row.get(key).filter(|v| !v.is_null());
+    match key {
+        "ask_price_pkn" | "bid_pkn" => live.cloned().unwrap_or(Value::Null),
+        "offers" | "bids" => live.cloned().unwrap_or(json!(0)),
+        _ => json!(text(row, &[key])),
+    }
+}
+/// A tile for a card the read model has never stamped: the same projection the
+/// card page runs over the live candidate row, plus the rail's `vt`. `langScans`
+/// needs nothing here — `react_record` forwards `lang_scans` itself.
+fn live_tile(row: &Value) -> Value {
+    let mut card = pokoin_catalog::react_record(row);
+    let theme = crate::visual_theme::visual_theme(
+        row.get("visual_theme_row").unwrap_or(&Value::Null),
+        &text(row, &["art_shade"]),
+        &text(row, &["current_artwork_identity"]),
+    );
+    if let Some(pack) = crate::visual_theme::pack_visual_theme(&theme) {
+        card["vt"] = json!(pack);
+    }
+    card
+}
+/// The `cards` of [`card_tiles`]: every requested id the live read knows, in the
+/// requested order. A card on a homepage rail keeps its prebuilt payload — the
+/// sold-day roll, the trend and the price source only the rails script writes —
+/// and a card the read model never stamped is built from its live candidate row
+/// instead, so it stops reading "No offers" forever. The quote is the live read's
+/// for every emitted card, replacing the stamp the payload was built with. Only
+/// the Pokemon catalog has the read model, so another game keeps answering from
+/// its payload rows alone.
+fn tile_cards(
+    ids: &[i64],
+    payload: &HashMap<String, Value>,
+    meta: &[Value],
+    game: &str,
+) -> Vec<Value> {
+    let live: HashMap<String, &Value> = meta
+        .iter()
+        .map(|row| (text(row, &["card_id"]), row))
+        .collect();
+    let mut cards = Vec::new();
+    for id in ids {
+        let key = id.to_string();
+        let row = live.get(&key).copied().filter(|_| game == "pokemon");
+        let mut card = match (payload.get(&key), row) {
+            (Some(card), _) => card.clone(),
+            (None, Some(row)) => live_tile(row),
+            (None, None) => continue,
+        };
+        if let Some(row) = row.filter(|row| has_tile_quote(*row)) {
+            for (snake, camel) in TILE_QUOTE_FIELDS {
+                card[camel] = tile_quote_field(row, snake);
+            }
+        }
+        cards.push(card);
+    }
+    cards
+}
 async fn optional_rows(
     pool: &PgPool,
     table: &str,
@@ -263,7 +347,11 @@ pub async fn card_tiles(State(state):State<AppState>,headers:HeaderMap,uri:axum:
   if let Some(scans)=scans.get(&id){card["langScans"]=json!(scans)}
   (id,card)
  }).collect();
- response(StatusCode::OK,json!({"source":"pi","cards":ids.iter().filter_map(|id|by_id.get(&id.to_string())).collect::<Vec<_>>()}),"public, max-age=30, s-maxage=120")
+    response(
+        StatusCode::OK,
+        json!({"source":"pi","cards":tile_cards(&ids,&by_id,&meta,&game)}),
+        "public, max-age=30, s-maxage=120",
+    )
 }
 pub async fn card_page(State(state):State<AppState>,headers:HeaderMap,uri:axum::http::Uri)->Response{
 
@@ -521,6 +609,153 @@ async fn neighbors(pool:&PgPool,set:&str,id:i64,radius:i64)->Result<Vec<(i64,i64
         assert!(card.get("askListingId").is_none() && card.get("bidPkn").is_none());
         assert_eq!(card["id"], json!("668126"));
         assert_eq!(card["name"], json!("Levincia"));
+    }
+    #[test]
+    fn a_rail_tile_keeps_its_payload_and_takes_the_live_quote() {
+        // The rails stamped this tile up to five minutes ago; the answer shows the
+        // quote this request just read and keeps everything only the payload has.
+        let mut stamped = pokoin_catalog::react_record(&json!({
+            "card_id":"220354","name":"Marill","set_name":"Aquapolis",
+            "ask_listing_id":"ct-stale","ask_price_pkn":400,"ask_condition":"G",
+            "ask_language":"EN","offers":9,"bid_pkn":380,"bids":4,
+            "bid_condition":"G","bid_language":"EN","trend_pct":-2.5
+        }));
+        stamped["salesDay"] = json!("2026-12-04");
+        stamped["dailySoldQty"] = json!(3);
+        let payload: HashMap<String, Value> =
+            [("220354".to_string(), stamped)].into_iter().collect();
+        let meta = vec![json!({
+            "card_id":"220354","name":"Marill",
+            "ask_listing_id":"ct-live","ask_price_pkn":650,"ask_condition":"NM",
+            "ask_language":"DE","offers":2,"bids":0
+        })];
+        let cards = tile_cards(&[220354], &payload, &meta, "pokemon");
+        assert_eq!(cards.len(), 1);
+        let card = &cards[0];
+        assert_eq!(card["askListingId"], json!("ct-live"));
+        assert_eq!(card["askPricePkn"], json!(650));
+        assert_eq!(card["askCondition"], json!("NM"));
+        assert_eq!(card["askLanguage"], json!("DE"));
+        assert_eq!(card["offers"], json!(2));
+        assert_eq!(card["bids"], json!(0));
+        // The live read has no open buy, so the stale 380 is gone, not kept.
+        assert!(card.get("bidPkn").is_some_and(Value::is_null));
+        assert_eq!(card["bidCondition"], json!(""));
+        assert_eq!(card["bidLanguage"], json!(""));
+        assert_eq!(card["name"], json!("Marill"));
+        assert_eq!(card["set"], json!("Aquapolis"));
+        assert_eq!(card["salesDay"], json!("2026-12-04"));
+        assert_eq!(card["dailySoldQty"], json!(3));
+        assert_eq!(card["trendPct"], json!(-2.5));
+    }
+    #[test]
+    fn a_tile_missing_from_the_read_model_is_built_from_its_live_row() {
+        // Two live offers, no marketplace_card_tiles row: the rail used to answer
+        // nothing at all, so the tile read "No offers" forever.
+        let meta = vec![json!({
+            "card_id":262580,"name":"Pikachu","set_name":"Van Gogh",
+            "lang_scans":"de,es,fr:sv/svsp3/25","art_shade":"#1b2a33",
+            "visual_theme_row":Value::Null,
+            "ask_listing_id":"ct-7","ask_price_pkn":1234.56,"ask_condition":"NM",
+            "ask_language":"EN","offers":3,"bid_pkn":1200,"bids":2,
+            "bid_condition":"NM","bid_language":"EN",
+            "lowest_price_pkn":1234.56,"listed_quantity":3,"has_cardtrader_listing":true
+        })];
+        let payload: HashMap<String, Value> = HashMap::new();
+        let cards = tile_cards(&[262580], &payload, &meta, "pokemon");
+        assert_eq!(cards.len(), 1);
+        let card = &cards[0];
+        assert_eq!(card["id"], json!("262580"));
+        assert_eq!(card["name"], json!("Pikachu"));
+        assert_eq!(card["price"], json!(1234.56));
+        assert_eq!(card["langScans"], json!("de,es,fr:sv/svsp3/25"));
+        assert!(card["vt"].as_str().is_some_and(|v| v.starts_with("v1")));
+        for (_, camel) in TILE_QUOTE_FIELDS {
+            assert!(card.get(camel).is_some(), "{camel} missing");
+        }
+        assert_eq!(card["askListingId"], json!("ct-7"));
+        assert_eq!(card["askPricePkn"], json!(1234.56));
+        assert_eq!(card["offers"], json!(3));
+        // A read model that never had the card invents nothing else either.
+        assert!(card.get("salesDay").is_none());
+        assert!(card.get("priceSource").is_none());
+        assert!(card.get("trendPct").is_none());
+    }
+    #[test]
+    fn a_quoted_tile_with_no_listing_sells_the_empty_shape() {
+        // The read ran and found no ask: counts are 0 and prices null, so the tile
+        // renders the sold form rather than a number nobody is asking.
+        let meta = vec![json!({"card_id":836960,"name":"Charizard","offers":0,"bids":0})];
+        let payload: HashMap<String, Value> = HashMap::new();
+        let cards = tile_cards(&[836960], &payload, &meta, "pokemon");
+        assert_eq!(cards.len(), 1);
+        let card = &cards[0];
+        assert_eq!(card["askListingId"], json!(""));
+        assert_eq!(card["askPricePkn"], Value::Null);
+        assert_eq!(card["askCondition"], json!(""));
+        assert_eq!(card["askLanguage"], json!(""));
+        assert_eq!(card["offers"], json!(0));
+        assert!(card.get("bidPkn").is_some_and(Value::is_null));
+        assert_eq!(card["bids"], json!(0));
+        assert_eq!(card["bidCondition"], json!(""));
+        assert_eq!(card["bidLanguage"], json!(""));
+    }
+    #[test]
+    fn a_failed_quote_read_never_invents_zeros() {
+        // Rows left by a capped read or a missing quote function carry no group,
+        // which is not the same answer as "this card has no listings".
+        let mut stamped = pokoin_catalog::react_record(&json!({
+            "card_id":"220354","ask_listing_id":"ct-stale","ask_price_pkn":400,"offers":9
+        }));
+        stamped["salesDay"] = json!("2026-12-04");
+        let payload: HashMap<String, Value> =
+            [("220354".to_string(), stamped)].into_iter().collect();
+        let meta = vec![
+            json!({"card_id":220354,"name":"Marill"}),
+            json!({"card_id":836960,"name":"Charizard"}),
+        ];
+        let cards = tile_cards(&[220354, 836960], &payload, &meta, "pokemon");
+        assert_eq!(cards.len(), 2);
+        assert_eq!(cards[0]["askListingId"], json!("ct-stale"));
+        assert_eq!(cards[0]["askPricePkn"], json!(400));
+        assert_eq!(cards[0]["offers"], json!(9));
+        assert_eq!(cards[0]["salesDay"], json!("2026-12-04"));
+        for (_, camel) in TILE_QUOTE_FIELDS {
+            assert!(cards[1].get(camel).is_none(), "{camel} invented");
+        }
+        assert_eq!(cards[1]["name"], json!("Charizard"));
+    }
+    #[test]
+    fn tiles_answer_in_request_order_and_drop_an_id_nobody_knows() {
+        let rail = pokoin_catalog::react_record(&json!({"card_id":"1","name":"One"}));
+        let payload: HashMap<String, Value> = [("1".to_string(), rail)].into_iter().collect();
+        let meta = vec![
+            json!({"card_id":2,"name":"Two"}),
+            json!({"card_id":1,"name":"One","offers":1}),
+        ];
+        let cards = tile_cards(&[3, 2, 1], &payload, &meta, "pokemon");
+        assert_eq!(
+            cards.iter().map(|c| text(c, &["id"])).collect::<Vec<_>>(),
+            vec!["2".to_string(), "1".to_string()]
+        );
+        // 3 is in neither source, 2 is live-only and unquoted, 1 takes the live 1.
+        assert!(cards[0].get("offers").is_none());
+        assert_eq!(cards[1]["offers"], json!(1));
+        assert_eq!(cards[1]["askListingId"], json!(""));
+    }
+    #[test]
+    fn another_game_still_answers_only_from_its_read_model() {
+        // Only Pokemon has the tile read model and the batch quote read, so another
+        // game keeps answering from its stamped payload rows and nothing else.
+        let rail = json!({"id":"9","name":"Sol Ring"});
+        let mut payload: HashMap<String, Value> = HashMap::new();
+        payload.insert("9".to_string(), rail.clone());
+        let meta = vec![
+            json!({"card_id":9,"name":"Sol Ring","offers":2}),
+            json!({"card_id":10,"name":"Black Lotus"}),
+        ];
+        let cards = tile_cards(&[9, 10], &payload, &meta, "magic");
+        assert_eq!(cards, vec![rail]);
     }
 }
 
