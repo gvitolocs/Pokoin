@@ -55,8 +55,9 @@ Read `node_modules/solid-js/CHEATSHEET.md` before writing Solid code. The
 ### Rollout and rollback (historical)
 - The coexistence switch (`?ui=solid` / `?ui=react`, localStorage `pokoin.ui`, the canary in
   `solid/owned-routes.json`, the `pokoin.ui.once` handoff) is gone with the React UI.
-- Rollback is a Cloudflare version rollback (`wrangler versions deploy <previous>@100%`,
-  docs/WEB_HOST.md); there is no React build to fall back to.
+- Rollback is a Cloudflare version rollback (`scripts/with-cf-env wrangler versions deploy
+  <previous>@100%` — a nezopt shell does not carry the Cloudflare variables, so `with-cf-env`
+  loads them for that one command; docs/WEB_HOST.md); there is no React build to fall back to.
 
 ## Phase I — React removed (2026-10-11)
 - [x] The React UI is deleted: `market/src/pages`, `market/src/components`, the root `.jsx`

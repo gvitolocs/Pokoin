@@ -17,12 +17,17 @@ scripts/publish-web.sh                         # git archive origin/main, build,
 scripts/publish-web.sh --promote <version-id>  # wrangler versions deploy <id>@100%
 ```
 
-Do not run `wrangler versions upload` on a bare `build-web.sh` output: without
-`scripts/carry-web-release-chunks.mjs` the upload lacks the previous release's chunks,
-and pages blank for a minute or two after the deploy.
+A shell on nezopt does not carry the Cloudflare variables any more, so every `wrangler`
+command a person runs goes through `scripts/with-cf-env`, which loads
+`~/.config/pokoin/cloudflare.env` for that one command (`scripts/publish-web.sh` loads them
+itself, so the steps it runs need no wrapper).
+
+Do not run `scripts/with-cf-env wrangler versions upload` on a bare `build-web.sh`
+output: without `scripts/carry-web-release-chunks.mjs` the upload lacks the previous
+release's chunks, and pages blank for a minute or two after the deploy.
 
 Rollback: `scripts/publish-web.sh --promote <previous version>`
-(`wrangler deployments list --name pokoin-web` shows the history).
+(`scripts/with-cf-env wrangler deployments list --name pokoin-web` shows the history).
 Every promote prints `publish-web: N of M retained versions were uploaded through the gate`;
 a version id this host never recorded is still promoted with a warning while that list cannot
 be read or `N < M`, and once `N = M` — every retained version went through the CI gate — such an

@@ -333,8 +333,9 @@ does not gunzip on the request. Lookup is a binary search — no KV and no Oracl
 on the Worker path. 302s set `Cache-Control` / `s-maxage` and Workers Caching is
 on. Unknown ids **404** with `no-store`. Vercel origin fallback is a 302 to
 `/marketplace/en/cards/{id}` (SPA), not `marketplace-card-shortlink` on Oracle. Refresh the map with
-`scripts/dump-shortlink-slugs.sh` then redeploy the Worker. Do not `wrangler kv
-bulk put` on the Free plan. `pokoin.com/card-images/*` stays on
+`scripts/dump-shortlink-slugs.sh` then redeploy the Worker. Do not `scripts/with-cf-env wrangler
+kv bulk put` on the Free plan (a nezopt shell does not carry the Cloudflare variables;
+`scripts/with-cf-env` loads them for that one command). `pokoin.com/card-images/*` stays on
 `pokoin-cdn-card-images`. Do not put shortlinks on a third-party REST host. Do not point
 `news.pokoin.com` at these rewrites. `app.pokoin.com` stays DNS-only.
 

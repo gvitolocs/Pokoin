@@ -1,6 +1,6 @@
 # Pokoin Web Host Map (2026-10-04)
 
-Live `pokoin.com` is Cloudflare Workers Static Assets (`pokoin-web`, version `81628312-3650-4644-bce6-53222d643f02` from `origin/main` 8bcdc56, 2026-10-04; previous `623887bb`). `wrangler deployments list --name pokoin-web` is authoritative; each deployment message names its `origin/main` SHA. Numeric short links (`/{id}`, `/{id}/{slug}`) are `_redirects` rules (one per leading digit, 302 to `/marketplace/en/cards/{id}`). There is no Worker script on ordinary page views. The browser calls `https://api.pokoin.com`. Card photos redirect to `cdn.pokoin.com`. The Pi website process is stopped.
+Live `pokoin.com` is Cloudflare Workers Static Assets (`pokoin-web`, version `81628312-3650-4644-bce6-53222d643f02` from `origin/main` 8bcdc56, 2026-10-04; previous `623887bb`). `scripts/with-cf-env wrangler deployments list --name pokoin-web` is authoritative; each deployment message names its `origin/main` SHA. Numeric short links (`/{id}`, `/{id}/{slug}`) are `_redirects` rules (one per leading digit, 302 to `/marketplace/en/cards/{id}`). There is no Worker script on ordinary page views. The browser calls `https://api.pokoin.com`. Card photos redirect to `cdn.pokoin.com`. The Pi website process is stopped.
 
 ## Deploying (2026-10-14)
 
@@ -10,6 +10,10 @@ Publish an exact `origin/main` commit on nezopt with `scripts/publish-web.sh`:
 scripts/publish-web.sh                         # origin/main: build + upload a version (no traffic)
 scripts/publish-web.sh --promote <version-id>  # after checking the printed Version Preview URL
 ```
+
+A shell on nezopt does not carry the Cloudflare variables; `scripts/with-cf-env <command>`
+loads `~/.config/pokoin/cloudflare.env` for the one command. `scripts/publish-web.sh` loads
+that file itself, so steps 5–6 below need no wrapper — a `wrangler` command typed by hand does.
 
 `WRANGLER=~/.npm/_npx/32026684e21afda6/node_modules/.bin/wrangler` picks the cached
 wrangler (default: `wrangler` on PATH, else `npx wrangler@4`). `--build-only [<sha>]` builds
@@ -29,8 +33,8 @@ for a local check. The script does these steps, in this order:
 5. `wrangler versions upload -c wrangler.pokoin-web.jsonc --message "main <sha>"`.
 6. `--promote` runs `wrangler versions deploy <id>@100% --name pokoin-web -y`.
 
-Rollback: `scripts/publish-web.sh --promote <previous version>` (`wrangler deployments
-list --name pokoin-web` shows the history). The older version does not have the newer
+Rollback: `scripts/publish-web.sh --promote <previous version>` (`scripts/with-cf-env wrangler
+deployments list --name pokoin-web` shows the history). The older version does not have the newer
 release's chunks, so tabs opened on the newer release reload through `chunk-reload.js` (below).
 
 ### Why the old chunks ship again
