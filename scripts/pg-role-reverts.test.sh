@@ -137,13 +137,16 @@ docker run -d --name "$ctr" --memory 1g --cpus 1 --network none \
     "$image" >/dev/null
 started=1
 
-# Not pg_isready: the image runs a temporary server while it initialises the cluster and stops it
-# again, so pg_isready answers "accepting connections" a moment before the real server is up, and
-# the first statement of the run then lands in that gap. A query is the only honest readiness probe.
+# Not pg_isready, and not the unix socket: the image runs a temporary server while it initialises the
+# cluster and stops it again, so pg_isready and any socket query answer ready during init — the first
+# statement of the run then lands in the gap and dies on "FATAL: terminating connection due to
+# administrator command". That temporary server listens on no TCP address (listen_addresses=''), while
+# the real one listens on 127.0.0.1 inside the container even with --network none, so this probe goes
+# over TCP: a TCP answer means init is over. A query is still the only honest readiness probe.
 ready=''
 for _ in $(seq 1 120); do
     if printf 'select 1\n' |
-        docker exec -i "$ctr" psql -U pokoin_marketplace -d postgres -XAtq >/dev/null 2>&1; then
+        docker exec -i "$ctr" psql -h 127.0.0.1 -U pokoin_marketplace -d postgres -XAtq >/dev/null 2>&1; then
         ready=1
         break
     fi
@@ -493,7 +496,7 @@ ok '154 applied on pokoin_marketplace'
 # pg_authid (readable by the container superuser, not by the migrator that runs 154) shows that no
 # password has been set yet.
 check 'the nightly role is not superuser and may open two connections' 'f|2' "$(q pokoin_marketplace "
-select (case when rolsuper then 'f' else 't' end) || '|' || rolconnlimit
+select (case when rolsuper then 't' else 'f' end) || '|' || rolconnlimit
   from pg_roles where rolname = 'pokoin_newset_writer'")"
 check 'the nightly role has no password yet' t "$(q pokoin_marketplace "
 select rolpassword is null from pg_authid where rolname = 'pokoin_newset_writer'")"
