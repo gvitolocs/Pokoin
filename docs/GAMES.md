@@ -167,8 +167,9 @@ shows WorkingOnIt. Do not promote a second primary from
 `docker start` the old datadir. Replica `max_connections` must be ≥ the
 nezopt primary (default 100). Cutover 2026-09-12: old Oracle pgdata kept as
 `/srv/pokoin/postgres/pgdata.oracle-20260912T135334Z`. Writer PGDATA moved
-onto NVMe 2026-09-14 (`scripts/install-pokoin-postgres-nvme.sh`), which still names
-host port `:25432`; the container publishes `:25433`
+onto NVMe 2026-09-14; the run that created the container is now the
+record `deploy/ops/nezopt-user/writer-postgres.expected.json`, and it
+publishes `:25433`
 ([POSTGRES_VERSION.md](POSTGRES_VERSION.md)).
 
 ## Raspberry Pi origin
