@@ -13,6 +13,18 @@ rails = SourceFileLoader(
 ).load_module()
 
 
+def _refuse_database(sql="", *_args, **_kwargs):
+    raise AssertionError(
+        "a test reached the database: replace rails.psql_json_lines in this test "
+        f"(sql starts: {str(sql)[:60]})"
+    )
+
+
+# Fail-closed guard: psql_json_lines is the only place sync-marketplace-rails.py
+# starts a subprocess. No test may reach it without installing its own stand-in.
+rails.psql_json_lines = _refuse_database
+
+
 FIXTURE_SET_ALIASES = (
     "storm emeralda",
     "storm emeralda (japanese)",
@@ -573,12 +585,11 @@ class StockQuoteTilePayloadTests(unittest.TestCase):
     def test_sold_median_windows_read_defaults_to_two_months(self):
         # The read covers both 30-day windows and keeps its own statement budget.
         seen = []
-        original = rails.psql_json_lines
         rails.psql_json_lines = lambda sql, timeout=45, required=False: (seen.append((sql, timeout)), [])[1]
         try:
             self.assertEqual(rails.psql_sold_median_windows(), [])
         finally:
-            rails.psql_json_lines = original
+            rails.psql_json_lines = _refuse_database
         sql, timeout = seen[0]
         self.assertEqual(timeout, 60)
         self.assertIn("- (60 - 1)", sql)
@@ -711,8 +722,10 @@ class StockQuoteTilePayloadTests(unittest.TestCase):
             "askLanguage": "DE", "offers": 12, "bidPkn": 9.0,
             "bidCondition": "NM", "bidLanguage": "EN", "bids": 3,
         }}
-        # "9" is already queried (no quote) so this stays hermetic — no psql subprocess.
+        # "9" is already queried (no quote) so the quote read stays off the database.
         rails._QUOTE_CACHE["done"] = {"42", "9"}
+        # tiles_from_cards/rail still stamp the trend, whose read this test wants empty.
+        rails.psql_json_lines = lambda sql, timeout=45, required=False: []
         try:
             cards = [{"card_id": "42", "id": "42"}, {"card_id": "9", "id": "9"}]
             rails.stamp_quote(cards)
@@ -724,6 +737,7 @@ class StockQuoteTilePayloadTests(unittest.TestCase):
             one_rail = rails.rail("spotlight", [{"card_id": "42", "id": "42"}])
             self.assertEqual(one_rail["cards"][0]["bidPkn"], 9.0)
         finally:
+            rails.psql_json_lines = _refuse_database
             rails._QUOTE_CACHE.clear()
 
     def _seed_cache(self, mapping):
@@ -778,13 +792,25 @@ class StockQuoteTilePayloadTests(unittest.TestCase):
 
     def test_tiles_from_cards_and_rail_carry_the_trend(self):
         self._seed_cache({"7": -3.0})
+        # tiles_from_cards/rail also stamp the quote, whose read this test wants empty.
+        rails.psql_json_lines = lambda sql, timeout=45, required=False: []
         try:
             tiles = rails.tiles_from_cards([{"card_id": "7", "id": "7", "name": "Pikachu"}])
             self.assertEqual(tiles[0]["payload"]["trendPct"], -3.0)
             one_rail = rails.rail("spotlight", [{"card_id": "7", "id": "7"}])
             self.assertEqual(one_rail["cards"][0]["trendPct"], -3.0)
         finally:
+            rails.psql_json_lines = _refuse_database
             rails._TREND_CACHE.clear()
+
+
+class DatabaseGuardTests(unittest.TestCase):
+    def test_psql_json_lines_outside_a_stand_in_raises(self):
+        # The module installs a fail-closed guard over rails.psql_json_lines, so a
+        # test that forgets its own stand-in cannot start a docker/psql subprocess.
+        with self.assertRaises(AssertionError) as ctx:
+            rails.psql_json_lines("select 1")
+        self.assertIn("reached the database", str(ctx.exception))
 
 
 if __name__ == "__main__":
