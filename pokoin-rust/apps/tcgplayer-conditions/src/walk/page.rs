@@ -157,8 +157,8 @@ impl RawWriter {
             .create(true)
             .append(true)
             .open(&path)?;
-        file.write_all(line.as_bytes())?;
-        file.write_all(b"\n")
+        let whole = format!("{line}\n");
+        file.write_all(whole.as_bytes())
     }
 }
 
@@ -230,14 +230,13 @@ pub fn is_history_url(url: &str, product: i64, range: &str) -> bool {
 
 /// The events to wait for: one range's response, oldest of the page's own asks.
 pub fn history_matcher(product: i64, range: &str) -> Matcher {
-    let prefix = history_prefix(product);
-    let needle = format!("range={range}");
+    let range = range.to_string();
     Arc::new(move |event: &Value| {
         let params = &event["params"];
         event["method"].as_str() == Some("Network.responseReceived")
             && params["response"]["url"]
                 .as_str()
-                .is_some_and(|url| url.starts_with(&prefix) && url.contains(&needle))
+                .is_some_and(|url| is_history_url(url, product, &range))
     })
 }
 
