@@ -92,6 +92,9 @@ pub struct Guard {
     pub halt_since: Option<String>,
     pub halt_kind: Option<String>,
     pub last_page_at: Option<String>,
+    /// The product the halt began on, so the test page is the same one (item 10)
+    /// even after a restart.
+    pub halt_product: Option<i64>,
 }
 
 /// Where a halt wait is, from the guard and the clock alone (item 10).
@@ -233,7 +236,8 @@ pub fn halt_at(guard: &Guard) -> Option<Time> {
     time_field(guard.halt_since.as_ref())
 }
 
-/// The last page that went out, if any.
+/// Item 5: a restart inside the gap does not buy a free page, so the walk reads
+/// the last page out of the guard before it opens the next one.
 pub fn last_page_at(guard: &Guard) -> Option<Time> {
     time_field(guard.last_page_at.as_ref())
 }
@@ -368,15 +372,16 @@ pub fn parked(list: &[Product], queue: &Queue, at: Time) -> usize {
 pub fn never_ok(list: &[Product], queue: &Queue) -> usize {
     list.iter()
         .filter(|product| {
-            queue.get(&product.product_id).map_or(true, |entry| {
-                time_field(entry.last_ok_at.as_ref()).is_none()
-            })
+            queue
+                .get(&product.product_id)
+                .is_none_or(|entry| time_field(entry.last_ok_at.as_ref()).is_none())
         })
         .count()
 }
 
 /// Item 14: what the walk would do next, from the files alone. `raw` is the
 /// newest raw file and its line count, which the caller reads off the disk.
+#[allow(clippy::too_many_arguments)] // one argument per input the summary reads
 pub fn status_json(
     list: &[Product],
     queue: &Queue,
@@ -396,6 +401,7 @@ pub fn status_json(
         "products": list.len(),
         "due": due_now.len(),
         "nextProduct": due_now.first().map(|product| product.product_id),
+        "nextReason": due_now.first().map(|product| product.reason.clone()),
         "neverOk": never_ok(list, queue),
         "parked": parked(list, queue, at),
         "usedToday": guard.used,
@@ -939,6 +945,7 @@ mod tests {
         assert_eq!(value["products"], json!(3));
         assert_eq!(value["due"], json!(1));
         assert_eq!(value["nextProduct"], json!(1));
+        assert_eq!(value["nextReason"], json!("listed"));
         assert_eq!(value["neverOk"], json!(2));
         assert_eq!(value["parked"], json!(1));
         assert_eq!(value["usedToday"], json!(1));
