@@ -184,8 +184,9 @@ async fn run_artists(
     let plan = artists::plan(&mut db, &mut texts, sets, None, limit, from_table).await?;
     let mut refreshed = 0u8;
     if apply {
-        let inserted = artists::apply(&mut db, &plan).await?;
-        refreshed = artists::refresh_counts(&mut db, inserted).await?;
+        let mut echo = artists::Echo::default();
+        let inserted = artists::apply(&mut db, &plan, &mut echo).await?;
+        refreshed = artists::refresh_counts(&mut db, inserted, &mut echo).await?;
     } else {
         plan.print_would_write();
     }

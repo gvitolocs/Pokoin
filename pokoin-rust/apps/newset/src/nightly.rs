@@ -577,6 +577,43 @@ async fn step_worklist_layout(options: &Options, db: &mut Db) -> Result<usize, S
 /// ct_ids of tonight's list are decided on — see [`artists::keep_only`] — so a
 /// card that has been artist-less since before this night is left for a run that
 /// has actually read it.
+/// What the artist step did: the rows it would write when the night is dry, the writes
+/// themselves when it is not. Its lines are kept in `echo` rather than only shown, so
+/// the caller can file the report of a step that stopped halfway through.
+async fn write_plan(
+    db: &mut Db,
+    plan: &artists::Plan,
+    apply: bool,
+    echo: &mut artists::Echo,
+) -> Result<u8, String> {
+    if !apply {
+        for line in plan.would_write_lines() {
+            echo.say(line);
+        }
+        return Ok(0);
+    }
+    let inserted = artists::apply(db, plan, echo).await?;
+    artists::refresh_counts(db, inserted, echo).await
+}
+
+/// What the artist step files under its own name: the lines it showed on stdout, then
+/// the one summary line the night reads. A morning report is written from this file, and
+/// a step that named nothing but its own counts would not say what it decided.
+fn artist_log_lines(
+    set: &str,
+    echo: &artists::Echo,
+    plan: &artists::Plan,
+    apply: bool,
+    refresh: u8,
+) -> Vec<String> {
+    let mut lines = echo.lines().to_vec();
+    lines.push(format!(
+        "newset artists: set={set} {} refresh={refresh}",
+        plan.summary(apply)
+    ));
+    lines
+}
+
 async fn step_artists(
     options: &Options,
     db: &mut Db,
@@ -595,20 +632,24 @@ async fn step_artists(
         false,
     )
     .await?;
-    let mut refresh = 0u8;
-    if options.apply {
-        let inserted = artists::apply(db, &plan).await?;
-        refresh = artists::refresh_counts(db, inserted).await?;
-    } else {
-        plan.print_would_write();
+    let mut echo = artists::Echo::default();
+    let wrote = write_plan(db, &plan, options.apply, &mut echo).await;
+    let log = options.log(STEP_ARTISTS);
+    match wrote {
+        Ok(refresh) => {
+            for line in artist_log_lines(set, &echo, &plan, options.apply, refresh) {
+                append_log(&log, &line)?;
+            }
+        }
+        // A write that died halfway still said something first: file what it showed and
+        // let the summary line wait for a night that has one.
+        Err(error) => {
+            for line in echo.lines() {
+                append_log(&log, line)?;
+            }
+            return Err(error);
+        }
     }
-    append_log(
-        &options.log(STEP_ARTISTS),
-        &format!(
-            "newset artists: set={set} {} refresh={refresh}",
-            plan.summary(options.apply)
-        ),
-    )?;
     Ok((plan.accepted.len(), plan.notes.len()))
 }
 
@@ -626,11 +667,27 @@ fn ocr_texts(options: &Options) -> HashMap<i64, artists::OcrText> {
     texts
 }
 
+/// Tonight's logs, emptied: a step that does not run tonight must not leave yesterday's
+/// report in the run root, where the morning reads it as this night's.
+const LOGS: [&str; 6] = [
+    STEP_WORKLIST_OCR,
+    STEP_OCR,
+    STEP_IMPORT,
+    STEP_ARTISTS,
+    STEP_WORKLIST_LAYOUT,
+    STEP_LAYOUT,
+];
+
 /// `--run-root`, and nothing else, is where a nightly writes.
 fn prepare(options: &Options) -> Result<(), String> {
     for dir in [&options.run_root, &options.tmp()] {
         std::fs::create_dir_all(dir)
             .map_err(|error| format!("cannot create {}: {error}", dir.display()))?;
+    }
+    for name in LOGS {
+        let path = options.log(name);
+        std::fs::File::create(&path)
+            .map_err(|error| format!("cannot start {}: {error}", path.display()))?;
     }
     Ok(())
 }
@@ -1245,6 +1302,92 @@ mod tests {
             summary_line(&empty),
             "newset nightly: ocr_cards=120 ocr_rows=- imported=- artists_accepted=- \
              artists_noted=- layout_cards=9 apply=true failed=-"
+        );
+    }
+
+    #[test]
+    fn a_run_starts_every_log_empty() {
+        let dir = Scratch::new("logs");
+        let opts = Options {
+            run_root: dir.path.join("nightly"),
+            ..options(true)
+        };
+        std::fs::create_dir_all(&opts.run_root).unwrap();
+        for name in LOGS {
+            std::fs::write(opts.log(name), "yesterday's report\n").unwrap();
+        }
+        prepare(&opts).unwrap();
+        for name in LOGS {
+            assert_eq!(
+                read_log(&opts.log(name)),
+                "",
+                "{name} was not started fresh"
+            );
+        }
+        // The six logs are the six steps of a full night, counted once each: the name
+        // calls are one log however many sets they are, and no step writes a log that
+        // the run never started fresh.
+        let mut planned: Vec<&str> = planned(true).iter().map(|step| step.name).collect();
+        planned.sort();
+        planned.dedup();
+        let mut logs = LOGS.to_vec();
+        logs.sort();
+        assert_eq!(planned, logs);
+    }
+
+    #[test]
+    fn the_artist_step_files_what_it_show() {
+        // A dry night shows the rows it would write. The same lines, in the same order,
+        // are what the step files under its own name, so artists.log says which cards
+        // were named and which were left for a note rather than only how many.
+        let plan = artists::Plan {
+            candidates: 2,
+            accepted: vec![(
+                7,
+                artists::Accepted {
+                    artist: "Kouki Saitou".to_string(),
+                    credit: "Illus. Kouki Saitou".to_string(),
+                    tokens: 3,
+                },
+            )],
+            notes: vec![crate::notes::Note {
+                blueprint_id: 8,
+                facet: crate::notes::FACET_ARTIST,
+                reason: crate::notes::REASON_NO_OCR,
+                detail: "no credit line".to_string(),
+            }],
+            stale_notes: 3,
+            ..Default::default()
+        };
+        let mut dry = artists::Echo::default();
+        for line in plan.would_write_lines() {
+            dry.say(line);
+        }
+        assert_eq!(
+            artist_log_lines("X", &dry, &plan, false, 0),
+            vec![
+                "would insert 7 artist=Kouki Saitou tokens=3 credit=Illus. Kouki Saitou",
+                "would note 8 artist/no_ocr no credit line",
+                "would clear 3 artist notes",
+                "newset artists: set=X candidates=2 accepted=1 noted=1 stale_notes=3 \
+                 apply=false refresh=0",
+            ]
+        );
+        // The applied night files the writer's own lines before its summary: the chunk
+        // report, the notes it wrote, the count refresh.
+        let mut written = artists::Echo::default();
+        written.say("newset artists: inserted 1/1");
+        written.say("newset artists: notes_written=1 notes_cleared=3");
+        written.say("artist counts: refreshed");
+        assert_eq!(
+            artist_log_lines("X", &written, &plan, true, 1),
+            vec![
+                "newset artists: inserted 1/1",
+                "newset artists: notes_written=1 notes_cleared=3",
+                "artist counts: refreshed",
+                "newset artists: set=X candidates=2 accepted=1 noted=1 stale_notes=3 \
+                 apply=true refresh=1",
+            ]
         );
     }
 
