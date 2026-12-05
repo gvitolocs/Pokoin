@@ -1,0 +1,14 @@
+[Unit]
+Description=Weekly restore verify: newest pg_dump (row counts), in a throwaway container on mybook
+After=network-online.target docker.service
+OnFailure=pokoin-notify@%n.service
+
+[Service]
+Type=oneshot
+EnvironmentFile=%h/.config/pokoin/backup.env
+ExecStartPre=-%h/.local/bin/pokoin-ops hc-ping --unit %n start
+ExecStart=%h/.local/bin/pokoin-ops backup verify
+ExecStartPost=-%h/.local/bin/pokoin-ops hc-ping --unit %n
+Nice=15
+IOSchedulingClass=idle
+TimeoutStartSec=16h
