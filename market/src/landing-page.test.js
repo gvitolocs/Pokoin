@@ -95,6 +95,27 @@ test('lower landing sections render lazily and the hero loops pause off-screen',
   assert.match(read('solid/src/landing/island.jsx'), /whenIdle\(\(\) => \{\s*observer\.disconnect\(\);\s*show\(\);/);
 });
 
+test('the hero art that is not the first paint waits for it', () => {
+  const floats = landing.match(/<img[^>]*class="float-card[^>]*>/g) || [];
+  assert.equal(floats.length, 3);
+  // Decorative cards at the edges of the hero: not needed to paint the fold.
+  for (const img of floats) {
+    assert.match(img, /loading="lazy"/);
+    assert.match(img, /fetchpriority="low"/);
+  }
+  const grid = landing.match(/<div class="binder-grid">[\s\S]*?\n              <\/div>/)?.[0] || '';
+  const slots = grid.match(/<img[\s\S]*?\/>/g) || [];
+  assert.equal(slots.length, 9);
+  // The card under the scan line is the hero's one above-the-fold image; the
+  // rest of the binder loads behind it instead of competing for the bandwidth.
+  assert.equal((grid.match(/fetchpriority="high"/g) || []).length, 1);
+  assert.match(slots[0], /fetchpriority="high"/);
+  assert.doesNotMatch(slots[0], /loading="lazy"/);
+  for (const img of slots.slice(1, 6)) {
+    assert.match(img, /fetchpriority="low"/);
+  }
+});
+
 test('the hero search sits right under the nav, above the headline', () => {
   const copy = landing.match(/<div class="home-hero-copy">[\s\S]*?<div class="button-row hero-ctas">/)?.[0] || '';
   const order = ['data-landing-search', 'class="hero-popular"', 'class="hero-pill"', '<h1 id="hero-heading">', 'class="home-lede"']
