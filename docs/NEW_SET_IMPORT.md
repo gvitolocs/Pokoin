@@ -19,13 +19,15 @@ How to read it:
   command exists; the line says what automation would need.
 - The games are *not* one identical pipeline. Section 2 maps each game to one of
   three families; sections 4–6 are the procedures per family; section 7 lists
-  what only Pokémon has.
+  what only Pokémon has; section 8 is the artist, OCR and artwork-layout
+  pipeline of a new Pokémon set.
 
 Owning docs: [GAMES.md](GAMES.md) (topology, images, Pokémon new printing),
 [MULTIGAME_REIMPORT.md](MULTIGAME_REIMPORT.md) (CardTrader satellites),
 [CARDMARKET_GAMES.md](CARDMARKET_GAMES.md) (Cardmarket-only games),
 [CARDTRADER_DAILY_DUMP.md](CARDTRADER_DAILY_DUMP.md) (nightly run, prices, sold),
 [VERSIONS.md](VERSIONS.md), [STAMPS.md](STAMPS.md), [TCG_ERAS.md](TCG_ERAS.md),
+[ARTWORK_LAYOUT.md](ARTWORK_LAYOUT.md), [CARD_ART.md](CARD_ART.md),
 [RUST_RUNTIME.md](RUST_RUNTIME.md).
 
 ## 1. What already happens without you
@@ -42,7 +44,8 @@ dump, `pokoin-cardtrader-price-cache`, `pokoin-cardtrader-sold`. Stage results
 are in `<run root>/` (`/home/nez/data/pokoin-catalog-refresh/daily/<UTC date>/`).
 A set that CardTrader published today normally arrives that night; the manual
 steps below are for getting it earlier, or for what the night does not do
-(symbols, vocabulary, featured set, Cardmarket-only games). Whether a given
+(symbols, vocabulary, featured set, Cardmarket-only games, and the artist / OCR /
+artwork-layout passes of section 8, which no stage runs yet). Whether a given
 night's run completed is **UNKNOWN** from the repository: read the run root.
 
 Nothing of the search stage is left: it fed Meilisearch, retired 2026-10-03
@@ -101,7 +104,7 @@ SPA and the CDN map it back (GAMES.md).
   argument) and joins `pokoin_pokemon_expansions`, so it indexes the Pokémon
   catalog only. Meilisearch is retired (above), so ignore "Meili" in older docs.
   I did not read the satellite suggest SQL end to end; the live behaviour is
-  that `marketplace-suggest?game=<g>` answers with groups (section 8).
+  that `marketplace-suggest?game=<g>` answers with groups (section 9).
 - Databases are on the nezopt writer and stream to the Pi replica; the public
   API only reads the replica.
 - Palworld and Cyberpunk: MULTIGAME_REIMPORT.md says only "wired in SPA +
@@ -124,8 +127,8 @@ SPA and the CDN map it back (GAMES.md).
 
 ## 3. Facts every game shares
 
-- **Writes happen only on nezopt** (writer Postgres `127.0.0.1:25432`, container
-  `pokoin-marketplace-postgres-15t`; host port `:25432`). Never write the Pi
+- **Writes happen only on nezopt** (writer Postgres `127.0.0.1:25433`, container
+  `pokoin-marketplace-postgres-15t`; host port `:25433`). Never write the Pi
   replica. Never R2 as the image origin. Never Pillow on the Pi.
 - **CardTrader GET only on Oracle** (`ssh pokoin-marketplace`, `130.61.251.250`).
   `pokoin-peer1` gets a Cloudflare 403; the nezopt home IP is rate-limited.
@@ -163,12 +166,15 @@ SPA and the CDN map it back (GAMES.md).
 Order matters; the numbering follows the owning docs (GAMES.md "New CardTrader
 printing", `oracle-marketplace-postgres-workflow.md` "CardTrader Delta Catalog
 Import" in CardVault). Where those two disagree on the writer (GAMES.md: nezopt
-NVMe `:25432`; the workflow: Oracle raw table through a `:15432` tunnel) this
+NVMe `:25433`; the workflow: Oracle raw table through a `:15432` tunnel) this
 document follows GAMES.md, which carries the 2026-09-12/14 topology; the
 workflow wording is older. Confirm before the first apply.
 
 CardVault sources are under `~/Projects/Startup/Pokoin/cardvault/pokemon_card_vault`
 (`cd` there for the Node scripts).
+
+Steps 1–6 put the cards in the catalog. The OCR text, the artist credit and the
+artwork layout of those cards are section 8.
 
 1. **Discovery** — which CardTrader expansion/blueprints are new.
    - Automatic: the 23:00 UTC nightly (section 1).
@@ -275,7 +281,7 @@ CardVault sources are under `~/Projects/Startup/Pokoin/cardvault/pokemon_card_va
     Pack symbol and `catalog-image-cache.json` are repository files:
     `scripts/deploy-web.sh` against the pushed `origin/main` commit, only when
     explicitly instructed ([DEPLOY.md](DEPLOY.md), AGENTS.md).
-12. **Verify** — section 8, then the visual checks the tool cannot do (symbol,
+12. **Verify** — section 9, then the visual checks the tool cannot do (symbol,
     artwork of the version groups, every image of the set).
 
 ## 5. Family B — CardTrader satellites (15 games)
@@ -335,7 +341,7 @@ procedure is written once.
     cards rail are Pokémon-only: `GET /api/marketplace-home/new-cards?game=one_piece`
     returned the Pokémon rail on 2026-11-13. Satellite homes use
     `marketplace-home-page?game=<id>` newest rows, which need nothing.
-11. **Verify** — section 8 with `--game <id>`.
+11. **Verify** — section 9 with `--game <id>`.
 
 ## 6. Family C — Cardmarket-only (9 games)
 
@@ -382,7 +388,7 @@ re-runs the importer for that game.
     `vercel.json`, `image-urls.js`, worker and CDN prefix lists; shipped with
     `scripts/deploy-pokoin-rust.sh` and `scripts/deploy-web.sh`. Also update
     `GAMES` in `scripts/check-new-set.py` (the unit test fails until you do).
-12. **Verify** — section 8 with `--game <id>`.
+12. **Verify** — section 9 with `--game <id>`.
 
 ## 7. What only Pokémon has
 
@@ -397,8 +403,174 @@ re-runs the importer for that game.
 | 480 px thumbnails | yes (2026-10-20 rebuild) | no (416 and 240 seen/documented) |
 | Sold graph writer | Oracle job | `pokoin-cardtrader-sold` (CardTrader games) |
 | Era headings, print flags, artists | yes | no |
+| New-set OCR, artist and artwork-layout pipeline (`pokoin-newset`, section 8) | yes | no (it reads the Pokémon tables) |
 
-## 8. Verification — `scripts/check-new-set.sh`
+## 8. Artists, OCR and artwork layout — `pokoin-newset` (Pokémon)
+
+`pokoin-newset` (`pokoin-rust/apps/newset`) is the part of the pipeline that the
+nightly does not do for a new Pokémon set: read the scans, name the artist from
+the credit line, and record how the artwork is framed. Host: `nezopt`. The
+database URL comes from `MARKETPLACE_WRITER_DATABASE_URL` in the environment,
+never from the command line — an argument that looks like a connection string is
+refused. Every command reads the writer and prints a work list or a count.
+**Nothing touches the database without `--apply`**, and `--apply` checks the
+connection first: it refuses a database that is not `pokoin_marketplace`, and it
+refuses when migration 152 has not been applied, because a pass that writes rows
+it cannot explain is what that table exists to prevent.
+
+| Step | Command | Mode |
+| --- | --- | --- |
+| OCR work list | `pokoin-newset worklist ocr --mode MODE --out FILE [--set NAME]… [--limit N] [--apply]`, MODE = `full` or `footer` | `dry run`; `--apply` writes notes |
+| OCR | `scripts/western-gpu-ocr.py --csv FILE --out ocr.jsonl [--footer-only]`, `--device gpu` or `cpu` | writes the jsonl file, not the database |
+| OCR import | `scripts/import-marketplace-card-ocr.py --jsonl FILE [--apply]` | `dry run`; `--apply` = `WRITES PRODUCTION` |
+| Artists | `pokoin-newset artists --ocr-jsonl FILE… [--from-table] [--set NAME]… [--apply]` | `dry run`; `--apply` = `WRITES PRODUCTION` |
+| Layout work list | `pokoin-newset worklist layout --out FILE [--set NAME]… [--limit N]` | `read-only` |
+| Layout | `scripts/artwork-layout.py --ct-id-file FILE [--apply]` | `dry run`; `--apply` = `WRITES PRODUCTION` |
+| Report | `pokoin-newset report [--set NAME]… [--since YYYY-MM-DD] [--json]` | `read-only` |
+
+`--set` repeats and filters by the catalog set name; `--limit` cuts the printed
+list after ordering (0 is no cut). The work lists are ordered newest import
+first.
+
+### The OCR work list
+
+`worklist ocr` reads the `marketplace_cards` singles (`item_kind` single,
+`product_type` card) joined to `pokoin_pokemon_expansions.nationality` and
+`pokoin_pokemon_blueprints.cdn_object_key`, and writes the nine-column CSV
+`scripts/western-gpu-ocr.py --csv` reads: `expansion_id, expansion, code,
+nationality, card_id, ct_id, name, num, image`, no header (the second column is
+the catalog set name). The `image` column is the basename of the stored scan,
+which is what the OCR program looks up in the leftovers directory.
+
+- `--mode full` takes the **western, american and french** sets whose card has no
+  `marketplace_card_ocr` row. `--mode footer` takes every other nationality —
+  empty and unknown included — whose card has no artist row.
+- A card with no stored picture cannot be handed to the OCR program, so it is
+  left out of the CSV and `--apply` notes it as `ocr / no_picture`. The limit does
+  not cut these: they are not work, they are an explanation.
+- A card whose facet is noted stays off the list, except a `no_ocr` or
+  `no_illus_line` note, which re-lists the card after 30 days. `unknown_name`
+  waits for a person and `no_picture` waits for a scan.
+
+### OCR and its import
+
+`scripts/western-gpu-ocr.py` opens the leftover JPEG of each CSV row and appends
+one jsonl record per card (`ct_id`, `text`, `ok`, `crop`, `junk`, timings).
+`--device gpu` is the default: the 7900 XTX through the ROCm ONNX build.
+`--device cpu` runs the same PP-OCRv5 models on the installed CPU-only
+onnxruntime and tags the records with the CPU engine; that is the path when the
+GPU is held by another job (the VRAM mutex in
+[ARTWORK_LAYOUT.md](ARTWORK_LAYOUT.md)).
+`--footer-only` reads only the bottom strip of the scan, for the Latin `Illus.`
+line of a japanese, chinese or korean print, and requires `--out` so footer
+records never join the canonical text file.
+
+One list is not one pass: the default `--parity even` opens only the even
+`ct_id` of the CSV (`odd` the other half, `all` every row), and a card already in
+the output file is skipped — `--also-done FILE` names further jsonl files whose
+cards count as done. `--footer-only` ignores parity and takes one record per
+`ct_id`.
+
+`scripts/import-marketplace-card-ocr.py --jsonl FILE` counts the rows it would
+write; `--apply` upserts them into `public.marketplace_card_ocr` keyed by
+`card_id`. A record that is not `ok` is skipped, and so is a footer strip — a
+footer record is artist input, not the card's text.
+
+### Artists
+
+`pokoin-newset artists` takes its text from one or more `--ocr-jsonl` files, or
+from `marketplace_card_ocr` with `--from-table`. When one `ct_id` appears twice
+the better record wins: `ok` before not-ok, then the longer text. Candidates are
+the singles with **no row at all** in `marketplace_blueprint_artists`.
+
+The name comes from the credit line, not from a catalog. `src/illus.rs` is the
+port of `parseOcrArtists` in `market/src/ocr-artists.js`: the first
+`Illus.`-shaped token, the capture up to 80 characters, split on `/`, `&`, `,`
+and the word `and`, each part cleaned of set codes, collector numbers and glued
+rules text. A cleaned credit is accepted by the **longest run of its leading
+tokens** (at most four) that the artist book already trusts. A name is trusted
+when at least 3 rows of `marketplace_blueprint_artists` carry it from a source
+that is neither `ocr_illus` (this tool's own output) nor `same_artwork` (CLIP
+copying a neighbour); a one-token name needs 10, which is what keeps the given
+name of a two-word artist out.
+
+`--apply` writes the **book's spelling**, never the OCR text: `artist` and
+`illustrator` both get it, `normalized_artist` gets the folded key,
+`source='ocr_illus'`, `match_reason='ocr_illus_3plus'`, `confidence=0.9`,
+`source_card_id` is the `ct_id`, and `raw_metadata` keeps the credit it read and
+how many tokens the match needed. The insert is `on conflict (blueprint_id) do
+nothing`, so an artist row that already exists is never overwritten. After a
+write it calls `refresh_marketplace_artist_card_counts()`, the same
+denormalization the older OCR fill scripts call.
+
+Every candidate it cannot name gets an `artist` note, and the reason says who
+acts next: `no_picture`, `no_ocr`, `no_illus_line` (text with no credit in it) or
+`unknown_name` — a credit no known name matches, with the cleaned credit in
+`detail` for a person to read.
+
+### Artwork layout
+
+`worklist layout` prints one `ct_id` per line for a single whose
+`marketplace_search_candidates.version` is set and which has no
+`marketplace_leftover_art_layouts` row: the leftovers the framing pass has never
+opened. It writes no notes, so it takes no `--apply`.
+
+`scripts/artwork-layout.py --ct-id-file FILE` reads those leftover JPEGs and
+proposes `bleed`, `window`, `halfart` or `landscape` per card. `--apply` writes
+the per-card row in `public.marketplace_leftover_art_layouts`, the majority
+layout of the leftovers in a CLIP group onto `pokoin_version_sets.art_layout` —
+source `leftover_majority`, or `mixed_majority` when part of the group was
+classified from a scan and `catalog_unanimous` when none of it was — and the
+leftover value onto `marketplace_search_candidates.art_layout`, leftover first. A
+row whose `source` begins with `manual:` is never rewritten by a later pass. The
+rules, the geometry reasons and the incidents are
+[ARTWORK_LAYOUT.md](ARTWORK_LAYOUT.md); the album tile that reads them is
+[CARD_ART.md](CARD_ART.md).
+
+### Pipeline notes
+
+`public.marketplace_card_pipeline_notes`
+(`scripts/sql/152_newset_pipeline_notes.sql`, revert
+`scripts/sql-reverts/152_newset_pipeline_notes.revert.sql`) is one row per
+`(blueprint_id, facet)`. The `blueprint_id` is the `ct_id`, not the public card
+id: this work is blueprint-keyed. The facet is the step — `ocr` and `artist`
+today, `layout` and `cm_link` reserved for the two steps that do not write notes
+yet. `reason` is one of the four fixed words above, `detail` is the short text a
+human needs, `noted_at` is the last run that saw the state. A note is rewritten
+only when its reason or its detail changed, so re-running a pass updates nothing,
+and a moved `noted_at` means the answer changed. Rows cascade with the blueprint,
+an `artist` note disappears the run after the card gains an artist row, and a
+`no_picture` note disappears as soon as the blueprint has a stored key. Without
+the table the read lists still work — every card counts as un-noted — and
+`--apply` refuses.
+
+### Report
+
+`pokoin-newset report` prints one line per set: `singles`, `no-artist`, `noted`
+split by reason, `unnoted`, `empty-row` (an artist row carrying no name),
+`no-ocr-row` (the western sets only, since the OCR pass reads nothing else),
+`no-layout`, `no-version` and `no-cm`. A card counts as linked when a stored
+printing link or a verified link exists, or its blueprint holds exactly one
+Cardmarket product id ([MARKET.md](MARKET.md), "Cardmarket link"). With no `--set` the
+window is the sets imported in the last 60 days; an explicit `--set` reports that
+set however old its last import was. Exit 1 comes from one number, `unnoted`: a
+single with neither an artist nor an artist note means the pipeline stopped
+without saying why.
+
+### Recorded run — Delta Reign, 2026-12-05
+
+`pokoin-newset artists` over the Delta Reign OCR output: **59 candidates, 39
+artists written, 20 noted** — 11 `no_illus_line`, 9 `unknown_name`. Afterwards
+Delta Reign has **20 of 144 singles without an artist**, and all 20 of them carry
+a note, so the report does not block on them and the next pass does not re-read
+them.
+
+**This flow is not wired into the nightly yet.** The wiring of these steps into
+`scripts/run-all-cardtrader-daily.sh` is in progress; that script runs no stage of
+it today, so the commands above are run by hand after the images step (family A,
+step 4) and before the verification of section 9.
+
+## 9. Verification — `scripts/check-new-set.sh`
 
 Read-only; public GETs plus reads of three repository files
 (`market/src/data/suggest-sets.js`, `featured-set.json`,
@@ -430,23 +602,35 @@ What each step does, and for which game:
 | image | one single's JPEG answers 200 `image/*` | yes | yes |
 | thumbnail | `_homepage.webp` answers and is WebP; width asserted = 480 | yes | WebP only, width reported |
 | version set | Pokémon: group id present; others: sample is a member of its name group | yes | yes |
+| artist | every single of the returned page carries a non-empty `artist` or `illustrator`; up to ten without one are named | yes | SKIPPED: the API returns no artist for other games |
+| artwork layout | every single carries a non-empty `artLayout` / `art_layout` | yes | SKIPPED |
+| cardmarket link | first, middle and last single through `/api/cardmarket-matches`; a link that is only a search page is MISSING | yes | yes |
 | search index | sample found by its card name in suggest | yes | yes |
 | set-name suggest | bare set name returns ≥ 1 sampled single (the API ranks sealed products first, so a fresh set can fail here while the name search passes) | yes | yes |
 | local suggest set catalog | slug in `suggest-sets.js` | yes | SKIPPED |
 | symbol | CDN PNG answers; Prize Pack series: bundled file exists; others: 404 → SKIPPED, other errors MISSING | yes | yes |
 | featured set override, new-cards rail | `featured-set.json` names the set; every card of the rail is in it | yes | SKIPPED |
 
-Limits: it samples one card; it cannot see the 25-minute page cache, GPU or
+The three steps of section 8 show up here as coverage, not as commands: `artist`
+and `artwork layout` read every single the catalog page returns through the
+public API, and `cardmarket link` reads three sampled ones. They fail on a set
+whose OCR and artist pass has not been run yet, which is the point — see
+`pokoin-newset report` for the same numbers per set with their reasons.
+
+Limits: the image, version and search steps sample one card, the Cardmarket step
+three; it cannot see the 25-minute page cache, GPU or
 nightly state, release-date order, whether a symbol is a text plate, or whether
 version groups are right. `all OK` is therefore **necessary, not sufficient**;
 the closing `UNVERIFIED` line stays. Do not edit the output to make a set look
 ready.
 
-## 9. Recorded runs (2026-11-13, nezopt, 22:16 UTC)
+## 10. Recorded runs (2026-11-13, nezopt, 22:16 UTC)
 
 Unedited outputs from the day this document was written. They are evidence of
 the tool, not of any set's state later. Delta Reign ends in `MISSING` and exit 1
-on purpose: it is **not ready**, and the output was not altered.
+on purpose: it is **not ready**, and the output was not altered. The `artist`,
+`artwork layout` and `cardmarket link` steps of section 9 do not appear here:
+these runs predate them.
 
 ```text
 Fri Nov 13 22:16:21 UTC 2026
@@ -522,8 +706,17 @@ Reading them:
   a fault between you and the CDN (502), and a checker/API disagreement
   (set-name suggest). Read the line, not just the exit code.
 
-## 10. Not known / not done
+## 11. Not known / not done
 
+- Finding the artist, reading the OCR and stamping the artwork layout of a new
+  Pokémon set: `pokoin-newset` does it today (section 8). It is **not in the
+  nightly yet**, so a fresh set needs those commands by hand.
+- A credit whose name is written only in Japanese characters is not captured:
+  the reader takes the Latin form of the `Illus.` line, so a Japanese credit
+  lands as `no_illus_line` until the footer pass finds a Latin line.
+- Whether the artist rule is right for a name the book holds under two spellings
+  is decided by the vote counts alone (section 8); a name with fewer than 3 real
+  credits is never written, only noted for a person.
 - Writer location wording conflict (GAMES.md vs the CardVault workflow, step 1 of
   family A) — resolve before the first apply.
 - How `search-delta` treats a set whose cards have no `projected_at`:

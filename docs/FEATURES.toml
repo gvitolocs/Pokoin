@@ -352,8 +352,8 @@ status = "partial"
 id = "cardmarket-matches"
 name = "Card page offers Cardmarket matches and outbound redirects"
 money = false
-entry = ["solid/src/pages/Card.jsx", "market/src/cardmarket-matches.js"]
-proof = ["pokoin-rust/crates/external/src/cardmarket.rs", "market/src/cardmarket-matches.test.js"]
+entry = ["solid/src/pages/Card.jsx", "solid/src/components/desk/SilverHead.jsx", "market/src/cardmarket-matches.js", "market/src/api.js"]
+proof = ["pokoin-rust/crates/external/src/cardmarket.rs", "pokoin-rust/crates/external/src/routes/redirects.rs", "market/src/cardmarket-matches.test.js"]
 status = "partial"
 
 [[flow]]
@@ -542,4 +542,12 @@ name = "Card tile shows a stock quote: buy, bid and trend over the art"
 money = true
 entry = ["solid/src/components/CardTile.jsx", "market/src/tile-quote.js", "market/src/cart-offer.js", "market/src/cart-add.js", "market/src/lists.js", "solid/src/pages/Card.jsx", "market/src/card-desk.js", "market/src/price-unit.js", "market/src/identity.js", "market/src/styles.css", "home/home.css", "scripts/sync-marketplace-rails.py", "pokoin-rust/apps/api/src/catalog_api.rs", "pokoin-rust/crates/catalog/src/card.rs", "pokoin-rust/crates/catalog-api/src/shared/react_card.rs", "pokoin-rust/crates/search/src/page.rs"]
 proof = ["market/src/tile-quote.test.js::PH-C051 cheapestAvailableListing is the global cheapest, ignoring facet", "market/src/tile-quote.test.js::PH-C051 Ask: a cheaper CardTrader-live offer becomes a link at its price and facet", "market/src/tile-quote.test.js::PH-C051 Ask: a stamped rail never borrows a median or market price for the Ask (N1)", "market/src/tile-quote.test.js::PH-C051 Ask: a stamped CardTrader link needs its own price, and a facet to be a link (N1/Also)", "market/src/tile-quote.test.js::PH-C051 Ask: a live CardTrader offer with no facet is text, not a link (Also)", "market/src/tile-quote.test.js::PH-C051 Ask: a reserve-only listing is never the ask (N3 client)", "market/src/tile-quote.test.js::PH-C051 trendFromCard only reports a real move and says which facet", "market/src/tile-quote.test.js::PH-C051 trendFromCard needs TREND_MIN_DAYS sold days in EACH window", "market/src/tile-quote.test.js::PH-C051 trendFromCard fails closed when the evidence is absent", "market/src/cart-offer.test.js::a reserve-only listing is not cartAddable, so it is never the ask pick", "market/src/card-desk.test.js::canonicalCondition maps only an exact desk condition code (PH-C051 N5)", "market/src/card-desk.test.js::canonicalLanguage maps only an exact desk language code (PH-C051 N5)", "market/src/stock-quote.test.js", "market/src/lists.home-rails.test.js", "solid/src/components/tiles.test.js::PH-C051: a single-card grid tile becomes a stock quote (ask / bid / trend)", "solid/src/components/tiles.test.js::PH-C051: tile identity survives for search engines and no-script readers", "solid/src/pages/Card.test.js::a deep link honours only a known URL condition / language (PH-C051 N5)", "pokoin-rust/crates/catalog/src/card.rs::quote_tile_bid_and_trend_pass_through_only_when_present", "pokoin-rust/crates/catalog-api/src/shared/react_card.rs::to_react_card_forwards_the_batch_quote_from_the_payload", "pokoin-rust/crates/search/src/page.rs::react_card_forwards_the_batch_quote_and_omits_it_when_absent", "pokoin-rust/apps/api/src/catalog_api.rs::cards_get_the_batch_tile_quote_stamped_once", "pokoin-rust/apps/api/src/catalog_api.rs::non_pokemon_cards_take_cache_prices", "pokoin-rust/apps/api/src/catalog_api.rs::a_failed_quote_read_leaves_tiles_unquoted"]
+status = "partial"
+
+[[flow]]
+id = "new-set-pipeline"
+name = "Operator gives a new set its OCR text, artists and artwork layout"
+money = false
+entry = []
+proof = ["pokoin-rust/apps/newset/tests/newset_flow.rs::the_new_set_flow_lists_writes_notes_and_reports", "pokoin-rust/apps/newset/src/worklist.rs", "pokoin-rust/apps/newset/src/illus.rs", "pokoin-rust/apps/newset/src/artists.rs", "pokoin-rust/apps/newset/src/notes.rs", "pokoin-rust/apps/newset/src/report.rs"]
 status = "partial"

@@ -240,7 +240,7 @@ Mechanics:
 | `dashboard.pokoin.com` DNS | Cloudflare DNS-only CNAME → `00dae56389d2f4d1.vercel-dns-017.com`; Firebase Auth authorized domain | Cloudflare API; identitytoolkit config |
 | API | Pi `pi-home`, native Rust `pokoin-rust-api.service` (`/srv/pokoin/rust/current`; API `127.0.0.1:18082`, public via the Rust edge `:18079` and the Cloudflare tunnel). The Node container `pokoin-oracle-api` is retired. | `systemctl status pokoin-rust-api`, `ss -ltnp` |
 | API reads | `MARKETPLACE_DATABASE_URL` = `127.0.0.1:5432/pokoin_marketplace` — Pi Docker `pokoin-marketplace-postgres-replica`, **hot standby** (`pg_is_in_recovery() = t`) | container env (names/hosts only), psql |
-| API writes (all scan tables) | `MARKETPLACE_WRITER_DATABASE_URL` = `192.168.178.55:25432/pokoin_marketplace` — nezopt Docker `pokoin-marketplace-postgres-15t`, **primary** (`pg_is_in_recovery() = f`) | same |
+| API writes (all scan tables) | `MARKETPLACE_WRITER_DATABASE_URL` = `192.168.178.55:25433/pokoin_marketplace` — nezopt Docker `pokoin-marketplace-postgres-15t`, **primary** (`pg_is_in_recovery() = f`) | same |
 | Replication | nezopt → Pi, streaming async, slot `pokoin_pi_replica` | `pg_stat_replication`, `pg_stat_wal_receiver` |
 | DB role | API connects as `pokoin_marketplace` (owner) for both | env |
 | Phone page | Oracle peer1 (`scan.pokoin.com` A 92.5.153.117), Caddy | `/etc/caddy/Caddyfile` |
@@ -281,7 +281,7 @@ scripts/deploy-web.sh                    # pokoin-web from origin/main (docs/DEP
 | Desk stuck on "Connection lost" | Phone heartbeat not arriving: phone offline or token revoked (`scan_sessions.status`) |
 | Rows never appear on the desk | `GET https://api.pokoin.com/api/scan-stream?batchId=…&after=0` with the bearer; `scan_items.seq` vs stream cursor |
 | `scan.pokoin.com/connect` 404 | Caddy rewrite missing — `grep "rewrite /connect" /etc/caddy/Caddyfile` on peer1 |
-| API 500 on scan routes | `journalctl -u pokoin-rust-api` on the Pi; writer reachable from the Pi (`192.168.178.55:25432`) |
+| API 500 on scan routes | `journalctl -u pokoin-rust-api` on the Pi; writer reachable from the Pi (`192.168.178.55:25433`) |
 
 ## Local development
 

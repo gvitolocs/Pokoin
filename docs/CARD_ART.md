@@ -7,6 +7,8 @@ rails, search results, set grids, and the card desk stay **full card scans**.
 
 Canonical crop math: `market/src/art-cut.js`. Chrome: [CHROME.md](CHROME.md).
 Pipeline / images: [MARKET.md](MARKET.md), [HOME_FIRST_PAINT.md](HOME_FIRST_PAINT.md).
+New set (OCR, artist, artwork layout): [NEW_SET_IMPORT.md](NEW_SET_IMPORT.md),
+section 8.
 Games + **nezopt 15T Pi replica**: [GAMES.md](GAMES.md). JP/CN flags: [PRINT_FLAGS.md](PRINT_FLAGS.md).
 Scan in the visitor's card language (IT/FR/DE/ES/PT, full-card surfaces only): [CARD_LANGUAGE_SCANS.md](CARD_LANGUAGE_SCANS.md).
 
@@ -307,7 +309,8 @@ Rare is not a layout.** **Prize Pack / League Promo set titles are not a
 layout.** Regular ultras in those sets stay one cell with the era art-cut.
 Regular printings stay one cell with the era art-cut. Index covers stay one
 cell. Leftover `art_shade` remains the tile fallback. Pipeline:
-[ARTWORK_LAYOUT.md](ARTWORK_LAYOUT.md).  
+[ARTWORK_LAYOUT.md](ARTWORK_LAYOUT.md); a new set gets its layout and its artist
+rows from `pokoin-newset` ([NEW_SET_IMPORT.md](NEW_SET_IMPORT.md), section 8).  
 **Index cover:** leftover scan of that illustrator’s Pikachu, else a gen 1
 starter (Bulbasaur / Charmander / Squirtle), else Eevee, else the highest
 listed PKN. Never a CardTrader `preview_` thumb.

@@ -19,7 +19,7 @@ API). Do not alias `api.pokoin.com` here.
 | Listen | `0.0.0.0:18080` on the Oracle VM only |
 | Process | `node server/oracle-api-server.js` from the CardVault tree (full route manifest). Still Node: [rust-migration/NODE_REMAINING.md](rust-migration/NODE_REMAINING.md) |
 | `/healthz` `service` | `cardtrader-oracle-api` (`POKOIN_API_SERVICE_NAME`) |
-| Postgres | nezopt NVMe through reverse tunnel `127.0.0.1:15543` → `127.0.0.1:25432`. `MARKETPLACE_DATABASE_SSL=0` |
+| Postgres | nezopt NVMe through reverse tunnel `127.0.0.1:15543` → `127.0.0.1:25433`. `MARKETPLACE_DATABASE_SSL=0` |
 | Health skips | `PIPELINE_HEALTH_SKIP=redis,cdn` — cache and CDN belong to the Pi public API. `ok` follows **postgres** (NVMe via tunnel). |
 
 Redis on this VM is optional local cache. It is separate from Pi `pokoin-redis`.
@@ -97,10 +97,10 @@ cardtrader-oracle-api  :18080
     ├─ raw JSON  →  nezopt NVMe  (main SSD, not 15T)
     └─ persist   →  127.0.0.1:15543
                        ↓
-nezopt NVMe Postgres :25432     historicization
+nezopt NVMe Postgres :25433     historicization
   snapshots / sold_daily / observations / archiveMissing
                        ↓ streaming slot pokoin_pi_replica
-Pi replica :5432               read-only, LAN 192.168.178.55:25432
+Pi replica :5432               read-only, LAN 192.168.178.55:25433
                        ↓
 api.pokoin.com  (Pi native Rust, pokoin-rust-api)
   GET /api/marketplace-card-sales  →  cardtrader_sold_daily
