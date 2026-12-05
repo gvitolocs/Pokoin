@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
+  conditionChipColors,
   conditionChipSrc,
   conditionLabel,
   conditionShort,
@@ -47,6 +48,21 @@ test('each condition grade has its own SVG chip', async () => {
   assert.match(conditionChipSrc('HP'), /conditions\/pl\.svg$/);
   assert.match(conditionChipSrc('Poor'), /conditions\/po\.svg$/);
   assert.match(conditionChipSrc('PO'), /conditions\/po\.svg$/);
+});
+
+test('the Buy-pill palette matches the condition chips and keeps contrast', () => {
+  // Four lighter swatches take black text; Poor and the safe fallback keep white.
+  assert.deepEqual(conditionChipColors('NM'), { background: '#6f8f3a', color: '#000000' });
+  assert.deepEqual(conditionChipColors('EX'), { background: '#6f8f3a', color: '#000000' });
+  assert.deepEqual(conditionChipColors('SP'), { background: '#9bb84a', color: '#000000' });
+  assert.deepEqual(conditionChipColors('LP'), { background: '#9bb84a', color: '#000000' });
+  assert.deepEqual(conditionChipColors('MP'), { background: '#d4a017', color: '#000000' });
+  assert.deepEqual(conditionChipColors('PL'), { background: '#c45a22', color: '#000000' });
+  assert.deepEqual(conditionChipColors('HP'), { background: '#c45a22', color: '#000000' });
+  assert.deepEqual(conditionChipColors('Poor'), { background: '#d32f2f', color: '#ffffff' });
+  // Missing / unknown is the existing safe red, never a claimed grade.
+  assert.deepEqual(conditionChipColors(''), { background: '#d0202a', color: '#ffffff' });
+  assert.deepEqual(conditionChipColors('Mystery'), { background: '#d0202a', color: '#ffffff' });
 });
 
 test('listing language uses circle flags, not EN text', () => {

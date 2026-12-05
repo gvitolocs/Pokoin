@@ -6,7 +6,7 @@
 //! wal-g runs on nezopt (glibc); the container is the same Alpine image as the replica, so
 //! collations match, and it restores with a plain `cp` from the pre-fetched WAL.
 
-use super::verify::{remove_work, Container};
+use super::verify::{remove_work, resource_limits, Container};
 use super::Cfg;
 use crate::{env, mail, sys};
 use anyhow::{anyhow, bail, Context, Result};
@@ -117,12 +117,18 @@ fn fetch_and_replay(cfg: &Cfg, bin: &str, envs: &[(String, String)], work: &Path
 
     let data = format!("{}:/var/lib/postgresql/data/pgdata", pgdata.display());
     let walm = format!("{}:/wal:ro", wal.display());
-    sys::output("docker", &[
-        "run", "-d", "--name", &c.name, "--label", "pokoin-restore-test=1", "--network", "none",
-        "--shm-size", "1g", "--memory", &env::get_or("POKOIN_RESTORE_MEMORY", "6g"),
-        "-e", "PGDATA=/var/lib/postgresql/data/pgdata", "-v", &data, "-v", &walm, &cfg.pg_image,
-        "-c", "max_connections=200", "-c", "fsync=off", "-c", "ssl=off",
-    ])?;
+    let limits = resource_limits();
+    let mut args: Vec<String> = vec![
+        "run".into(), "-d".into(), "--name".into(), c.name.clone(), "--label".into(), "pokoin-restore-test=1".into(), "--network".into(), "none".into(),
+        "--shm-size".into(), "1g".into(),
+    ];
+    args.extend(limits);
+    args.extend([
+        "-e".into(), "PGDATA=/var/lib/postgresql/data/pgdata".into(),
+        "-v".into(), data, "-v".into(), walm, cfg.pg_image.clone(),
+        "-c".into(), "max_connections=200".into(), "-c".into(), "fsync=off".into(), "-c".into(), "ssl=off".into(),
+    ]);
+    sys::output("docker", &args.iter().map(|s| s.as_str()).collect::<Vec<_>>())?;
 
     let timeout = Duration::from_secs(env::get_num("POKOIN_PITR_TIMEOUT_S", 4 * 3600));
     let t0 = Instant::now();

@@ -5,6 +5,7 @@ import { createAskFlow } from '@market/cart-add.js';
 import { cardHref, deskArtUrl, formatPkn, imageSrc, rememberCardId } from '@market/api.js';
 import { cardReference, writeListingDrag } from '@market/chat-listing.js';
 import { displayName, isSingleKind, printingIdentity } from '@market/identity.js';
+import { conditionChipColors, conditionTone, listingLanguageFlag } from '@market/listing-meta.js';
 import { askHalf, bidFromCard, buyQuery, quoteAmount, sellQuery, trendFromCard } from '@market/tile-quote.js';
 import { tileOfferPricePkn, tilePricePkn } from '@market/pkn.js';
 import { cardImageAlt } from '@market/seo.js';
@@ -28,7 +29,7 @@ import { gameHref } from '@market/game.js';
  * selection. The list layout (set desk list view) zooms the full scan on hover.
  *
  * PH-C051 — a SINGLE card in the grid/rail layout becomes a stock quote: the
- * picture with a compact red Buy pill (label + price + currency on one line) at the
+ * picture with a compact condition-tinted Buy pill (flag + label + price + currency on one line) at the
  * lower left, the Bid half at the right, and a trend chip top-right. Buy is the
  * cheapest listing a buyer can act
  * on, every game: a cart-addable one (native Pokoin + CardTrader seller-import)
@@ -87,6 +88,17 @@ export default function CardTile(props) {
   }
   const quoteCard = () => (askOverride() ? { ...card(), ...askOverride() } : card());
   const askView = () => askHalf(quoteCard(), opts());
+  // The Buy pill wears the concrete offer's condition colour, exactly like the
+  // listing condition chip. Missing/unknown keeps the safe red (no grade claimed).
+  const askColors = () => conditionChipColors(askView().condition);
+  const askTone = () => conditionTone(askView().condition) || 'fallback';
+  // A real offer (native ask or CardTrader link) carries its own language flag;
+  // a missing language draws none. Static captions stay flag-free.
+  const askFlag = () => {
+    const view = askView();
+    if (view.kind !== 'ask' && view.kind !== 'link') return null;
+    return listingLanguageFlag(view.language);
+  };
   const bidView = () => bidFromCard(card());
   const bidAmount = () => (bidView() ? quoteAmount(bidView().pricePkn, opts()) : null);
   const trend = () => trendFromCard(card());
@@ -273,11 +285,16 @@ export default function CardTile(props) {
                 }>
                   <a
                     class={['quote-ask', 'is-link']}
+                    style={askColors()}
+                    data-condition={askTone()}
                     href={askHref()}
                     onClick={onAskLink}
                     aria-label={askName()}
                     title={askName()}
                   >
+                    <Show when={askFlag()}>
+                      {(flag) => <img class="quote-flag" src={flag().src} alt="" title={flag().label} width="16" height="16" draggable="false" />}
+                    </Show>
                     <span class="quote-tag">Buy</span>
                     <Show when={askView().hasAmount}>
                       <span class="quote-amt">{askView().amount}</span>
@@ -286,18 +303,23 @@ export default function CardTile(props) {
                   </a>
                 </Show>
               }>
-                {/* A compact red Buy pill: label + price + unit on ONE line. The offer
+                {/* A compact condition-tinted Buy pill: flag + label + price + unit on ONE line. The offer
                     count and the listing facet left the face and stay in the
                     accessible name + tooltip (askName), because the button adds THAT
                     one listing by id either way. */}
                 <button
                   type="button"
                   class={['quote-ask', { 'is-busy': busy() }]}
+                  style={askColors()}
+                  data-condition={askTone()}
                   disabled={busy()}
                   onClick={onAsk}
                   aria-label={askName()}
                   title={askName()}
                 >
+                  <Show when={askFlag()}>
+                    {(flag) => <img class="quote-flag" src={flag().src} alt="" title={flag().label} width="16" height="16" draggable="false" />}
+                  </Show>
                   <span class="quote-tag">{note() === 'Added' ? 'Added' : 'Buy'}</span>
                   <Show when={askView().hasAmount}>
                     <span class="quote-amt">{askView().amount}</span>
