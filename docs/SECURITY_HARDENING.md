@@ -94,7 +94,7 @@ go through `scripts/deploy-pokoin-rust.sh` ([RUST_RUNTIME.md](RUST_RUNTIME.md)).
 Every client still logs in as the superuser `pokoin_marketplace`. These roles replace it. The
 code is ready: no Rust handler or job runs DDL, and every write goes to a writer pool. The
 database changes are migrations `scripts/sql/120`–`125`. Nothing on a host or in a database
-has changed yet. Each step below needs Giuseppe's explicit OK.
+has changed yet. Each step below needs the owner's explicit OK.
 
 | Role | Used by | Rights |
 | --- | --- | --- |
@@ -102,19 +102,51 @@ has changed yet. Each step below needs Giuseppe's explicit OK.
 | `pokoin_api_write` | Pi `MARKETPLACE_WRITER_DATABASE_URL`, the Pi job timers (same env file), and every URL of the k3s overflow pods | `SELECT` everywhere; `INSERT/UPDATE/DELETE` on the tables the API writes (`pokoin_marketplace` only, list in 124); `USAGE` on sequences; `EXECUTE` on the search functions plus `refresh_marketplace_blueprint_price_summary`, `refresh_marketplace_hot_blueprints` and the 3 daily-refresh functions |
 | `pokoin_jobs` | k3s CronJobs (`build-lists-*`, `search-delta`, `search-reindex`; secret `pokoin-jobs-env`), the nezopt price cache, the Oracle CardTrader ingest | DML on every table in every catalog database, `TEMP`, `EXECUTE` on every function; no `TRUNCATE` |
 | `pokoin_migrator` | migrations only (`docker exec … psql -U pokoin_migrator`, local socket; no network login) | owns the databases, schemas, tables, views, sequences and functions after 125 |
+| `pokoin_newset_writer` | the nezopt nightly new-set stage (`pokoin-newset nightly`, migration 154), one connection a night from `~/.config/pokoin/newset-writer.env` | `SELECT` on every table and view in `public` of `pokoin_marketplace`; `INSERT, UPDATE` on `marketplace_card_ocr`; `INSERT` on `marketplace_blueprint_artists`; `INSERT, UPDATE, DELETE` on `marketplace_card_pipeline_notes`; `EXECUTE` on `refresh_marketplace_artist_card_counts()` when that function is `SECURITY DEFINER`; no `DELETE` elsewhere, no `TRUNCATE`, no `TEMP`, no DDL, and nothing in another database |
 
 None has `SUPERUSER`, `CREATEDB`, `CREATEROLE`, `REPLICATION` or `BYPASSRLS`, and none except the
 migrator can create or alter anything. `pokoin_replicator` and the separate `pokoin_scan_language`
-database are untouched. In scope: `pokoin_marketplace` and the 24 `pokoin_<game>` databases.
+database are untouched.
+
+In scope: 25 catalog databases — `pokoin_marketplace` plus the 24 `pokoin_<game>` databases
+`scripts/sql/123` names, one `\if` block each, the same list as `INGEST_GAMES` in
+`pokoin-rust/crates/external/src/db.rs` and the 24 `<GAME>_MARKETPLACE_DATABASE_URL` above.
+`pokoin_scan_language` is out of scope and so is `postgres`, except for the one cluster-wide
+role-drop pass. Take the list from `$DBS` in "Rollout" rather than from a count: the count is a fact
+about this repository and the list is a fact about the server, and the two have drifted by one —
+25 in scope plus `pokoin_scan_language` is the 26 the nightly dump walks
+([BACKUPS_AND_ALERTS.md](BACKUPS_AND_ALERTS.md)), while [CI.md](CI.md) and
+[POSTGRES_VERSION.md](POSTGRES_VERSION.md) (measured 2026-11-22) both say 27 databases on the writer.
+The tree names no 25th satellite, so before applying 124 or 125, list the databases and account for
+that one: a database outside `$DBS` is a database the roles were never granted in.
 
 Connection limits per role (writer `max_connections` is 200 today, 3 reserved for superusers;
 budget in [RUST_RUNTIME.md](RUST_RUNTIME.md#postgres-connection-budget)): `pokoin_api_write` 120
 (Pi writer ceiling 26, overflow HPA 4 × 18 plus satellites), `pokoin_jobs` 50, `pokoin_migrator` 3,
-`pokoin_api_read` 100 (Pi standby only: catalog 16 + domain 12 + commerce 12 + accounts 4 +
-satellites 2 each). That is 173 on the writer, leaving 24 for the superuser and host scripts. A role
-at its limit only refuses its own clients ("too many connections for role"). The overflow keeps one
+`pokoin_newset_writer` 2, `pokoin_api_read` 100 (Pi standby only: catalog 16 + domain 12 + commerce
+12 + accounts 4 + satellites 2 each). That is 175 on the writer, leaving 22 for the superuser and
+host scripts. A role at its limit only refuses its own clients ("too many connections for role").
+The overflow keeps one
 pool per database: every URL in `pokoin-api-env` carries the same role, so read and write URLs stay
 equal.
+
+`pokoin_newset_writer` (migration 154) is the login of `pokoin-newset nightly` on nezopt: the new-set
+stage's OCR and artist steps, one connection a night, opened from
+`~/.config/pokoin/newset-writer.env` (mode 600, written by the lead, never in a unit file, never in
+argv). It is a writer role on `pokoin_marketplace` only, and it is deliberately narrower than
+`pokoin_jobs`, which can write every table in every catalog database: the nightly stores an OCR row, an
+artist row and its own not-ready notes, and reads everything else. The notes of
+`marketplace_card_pipeline_notes` (152) are the one table it may delete from, and only its own rows; the
+artists step's call to `refresh_marketplace_artist_card_counts()` is covered by `EXECUTE` on that
+function, which 154 grants because the live body is `SECURITY DEFINER` and warns instead of granting if
+it ever becomes an invoker body. The two `SECURITY DEFINER` triggers of `marketplace_blueprint_artists`
+(068, 073) need no grant at all: PostgreSQL checks `EXECUTE` on a trigger function when the trigger is
+created, not when it fires, and both bodies write their tables as their own owner, so the nightly gains
+no right on `marketplace_search_candidates` or on the blueprints. The other tables its helpers write —
+the artwork layout and version rows of `scripts/artwork-layout.py`, the artist fills of
+`scripts/fill-missing-artists-*` — still go through `docker exec … psql -U pokoin_marketplace` on the
+host, as they do today, until a later stage moves them; that is the line the DDL audit in step 1 has to
+confirm before this role can take the whole nightly.
 
 ### What the code does now
 
@@ -177,8 +209,15 @@ for db in $DBS; do $W -d "$db" < scripts/sql/<file>.sql || break; done
 2. **Migrations 120–123** as the superuser. 120 runs on `pokoin_marketplace` only; 121 and 122 on
    every database in `$DBS` (after 112 and 114); 123 on the satellites. All of them are idempotent
    and match what production already has.
+   Revert: `scripts/sql-reverts/120_admin_debug_tables.revert.sql`,
+   `…/121_list_snapshot_formats.revert.sql`, `…/122_cardtrader_listing_cache.revert.sql`,
+   `…/123_satellite_ingest_schemas.revert.sql` — four documented no-ops that drop nothing, because
+   each of these migrations adopted schema production already had and live readers still use.
 3. **Migration 124** (roles, grants) on every database in `$DBS`. It touches catalogs only, takes no
    table locks, and changes nothing for the superuser.
+   Revert: `scripts/sql-reverts/124_least_privilege_roles.revert.sql` on every database in `$DBS`,
+   then once more with `-d postgres -v drop_roles=1` to drop the roles themselves, after every client
+   is back on `pokoin_marketplace`.
 4. **Passwords** on nezopt (hex, no URL escaping):
    ```bash
    install -d -m 700 ~/secrets/pokoin-pg-roles
@@ -190,6 +229,11 @@ for db in $DBS; do $W -d "$db" < scripts/sql/<file>.sql || break; done
    ```
    The password travels on stdin, never in a process argument or the server log. Roles and
    passwords replicate to the Pi standby.
+   **Migration 154** (`pokoin_newset_writer`, `pokoin_marketplace` only) is applied with them: 154 sets
+   no password, so add the role's name to that loop here when the nightly is to be moved, and write
+   its password to `~/.config/pokoin/newset-writer.env` (mode 600) on nezopt.
+   Revert: `scripts/sql-reverts/154_newset_writer_role.revert.sql`, which needs no client change
+   beyond putting `MARKETPLACE_WRITER_DATABASE_URL` back first.
 5. **pg_hba.** On the writer (`/var/lib/postgresql/data/pg_hba.conf`), next to the existing
    `pokoin_marketplace` lines:
    ```
@@ -236,6 +280,10 @@ for db in $DBS; do $W -d "$db" < scripts/sql/<file>.sql || break; done
     database reports `left_with_from_role 0`. Each `ALTER … OWNER` is its own short transaction with a
     3 s lock timeout. Afterwards SECURITY DEFINER functions run as `pokoin_migrator`, and migrations run
     as `docker exec -i pokoin-marketplace-postgres-15t psql -U pokoin_migrator -d <db>`.
+    Revert: `scripts/sql-reverts/125_migrator_ownership.revert.sql` on every database in `$DBS` — one
+    `reassign owned by pokoin_migrator to pokoin_marketplace` each, which returns the objects and the
+    database itself, then reports the objects still held by `pokoin_migrator` (expect 0). Run it before
+    the revert of 124, which drops the role.
 11. **Close the superuser.** Remove the `pokoin_marketplace` lines for `192.168.178.46` and
     `172.31.250.20` from the writer pg_hba, and the `pokoin_marketplace` line from the Pi standby;
     then `pg_reload_conf()`. The `172.17.0.1`/`192.168.178.55` lines stay for the host scripts still on
@@ -277,7 +325,18 @@ read role was read-only. The write role could do DML only on its tables (`permis
 cardtrader_sold_daily`) and nothing else (`permission denied for schema public`, `must be owner`). The
 listing audit trigger and `refresh_marketplace_blueprint_price_summary` worked under write and jobs.
 
+`scripts/pg-role-reverts.test.sh` is that rehearsal as a committed test: a `postgres:17-alpine`
+container with no network, a stand-in catalog, every migration, every revert, a diff of the privilege
+state against the snapshot taken with 120–123 already in place — their reverts keep those objects — and
+the 154 grants exercised by the role itself (`set role`, then the inserts that must work and the
+deletes that must not). It needs Docker and refuses without it; it never opens a connection to a real
+database.
+
 ### Rollback
+
+Each migration 120–125 and 154 has a revert of its own number and name in `scripts/sql-reverts/`,
+with the `-- reverts:` and `-- db:` header [CI.md](CI.md) asks for. They refuse a replica, they are
+idempotent, and they change no design: they put back what the migration changed and nothing else.
 
 - **A client stage (6–9):** put its login back. Pi: restore the `pokoin-api.env.bak-…` and restart.
   Overflow: move `~/secrets/pokoin-pg-roles/*.pw` aside, run `nezopt-k3s.sh secret`, and restart the
@@ -285,10 +344,20 @@ listing audit trigger and `refresh_marketplace_blueprint_price_summary` worked u
   remove `price-cache-pg.env`. Oracle: restore its `.env`. The superuser keeps its pg_hba lines until
   step 11, so nothing else is needed.
 - **Step 11:** add the removed pg_hba lines back and reload.
-- **Migration 125:** the same file with the roles swapped,
+- **Migration 154:** `scripts/sql-reverts/154_newset_writer_role.revert.sql` on `pokoin_marketplace`,
+  after the nightly's URL is back on `pokoin_marketplace` — the role drop is in the same run, since
+  154 granted nothing in another database.
+- **Migration 125:** `scripts/sql-reverts/125_migrator_ownership.revert.sql` on every database in
+  `$DBS`: one `reassign owned by pokoin_migrator to pokoin_marketplace` per database, 3 s lock
+  timeout, and a final count of what is still held by `pokoin_migrator` (expect 0). The same effect
+  comes from the migration itself with its roles swapped,
   `… -v from_role=pokoin_migrator -v to_role=pokoin_marketplace < scripts/sql/125_migrator_ownership.sql`.
-- **Everything (124 and 125)**, after every client is back on the superuser:
-  `scripts/sql/rollback-124-125-least-privilege.sql` on every database in `$DBS`, then once with
-  `-d postgres -v drop_roles=1`. It reassigns ownership to `pokoin_marketplace`, drops every grant of the
-  four roles, restores `PUBLIC`'s connect/temp and SECURITY DEFINER `EXECUTE`, and drops the roles.
-  Migrations 120–123 stay: they are the schema production already had.
+- **Everything (124 and 125)**, after every client is back on the superuser: the revert of 125 on
+  every database in `$DBS`, then the revert of 124 on every database in `$DBS`, then
+  `scripts/sql-reverts/124_least_privilege_roles.revert.sql` once with `-d postgres -v drop_roles=1`.
+  Together they reassign ownership to `pokoin_marketplace`, drop every grant of the four roles,
+  restore `PUBLIC`'s connect/temp and SECURITY DEFINER `EXECUTE`, remove the default privileges 124
+  wrote, and drop the roles. `scripts/sql/rollback-124-125-least-privilege.sql` is the same work as
+  one older file; it does not restore default privileges and knows nothing of `pokoin_newset_writer`,
+  so prefer the reverts. Migrations 120–123 stay: they are the schema production already had, and
+  their reverts say so per object.
