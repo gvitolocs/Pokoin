@@ -63,10 +63,13 @@ An invalid regex is logged and falls back to that behavior.
   escalation events enter the digest; other reminders and recoveries are dropped.
   Existing alerted state is preserved rather than replayed.
   On nezopt the live pod outages are the things that must reach the owner at once:
-  `POKOIN_SENTINEL_IMMEDIATE='^pods\.(no-ready|restarted|over-memory)'`. The
-  `writer-run.<container>` finding is critical too and waits for the digest under that
-  value; add `|^writer-run\.` to mail a writer container that is no longer its record at
-  once. The Failed-pod
+  `POKOIN_SENTINEL_IMMEDIATE='^pods\.(no-ready|restarted|over-memory)|^writer-run\.'`. The
+  `writer-run.<container>` finding is critical too, so a writer container that is no longer its record is mailed at once.
+  `install-ops-nezopt.sh alerts` adds `|^writer-run\.` to that one line of an existing
+  `~/.config/pokoin/alerts.env` (inside the quotes if the value is quoted), after saving the file once as
+  `alerts.env.before-writer-run` (0600); a file already naming `writer-run`, or without the variable, is left alone. To undo it,
+  remove `|^writer-run\.` from that line or restore that backup. With the variable unset (or empty) every critical
+  finding is mailed at once. The Failed-pod
   count, a pod whose memory could not be measured and a `kubectl` that did not answer stay
   in the digest, so the sentinel never looks like it is all clear when it did not look.
 
