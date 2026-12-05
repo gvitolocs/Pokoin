@@ -361,7 +361,7 @@ select count(*) from pg_class c join pg_namespace n on n.oid = c.relnamespace
  where n.nspname = 'public' and c.relname in
    ('marketplace_blueprint_classification_overrides', 'marketplace_artist_debug_skips',
     'marketplace_cm_scrape_observations', 'marketplace_cm_refinement_log',
-    'marketplace_cm_verified_links') and c.relkind = 'r')")"
+    'marketplace_cm_verified_links') and c.relkind = 'r'")"
 check '121 made its six columns' 6 "$(q pokoin_marketplace "
 select count(distinct a.attname) from pg_attribute a join pg_class c on c.oid = a.attrelid
  join pg_namespace n on n.oid = c.relnamespace
@@ -463,7 +463,7 @@ select coalesce(bool_or(has_table_privilege('pokoin_newset_writer', c.oid, 'INSE
 check 'it may not create temporary tables' f "$(q pokoin_marketplace "
 select has_database_privilege('pokoin_newset_writer', current_database(), 'TEMPORARY')")"
 check 'it may not connect to a game database' f "$(q pokoin_magic "
-select pg_has_role('pokoin_newset_writer', 'CONNECT')")"
+select has_database_privilege('pokoin_newset_writer', current_database(), 'CONNECT')")"
 check 'it may execute both artists trigger functions' 2 "$(q pokoin_marketplace "
 select count(*) from (values ('public.marketplace_blueprint_artists_copy_same_art()'),
                              ('public.marketplace_candidates_sync_artist()')) v(sig)
@@ -607,7 +607,7 @@ select count(*) from pg_class c join pg_namespace n on n.oid = c.relnamespace
  where n.nspname = 'public' and c.relname in
    ('marketplace_blueprint_classification_overrides', 'marketplace_artist_debug_skips',
     'marketplace_cm_scrape_observations', 'marketplace_cm_refinement_log',
-    'marketplace_cm_verified_links') and c.relkind = 'r')")"
+    'marketplace_cm_verified_links') and c.relkind = 'r'")"
 check '121'\''s six columns are still there' 6 "$(q pokoin_marketplace "
 select count(distinct a.attname) from pg_attribute a join pg_class c on c.oid = a.attrelid
  join pg_namespace n on n.oid = c.relnamespace
