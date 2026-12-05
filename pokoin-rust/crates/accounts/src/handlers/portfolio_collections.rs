@@ -121,6 +121,56 @@ fn process_bounds() -> Bounds {
     }
 }
 
+/// A valuation admission of one state's own: the pool its requests take a slot from and
+/// the set that records which sellers are already being valued. Both are `&'static`
+/// because the admission outlives the request that bought it — a game read a valuation
+/// spawned keeps a clone through [`KeepAlive`] — so a state that wants its own owns it for
+/// as long as the process lives, which is exactly as long as any state that holds it.
+///
+/// A state that installs one asks nothing of the two the whole process shares. That is the
+/// seam a test of the answered body uses: the shared pool is what every other request of
+/// the same binary is contending for, and a seller two requests name is admitted by one of
+/// them and refused by the other, so whether a body carries prices comes down to which test
+/// is running beside it. Production installs nothing and keeps the shared admission.
+pub struct ValuationBudget {
+    permits: &'static tokio::sync::Semaphore,
+    claims: &'static Mutex<HashSet<String>>,
+}
+
+impl ValuationBudget {
+    /// A pool of `slots` valuation slots and a seller set of its own.
+    fn new(slots: usize) -> Self {
+        ValuationBudget {
+            permits: Box::leak(Box::new(tokio::sync::Semaphore::const_new(slots))),
+            claims: Box::leak(Box::new(Mutex::new(HashSet::new()))),
+        }
+    }
+
+    /// The bounds a request of this budget answers under: its own pool and set, with the
+    /// deadline every valuation of this crate is given.
+    fn bounds(&'static self) -> Bounds {
+        Bounds {
+            permits: self.permits,
+            claims: self.claims,
+            deadline: VALUATION_DEADLINE,
+        }
+    }
+}
+
+/// A valuation admission sized like the process one, owned by whoever asks: kept for as
+/// long as the process lives, because the admission outlives the request that bought it.
+pub fn private_valuations() -> &'static ValuationBudget {
+    Box::leak(Box::new(ValuationBudget::new(MAX_CONCURRENT_VALUATIONS)))
+}
+
+/// The bounds this request answers under: the admission the state was given, or the one the
+/// process shares when the state was given none.
+fn bounds_for(state: &DomainState) -> Bounds {
+    state
+        .valuation_budget()
+        .map_or_else(process_bounds, ValuationBudget::bounds)
+}
+
 /// What admission to a valuation buys, and what it holds for as long as the valuation is
 /// work rather than waiting: one permit of the process-wide pool, and this seller's claim
 /// on running one at all. Neither is read by anything — they are here to be dropped,
@@ -774,7 +824,7 @@ async fn answer(
     saved: Option<&str>,
 ) -> Response {
     let today = utc_day_key_ms(state.clock().now().timestamp_millis());
-    let bounds = process_bounds();
+    let bounds = bounds_for(state);
     priced(
         &DatabaseMarket { state },
         &bounds,

@@ -473,7 +473,7 @@ async fn read_game_prices(
     // Asked with nothing to ask is the platform's answer, not this request's, and it
     // is decided before the pool: `game_db` would report the same fact as an
     // [`ApiError`] whose message a caller is not allowed to read as a verdict.
-    if !game_has_database(game) {
+    if !state.game_has_database(game) {
         return Err(GameMiss::NoDatabase);
     }
     let db =
@@ -520,13 +520,6 @@ async fn read_game_prices(
         }
     };
     Ok(GamePrices { catalog, sold })
-}
-
-/// Whether anything resolves a database for this game, which is the same question
-/// [`game_db`] asks before it builds a pool.
-fn game_has_database(game: &str) -> bool {
-    use crate::domain::marketplace_game::{database_url_for_game, env_pairs};
-    !database_url_for_game(game, &env_pairs()).is_empty()
 }
 
 /// Every game but Pokémon, priced out of its own database: its catalog says which
@@ -1262,23 +1255,15 @@ const PORTFOLIO_SHORT_CACHE: &str = "public, max-age=15, s-maxage=30";
 const PORTFOLIO_CACHE: &str = "public, max-age=15, s-maxage=30, stale-while-revalidate=60";
 
 /// Per-game catalog pools. The Pokemon catalog is the configured default; every
-/// other game resolves its own URL (explicit env, else derived from the base
-/// URL's host) and uses the process-wide satellite pool (`pokoin_db` budget).
+/// other game resolves its own URL (the state's environment when it was given one,
+/// else the process environment: explicit env, else derived from the base URL's
+/// host) and uses the process-wide satellite pool (`pokoin_db` budget).
 fn game_db(state: &DomainState, game: &str) -> Result<MarketplaceDb> {
-    use crate::domain::marketplace_game::{database_url_for_game, env_pairs, is_pokemon_game};
+    use crate::domain::marketplace_game::is_pokemon_game;
     if is_pokemon_game(game) {
         return state.marketplace_db();
     }
-    let url = database_url_for_game(game, &env_pairs());
-    if url.is_empty() {
-        return Err(ApiError::internal(
-            "Marketplace database is not configured.",
-        ));
-    }
-    let pool = pokoin_db::satellite_pool(&url).map_err(|error| {
-        ApiError::internal(format!("Marketplace database pool failed: {error}"))
-    })?;
-    Ok(MarketplaceDb::from_pool(pool))
+    state.game_database(game)
 }
 
 /// `relationExists(qualified)`.
