@@ -10,8 +10,9 @@
 //! Two additions for the other games, which never change a Pokémon listing:
 //! - language: when none of the Pokémon/Magic keys is set, the game's own
 //!   `<game>_language` property (`yugioh_language`, `onepiece_language`, …);
-//! - foil: the game's `<game>_foil` / `fab_foil_new` property is a stack facet
-//!   and the sold-graph "reverse" column, like Pokémon's reverse holo.
+//! - foil: the game's `<game>_foil` / `fab_foil_new` property is a stack facet, and the
+//!   sold graph's `reverse` column for every game but Pokémon — whose `reverse` column is
+//!   [`listing_is_reverse`] alone, the way `refresh_cardtrader_sold_daily` fills it.
 
 use std::collections::HashMap;
 
@@ -28,6 +29,9 @@ pub struct Strings {
 
 /// The id of `""` in every [`Strings`].
 pub const EMPTY: u32 = 0;
+
+/// CardTrader's seller flags for a Zero (hub) offer, on the `user` object or the product.
+pub const ZERO_FLAGS: [&str; 2] = ["can_sell_via_hub", "can_sell_sealed_with_ct_zero"];
 
 impl Default for Strings {
     fn default() -> Self {
@@ -76,7 +80,14 @@ pub struct Listing {
     pub foil: u32,
     pub first_edition: bool,
     pub graded: bool,
+    /// `properties->>'signed'`: a signed copy, its own facet (`price_check::pro_floor_all_sql`).
+    pub signed: bool,
+    /// `properties->>'altered'`: an altered copy, its own facet.
+    pub altered: bool,
     pub on_vacation: bool,
+    /// The seller is Zero (hub-eligible) for this listing:
+    /// `can_sell_via_hub` or `can_sell_sealed_with_ct_zero`, as the price cache reads them.
+    pub zero: bool,
     /// `marketplace_price_pkn_from_cardtrader(price, price_cents, currency)`.
     pub price_pkn: Option<f64>,
     /// `cardtrader_graded_seller_comment`, graded listings only.
@@ -100,7 +111,13 @@ pub struct Raw {
     pub foil: &'static str,
     pub first_edition: bool,
     pub graded: bool,
+    /// `properties`' `signed` flag: a signed copy is its own facet.
+    pub signed: bool,
+    /// `properties`' `altered` flag: an altered copy is its own facet.
+    pub altered: bool,
     pub on_vacation: bool,
+    /// The seller is Zero (hub-eligible): see [`Listing::zero`].
+    pub zero: bool,
     pub price_pkn: Option<f64>,
     pub comment: Option<Box<str>>,
 }
@@ -166,7 +183,10 @@ impl Strings {
             foil: strings.id(raw.foil),
             first_edition: raw.first_edition,
             graded: raw.graded,
+            signed: raw.signed,
+            altered: raw.altered,
             on_vacation: raw.on_vacation,
+            zero: raw.zero,
             price_pkn: raw.price_pkn,
             comment: raw.comment,
         }
@@ -278,6 +298,10 @@ impl Rules {
 
         let on_vacation = truthy(product.get("on_vacation").unwrap_or(&Value::Null))
             || truthy(user.get("on_vacation").unwrap_or(&Value::Null));
+        let zero = ZERO_FLAGS.iter().any(|key| {
+            truthy(user.get(*key).unwrap_or(&Value::Null))
+                || truthy(product.get(*key).unwrap_or(&Value::Null))
+        });
 
         let price_object = product.get("price").filter(|value| value.is_object());
         let cents = int(pick(product, &["price_cents", "priceCents"])).or_else(|| {
@@ -328,7 +352,10 @@ impl Rules {
                 .iter()
                 .any(|key| truthy(props.get(*key).unwrap_or(&Value::Null))),
             graded,
+            signed: truthy(props.get("signed").unwrap_or(&Value::Null)),
+            altered: truthy(props.get("altered").unwrap_or(&Value::Null)),
             on_vacation,
+            zero,
             price_pkn,
             comment,
         })
@@ -442,23 +469,48 @@ fn game_language(props: &Map<String, Value>) -> String {
         .unwrap_or_default()
 }
 
-/// `"reverse"` exactly when `cardtrader_listing_is_reverse` holds (Pokémon);
-/// otherwise the game's foil property, lowercased, with "not foil" as `""`.
-pub fn foil_facet(props: &Map<String, Value>) -> &'static str {
-    let lower = |key: &str| {
-        props
-            .get(key)
-            .map(|v| text(v, 80).to_lowercase())
-            .unwrap_or_default()
-    };
-    if lower("foil_state") == "reverse"
-        || lower("foilState") == "reverse"
+/// The one facet value that is a reverse holo. A game's other foil values are facets of
+/// their own and never this one.
+pub const REVERSE_FACET: &str = "reverse";
+
+/// `cardtrader_listing_is_reverse` (`scripts/sql/cardtrader-listing-qty-diff.sql:72`-`86`),
+/// clause for clause, on the same three inputs the SQL is called with:
+///
+/// ```text
+/// select coalesce(reverse, false)                                        -- the row's own flag
+///   or lower(btrim(coalesce(foil_state, ''))) = 'reverse'               -- the row's finish
+///   or lower(coalesce(properties->>'foil_state',
+///                        properties->>'foilState', '')) = 'reverse'      -- the finish property
+///   or lower(coalesce(properties->>'pokemon_reverse', ''))
+///        in ('true', '1', 'yes', 'reverse');                             -- Pokémon's own key
+/// ```
+///
+/// The live callers pass `obs.reverse` / `obs.foil_state` where the snapshot table has those
+/// columns and `false` / `properties->>'foil_state'` where it does not
+/// (`cardtrader-listing-qty-diff.sql:766`-`770`, `:842`-`846`), so the properties argument is
+/// what decides it for a CardTrader listing: `pokemon_reverse`, or a finish of `reverse`.
+/// A "Cold Foil" or "Rainbow Foil" is not a reverse holo, and this is where that is said.
+///
+/// One deliberate difference from the SQL: `text` trims, so a padded `" true "` is the same
+/// decision here as `"true"` — the same way [`truthy`] already reads the sibling flags.
+pub fn listing_is_reverse(props: &Map<String, Value>, reverse: bool, foil_state: &str) -> bool {
+    reverse
+        || foil_state.trim().eq_ignore_ascii_case(REVERSE_FACET)
+        || text(pick_map(props, &["foil_state", "foilState"]), 80)
+            .eq_ignore_ascii_case(REVERSE_FACET)
         || matches!(
-            lower("pokemon_reverse").as_str(),
+            text(props.get("pokemon_reverse").unwrap_or(&Value::Null), 80)
+                .to_lowercase()
+                .as_str(),
             "true" | "1" | "yes" | "reverse"
         )
-    {
-        return "reverse";
+}
+
+/// `"reverse"` exactly when [`listing_is_reverse`] holds; otherwise the game's foil
+/// property, lowercased, with "not foil" as `""`.
+pub fn foil_facet(props: &Map<String, Value>) -> &'static str {
+    if listing_is_reverse(props, false, "") {
+        return REVERSE_FACET;
     }
     for (key, value) in props {
         if !(key.ends_with("_foil") || key.ends_with("_foil_new")) {
@@ -543,18 +595,28 @@ pub fn sold_condition(value: &str) -> Option<String> {
     Some(code.into())
 }
 
+/// One PKN is a whole number: `cardtrader_sold_daily.median_pkn` is `numeric` with scale 0
+/// and every stored median is whole, and the SQL this mirrors divides `numeric`, where
+/// `0.14 / 0.005` is exactly `28`. In binary the same division is `28.000000000000004`, and
+/// that digit then travels into the cap, the facet's ask median and the row's median. The
+/// conversion is therefore the one place that rounds, half away from zero, which is what
+/// PostgreSQL's `round()` does.
+pub fn round_pkn(value: f64) -> f64 {
+    value.round()
+}
+
 /// `marketplace_price_pkn_from_cardtrader`.
 pub fn price_pkn(amount: Option<f64>, currency: &str, rate: f64) -> Option<f64> {
     let amount = amount.filter(|value| value.is_finite() && *value > 0.0)?;
     if matches!(currency.trim().to_uppercase().as_str(), "PKN" | "POKOIN") {
-        return Some(amount);
+        return Some(round_pkn(amount));
     }
     let rate = if rate.is_finite() && rate > 0.0 {
         rate
     } else {
         0.005
     };
-    Some(amount / rate)
+    Some(round_pkn(amount / rate))
 }
 
 #[cfg(test)]
@@ -564,6 +626,96 @@ mod tests {
 
     fn shaper() -> Shaper {
         Shaper::new(0.005, HashMap::from([(7, "japanese".to_string())]))
+    }
+
+    /// The table of `cardtrader_listing_is_reverse`: the same three inputs, the same four
+    /// clauses. A foil that is not a reverse holo is the row this round is about.
+    #[test]
+    fn the_reverse_rule_is_what_the_sql_decides() {
+        let props = |body: Value| body.as_object().cloned().unwrap_or_default();
+        for (properties, reverse, foil_state, wanted) in [
+            // Clause 1: the row's own flag, which the snapshot table carries.
+            (json!({}), true, "", true),
+            (json!({"pokemon_reverse": false}), true, "", true),
+            // Clause 2: the row's finish, `lower(btrim(...)) = 'reverse'`.
+            (json!({}), false, "reverse", true),
+            (json!({}), false, "  Reverse  ", true),
+            (json!({}), false, "REVERSE", true),
+            (json!({}), false, "holo", false),
+            (json!({}), false, "foil", false),
+            (json!({}), false, "", false),
+            // Clause 3: the finish property, `coalesce`d — the first key that is there
+            // answers, so a `foil_state` of "Holo" is not overridden by `foilState`.
+            (json!({"foil_state": "reverse"}), false, "", true),
+            (json!({"foilState": "Reverse"}), false, "", true),
+            (
+                json!({"foil_state": null, "foilState": "reverse"}),
+                false,
+                "",
+                true,
+            ),
+            (
+                json!({"foil_state": "Holo", "foilState": "reverse"}),
+                false,
+                "",
+                false,
+            ),
+            (json!({"foil_state": "standard"}), false, "", false),
+            // Clause 4: Pokémon's own key, the four words the SQL lists.
+            (json!({"pokemon_reverse": true}), false, "", true),
+            (json!({"pokemon_reverse": "true"}), false, "", true),
+            (json!({"pokemon_reverse": "1"}), false, "", true),
+            (json!({"pokemon_reverse": "yes"}), false, "", true),
+            (json!({"pokemon_reverse": "reverse"}), false, "", true),
+            (json!({"pokemon_reverse": false}), false, "", false),
+            (json!({"pokemon_reverse": "no"}), false, "", false),
+            (json!({"pokemon_reverse": null}), false, "", false),
+            // Every other foil, in every game's key: a facet, never a reverse holo.
+            (json!({"pokemon_cold_foil": "Cold Foil"}), false, "", false),
+            (
+                json!({"pokemon_rainbow_foil": "Rainbow Foil"}),
+                false,
+                "",
+                false,
+            ),
+            (
+                json!({"pokemon_gold_cold_foil": "Gold Cold Foil"}),
+                false,
+                "",
+                false,
+            ),
+            (json!({"mtg_foil": true}), false, "", false),
+            (json!({"fab_foil_new": "Cold Foil"}), false, "", false),
+        ] {
+            let props = props(properties);
+            assert_eq!(
+                listing_is_reverse(&props, reverse, foil_state),
+                wanted,
+                "properties {props:?} reverse {reverse} foil_state {foil_state:?}"
+            );
+        }
+        // The facet the roll reads is the same decision: only a reverse holo comes back
+        // "reverse", and a foil that is not one keeps its own name.
+        for (body, facet) in [
+            (json!({"pokemon_reverse": true}), "reverse"),
+            (json!({"foil_state": "Reverse"}), "reverse"),
+            (json!({"pokemon_cold_foil": "Cold Foil"}), "cold foil"),
+            (
+                json!({"pokemon_rainbow_foil": "Rainbow Foil"}),
+                "rainbow foil",
+            ),
+            (json!({"mtg_foil": true}), "foil"),
+            (json!({"fab_foil_new": "Gold Cold Foil"}), "gold cold foil"),
+            (json!({"mtg_foil": false}), ""),
+        ] {
+            let shape = props(body.clone());
+            assert_eq!(foil_facet(&shape), facet, "facet of {body} is not {facet}");
+            assert_eq!(
+                foil_facet(&shape) == REVERSE_FACET,
+                listing_is_reverse(&shape, false, ""),
+                "the facet and the row's reverse disagree"
+            );
+        }
     }
 
     #[test]
@@ -623,6 +775,55 @@ mod tests {
     }
 
     #[test]
+    fn the_signed_and_altered_flags_come_from_the_properties() {
+        // `price_check::pro_floor_all_sql` reads exactly these two keys and leaves their
+        // copies out of the floor, so a signed card is not priced off an unsigned one.
+        let mut s = shaper();
+        let plain = json!({"id": 1, "blueprint_id": 9, "price_cents": 250, "quantity": 1,
+            "properties_hash": {"condition": "Near Mint", "mtg_language": "en"}, "user": {"id": 4}});
+        let listing = s.listing(&plain, None).unwrap();
+        assert!(!listing.signed && !listing.altered);
+        let signed = json!({"id": 2, "blueprint_id": 9, "price_cents": 250, "quantity": 1,
+            "properties_hash": {"condition": "Near Mint", "mtg_language": "en", "signed": true},
+            "user": {"id": 4}});
+        let listing = s.listing(&signed, None).unwrap();
+        assert!(listing.signed && !listing.altered);
+        let altered = json!({"id": 3, "blueprint_id": 9, "price_cents": 250, "quantity": 1,
+            "properties_hash": {"condition": "Near Mint", "mtg_language": "en", "altered": "true"},
+            "user": {"id": 4}});
+        let listing = s.listing(&altered, None).unwrap();
+        assert!(listing.altered && !listing.signed);
+    }
+
+    #[test]
+    fn the_hub_flags_mark_a_zero_listing() {
+        let mut s = shaper();
+        let base = json!({"id": 1, "blueprint_id": 7, "price_cents": 250, "quantity": 1,
+            "properties_hash": {"condition": "Near Mint", "mtg_language": "en"}, "user": {"id": 4}});
+        assert!(!s.listing(&base, None).unwrap().zero);
+        // CardTrader puts the hub flags on the seller object; the dumps have also
+        // carried them on the product, and either one makes the listing Zero.
+        for key in ZERO_FLAGS {
+            let mut on_user = base.clone();
+            on_user["user"][key] = json!(true);
+            assert!(s.listing(&on_user, None).unwrap().zero, "{key} on the user");
+            let mut on_product = base.clone();
+            on_product[key] = json!(true);
+            assert!(
+                s.listing(&on_product, None).unwrap().zero,
+                "{key} on the product"
+            );
+        }
+        // The flag arrives as a string as well as a bool, and "false" is not Zero.
+        let mut text = base.clone();
+        text["user"]["can_sell_via_hub"] = json!("true");
+        assert!(s.listing(&text, None).unwrap().zero);
+        let mut off = base.clone();
+        off["user"]["can_sell_via_hub"] = json!("false");
+        assert!(!s.listing(&off, None).unwrap().zero);
+    }
+
+    #[test]
     fn graded_comments_drop_adverts_and_markup() {
         let mut s = shaper();
         let graded = json!({"id": 8, "blueprint_id": 9, "price_cents": 250, "quantity": 1, "graded": true,
@@ -651,6 +852,36 @@ mod tests {
             s.listing(&json!({"id": 11}), Some(44)).unwrap().blueprint,
             44
         );
+    }
+
+    #[test]
+    fn a_cent_price_is_a_whole_pkn() {
+        // Some cent amounts divide clean and some do not: 1.27 / 0.005 is 254 exactly in
+        // binary, 0.14 / 0.005 is 28.000000000000004. `numeric` — the division the SQL this
+        // mirrors does — has no such digit, and the sold column is scale 0.
+        assert_eq!(price_pkn(Some(1.27), "EUR", 0.005), Some(254.0));
+        assert_eq!(price_pkn(Some(21.0), "EUR", 0.005), Some(4_200.0));
+        // The exact values a production `--compare` printed for its capped rows: each one
+        // is a whole PKN whose binary division is not.
+        assert_ne!(0.14_f64 / 0.005, 28.0);
+        for (euros, pkn) in [
+            (0.14, 28.0),
+            (4.6, 920.0),
+            (600.54, 120_108.0),
+            (18.24, 3_648.0),
+            (34.52, 6_904.0),
+        ] {
+            assert_eq!(
+                price_pkn(Some(euros), "EUR", 0.005),
+                Some(pkn),
+                "{euros} EUR"
+            );
+        }
+        // Half a PKN has nowhere to be stored either, and it goes away from zero.
+        assert_eq!(price_pkn(Some(200.5), "PKN", 0.005), Some(201.0));
+        // Another configured rate is no excuse for a fraction.
+        assert_eq!(price_pkn(Some(1.0), "EUR", 0.0075), Some(133.0));
+        assert_eq!(round_pkn(-2.5), -3.0);
     }
 
     #[test]
