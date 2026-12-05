@@ -15,8 +15,11 @@
 # container is removed by the EXIT trap on success, on failure and on Ctrl-C. A Docker daemon that is
 # not reachable is reported and exits 77: a run that could not test anything is never called green.
 #
-# The fixture's trigger functions are stand-ins, not copies: they carry the SECURITY DEFINER and
-# `set search_path = public` of 068 and 073, which is what migration 154's grants depend on.
+# The fixture's functions are stand-ins, not copies: the two artists trigger functions and the counts
+# refresh carry the SECURITY DEFINER and `set search_path = public` of 068, 073 and the live writer,
+# and each of them writes something the test can read back. Migration 154 grants nothing for the
+# trigger functions — firing a trigger needs EXECUTE only when the trigger is created — so what proves
+# they ran is their writes.
 #
 # Usage: bash scripts/pg-role-reverts.test.sh
 set -euo pipefail
@@ -201,25 +204,56 @@ create table if not exists public.marketplace_search_candidates (
     artist text,
     illustrator text);
 insert into public.marketplace_search_candidates (card_id, version, card_name, artist)
-values (7, 'v1', 'Test Card', 'Someone')
+values (7, 'v0', 'Test Card', 'Someone')
 on conflict (card_id) do nothing;
 -- The row the artists triggers reach for: blueprint 11 has the generated card_id 22 of D00003K.
-insert into public.marketplace_search_candidates (card_id, version, card_name, artist)
-values (22, 'v1', 'Test Card', '')
+insert into public.marketplace_search_candidates (card_id, version, card_name, artist, illustrator)
+values (22, 'v1', 'Test Card', '', '')
+on conflict (card_id) do nothing;
+-- The same artwork group, two rows wide: blueprint 12 is card_id 24 and its sibling printing of that
+-- version is 26. Both start with an empty artist, so every write an artists trigger makes is one the
+-- inserting role could not have made itself.
+insert into public.marketplace_search_candidates (card_id, version, card_name, artist, illustrator)
+values (24, 'v2', 'Test Card 2', '', ''), (26, 'v2', 'Same Art Sibling', '', '')
 on conflict (card_id) do nothing;
 
+-- 152, the table the nightly's note-recording path writes. The real one has a foreign key to
+-- pokoin_pokemon_blueprints, which this stand-in catalog does not have.
+create table if not exists public.marketplace_card_pipeline_notes (
+    blueprint_id bigint not null,
+    facet text not null check (facet in ('ocr', 'artist', 'layout', 'cm_link')),
+    reason text not null,
+    detail text not null default '',
+    noted_at timestamptz not null default now(),
+    primary key (blueprint_id, facet));
+
+-- 068's copy, in miniature: the same artwork group is the candidate's version, and every other
+-- printing of that group gets this artist as its own same_artwork row. The nested insert of that row
+-- returns at once on the depth guard, exactly as in 068.
 create or replace function public.marketplace_blueprint_artists_copy_same_art() returns trigger
 language plpgsql security definer set search_path = public
 as $trig$
+declare
+    grp text;
 begin
     if new.source = 'same_artwork' or pg_trigger_depth() > 1 then
         return new;
     end if;
-    perform 1 from public.marketplace_search_candidates c where c.card_id = new.card_id;
+    select c.version into grp from public.marketplace_search_candidates c where c.card_id = new.card_id;
+    if coalesce(grp, '') <> '' then
+        insert into public.marketplace_blueprint_artists (blueprint_id, artist, illustrator, source)
+        select div(c.card_id, 2), new.artist, new.illustrator, 'same_artwork'
+          from public.marketplace_search_candidates c
+         where c.version = grp and c.card_id <> new.card_id
+        on conflict (blueprint_id) do nothing;
+    end if;
     return new;
 end;
 $trig$;
 
+-- 073's denormalisation: the candidate row of this printing gets its artist, written as the function
+-- owner. The nightly role holds no UPDATE on marketplace_search_candidates, so this write only happens
+-- because the trigger runs as its owner.
 create or replace function public.marketplace_candidates_sync_artist() returns trigger
 language plpgsql security definer set search_path = public
 as $trig$
@@ -247,6 +281,21 @@ create trigger marketplace_blueprint_artists_sync_candidate
 create or replace function public.probe_definer() returns int language sql security definer
 set search_path = public as $fn$ select 1 $fn$;
 create or replace function public.probe_invoker() returns int language sql as $fn$ select 1 $fn$;
+
+-- public.refresh_marketplace_artist_card_counts(), the function the artists step calls and 154 decides
+-- on. As on the live writer: SECURITY DEFINER, search_path = public, owned by the superuser, defined
+-- outside this repository. The stamp it leaves is what proves a call by the nightly role really ran:
+-- that table's UPDATE is not one of the role's rights.
+create or replace function public.refresh_marketplace_artist_card_counts() returns text
+language plpgsql security definer set search_path = public
+as $fn$
+begin
+    update public.marketplace_blueprint_artists
+       set updated_at = '2000-01-01T00:00:00Z'
+     where blueprint_id = 11;
+    return 'stamped';
+end;
+$fn$;
 
 insert into public.cardtrader_pokemon_blueprints (id, name) values (11, 'base'), (12, 'ex')
 on conflict (id) do nothing;
@@ -439,11 +488,15 @@ select pg_get_userbyid(datdba) from pg_database where datname = current_database
 say 'applying 154'
 run_sql pokoin_marketplace "$repo/scripts/sql/154_newset_writer_role.sql" >/dev/null
 ok '154 applied on pokoin_marketplace'
+# The two catalog columns the checks below read are the ones people get wrong: a boolean concatenated
+# into a string is true/false, not t/f, and pg_roles.rolpassword is always the mask '********', so only
+# pg_authid (readable by the container superuser, not by the migrator that runs 154) shows that no
+# password has been set yet.
 check 'the nightly role is not superuser and may open two connections' 'f|2' "$(q pokoin_marketplace "
-select (select rolsuper from pg_roles where rolname = 'pokoin_newset_writer') || '|' ||
-       (select rolconnlimit from pg_roles where rolname = 'pokoin_newset_writer')")"
+select (case when rolsuper then 'f' else 't' end) || '|' || rolconnlimit
+  from pg_roles where rolname = 'pokoin_newset_writer'")"
 check 'the nightly role has no password yet' t "$(q pokoin_marketplace "
-select rolpassword is null from pg_roles where rolname = 'pokoin_newset_writer'")"
+select rolpassword is null from pg_authid where rolname = 'pokoin_newset_writer'")"
 check 'it may read the candidates table' t "$(q pokoin_marketplace "
 select has_table_privilege('pokoin_newset_writer', 'public.marketplace_search_candidates', 'SELECT')")"
 check 'it may insert an artist row' t "$(q pokoin_marketplace "
@@ -451,6 +504,10 @@ select has_table_privilege('pokoin_newset_writer', 'public.marketplace_blueprint
 check 'it may insert and update an ocr row' t "$(q pokoin_marketplace "
 select has_table_privilege('pokoin_newset_writer', 'public.marketplace_card_ocr', 'INSERT') and
        has_table_privilege('pokoin_newset_writer', 'public.marketplace_card_ocr', 'UPDATE')")"
+check 'it may insert, update and delete a pipeline note' t "$(q pokoin_marketplace "
+select has_table_privilege('pokoin_newset_writer', 'public.marketplace_card_pipeline_notes', 'INSERT') and
+       has_table_privilege('pokoin_newset_writer', 'public.marketplace_card_pipeline_notes', 'UPDATE') and
+       has_table_privilege('pokoin_newset_writer', 'public.marketplace_card_pipeline_notes', 'DELETE')")"
 check 'it may delete nothing' f "$(q pokoin_marketplace "
 select has_table_privilege('pokoin_newset_writer', 'public.marketplace_card_ocr', 'DELETE') or
        has_table_privilege('pokoin_newset_writer', 'public.marketplace_blueprint_artists', 'DELETE') or
@@ -459,21 +516,34 @@ check 'it may write no other table' f "$(q pokoin_marketplace "
 select coalesce(bool_or(has_table_privilege('pokoin_newset_writer', c.oid, 'INSERT')), false)
   from pg_class c join pg_namespace n on n.oid = c.relnamespace
  where n.nspname = 'public' and c.relkind in ('r', 'p')
-   and c.relname not in ('marketplace_card_ocr', 'marketplace_blueprint_artists')")"
+   and c.relname not in ('marketplace_card_ocr', 'marketplace_blueprint_artists',
+                         'marketplace_card_pipeline_notes')")"
 check 'it may not create temporary tables' f "$(q pokoin_marketplace "
 select has_database_privilege('pokoin_newset_writer', current_database(), 'TEMPORARY')")"
 check 'it may not connect to a game database' f "$(q pokoin_magic "
 select has_database_privilege('pokoin_newset_writer', current_database(), 'CONNECT')")"
-check 'it may execute both artists trigger functions' 2 "$(q pokoin_marketplace "
+# PostgreSQL checks EXECUTE on a trigger function when the trigger is created, never when it fires, and
+# both artists triggers are SECURITY DEFINER: 154 grants nothing for them and their writes still
+# happen, which the next section shows by running one.
+check 'it holds no execute on the two trigger functions' 0 "$(q pokoin_marketplace "
 select count(*) from (values ('public.marketplace_blueprint_artists_copy_same_art()'),
                              ('public.marketplace_candidates_sync_artist()')) v(sig)
  where has_function_privilege('pokoin_newset_writer', v.sig, 'EXECUTE')")"
+# 124 took PUBLIC's EXECUTE on every SECURITY DEFINER function away, so this grant is the whole right
+# the nightly has on the counts refresh; the fixture's body writes as its owner, so it needs no table.
+check 'it may execute the artists counts refresh, by that grant alone' 't|1' "$(q pokoin_marketplace "
+select has_function_privilege('pokoin_newset_writer',
+                              'public.refresh_marketplace_artist_card_counts()', 'EXECUTE') || '|' ||
+       (select count(*)::text from pg_proc p cross join aclexplode(p.proacl) x
+         where p.oid = 'public.refresh_marketplace_artist_card_counts()'::regprocedure
+           and x.grantee = 'pokoin_newset_writer'::regrole)")"
 check 'it owns nothing' 0 "$(q pokoin_marketplace "
 select count(*) from pg_class c join pg_namespace n on n.oid = c.relnamespace
  where n.nspname = 'public' and pg_get_userbyid(c.relowner) = 'pokoin_newset_writer'")"
 
 say 'what the nightly role can actually do'
-check 'it reads a third table' 2 "$(q pokoin_marketplace "
+# Four rows: the two candidates of the artists rows plus the same artwork pair of blueprint 12.
+check 'it reads a third table' 4 "$(q pokoin_marketplace "
 set role pokoin_newset_writer;
 select count(*) from public.marketplace_search_candidates")"
 check 'it inserts an artist row and both triggers fire' '22|Kouki Saitou' "$(q pokoin_marketplace "
@@ -487,6 +557,20 @@ insert into public.marketplace_card_ocr (card_id, leftover_id, name, engine)
 values ('c11', 11, 'base card', 'pp-ocrv5');
 update public.marketplace_card_ocr set line_count = 3 where card_id = 'c11';
 select line_count from public.marketplace_card_ocr where card_id = 'c11'")"
+# notes.rs: a card that is not ready gets a note, the note is refreshed when the reason changes and the
+# row is deleted once the condition is gone. This is the only table 154 gives a delete on.
+check 'it records, refreshes and removes a pipeline note' '1|no_picture/no scan' "$(q pokoin_marketplace "
+set role pokoin_newset_writer;
+insert into public.marketplace_card_pipeline_notes (blueprint_id, facet, reason)
+values (11, 'ocr', 'no_ocr'), (12, 'artist', 'unknown_name');
+update public.marketplace_card_pipeline_notes
+   set reason = 'no_picture', detail = 'no scan'
+ where blueprint_id = 11 and facet = 'ocr';
+delete from public.marketplace_card_pipeline_notes where blueprint_id = 12 and facet = 'artist';
+select count(*) || '|' ||
+       (select reason || '/' || detail from public.marketplace_card_pipeline_notes
+         where blueprint_id = 11)
+  from public.marketplace_card_pipeline_notes")"
 expect_denied 'it cannot delete an ocr row' pokoin_marketplace "
 set role pokoin_newset_writer;
 delete from public.marketplace_card_ocr where card_id = 'c11';"
@@ -503,21 +587,89 @@ expect_denied 'it cannot truncate' pokoin_marketplace "
 set role pokoin_newset_writer;
 truncate public.marketplace_card_ocr;"
 
-# Firing a trigger needs execute on its function, which is why 154 grants it. Take the grant away and
-# the artists insert is the first thing to fail; re-applying 154 must put it back, so this also proves
-# that 154 is idempotent.
-q pokoin_marketplace \
-    'revoke execute on function public.marketplace_candidates_sync_artist() from pokoin_newset_writer;' >/dev/null
-expect_denied 'without execute on its trigger function even an insert fails' pokoin_marketplace "
-set role pokoin_newset_writer;
-insert into public.marketplace_blueprint_artists (blueprint_id, artist, illustrator, source)
-values (12, 'Someone Else', 'Someone Else', 'ocr');"
-run_sql pokoin_marketplace "$repo/scripts/sql/154_newset_writer_role.sql" >/dev/null
-check 're-applying 154 put it back' '12|Someone Else' "$(q pokoin_marketplace "
+# Firing a trigger needs EXECUTE on its function only when the trigger is created, never when it fires,
+# and 154 grants nothing for the two artists triggers. An insert by the nightly role still runs both of
+# them, and both of their writes land: 24 is the candidate of blueprint 12 (073's denormalisation) and
+# 26 is the sibling printing of its version, which only exists as an artists row because 068's copy
+# inserted it. Neither table is one this role may write.
+check 'the artists insert fires both triggers without any execute grant' \
+    'Someone Else|Someone Else|same_artwork' "$(q pokoin_marketplace "
 set role pokoin_newset_writer;
 insert into public.marketplace_blueprint_artists (blueprint_id, artist, illustrator, source)
 values (12, 'Someone Else', 'Someone Else', 'ocr') on conflict (blueprint_id) do nothing;
-select blueprint_id || '|' || artist from public.marketplace_blueprint_artists where blueprint_id = 12")"
+select (select artist from public.marketplace_search_candidates where card_id = 24) || '|' ||
+       (select artist from public.marketplace_search_candidates where card_id = 26) || '|' ||
+       (select source from public.marketplace_blueprint_artists where blueprint_id = 13)")"
+expect_denied 'it cannot update an artist row itself, which is why a definer write needs no table right' \
+    pokoin_marketplace "
+set role pokoin_newset_writer;
+update public.marketplace_blueprint_artists set updated_at = now() where blueprint_id = 11;"
+# The one function 154 grants. The call runs in its own statement, and the row it stamps is one the
+# caller cannot write: the function's own rights, not the role's, are what makes the write happen.
+check 'the counts refresh runs as its owner and stamps what the role cannot write' t "$(q pokoin_marketplace "
+set role pokoin_newset_writer;
+do \$\$ begin perform public.refresh_marketplace_artist_card_counts(); end \$\$;
+select exists (select 1 from public.marketplace_blueprint_artists
+                where blueprint_id = 11 and updated_at = '2000-01-01T00:00:00Z')")"
+
+# 154 claims to be idempotent, and stage C re-runs it after every new table, so the second application
+# must leave the privileges exactly where the first one did.
+snapshot pokoin_marketplace "$run/idem1.txt"
+out=$(run_sql pokoin_marketplace "$repo/scripts/sql/154_newset_writer_role.sql")
+if printf '%s\n' "$out" | grep -q 'created role pokoin_newset_writer'; then
+    bad 're-applying 154 created the role a second time'
+else
+    ok 're-applying 154 only re-asserted its attributes and grants'
+fi
+snapshot pokoin_marketplace "$run/idem2.txt"
+if diff -u "$run/idem1.txt" "$run/idem2.txt" >"$run/diff-idem.txt" 2>&1; then
+    ok 'applying 154 twice changes nothing in the privilege snapshot'
+else
+    bad 'applying 154 twice changed the privilege snapshot; the diff follows'
+    sed 's/^/     /' "$run/diff-idem.txt" >&2
+fi
+
+# The other half of that decision: a counts refresh that runs as its invoker would write as the nightly
+# role, and the DML rights that needs are not rights 154 may hand out. So it warns and grants nothing.
+# The grant is taken back first because an earlier run of 154 already put it there.
+cat >"$run/refresh-invoker.sql" <<'SQL'
+revoke execute on function public.refresh_marketplace_artist_card_counts() from pokoin_newset_writer;
+create or replace function public.refresh_marketplace_artist_card_counts() returns text
+language plpgsql security invoker set search_path = public
+as $fn$ begin return 'stamped'; end; $fn$;
+SQL
+run_sql pokoin_marketplace "$run/refresh-invoker.sql" >/dev/null
+out=$(run_sql pokoin_marketplace "$repo/scripts/sql/154_newset_writer_role.sql")
+if printf '%s\n' "$out" | grep -qi 'SECURITY INVOKER'; then
+    ok '154 warns about an invoker counts refresh instead of granting it'
+else
+    bad "154 said nothing about the invoker counts refresh: $out"
+fi
+# The ACL, not has_function_privilege: an invoker function keeps PUBLIC's EXECUTE, which every role
+# inherits, so only the explicit grant line can show that 154 granted nothing.
+check 'and it left the invoker refresh ungranted' 0 "$(q pokoin_marketplace "
+select count(*) from pg_proc p cross join aclexplode(p.proacl) x
+ where p.oid = 'public.refresh_marketplace_artist_card_counts()'::regprocedure
+   and x.grantee = 'pokoin_newset_writer'::regrole")"
+# Back to the live shape, and 154 over it once more, so the revert round trip below starts from the
+# state stage C ends in.
+cat >"$run/refresh-definer.sql" <<'SQL'
+create or replace function public.refresh_marketplace_artist_card_counts() returns text
+language plpgsql security definer set search_path = public
+as $fn$
+begin
+    update public.marketplace_blueprint_artists
+       set updated_at = '2000-01-01T00:00:00Z'
+     where blueprint_id = 11;
+    return 'stamped';
+end;
+$fn$;
+SQL
+run_sql pokoin_marketplace "$run/refresh-definer.sql" >/dev/null
+run_sql pokoin_marketplace "$repo/scripts/sql/154_newset_writer_role.sql" >/dev/null
+check 'with the definer body 154 grants the counts refresh again' t "$(q pokoin_marketplace "
+select has_function_privilege('pokoin_newset_writer',
+                              'public.refresh_marketplace_artist_card_counts()', 'EXECUTE')")"
 
 # ---- revert --------------------------------------------------------------------------------------------
 
@@ -525,6 +677,24 @@ say 'reverting 154 and 125'
 run_sql pokoin_marketplace "$repo/scripts/sql-reverts/154_newset_writer_role.revert.sql" >/dev/null
 check 'the nightly role is gone' 0 "$(q pokoin_marketplace "
 select count(*) from pg_roles where rolname = 'pokoin_newset_writer'")"
+# And so is its one function grant: the revert revokes it explicitly, then `drop owned by` clears the
+# tables, the database and anything a later stage gave the role.
+check 'the counts refresh carries no grant to the nightly role any more' 0 "$(q pokoin_marketplace "
+select count(*) from pg_proc p cross join aclexplode(p.proacl) x
+ where p.oid = 'public.refresh_marketplace_artist_card_counts()'::regprocedure
+   and pg_get_userbyid(x.grantee) = 'pokoin_newset_writer'")"
+check 'no privilege anywhere still names it' 0 "$(q pokoin_marketplace "
+select (select count(*) from pg_database d cross join aclexplode(d.datacl) x
+         where d.datname = current_database()
+           and pg_get_userbyid(x.grantee) = 'pokoin_newset_writer') +
+       (select count(*) from pg_class c join pg_namespace n on n.oid = c.relnamespace
+         cross join aclexplode(c.relacl) x
+         where (n.nspname = 'public' or n.nspname like 'marketplace%')
+           and pg_get_userbyid(x.grantee) = 'pokoin_newset_writer') +
+       (select count(*) from pg_proc p join pg_namespace n on n.oid = p.pronamespace
+         cross join aclexplode(p.proacl) x
+         where (n.nspname = 'public' or n.nspname like 'marketplace%')
+           and pg_get_userbyid(x.grantee) = 'pokoin_newset_writer')")"
 for db in "${games[@]}"; do
     run_sql "$db" "$repo/scripts/sql-reverts/125_migrator_ownership.revert.sql" >/dev/null
 done
