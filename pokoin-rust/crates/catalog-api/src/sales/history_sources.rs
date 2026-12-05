@@ -694,6 +694,87 @@ fn cm_offer_graph_day(day: &Value) -> Option<Value> {
     Some(json!({ "day": day_of(day.get("day")), "lowestPkn": price }))
 }
 
+/// TCGplayer's market price of one condition of a watched card, one row per day
+/// of one printing. Every value is a bind: the products the card maps to, the
+/// condition the `cmCondition` chip names, the language the `cmLanguage` chip
+/// names — `NULL` for the desk's "any language", which the `($3::text is null or
+/// …)` then leaves unfiltered — and the two day bounds. `bucket_days` says whether
+/// a day is one of the recent daily points or one of the weekly points the loader
+/// keeps for the older history.
+pub const TCG_CONDITION_HISTORY_SQL: &str =
+    "select day::text as day, variant, language, bucket_days, \
+       market_cents, quantity_sold, transaction_count, low_sale_cents, high_sale_cents, product_id \
+   from public.tcg_condition_daily \
+   where product_id = any($1) \
+     and condition = $2 \
+     and ($3::text is null or language = $3) \
+     and day between $4::date and $5::date \
+   order by product_id, variant, language, bucket_days, day";
+
+/// The table of `TCG_CONDITION_HISTORY_SQL`, which lives in the `tcgprices`
+/// database beside `all_daily_prices` and is not migrated there yet — the leg
+/// probes it and answers `empty` without a query when it is not (PH-02).
+pub const TCG_CONDITION_TABLE: &str = "public.tcg_condition_daily";
+
+/// The desk's `cmCondition` chips and the `condition` cell of
+/// `tcg_condition_daily` each one names. TCGplayer spells its grades out where
+/// Cardmarket abbreviates them, and its worst grade is Damaged rather than Poor.
+pub const TCG_CONDITION_NAMES: [(&str, &str); 5] = [
+    ("NM", "Near Mint"),
+    ("SP", "Lightly Played"),
+    ("MP", "Moderately Played"),
+    ("PL", "Heavily Played"),
+    ("Poor", "Damaged"),
+];
+
+/// `cmCondition` as TCGplayer's condition name; `None` for a word no chip holds.
+/// The name that reaches the bind is always one of [`TCG_CONDITION_NAMES`], never
+/// the asked text.
+pub fn tcg_condition_of(cm_condition: &str) -> Option<&'static str> {
+    let chip = cm_condition.trim();
+    TCG_CONDITION_NAMES
+        .iter()
+        .find(|(name, _)| name.eq_ignore_ascii_case(chip))
+        .map(|(_, tcg)| *tcg)
+}
+
+/// The `cmLanguage` chips the condition table can answer. It names a language out
+/// as it names a condition, and only English and Japanese are printings it
+/// watches; the desk's "any language" chip is no filter at all. Every other
+/// Cardmarket language is [`TcgConditionLanguage`] without a case: the leg says it
+/// cannot answer rather than plotting an empty line for a facet it never read.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TcgConditionLanguage {
+    English,
+    Japanese,
+    Any,
+}
+
+impl TcgConditionLanguage {
+    /// The `language` cell the read binds, `None` for `Any`.
+    pub fn column(self) -> Option<&'static str> {
+        match self {
+            TcgConditionLanguage::English => Some("English"),
+            TcgConditionLanguage::Japanese => Some("Japanese"),
+            TcgConditionLanguage::Any => None,
+        }
+    }
+}
+
+/// `cmLanguage` as the leg's language; `None` for a chip it has no name for.
+pub fn tcg_condition_language(cm_language: &str) -> Option<TcgConditionLanguage> {
+    let chip = cm_language.trim();
+    if chip.eq_ignore_ascii_case("EN") {
+        Some(TcgConditionLanguage::English)
+    } else if chip.eq_ignore_ascii_case("JP") {
+        Some(TcgConditionLanguage::Japanese)
+    } else if chip == "*" {
+        Some(TcgConditionLanguage::Any)
+    } else {
+        None
+    }
+}
+
 /// The grade words the desk's condition chip holds — `CONDITIONS` without its
 /// "Any condition" row (`market/src/card-desk.js:16`) — in the spelling the desk
 /// stores them in. `Poor` is a grade of its own, not a code, and both spellings
@@ -1617,7 +1698,10 @@ fn failed_cardmarket(error: &sqlx::Error) -> Value {
     cardmarket_source(&[], Some("unavailable"))
 }
 
-fn warn_query(table: &str, error: &sqlx::Error) {
+/// A failed price-history read, logged by the table it asked: a missing relation
+/// is the migration that has not run, anything else is the database itself. Both
+/// are a block that says `unavailable`, never a line drawn from no rows.
+pub(crate) fn warn_query(table: &str, error: &sqlx::Error) {
     if error
         .as_database_error()
         .is_some_and(|db| db.code().as_deref() == Some("42P01"))

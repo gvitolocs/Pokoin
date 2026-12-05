@@ -12,6 +12,9 @@ use sqlx::postgres::{PgConnectOptions, PgPoolOptions, PgSslMode};
 use sqlx::PgPool;
 
 use crate::shared::js;
+use crate::shared::table_presence::{self, Presence};
+
+use super::history_sources;
 
 /// Failures carry the Node `statusCode` (503 = unconfigured).
 pub enum TcgError {
@@ -388,6 +391,134 @@ pub async fn read_tcgplayer_graph_history(
         None => view_observations(&pool, &products, &categories, from, to).await?,
     };
     Ok(history_payload(game, card_id, from, to, observations))
+}
+
+/// Why the `tcgplayerConditions` read did not answer, as the `status` of its
+/// block. Every case is a leg that says what it could not do and draws no line:
+/// an answer of `ok` with no days would read as a source that has none, which is
+/// a different fact and one the desk cannot tell apart from a table that is not
+/// there, a database that is down or a chip nobody collects.
+pub enum TcgConditionFailure {
+    /// A game whose printings TCGplayer's condition series is not collected for.
+    UnsupportedGame,
+    /// A `cmLanguage` chip the table names no language of.
+    UnsupportedLanguage,
+    /// A `cmCondition` chip it names no grade of. `cm_offer_facet` 400s those
+    /// before this leg runs, so the status is the mapping's own guard.
+    UnsupportedCondition,
+    /// `TCGCSV_DATABASE_URL` unset or empty: the caller refines it, as the
+    /// `tcgplayer` leg does, between `unconfigured` and an unreachable database.
+    Unconfigured,
+    /// The card maps to no TCGplayer product, so no series of any condition.
+    NoProduct,
+    /// The probe says the database has no `tcg_condition_daily`.
+    MissingTable,
+    /// The probe itself failed, which says nothing about the table.
+    ProbeFailed,
+    /// A statement of the leg failed.
+    Db(sqlx::Error),
+}
+
+impl TcgConditionFailure {
+    /// The `status` the block carries. A table that is not migrated yet, a card
+    /// with no product and a facet nobody collects have no data to plot; only a
+    /// database that could not be asked is an outage, and only an outage keeps the
+    /// answer out of the cache.
+    pub fn status(&self) -> &'static str {
+        match self {
+            TcgConditionFailure::UnsupportedGame => "unsupported_game",
+            TcgConditionFailure::UnsupportedLanguage => "unsupported_language",
+            TcgConditionFailure::UnsupportedCondition => "unsupported_condition",
+            TcgConditionFailure::Unconfigured => "unconfigured",
+            TcgConditionFailure::NoProduct | TcgConditionFailure::MissingTable => "empty",
+            TcgConditionFailure::ProbeFailed | TcgConditionFailure::Db(_) => "unavailable",
+        }
+    }
+}
+
+/// The condition days of the mapped products: one grade, the language the chip
+/// names or `None` for the desk's "any language", the asked range. The rows come
+/// back in the statement's order, which is the group order the leg's series choice
+/// folds.
+async fn condition_rows(
+    pool: &PgPool,
+    products: &[i64],
+    condition: &str,
+    language: Option<&str>,
+    from: &str,
+    to: &str,
+) -> Result<Vec<Value>, sqlx::Error> {
+    pg::pool_rows(
+        pool,
+        history_sources::TCG_CONDITION_HISTORY_SQL,
+        &[
+            Bind::BigIntArray(products.to_vec()),
+            Bind::Text(condition.to_owned()),
+            match language {
+                Some(language) => Bind::Text(language.to_owned()),
+                None => Bind::NullText,
+            },
+            Bind::Text(from.to_owned()),
+            Bind::Text(to.to_owned()),
+        ],
+    )
+    .await
+}
+
+/// The rows of the `tcgplayerConditions` leg of a card: the same TCGplayer
+/// products the `tcgplayer` leg reads, in the grade and language the desk's
+/// `cmCondition`/`cmLanguage` chips name, over the asked range. Nothing is read
+/// before the leg knows it can answer: a game that is not Pokémon, a chip it has
+/// no name for, no history pool, a card that maps to no product and a database
+/// without `tcg_condition_daily` are each an error the caller turns into the
+/// block's status, and none of them reaches Postgres (PH-02).
+///
+/// The rows alone, not the block: the PKN of a day needs the rates, which the
+/// handler reads in the same join, so it builds the block once both are there —
+/// exactly how the `tcgplayer` block is built.
+pub async fn read_tcgplayer_conditions(
+    game: &str,
+    card_id: &str,
+    cm_condition: &str,
+    cm_language: &str,
+    from: &str,
+    to: &str,
+) -> Result<Vec<Value>, TcgConditionFailure> {
+    if game != "pokemon" {
+        return Err(TcgConditionFailure::UnsupportedGame);
+    }
+    let Some(language) = history_sources::tcg_condition_language(cm_language) else {
+        return Err(TcgConditionFailure::UnsupportedLanguage);
+    };
+    let Some(condition) = history_sources::tcg_condition_of(cm_condition) else {
+        return Err(TcgConditionFailure::UnsupportedCondition);
+    };
+    let Some(pool) = pool(true) else {
+        return Err(TcgConditionFailure::Unconfigured);
+    };
+    let (products, _) = mapped_products_categories(&pool, game, card_id)
+        .await
+        .map_err(|error| match error {
+            // The pool was reached, so the mapping failed in the database; the
+            // other arm cannot happen and is named rather than assumed.
+            TcgError::Db(error) => TcgConditionFailure::Db(error),
+            TcgError::Unconfigured => TcgConditionFailure::Unconfigured,
+        })?;
+    if products.is_empty() {
+        return Err(TcgConditionFailure::NoProduct);
+    }
+    let table = history_sources::TCG_CONDITION_TABLE;
+    match table_presence::presence(&pool, table).await {
+        Presence::Present => {}
+        Presence::Missing => return Err(TcgConditionFailure::MissingTable),
+        Presence::ProbeFailed => return Err(TcgConditionFailure::ProbeFailed),
+    }
+    condition_rows(&pool, &products, condition, language.column(), from, to)
+        .await
+        .map_err(|error| {
+            history_sources::warn_query(table, &error);
+            TcgConditionFailure::Db(error)
+        })
 }
 
 #[cfg(test)]
