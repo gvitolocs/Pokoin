@@ -162,6 +162,12 @@ fn with(mut row: Value, extra: Value) -> Value {
     row
 }
 
+/// The public Redis entry: probe result, role and cache, no connection details.
+fn redis_check(probe: Value) -> Value {
+    // Node reported its Redis cache counters here; the native runtime has none.
+    with(probe, json!({"role": "required", "cache": null}))
+}
+
 /// `readiness()` + `routes` count, 200 when Postgres and Redis (unless skipped) are ok.
 pub(crate) async fn readiness(State(state): State<AppState>) -> Response {
     let (postgres, redis, cdn) = tokio::join!(probe_postgres(&state), probe_redis(), probe_cdn(&state));
@@ -173,15 +179,13 @@ pub(crate) async fn readiness(State(state): State<AppState>) -> Response {
         .collect();
     let ok_of = |row: &Value| row.get("ok").and_then(Value::as_bool).unwrap_or(false);
     let ok = (skip.iter().any(|s| s == "postgres") || ok_of(&postgres)) && (skip.iter().any(|s| s == "redis") || ok_of(&redis));
-    let (host, port) = redis_target();
     let body = json!({
         "ok": ok,
         "ready": ok,
         "service": service_name(),
         "checks": {
             "postgres": with(postgres, json!({"role": "required"})),
-            // Node reported its Redis cache counters here; the native runtime has none.
-            "redis": with(redis, json!({"role": "required", "host": host, "port": port, "cache": null})),
+            "redis": redis_check(redis),
             "cdn": with(cdn, json!({"role": "degraded"})),
         },
         "retired": ["meili"],
@@ -420,5 +424,15 @@ mod tests {
         assert_eq!(sanitize_check_error("connect ECONNREFUSED 127.0.0.1:5432"), "econnrefused");
         assert_eq!(sanitize_check_error("pool timed out while waiting"), "timeout");
         assert_eq!(sanitize_check_error("28P01"), "28P01");
+    }
+
+    #[test]
+    fn readiness_redis_check_has_no_connection_details() {
+        let check = redis_check(json!({"ok": true}));
+        assert_eq!(check, json!({"ok": true, "role": "required", "cache": null}));
+        assert!(check.get("host").is_none());
+        assert!(check.get("port").is_none());
+        let failed = redis_check(json!({"ok": false, "error": "timeout"}));
+        assert_eq!(failed, json!({"ok": false, "error": "timeout", "role": "required", "cache": null}));
     }
 }
