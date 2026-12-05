@@ -33,6 +33,9 @@ export default function BuyOffers(props) {
   const isMine = (row) => Boolean(row.best_order_id) && props.buy.mine().includes(row.best_order_id);
   const total = () => buyOfferTotal(book());
   const hidden = () => seeAllOffers(book(), rows());
+  // The read failed: the cell says so and offers the retry, instead of counting
+  // an empty book it never saw. Rows a previous answer left on screen stay.
+  const failed = () => Boolean(props.buy.error());
   // The same label the offer bar uses, so a sub-cent offer reads the same in both places.
   const wantPrice = (row) => offerPriceLabel(row.best_price_pkn, buyerCurrency(props.pinned) || 'PKN');
   const [cancelling, setCancelling] = createSignal('');
@@ -66,26 +69,38 @@ export default function BuyOffers(props) {
       <section class="panel desk-cell cell-offers" aria-label="Buy offers">
         <h2 class="cell-title">
           <span class="shop-label"><BuySellIcon size="14" />Buy offers</span>
-          <span class="cell-count">{dealBookCount(rows().length, total())}</span>
-          <Show when={hidden()}>
-            <AppLink class="linkish cell-more" to="/cardgts" aria-label={`See all ${hidden()} offers`}>
-              See all
-            </AppLink>
+          <Show when={!failed()}>
+            <span class="cell-count">{dealBookCount(rows().length, total())}</span>
+            <Show when={hidden()}>
+              <AppLink class="linkish cell-more" to="/cardgts" aria-label={`See all ${hidden()} offers`}>
+                See all
+              </AppLink>
+            </Show>
           </Show>
         </h2>
         <Show
           when={rows().length}
           fallback={(
             <p class="cell-empty">
-              {/* Never an empty cell: with no buyer's offer, Pokoin's starting offer is the one to sell into. */}
-              {`Pokoin buys it for ${offerPriceLabel(HOUSE_OFFER_PKN, buyerCurrency(props.pinned) || 'PKN')}.`}{' '}
-              <button type="button" class="linkish" onClick={() => props.buy.pickSell(sellTarget({ house: true }, { condition: props.condition, language: props.language }))}>
-                Sell
-              </button>
-              {' · '}
-              <button type="button" class="linkish" onClick={() => props.buy.askOffer()}>
-                Make offer
-              </button>
+              <Show
+                when={failed()}
+                fallback={(
+                  <>
+                    {/* Never an empty cell: with no buyer's offer, Pokoin's starting offer is the one to sell into. */}
+                    {`Pokoin buys it for ${offerPriceLabel(HOUSE_OFFER_PKN, buyerCurrency(props.pinned) || 'PKN')}.`}{' '}
+                    <button type="button" class="linkish" onClick={() => props.buy.pickSell(sellTarget({ house: true }, { condition: props.condition, language: props.language }))}>
+                      Sell
+                    </button>
+                    {' · '}
+                    <button type="button" class="linkish" onClick={() => props.buy.askOffer()}>
+                      Make offer
+                    </button>
+                  </>
+                )}
+              >
+                Buy offers unavailable.{' '}
+                <button type="button" class="linkish" data-testid="desk-buyoffers-retry" onClick={() => props.buy.reload({ fresh: true })}>Try again</button>
+              </Show>
             </p>
           )}
         >

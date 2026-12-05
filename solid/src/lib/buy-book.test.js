@@ -37,6 +37,22 @@ test('known flips with the answer, with the fixture book and with a failure', ()
   assert.match(lib, /setBook\(\(current\) => \(JSON\.stringify\(current\) === JSON\.stringify\(rows\) \? current : rows\)\);/);
 });
 
+test('a book read that fails is an error the cell can see', () => {
+  // The old catch left only `known` behind, so a refused read read as a card
+  // nobody was buying. The signal is the read's own, and an answer clears it.
+  assert.match(lib, /const \[error, setError\] = createSignal\(''\);/);
+  assert.match(lib, /setKnown\(true\);\n\s*setError\(''\);\n\s*writeBookCache\(id, rows\);/);
+  assert.match(lib, /if \(run === seq\) \{\n\s*setKnown\(true\);\n\s*setError\('Buy offers unavailable\.'\);\n\s*\}/);
+  // The flag is what the returned book carries, next to `known`.
+  assert.match(lib, /known,\n\s*\/\*\*[^*]*\*\/\n\s*error,/);
+  // A card change re-seeds from this device's copy, so the old failure label
+  // never rides along onto the next desk.
+  assert.match(lib, /setKnown\(seed !== null\);\n\s*setError\(''\);/);
+  // The preview pile answers from the fixture and never takes the flag.
+  const preview = lib.slice(lib.indexOf('if (preview) {'), lib.indexOf('loadMine(id, run);'));
+  assert.doesNotMatch(preview, /setError/);
+});
+
 test('the offer bar holds its skeleton for the flag and not for the rows', () => {
   assert.match(bar, /const loading = \(\) => !buy\.known\(\);/);
   assert.doesNotMatch(bar, /const loading = \(\) => book\(\) == null;/);

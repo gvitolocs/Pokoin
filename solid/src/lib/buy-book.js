@@ -59,10 +59,11 @@ function storedBook(cardId, preview) {
  * buyer's offer depends on them. `known` is the separate question — has this
  * device seen the book at all — and is the only thing that may hold a skeleton.
  *
- * A request that never answers leaves an empty book and nothing else; one that
- * answers leaves its rows.
+ * A request that never answers leaves an empty book and the `error` flag: the
+ * cell says the read failed and offers the retry, rather than claiming nobody
+ * is buying. Rows a previous answer left on screen stay.
  * `?mypokoinPreview` paints the fixture rows instead, `?mypokoinPreview=100` a
- * hundred offers of them.
+ * hundred offers of them, and never sets the flag.
  *
  * Orders the visitor posts from this page are remembered, because the book
  * never names a buyer and their own offer must not come back as Sell now.
@@ -76,6 +77,7 @@ export function createBuyBook({ cardId, language } = {}) {
   const first = storedBook(cardId, preview);
   const [book, setBook] = createSignal(first || []);
   const [known, setKnown] = createSignal(first !== null);
+  const [error, setError] = createSignal('');
   const [mine, setMine] = createSignal([]);
   // The same orders with their own price and copies, so the offer bar can edit
   // one instead of guessing from the aggregate row of the public book.
@@ -104,13 +106,17 @@ export function createBuyBook({ cardId, language } = {}) {
         // the signal would rebuild every row of the cell for nothing (rule 3).
         setBook((current) => (JSON.stringify(current) === JSON.stringify(rows) ? current : rows));
         setKnown(true);
+        setError('');
         writeBookCache(id, rows);
       },
       () => {
         // A book that never answers stays the empty one it started as: the bar
         // offers Make offer and the cell names Pokoin's own line rather than
         // holding a skeleton forever. Rows a previous answer put on screen stay.
-        if (run === seq) setKnown(true);
+        if (run === seq) {
+          setKnown(true);
+          setError('Buy offers unavailable.');
+        }
       },
     );
   }
@@ -177,6 +183,7 @@ export function createBuyBook({ cardId, language } = {}) {
       const seed = storedBook(id, preview);
       setBook(seed || []);
       setKnown(seed !== null);
+      setError('');
       // 300 ms, not the 4 s default: this is the desk's own sell side, and an
       // offer bar that waits four seconds for idle waits for nothing.
       return whenIdle(() => { load(id); }, 300);
@@ -189,6 +196,8 @@ export function createBuyBook({ cardId, language } = {}) {
     book,
     /** Has this device seen this card's book, as an answer or as a stored copy? */
     known,
+    /** Set while the book read has failed, empty once an answer lands. */
+    error,
     mine,
     /** The visitor's own open order `id` on this card, or null when unseen yet. */
     order: (id) => untrack(mineRows).find((row) => String(row?.id) === String(id || '')) || null,

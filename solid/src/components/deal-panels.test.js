@@ -24,6 +24,18 @@ test('the Buy offers cell paints Pokoin line with nothing known about the book',
   assert.match(cells, /props\.buy\.askOffer\(\)/);
 });
 
+test('a book read that failed says so in the cell and asks again', () => {
+  // AU-C004: an error used to be indistinguishable from a card nobody buys.
+  assert.match(cells, /const failed = \(\) => Boolean\(props\.buy\.error\(\)\);/);
+  assert.match(cells, /<Show when=\{!failed\(\)\}>\s*<span class="cell-count">/);
+  assert.match(cells, /when=\{rows\(\)\.length\}\s+fallback=\{\(\s*<p class="cell-empty">\s*<Show\n\s*when=\{failed\(\)\}/);
+  assert.match(cells, /Buy offers unavailable\./);
+  assert.match(cells, /data-testid="desk-buyoffers-retry"[\s\S]*?props\.buy\.reload\(\{ fresh: true \}\)/);
+  assert.match(cells, /Try again/);
+  // The house line is the empty answer, not the failed one.
+  assert.match(cells, /fallback=\{\(\s*<>\n\s*\{\/\* Never an empty cell/);
+});
+
 test('one offer row replaces that line without changing the cell height', () => {
   // The line and the row are the same box, and the cell body is at least that box
   // from the first frame — so neither the answer nor the wait can move the pair.
