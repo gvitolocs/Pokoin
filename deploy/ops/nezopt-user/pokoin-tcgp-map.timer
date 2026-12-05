@@ -1,0 +1,14 @@
+[Unit]
+Description=Daily TCGplayer condition map
+# Runs after pokoin-cm-watchlist.timer (02:35), which writes the watchlist this
+# reads: the day's cards are exported, then mapped to TCGplayer products, and the
+# walk picks the list up between two pages without a restart.
+
+[Timer]
+OnCalendar=*-*-* 03:00:00 UTC
+RandomizedDelaySec=5min
+Persistent=true
+Unit=pokoin-tcgp-map.service
+
+[Install]
+WantedBy=timers.target
