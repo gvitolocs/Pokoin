@@ -14,7 +14,9 @@
 --
 -- 154 changed no ALTER DEFAULT PRIVILEGES entry and revoked nothing from PUBLIC, so there is nothing
 -- to restore beyond the role's own grants, which `drop owned by` unwinds — including the database
--- CONNECT it set on the shared object.
+-- CONNECT it set on the shared object. The one function grant 154 made (EXECUTE on
+-- refresh_marketplace_artist_card_counts) is taken back explicitly below as well, so the function ACL
+-- does not depend on `drop owned by` having done that part of the cleanup.
 --
 -- Run it on the nezopt writer database pokoin_marketplace, as pokoin_marketplace. Any other database
 -- prints the skip line and changes nothing. Idempotent and safe to run twice: every step checks
@@ -41,8 +43,15 @@ do $$ begin
   end if;
 end $$;
 
-select exists (select 1 from pg_roles where rolname = 'pokoin_newset_writer') as have_role \gset
+select exists (select 1 from pg_roles where rolname = 'pokoin_newset_writer') as have_role,
+       to_regprocedure('public.refresh_marketplace_artist_card_counts()') is not null as have_refresh
+\gset
 \if :have_role
+-- The counts refresh is the one function 154 granted. Taking it back explicitly is a no-op when the
+-- grant is not there, and the line is skipped entirely when the function is not in this database.
+\if :have_refresh
+revoke execute on function public.refresh_marketplace_artist_card_counts() from pokoin_newset_writer;
+\endif
 -- Top-level, as in 124's revert: these are the two statements of the PostgreSQL recipe for removing
 -- a role, in that order, run in the database the role was granted in.
 reassign owned by pokoin_newset_writer to pokoin_marketplace;

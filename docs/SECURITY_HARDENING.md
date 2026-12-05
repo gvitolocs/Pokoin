@@ -102,7 +102,7 @@ has changed yet. Each step below needs the owner's explicit OK.
 | `pokoin_api_write` | Pi `MARKETPLACE_WRITER_DATABASE_URL`, the Pi job timers (same env file), and every URL of the k3s overflow pods | `SELECT` everywhere; `INSERT/UPDATE/DELETE` on the tables the API writes (`pokoin_marketplace` only, list in 124); `USAGE` on sequences; `EXECUTE` on the search functions plus `refresh_marketplace_blueprint_price_summary`, `refresh_marketplace_hot_blueprints` and the 3 daily-refresh functions |
 | `pokoin_jobs` | k3s CronJobs (`build-lists-*`, `search-delta`, `search-reindex`; secret `pokoin-jobs-env`), the nezopt price cache, the Oracle CardTrader ingest | DML on every table in every catalog database, `TEMP`, `EXECUTE` on every function; no `TRUNCATE` |
 | `pokoin_migrator` | migrations only (`docker exec … psql -U pokoin_migrator`, local socket; no network login) | owns the databases, schemas, tables, views, sequences and functions after 125 |
-| `pokoin_newset_writer` | the nezopt nightly new-set stage (`pokoin-newset nightly`, migration 154), one connection a night from `~/.config/pokoin/newset-writer.env` | `SELECT` on every table and view in `public` of `pokoin_marketplace`; `INSERT, UPDATE` on `marketplace_card_ocr`; `INSERT` on `marketplace_blueprint_artists`; `EXECUTE` on that table's two SECURITY DEFINER trigger functions; no `DELETE`, no `TRUNCATE`, no `TEMP`, no DDL, and nothing in another database |
+| `pokoin_newset_writer` | the nezopt nightly new-set stage (`pokoin-newset nightly`, migration 154), one connection a night from `~/.config/pokoin/newset-writer.env` | `SELECT` on every table and view in `public` of `pokoin_marketplace`; `INSERT, UPDATE` on `marketplace_card_ocr`; `INSERT` on `marketplace_blueprint_artists`; `INSERT, UPDATE, DELETE` on `marketplace_card_pipeline_notes`; `EXECUTE` on `refresh_marketplace_artist_card_counts()` when that function is `SECURITY DEFINER`; no `DELETE` elsewhere, no `TRUNCATE`, no `TEMP`, no DDL, and nothing in another database |
 
 None has `SUPERUSER`, `CREATEDB`, `CREATEROLE`, `REPLICATION` or `BYPASSRLS`, and none except the
 migrator can create or alter anything. `pokoin_replicator` and the separate `pokoin_scan_language`
@@ -134,15 +134,19 @@ equal.
 stage's OCR and artist steps, one connection a night, opened from
 `~/.config/pokoin/newset-writer.env` (mode 600, written by the lead, never in a unit file, never in
 argv). It is a writer role on `pokoin_marketplace` only, and it is deliberately narrower than
-`pokoin_jobs`, which can write every table in every catalog database: the nightly stores an OCR row
-and an artist row and reads everything else. The other tables its helpers write — the artwork layout
-and version rows of `scripts/artwork-layout.py`, the artist fills of `scripts/fill-missing-artists-*`
-— still go through `docker exec … psql -U pokoin_marketplace` on the host, as they do today, until a
-later stage moves them; that is the line the DDL audit in step 1 has to confirm before this role can
-take the whole nightly. Two of its paths are not covered by 154 and are the lead's to settle: the
-nightly's own notes upsert and delete in `marketplace_card_pipeline_notes` (152), and the call to
-`refresh_marketplace_artist_card_counts()`, which 124 took from `PUBLIC` and which no allow-list
-restored. Until one of them is granted, that step keeps the URL it has now.
+`pokoin_jobs`, which can write every table in every catalog database: the nightly stores an OCR row, an
+artist row and its own not-ready notes, and reads everything else. The notes of
+`marketplace_card_pipeline_notes` (152) are the one table it may delete from, and only its own rows; the
+artists step's call to `refresh_marketplace_artist_card_counts()` is covered by `EXECUTE` on that
+function, which 154 grants because the live body is `SECURITY DEFINER` and warns instead of granting if
+it ever becomes an invoker body. The two `SECURITY DEFINER` triggers of `marketplace_blueprint_artists`
+(068, 073) need no grant at all: PostgreSQL checks `EXECUTE` on a trigger function when the trigger is
+created, not when it fires, and both bodies write their tables as their own owner, so the nightly gains
+no right on `marketplace_search_candidates` or on the blueprints. The other tables its helpers write —
+the artwork layout and version rows of `scripts/artwork-layout.py`, the artist fills of
+`scripts/fill-missing-artists-*` — still go through `docker exec … psql -U pokoin_marketplace` on the
+host, as they do today, until a later stage moves them; that is the line the DDL audit in step 1 has to
+confirm before this role can take the whole nightly.
 
 ### What the code does now
 
