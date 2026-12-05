@@ -15,7 +15,8 @@ artwork cut** of a bleed leftover — more of the painting, not a leftover
 mini-card. A framed Fearow stamped bleed shows the white Repeating Drill
 box in that crop; that card is a window.
 
-Map: [CARD_ART.md](CARD_ART.md). Script: `scripts/artwork-layout.py`.
+Map: [CARD_ART.md](CARD_ART.md). Script: `scripts/artwork-layout.py`. A new
+set's leftovers and artists: [NEW_SET_IMPORT.md](NEW_SET_IMPORT.md), section 8.
 
 Figure-aware hover data is a separate grounding + segmentation pass. A card's
 National Dex number does not say which Pokémon are actually visible in the
@@ -96,10 +97,23 @@ HIP_VISIBLE_DEVICES=0 /home/nez/Projects/ai-toolkit/venv/bin/python \
   scripts/artwork-layout.py --repair-no-chrome --apply --gpu --workers 12
 ```
 
-Writes 15T `marketplace_leftover_art_layouts` and a leftover-majority on
-`pokoin_version_sets` for JP rows without a western OCR file. Leftover JPEGs
+Writes `marketplace_leftover_art_layouts` on the nezopt writer, a
+leftover-majority on `pokoin_version_sets` for JP rows without a western OCR
+file, and the leftover value onto `marketplace_search_candidates.art_layout`
+(leftover first). Leftover JPEGs
 come from NVMe (`/home/nez/data/pokoin-leftovers`). One-time HDD catch-up:
 `scripts/sync-nvme-leftovers-from-15t.sh`. Do not glob mybook on a pass.
+
+## A new set
+
+`pokoin-newset worklist layout --out FILE` prints the `ct_id` of every single of
+a new set whose CLIP version is set and which has no
+`marketplace_leftover_art_layouts` row; `scripts/artwork-layout.py --ct-id-file
+FILE` classifies exactly those leftovers, dry run unless `--apply`. The same tool
+names the artist from the `Illus.` credit of the OCR text
+(`pokoin-newset artists`) — the whole flow, its commands and its notes table are
+[NEW_SET_IMPORT.md](NEW_SET_IMPORT.md), section 8. Artists of the older bulk
+fills stay in [ARTISTS.md](ARTISTS.md).
 
 ## Incident — Boundaries Crossed Squirtle 29/149
 
