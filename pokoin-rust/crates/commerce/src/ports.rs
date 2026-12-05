@@ -1540,7 +1540,7 @@ pub struct StripeClient {
 }
 
 /// The Stripe API root: https, or http on a loopback host (tests only).
-pub fn checked_stripe_base(raw: &str) -> ApiResult<String> {
+pub fn checked_stripe_base(raw: &str) -> Result<String, String> {
     let base = raw.trim().trim_end_matches('/');
     let loopback = base.strip_prefix("http://").is_some_and(|rest| {
         let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
@@ -1552,7 +1552,7 @@ pub fn checked_stripe_base(raw: &str) -> ApiResult<String> {
     if base.starts_with("https://") || loopback {
         Ok(base.to_string())
     } else {
-        Err(ApiError::internal("Stripe API base must be https."))
+        Err("Stripe API base must be https.".to_string())
     }
 }
 
@@ -1570,12 +1570,14 @@ impl StripeClient {
                 .map_err(|_| ApiError::internal("Stripe client could not be created."))?,
             secret,
             api_version: config.stripe_api_version.clone(),
-            base: checked_stripe_base(&config.stripe_api_base)?,
+            base: checked_stripe_base(&config.stripe_api_base).map_err(ApiError::internal)?,
         })
     }
 
     async fn form(&self, method: reqwest::Method, path: &str, form: &[(String, String)]) -> ApiResult<Value> {
-        self.form_keyed(method, path, form, None).await
+        self.form_keyed(method, path, form, None)
+            .await
+            .map_err(|e| *e)
     }
 
     /// `form`, with an `Idempotency-Key` when one is given. A keyed request
@@ -1587,7 +1589,7 @@ impl StripeClient {
         path: &str,
         form: &[(String, String)],
         idempotency_key: Option<&str>,
-    ) -> ApiResult<Value> {
+    ) -> Result<Value, Box<ApiError>> {
         let url = format!("{}{path}", self.base);
         let attempts = if idempotency_key.is_some() { 2 } else { 1 };
         let mut answer = None;
@@ -1620,7 +1622,7 @@ impl StripeClient {
                 .and_then(|error| error.get("message"))
                 .and_then(Value::as_str)
                 .unwrap_or("Stripe request failed.");
-            return Err(ApiError::new(
+            return Err(Box::new(ApiError::new(
                 axum::http::StatusCode::from_u16(if status == reqwest::StatusCode::BAD_REQUEST {
                     400
                 } else {
@@ -1628,7 +1630,7 @@ impl StripeClient {
                 })
                 .unwrap_or(axum::http::StatusCode::BAD_GATEWAY),
                 message,
-            ));
+            )));
         }
         Ok(payload)
     }
@@ -1658,7 +1660,7 @@ impl StripeClient {
         &self,
         form: Vec<(String, String)>,
         idempotency_key: &str,
-    ) -> ApiResult<Value> {
+    ) -> Result<Value, Box<ApiError>> {
         self.form_keyed(
             reqwest::Method::POST,
             "/v1/checkout/sessions",
@@ -1778,11 +1780,8 @@ impl StripeClient {
     }
 
     pub async fn retrieve_transfer(&self, transfer_id: &str) -> ApiResult<Value> {
-        self.get_json(
-            &format!("{}/v1/transfers/{transfer_id}", self.base),
-            &[],
-        )
-        .await
+        self.get_json(&format!("{}/v1/transfers/{transfer_id}", self.base), &[])
+            .await
     }
 
     pub async fn list_transfers(&self, transfer_group: &str) -> ApiResult<Vec<Value>> {
@@ -1875,10 +1874,15 @@ impl StripeClient {
 
     /// Exact processor costs, including the single fixed-charge component.
     pub async fn payment_charge_with_fees(&self, intent: &str) -> ApiResult<Value> {
-        let payload = self.get_json(
-            &format!("{}/v1/payment_intents/{intent}", self.base),
-            &[("expand[]".into(), "latest_charge.balance_transaction".into())],
-        ).await?;
+        let payload = self
+            .get_json(
+                &format!("{}/v1/payment_intents/{intent}", self.base),
+                &[(
+                    "expand[]".into(),
+                    "latest_charge.balance_transaction".into(),
+                )],
+            )
+            .await?;
         Ok(payload.get("latest_charge").cloned().unwrap_or(Value::Null))
     }
 

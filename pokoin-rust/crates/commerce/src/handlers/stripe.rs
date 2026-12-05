@@ -220,7 +220,8 @@ pub async fn create_pkn_checkout_session(
     let idempotency_key = format!("pkn_checkout:{}:{}", claims.uid, uuid::Uuid::new_v4());
     let session = stripe
         .create_checkout_session(form, &idempotency_key)
-        .await?;
+        .await
+        .map_err(|e| *e)?;
     Ok(private_json(json!({
         "id": session.get("id").cloned().unwrap_or(Value::Null),
         "url": session.get("url").cloned().unwrap_or(Value::Null),
