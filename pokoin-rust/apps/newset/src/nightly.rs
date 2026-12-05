@@ -73,6 +73,12 @@ impl Options {
         self.run_root.join("worklist-layout.txt")
     }
 
+    /// Where a child puts its scratch: passed to every one of them as `TMPDIR`, so a
+    /// night that makes temporary files makes them under the run root it was given.
+    pub fn tmp(&self) -> PathBuf {
+        self.run_root.join("tmp")
+    }
+
     /// Where the layout dry run dumps the verdicts it proposes. The script's own
     /// default is a path inside the checkout, and a nightly writes nothing there.
     pub fn proposals_file(&self) -> PathBuf {
@@ -411,7 +417,10 @@ fn step_text(step: &Step) -> String {
     format!("$ {program} {}\n", step.args.join(" "))
 }
 
-fn run_child(step: &Step, cwd: &Path) -> Result<(), String> {
+/// Run one child step: its command line, then its stdout and stderr, all into the
+/// step's log. The scratch folder under the run root is handed over as `TMPDIR`, so
+/// nothing a child makes temporary lands outside the night that asked for it.
+fn run_child(step: &Step, options: &Options) -> Result<(), String> {
     let Program::External(program) = &step.program else {
         return Err(format!("{} is not a child step", step.label()));
     };
@@ -424,7 +433,8 @@ fn run_child(step: &Step, cwd: &Path) -> Result<(), String> {
         .map_err(|error| format!("cannot share {}: {error}", step.log.display()))?;
     let status = OsCommand::new(program)
         .args(&step.args)
-        .current_dir(cwd)
+        .current_dir(&options.repo)
+        .env("TMPDIR", options.tmp())
         .stdin(Stdio::null())
         .stdout(Stdio::from(file))
         .stderr(Stdio::from(errors))
@@ -559,8 +569,10 @@ fn ocr_texts(options: &Options) -> HashMap<i64, artists::OcrText> {
 
 /// `--run-root`, and nothing else, is where a nightly writes.
 fn prepare(options: &Options) -> Result<(), String> {
-    std::fs::create_dir_all(&options.run_root)
-        .map_err(|error| format!("cannot create {}: {error}", options.run_root.display()))?;
+    for dir in [&options.run_root, &options.tmp()] {
+        std::fs::create_dir_all(dir)
+            .map_err(|error| format!("cannot create {}: {error}", dir.display()))?;
+    }
     Ok(())
 }
 
@@ -616,7 +628,7 @@ async fn execute(options: &Options, summary: &mut Summary) -> Vec<String> {
     let mut read = 0usize;
     if !ocr_dead && !listed.is_empty() {
         let before = ok_records(&options.jsonl());
-        match run_child(&ocr_step(options), &options.repo) {
+        match run_child(&ocr_step(options), options) {
             Ok(()) => {
                 read = ok_records(&options.jsonl());
                 summary.ocr_rows = Some(added_records(before, read));
@@ -645,7 +657,7 @@ async fn execute(options: &Options, summary: &mut Summary) -> Vec<String> {
     // what the file holds, not only what this run added to it.
     if !ocr_dead && read > 0 {
         let step = import_step(options);
-        match run_child(&step, &options.repo) {
+        match run_child(&step, options) {
             Ok(()) => summary.imported = imported_count(&read_log(&step.log), options.apply),
             Err(error) => {
                 failures.push(format!("step {STEP_IMPORT}: {error}"));
@@ -677,7 +689,7 @@ async fn execute(options: &Options, summary: &mut Summary) -> Vec<String> {
         Ok(cards) => {
             summary.layout_cards = Some(cards);
             if cards > 0 {
-                if let Err(error) = run_child(&layout_step(options), &options.repo) {
+                if let Err(error) = run_child(&layout_step(options), options) {
                     failures.push(format!("step {STEP_LAYOUT}: {error}"));
                 }
             }
@@ -1031,6 +1043,37 @@ mod tests {
                 step.label()
             );
         }
+    }
+
+    #[test]
+    fn a_child_writes_its_scratch_under_the_run_root() {
+        // `env` prints the environment it was started with, into the step's log: the
+        // proof that the folder the night made is the one the child was told about.
+        let dir = Scratch::new("tmpdir");
+        let opts = Options {
+            run_root: dir.path.join("nightly"),
+            repo: dir.path.clone(),
+            python: PathBuf::from("env"),
+            device: "cpu".to_string(),
+            limit: None,
+            apply: false,
+        };
+        prepare(&opts).unwrap();
+        assert!(opts.tmp().is_dir(), "prepare must make the tmp folder");
+        let step = Step {
+            name: STEP_OCR,
+            subject: None,
+            chain: CHAIN_OCR,
+            log: opts.log(STEP_OCR),
+            program: Program::External(PathBuf::from("env")),
+            args: Vec::new(),
+        };
+        run_child(&step, &opts).unwrap();
+        let env = read_log(&step.log);
+        assert!(
+            env.contains(&format!("TMPDIR={}\n", string(&opts.tmp()))),
+            "the child was not told the run root's tmp folder: {env}"
+        );
     }
 
     #[test]
