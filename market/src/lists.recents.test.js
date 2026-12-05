@@ -110,6 +110,38 @@ test('nameless extra does not wipe a named rail card', () => {
   assert.deepEqual(next.missingRecentIds, []);
 });
 
+test('the rail quote read is one card-tiles request for every id it is given', async () => {
+  const { fetchCardTiles } = await import('./lists.js');
+  const realFetch = globalThis.fetch;
+  const ids = Array.from({ length: 20 }, (_, i) => String(220300 + i));
+  const urls = [];
+  try {
+    globalThis.fetch = async (url) => {
+      urls.push(url);
+      return {
+        ok: true,
+        json: async () => ({
+          cards: ids.map((id) => ({
+            id, name: `Card ${id}`, price: 120,
+            askListingId: 'live', askPricePkn: 900, askCondition: 'EX', askLanguage: 'JP', offers: 3,
+            bids: 1, bidPkn: 400, bidCondition: 'NM', bidLanguage: 'EN',
+          })),
+        }),
+      };
+    };
+    const tiles = await fetchCardTiles(ids, { game: 'pokemon', priority: 'low' });
+    assert.equal(urls.length, 1, 'the whole rail in one request');
+    // Each id rides with its legacy 999 stamp sibling (expandProvisionalCardIds).
+    const asked = new URL(urls[0], 'https://pokoin.com').searchParams.get('ids').split(',');
+    assert.deepEqual(ids.filter((id) => !asked.includes(id)), []);
+    assert.equal(tiles.length, ids.length);
+    assert.equal(tiles[0].askPricePkn, 900);
+    assert.equal(tiles[0].bidPkn, 400);
+  } finally {
+    globalThis.fetch = realFetch;
+  }
+});
+
 test('set rail load more slices priced cards and keeps hasMore from cardCount', () => {
   const cards = Array.from({ length: 120 }, (_, i) => ({ id: String(i + 1), price: 10 + i }));
   const first = sliceExpansionRail(cards, { limit: 48, offset: 0, cardCount: 172 });

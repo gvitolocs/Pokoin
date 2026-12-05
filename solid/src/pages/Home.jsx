@@ -21,6 +21,7 @@ import { readHomeVectorCache, scheduleHomeVectorCacheWrite } from '@market/home-
 import { tilePricePkn } from '@market/pkn.js';
 import {
   RECENT_MAX,
+  hasQuoteFields,
   pruneUnresolvedRecents,
   readRecentCardIds,
   readRecentTiles,
@@ -28,6 +29,7 @@ import {
 } from '@market/recents.js';
 import {
   RECENT_RAIL_SHOWN,
+  refreshRecentQuotes,
   refreshRecentTiles,
   refreshTile,
   stableRecentIds,
@@ -90,7 +92,9 @@ async function fillMissingRecents(payload, ids, extras = localExtras) {
   // A tile already on screen only takes the read's price and stock (refreshTile).
   const painted = new Map((first.cards || []).map((card) => [String(card.id), card]));
   const fetched = await fetchCardTiles(need).catch(() => []);
-  const tiles = fetched.map((tile) => refreshTile(painted.get(String(tile.id)), tile));
+  // The read's quote group only lands when the read answers it (recents-rail.js).
+  const quoteFromRead = fetched.some(hasQuoteFields);
+  const tiles = fetched.map((tile) => refreshTile(painted.get(String(tile.id)), tile, { quoteFromRead }));
   rememberRecentTiles(tiles);
   const filled = paintHome(payload, ids, extras(tiles));
   const still = recentsNeedingTiles(filled, ids).filter((id) => {
@@ -422,6 +426,8 @@ export default function Home() {
    * Behind the painted rail: refetch this game's stale stored tiles, then patch
    * what changed. The stored copy may also have moved under the page (the App
    * warm-up), so compare the repaint rather than trusting the refresh result.
+   * The rail's live quote then comes in its own read: all of its ids at once,
+   * because a complete stored rail is exactly the case that never refetches.
    */
   async function refreshRailQuietly(gen, gameId) {
     await refreshRecentTiles({ gameId });
@@ -430,6 +436,9 @@ export default function Home() {
     const byId = new Map((next.cards || []).map((card) => [String(card.id), card]));
     const tiles = (next.sections?.recentlySeenIds || []).map((id) => byId.get(String(id)));
     if (JSON.stringify(tiles) !== JSON.stringify(recentTiles)) commit(next);
+    const quoted = await refreshRecentQuotes({ gameId, ids: recentIds() });
+    if (stale(gen) || !quoted || !payload) return;
+    commit(paintHome(payload, recentIds(), railExtras()));
   }
 
   function startLoads(gen, seeded) {

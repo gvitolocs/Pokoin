@@ -36,6 +36,21 @@ test('the marketplace refreshes the stored rail behind its first paint', () => {
   assert.match(home, /pruneUnresolvedRecents\(readRecentCardIds\(\)\.filter\(\(id\) => !failed\.has\(id\)\)\)/);
 });
 
+test('the rail quote is refreshed after paint, for the whole rail at once', () => {
+  // The stored tile keeps the quote (so the first frame is not "No offers") and
+  // the page re-reads every rail id behind its own paint, in one request.
+  const tilesAt = home.indexOf('await refreshRecentTiles({ gameId });');
+  const quotesAt = home.indexOf('refreshRecentQuotes({ gameId, ids: recentIds() })');
+  assert.match(home, /const quoted = await refreshRecentQuotes\(\{ gameId, ids: recentIds\(\) \}\);/);
+  assert.ok(tilesAt > 0 && quotesAt > tilesAt, 'the quote read runs after the painted rail');
+  // A tile already on screen takes the read's quote when the read answers it, and
+  // a row whose read says nothing about listings keeps the desk's quote (the
+  // by-id tiles read serves the prebuilt payload, which today carries no quote).
+  const rail = read('../../../market/src/recents-rail.js');
+  assert.match(rail, /\.\.\.\(quoteFromRead \|\| hasQuoteFields\(next\) \? quoteFields\(next\) : \{\}\),/);
+  assert.match(home, /const quoteFromRead = fetched\.some\(hasQuoteFields\);/);
+});
+
 test('the rail is warmed while the visitor browses', () => {
   const app = read('../App.jsx');
   assert.match(app, /warmRecentsRail\(\{ account: signedIn\(\) \}\)/);
