@@ -96,6 +96,40 @@ test('the profile is written only for a visitor who accepted all cookies', () =>
   assert.equal(readInterestEvents('pokemon', fromCookie, { cookie: 'pokoin_cookie_consent=1' }).length, 1);
 });
 
+test('a read or a write without full consent deletes the profile instead of only hiding it', () => {
+  const row = { d: 20000, id: 'l1', n: 'Lugia', s: 'Silver Tempest', p: 'western' };
+  const leftBehind = () => ({
+    [interestKey('pokemon')]: JSON.stringify([row]),
+    'pokoin.interest.v1': JSON.stringify([row]),
+    'pokoin.recentCardTiles.pokemon': '[1,2]',
+  });
+
+  // An answer given before the banner's button reached the profile at all.
+  const essential = memoryStore({ [COOKIE_CONSENT_KEY]: COOKIE_CONSENT_ESSENTIAL, ...leftBehind() });
+  assert.deepEqual(readInterestEvents('pokemon', essential), []);
+  assert.deepEqual([...essential.map.keys()], [COOKIE_CONSENT_KEY, 'pokoin.recentCardTiles.pokemon'],
+    'the profile and the bare key go, the answer and the tile cache stay');
+
+  // A visitor who never answered, caught by the write.
+  const silent = memoryStore(leftBehind());
+  assert.deepEqual(noteCardView({ id: 'm1', name: 'Mew', set: 'Fossil' }, { store: silent, now: NOW }), []);
+  assert.deepEqual([...silent.map.keys()], ['pokoin.recentCardTiles.pokemon'],
+    'a refused write deletes what an accepted visit left too');
+  assert.deepEqual(noteCardView({ id: 'm1', name: 'Mew' }, { store: null, now: NOW }), [], 'no storage is still nothing');
+
+  // "Accept all" keeps reading and keeping its rows.
+  const accepted = memoryStore({ ...leftBehind(), [COOKIE_CONSENT_KEY]: '1' });
+  assert.deepEqual(readInterestEvents('pokemon', accepted), [row]);
+  assert.equal(accepted.map.has(interestKey('pokemon')), true, 'a profile that may be kept is not dropped');
+  assert.equal(accepted.map.has('pokoin.interest.v1'), true);
+
+  // Private mode throws on removal; the read still comes back empty rather than raising.
+  assert.doesNotThrow(() => readInterestEvents('pokemon', {
+    getItem: (key) => (key === interestKey('pokemon') ? JSON.stringify([row]) : null),
+    removeItem() { throw new Error('blocked'); },
+  }));
+});
+
 test('one letter offers the name the visitor has been viewing', () => {
   const store = memoryStore();
   for (let i = 0; i < 10; i += 1) view(store, `l${i}`, i % 2 ? 'Lugia V' : 'Lugia', 'Silver Tempest', 'western', 1);
