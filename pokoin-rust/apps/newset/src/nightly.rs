@@ -130,13 +130,10 @@ pub struct Step {
 }
 
 impl Step {
-    /// How the step is named: `artists Sun & Moon` for a per-set call, and every
+    /// How the step is named: `artists:Sun & Moon` for a per-set call, and every
     /// other step on its own.
     pub fn label(&self) -> String {
-        match &self.subject {
-            Some(set) => format!("{} {set}", self.name),
-            None => self.name.to_string(),
-        }
+        step_label(self.name, self.subject.as_deref())
     }
 }
 
@@ -334,17 +331,30 @@ pub struct Summary {
     pub artists_noted: Option<usize>,
     pub layout_cards: Option<usize>,
     pub apply: bool,
+    /// The step label of the first step that exited non-zero, as `surviving` and the
+    /// stderr lines name it. `None` prints `failed=-`: a night with nothing to name.
+    pub failed: Option<String>,
 }
 
 fn count(value: Option<usize>) -> String {
     value.map_or_else(|| "-".to_string(), |n| n.to_string())
 }
 
+/// A step as the report and the summary name it: the step's own label. The per-set
+/// artist steps are `artists:<SET>` because they are one step per set, and a report
+/// that said only `artists` could not say which set to look at.
+pub fn step_label(name: &str, subject: Option<&str>) -> String {
+    match subject {
+        Some(set) => format!("{name}:{set}"),
+        None => name.to_string(),
+    }
+}
+
 /// The one line the nightly ends with, and the one the nightly report reads.
 pub fn summary_line(summary: &Summary) -> String {
     format!(
         "newset nightly: ocr_cards={} ocr_rows={} imported={} artists_accepted={} \
-         artists_noted={} layout_cards={} apply={}",
+         artists_noted={} layout_cards={} apply={} failed={}",
         count(summary.ocr_cards),
         count(summary.ocr_rows),
         count(summary.imported),
@@ -352,7 +362,56 @@ pub fn summary_line(summary: &Summary) -> String {
         count(summary.artists_noted),
         count(summary.layout_cards),
         summary.apply,
+        summary.failed.as_deref().unwrap_or("-"),
     )
+}
+
+/// Which counts a step produces, so a failure can blank them. `artists_accepted` and
+/// `artists_noted` are one number over every set, so the set that failed takes the
+/// pair with it: a count over tonight's sets minus one of them would read as if all
+/// of them had been named.
+fn blanked(summary: &mut Summary, name: &str) -> Option<usize> {
+    let field = match name {
+        STEP_OCR => &mut summary.ocr_rows,
+        STEP_IMPORT => &mut summary.imported,
+        STEP_ARTISTS => {
+            let accepted = summary.artists_accepted.take();
+            summary.artists_noted = None;
+            return accepted;
+        }
+        STEP_WORKLIST_LAYOUT => &mut summary.layout_cards,
+        _ => return None,
+    };
+    field.take()
+}
+
+/// A step exited non-zero: name it once on the summary line — the first failure is the
+/// one the night died of — and blank the count it produced together with every count
+/// the steps after it in its chain would have produced. A line that printed a number
+/// below a dead step would be counting a night that did not happen.
+fn died(summary: &mut Summary, failures: &mut Vec<String>, label: &str, error: String) {
+    if summary.failed.is_none() {
+        summary.failed = Some(label.to_string());
+    }
+    let name = label.split(':').next().unwrap_or(label);
+    blanked(summary, name);
+    for later in downstream_of(name) {
+        blanked(summary, later);
+    }
+    failures.push(format!("step {label}: {error}"));
+}
+
+/// The steps that read what a step of this name was to produce. The two chains are
+/// separate lists: names that died do not void the layout the night counted, and a
+/// layout that died does not void the names.
+fn downstream_of(name: &str) -> &'static [&'static str] {
+    match name {
+        STEP_WORKLIST_OCR => &[STEP_OCR, STEP_IMPORT, STEP_ARTISTS],
+        STEP_OCR => &[STEP_IMPORT, STEP_ARTISTS],
+        STEP_IMPORT => &[STEP_ARTISTS],
+        STEP_WORKLIST_LAYOUT => &[STEP_LAYOUT],
+        _ => &[],
+    }
 }
 
 /// The records the OCR file holds that say the card was read: the script writes
@@ -603,8 +662,10 @@ async fn execute(options: &Options, summary: &mut Summary) -> Vec<String> {
     let mut db = match open_db(options.apply).await {
         Ok(db) => db,
         Err(error) => {
-            failures.push(format!("step {STEP_WORKLIST_OCR}: {error}"));
-            failures.push(format!("step {STEP_WORKLIST_LAYOUT}: {error}"));
+            // Neither chain got past its head, so both are named here and only the
+            // first of them is the night's `failed=`.
+            died(summary, &mut failures, STEP_WORKLIST_OCR, error.clone());
+            died(summary, &mut failures, STEP_WORKLIST_LAYOUT, error);
             return failures;
         }
     };
@@ -617,7 +678,7 @@ async fn execute(options: &Options, summary: &mut Summary) -> Vec<String> {
             listed = list;
         }
         Err(error) => {
-            failures.push(format!("step {STEP_WORKLIST_OCR}: {error}"));
+            died(summary, &mut failures, STEP_WORKLIST_OCR, error);
             ocr_dead = true;
         }
     }
@@ -626,30 +687,34 @@ async fn execute(options: &Options, summary: &mut Summary) -> Vec<String> {
     // b: the OCR run over that list. An empty list is not a failure and opens
     // nothing, so the chain after it has nothing to read either.
     let mut read = 0usize;
-    if !ocr_dead && !listed.is_empty() {
-        let before = ok_records(&options.jsonl());
-        match run_child(&ocr_step(options), options) {
-            Ok(()) => {
-                read = ok_records(&options.jsonl());
-                summary.ocr_rows = Some(added_records(before, read));
-                if read == before {
-                    // The script returns before opening `--out` when its resume book
-                    // already holds every card on the list: a step that exited 0 and
-                    // read nothing. Silent, until the night's report says so.
-                    let why = format!(
-                        "newset {STEP_OCR}: {} card(s) listed, {before} readable record(s) \
-                         already in {} and none added, so the import and the names have \
-                         nothing new to read",
-                        listed.len(),
-                        string(&options.jsonl()),
-                    );
-                    eprintln!("{why}");
-                    let _ = append_log(&options.log(STEP_OCR), &why);
+    if !ocr_dead {
+        if listed.is_empty() {
+            summary.ocr_rows = None;
+        } else {
+            let before = ok_records(&options.jsonl());
+            match run_child(&ocr_step(options), options) {
+                Ok(()) => {
+                    read = ok_records(&options.jsonl());
+                    summary.ocr_rows = Some(added_records(before, read));
+                    if read == before {
+                        // The script returns before opening `--out` when its resume book
+                        // already holds every card on the list: a step that exited 0 and
+                        // read nothing. Silent, until the night's report says so.
+                        let why = format!(
+                            "newset {STEP_OCR}: {} card(s) listed, {before} readable \
+                             record(s) already in {} and none added, so the import and \
+                             the names have nothing new to read",
+                            listed.len(),
+                            string(&options.jsonl()),
+                        );
+                        eprintln!("{why}");
+                        let _ = append_log(&options.log(STEP_OCR), &why);
+                    }
                 }
-            }
-            Err(error) => {
-                failures.push(format!("step {STEP_OCR}: {error}"));
-                ocr_dead = true;
+                Err(error) => {
+                    died(summary, &mut failures, STEP_OCR, error);
+                    ocr_dead = true;
+                }
             }
         }
     }
@@ -660,7 +725,7 @@ async fn execute(options: &Options, summary: &mut Summary) -> Vec<String> {
         match run_child(&step, options) {
             Ok(()) => summary.imported = imported_count(&read_log(&step.log), options.apply),
             Err(error) => {
-                failures.push(format!("step {STEP_IMPORT}: {error}"));
+                died(summary, &mut failures, STEP_IMPORT, error);
                 ocr_dead = true;
             }
         }
@@ -668,6 +733,7 @@ async fn execute(options: &Options, summary: &mut Summary) -> Vec<String> {
             let mut texts = ocr_texts(options);
             let mut accepted = 0usize;
             let mut noted = 0usize;
+            let mut names_failed = false;
             for set in &sets {
                 match step_artists(options, &mut db, &mut texts, set, &ids).await {
                     Ok((here, notes)) => {
@@ -675,13 +741,20 @@ async fn execute(options: &Options, summary: &mut Summary) -> Vec<String> {
                         noted += notes;
                     }
                     Err(error) => {
-                        failures.push(format!("step {STEP_ARTISTS} ({set}): {error}"));
+                        // The sets after this one are the same step under another name,
+                        // and they never ran: the aggregate covers all of tonight's sets
+                        // or none, so it is blanked whole rather than reported short.
+                        let label = step_label(STEP_ARTISTS, Some(set));
+                        died(summary, &mut failures, &label, error);
+                        names_failed = true;
                         break;
                     }
                 }
             }
-            summary.artists_accepted = Some(accepted);
-            summary.artists_noted = Some(noted);
+            if !names_failed {
+                summary.artists_accepted = Some(accepted);
+                summary.artists_noted = Some(noted);
+            }
         }
     }
     // e and f: the other chain, run whatever the first one did.
@@ -690,11 +763,11 @@ async fn execute(options: &Options, summary: &mut Summary) -> Vec<String> {
             summary.layout_cards = Some(cards);
             if cards > 0 {
                 if let Err(error) = run_child(&layout_step(options), options) {
-                    failures.push(format!("step {STEP_LAYOUT}: {error}"));
+                    died(summary, &mut failures, STEP_LAYOUT, error);
                 }
             }
         }
-        Err(error) => failures.push(format!("step {STEP_WORKLIST_LAYOUT}: {error}")),
+        Err(error) => died(summary, &mut failures, STEP_WORKLIST_LAYOUT, error),
     }
     failures
 }
@@ -751,7 +824,7 @@ mod tests {
     #[test]
     fn apply_reaches_the_import_the_names_and_the_layout_only() {
         let steps = planned(true);
-        for label in ["import", "artists X", "artists Y", "layout"] {
+        for label in ["import", "artists:X", "artists:Y", "layout"] {
             let step = step_for(&steps, label);
             assert!(step.args.iter().any(|arg| arg == "--apply"), "{label}");
         }
@@ -885,7 +958,7 @@ mod tests {
         let steps = artists_steps(&options(true), &sets);
         assert_eq!(
             names(&steps),
-            vec!["artists Paldean Wonders", "artists Sun & Moon"]
+            vec!["artists:Paldean Wonders", "artists:Sun & Moon"]
         );
         for step in &steps {
             assert_eq!(step.program, Program::Internal(STEP_ARTISTS));
@@ -920,8 +993,8 @@ mod tests {
                 STEP_WORKLIST_OCR,
                 STEP_OCR,
                 STEP_IMPORT,
-                "artists X",
-                "artists Y",
+                "artists:X",
+                "artists:Y",
                 STEP_WORKLIST_LAYOUT,
                 STEP_LAYOUT,
             ]
@@ -939,7 +1012,7 @@ mod tests {
         // A name call died: the next set is in the chain that broke, the layout
         // half never was.
         assert_eq!(
-            kept(&surviving(&steps, "artists X")),
+            kept(&surviving(&steps, "artists:X")),
             vec![STEP_WORKLIST_LAYOUT, STEP_LAYOUT]
         );
         // The work list dying stops its whole chain and not the other one.
@@ -963,11 +1036,12 @@ mod tests {
             artists_noted: Some(54),
             layout_cards: Some(9),
             apply: true,
+            ..Summary::default()
         };
         assert_eq!(
             summary_line(&summary),
             "newset nightly: ocr_cards=120 ocr_rows=118 imported=110 \
-             artists_accepted=64 artists_noted=54 layout_cards=9 apply=true"
+             artists_accepted=64 artists_noted=54 layout_cards=9 apply=true failed=-"
         );
         summary.apply = false;
         summary.imported = None;
@@ -975,13 +1049,14 @@ mod tests {
         assert_eq!(
             summary_line(&summary),
             "newset nightly: ocr_cards=120 ocr_rows=118 imported=- \
-             artists_accepted=64 artists_noted=- layout_cards=9 apply=false"
+             artists_accepted=64 artists_noted=- layout_cards=9 apply=false failed=-"
         );
-        // A run that got nowhere prints seven keys and `-` for all six counts.
+        // A run that got nowhere prints the seven counts and `-` for every one of them,
+        // plus a failure the night never had.
         assert_eq!(
             summary_line(&Summary::default()),
             "newset nightly: ocr_cards=- ocr_rows=- imported=- artists_accepted=- \
-             artists_noted=- layout_cards=- apply=false"
+             artists_noted=- layout_cards=- apply=false failed=-"
         );
     }
 
@@ -1058,6 +1133,119 @@ mod tests {
                 step.label()
             );
         }
+    }
+
+    /// A night where every step reported something, so a failure has a number to take
+    /// away and the test can see which one went.
+    fn a_full_night() -> Summary {
+        Summary {
+            ocr_cards: Some(120),
+            ocr_rows: Some(118),
+            imported: Some(110),
+            artists_accepted: Some(64),
+            artists_noted: Some(54),
+            layout_cards: Some(9),
+            apply: true,
+            failed: None,
+        }
+    }
+
+    #[test]
+    fn a_failed_step_is_named_once_and_the_counts_behind_it_go() {
+        // The label of a per-set call is the same string in the plan, on the stderr
+        // line and on the summary: `artists:<SET>`, so a report can say which set died.
+        let steps = planned(true);
+        let artists = step_for(&steps, "artists:X");
+        assert_eq!(artists.label(), step_label(STEP_ARTISTS, Some("X")));
+
+        let mut summary = a_full_night();
+        let mut failures: Vec<String> = Vec::new();
+        died(
+            &mut summary,
+            &mut failures,
+            &artists.label(),
+            "exited 1".to_string(),
+        );
+        assert_eq!(
+            summary_line(&summary),
+            "newset nightly: ocr_cards=120 ocr_rows=118 imported=110 \
+             artists_accepted=- artists_noted=- layout_cards=9 apply=true failed=artists:X"
+        );
+        // The other chain is a different question: the layout keeps its number, and the
+        // names keep theirs whether this set ran before or after the one that died.
+        assert_eq!(summary.layout_cards, Some(9));
+        assert_eq!(failures, vec!["step artists:X: exited 1".to_string()]);
+        // A second death does not rename the night; it is added to the report only.
+        died(
+            &mut summary,
+            &mut failures,
+            STEP_LAYOUT,
+            "exited 2".to_string(),
+        );
+        assert_eq!(summary.failed.as_deref(), Some("artists:X"));
+        assert_eq!(
+            failures,
+            vec![
+                "step artists:X: exited 1".to_string(),
+                "step layout: exited 2".to_string(),
+            ]
+        );
+
+        // The import died: the names read its book, so their counts go with it, and the
+        // rows it was given stay because they were counted before it.
+        let mut import = a_full_night();
+        died(
+            &mut import,
+            &mut Vec::new(),
+            STEP_IMPORT,
+            "exited 1".to_string(),
+        );
+        assert_eq!(import.imported, None);
+        assert_eq!(import.artists_accepted, None);
+        assert_eq!(import.artists_noted, None);
+        assert_eq!(import.ocr_rows, Some(118));
+        assert_eq!(import.ocr_cards, Some(120));
+        assert_eq!(import.layout_cards, Some(9));
+
+        // The OCR run died: everything that reads its jsonl is blanked, the layout chain
+        // is untouched and the list that fed the run is still a true count.
+        let mut ocr = a_full_night();
+        died(&mut ocr, &mut Vec::new(), STEP_OCR, "exited 1".to_string());
+        assert_eq!(ocr.ocr_rows, None);
+        assert_eq!(ocr.imported, None);
+        assert_eq!(ocr.artists_accepted, None);
+        assert_eq!(ocr.ocr_cards, Some(120));
+        assert_eq!(ocr.layout_cards, Some(9));
+
+        // The layout list died: the classifier behind it never wrote its proposals, and
+        // the names never were.
+        let mut layout = a_full_night();
+        died(
+            &mut layout,
+            &mut Vec::new(),
+            STEP_WORKLIST_LAYOUT,
+            "no rows".to_string(),
+        );
+        assert_eq!(layout.layout_cards, None);
+        assert_eq!(layout.artists_accepted, Some(64));
+        assert!(
+            summary_line(&layout).ends_with("failed=worklist-layout"),
+            "{}",
+            summary_line(&layout)
+        );
+
+        // A step that never ran is blanked too: an empty list is not a failure, and the
+        // counts behind it stay `-` because nothing produced them.
+        let mut empty = a_full_night();
+        empty.ocr_rows = None;
+        empty.imported = None;
+        empty.artists_accepted = None;
+        empty.artists_noted = None;
+        assert_eq!(
+            summary_line(&empty),
+            "newset nightly: ocr_cards=120 ocr_rows=- imported=- artists_accepted=- \
+             artists_noted=- layout_cards=9 apply=true failed=-"
+        );
     }
 
     #[test]
