@@ -118,7 +118,7 @@ treat Oracle Docker API as the SPA first hop.
 Do not dump-write on the Pi replica. Historicization (snapshots, sold_daily,
 observations) lives on **nezopt NVMe Postgres**. Raw dump JSON belongs on nezopt
 **NVMe** (`/`, not mybook). GET can stay on Oracle; persist SQL still hits
-`:25432` through `:15543`.
+`:25433` through `:15543`.
 
 Satellite games (One Piece, Riftbound, Magic, Yu-Gi-Oh, …) use the **same
 ingest hop**: Oracle GET → nezopt NVMe Postgres. Isolated DBs stream to the Pi replica.
@@ -130,7 +130,7 @@ Pi.
 
 | Piece | Where | Role |
 | --- | --- | --- |
-| `api.pokoin.com` | **pi-home** CF tunnel (Rust edge `:18079` → in-process API; Cloudflare LB also sends ~10% to the nezopt k3s overflow) | Public marketplace API. Reads local Postgres replica `127.0.0.1:5432`. Listing/order writes use `MARKETPLACE_WRITER_DATABASE_URL` → nezopt LAN `192.168.178.55:25432`. Card desk sold graph: `GET /api/marketplace-card-sales` → replica `cardtrader_sold_daily` of the card's game database (Pokémon: Oracle job; other CardTrader games: `pokoin-cardtrader-sold`, [CARDTRADER_DAILY_DUMP.md](CARDTRADER_DAILY_DUMP.md#sold-graph)). |
+| `api.pokoin.com` | **pi-home** CF tunnel (Rust edge `:18079` → in-process API; Cloudflare LB also sends ~10% to the nezopt k3s overflow) | Public marketplace API. Reads local Postgres replica `127.0.0.1:5432`. Listing/order writes use `MARKETPLACE_WRITER_DATABASE_URL` → nezopt LAN `192.168.178.55:25433`. Card desk sold graph: `GET /api/marketplace-card-sales` → replica `cardtrader_sold_daily` of the card's game database (Pokémon: Oracle job; other CardTrader games: `pokoin-cardtrader-sold`, [CARDTRADER_DAILY_DUMP.md](CARDTRADER_DAILY_DUMP.md#sold-graph)). |
 | `cdn.pokoin.com` | **pi-home** `:18081` | Leftover JPEG origin (`/srv/pokoin/card-images/objects`). |
 | Meili + Redis | **pi-home** | English suggest + cache next to the API. Docker `pokoin-meili` is `getmeili/meilisearch:v1.53.1`, data `/srv/pokoin/meili`. Cache is `pokoin-redis` on `:6380`. |
 
@@ -149,9 +149,9 @@ artist/profile identity once instead of on every card row
 | CardTrader **GET** + API | Oracle `pokoin-marketplace` `130.61.251.250` | Docker **`cardtrader-oracle-api`** (`:18080`, `/home/ubuntu/cardtrader-oracle-api/current`). Full `oracle-api-server` plus the daily GET dump. Not `api.pokoin.com`. [CARDTRADER_ORACLE_API.md](CARDTRADER_ORACLE_API.md). |
 | Dump **JSON** | nezopt **NVMe** (`/`, ~1.2T free) | Raw CardTrader expansion GET bodies / crawl artifacts. Not the 15T. Not the Pi. |
 | Leftover **JPEGs** (edge) | nezopt **NVMe** `/home/nez/data/pokoin-leftovers` | Classify, OCR, CLIP artcut, ingest write. One-time `scripts/sync-nvme-leftovers-from-15t.sh`. |
-| Postgres **writer** / historicization | **nezopt NVMe** `pokoin-marketplace-postgres-15t` (`127.0.0.1:25432`, LAN `192.168.178.55:25432`) | Snapshot book, `archiveMissing`, `sold_daily`, observations. Data dir `/home/nez/data/pokoin-marketplace-postgres/`. Always on (no 22:00 HDD night-off). HDD copy kept for rollback. |
-| Dump persist tunnel | nezopt user unit `pokoin-oracle-dump-pg-tunnel` | Oracle `127.0.0.1:15543` → nezopt `127.0.0.1:25432`. `MARKETPLACE_DATABASE_SSL=0`. |
-| Postgres on Pi | Docker `pokoin-marketplace-postgres-replica` | Streaming **replica of nezopt writer** (`primary_conninfo` `192.168.178.55:25432`, slot `pokoin_pi_replica`, `sslmode=disable`). `max_connections` must be ≥ primary (120). Never dump-write or migrate here. Oracle SSH tunnel `:15432` is disabled. |
+| Postgres **writer** / historicization | **nezopt NVMe** `pokoin-marketplace-postgres-15t` (`127.0.0.1:25433`, LAN `192.168.178.55:25433`) | Snapshot book, `archiveMissing`, `sold_daily`, observations. Data dir `/home/nez/data/pokoin-marketplace-postgres/`. Always on (no 22:00 HDD night-off). HDD copy kept for rollback. |
+| Dump persist tunnel | nezopt user unit `pokoin-oracle-dump-pg-tunnel` | Oracle `127.0.0.1:15543` → nezopt `127.0.0.1:25433`. `MARKETPLACE_DATABASE_SSL=0`. |
+| Postgres on Pi | Docker `pokoin-marketplace-postgres-replica` | Streaming **replica of nezopt writer** (`primary_conninfo` `192.168.178.55:25433`, slot `pokoin_pi_replica`, `sslmode=disable`). `max_connections` must be ≥ primary (120). Never dump-write or migrate here. Oracle SSH tunnel `:15432` is disabled. |
 | SPA | Vercel project `web` → `pokoin.com` | `/api/*` rewrites to `api.pokoin.com`. Route-level lazy chunks (`solid/src/router.js` — every page except `Home` is its own chunk), and `/market/s/*` hashed files are `immutable` 1y. |
 
 Install the persist tunnel on nezopt:
@@ -167,8 +167,9 @@ shows WorkingOnIt. Do not promote a second primary from
 `docker start` the old datadir. Replica `max_connections` must be ≥ the
 nezopt primary (default 100). Cutover 2026-09-12: old Oracle pgdata kept as
 `/srv/pokoin/postgres/pgdata.oracle-20260912T135334Z`. Writer PGDATA moved
-onto NVMe 2026-09-14 (`scripts/install-pokoin-postgres-nvme.sh`); host port
-`:25432` did not change.
+onto NVMe 2026-09-14 (`scripts/install-pokoin-postgres-nvme.sh`), which still names
+host port `:25432`; the container publishes `:25433`
+([POSTGRES_VERSION.md](POSTGRES_VERSION.md)).
 
 ## Raspberry Pi origin
 
@@ -202,7 +203,7 @@ SSH a crop/encode loop onto the Pi, and do not copy the image tree over
 | --- | --- |
 | Edge leftovers | `/home/nez/data/pokoin-leftovers/objects/` |
 | Edge artcut | `/home/nez/data/pokoin-leftovers/artcut/` (nezopt-only) |
-| Historicization | NVMe `/home/nez/data/pokoin-marketplace-postgres/` (`:25432`) |
+| Historicization | NVMe `/home/nez/data/pokoin-marketplace-postgres/` (`:25433`) |
 | Cold HDD copy | `/home/nez/mnt/mybook/` leftover objects + old PGDATA rollback |
 | Pi delta | **rsync daemon** `rsync://192.168.178.46/card-images/` |
 | Crop | `scripts/export-leftover-artcut.py` (all CPUs, NVMe) |
@@ -320,14 +321,14 @@ in `pokoin-forum-media`. The Pi `user-photos/` tree is not the store.
 ## New CardTrader printing
 
 Dump **GET** stays on Oracle `pokoin-marketplace`. Persist writes go to nezopt
-NVMe Postgres (`:25432`, tunnel `:15543`). Public API/CDN stay on the Pi
+NVMe Postgres (`:25433`, tunnel `:15543`). Public API/CDN stay on the Pi
 replica. Do not `--refresh` the full projection on live (it `ALTER TABLE`s and
 exclusive-locks `marketplace_cards`). Procedure:
 `cardvault/pokemon_card_vault/workflows/oracle-marketplace-postgres-workflow.md`
 (CardTrader Delta Catalog Import).
 
 1. Dry-run `cardtrader-delta-import.js --expansion-names="…" --limit=all` against
-   nezopt writer (`127.0.0.1:25432`). The old Oracle tunnel `:15432` is the 1 GB
+   nezopt writer (`127.0.0.1:25433`). The old Oracle tunnel `:15432` is the 1 GB
    box, not the ingest writer.
 2. `--apply` raw blueprints only (no `--images` / `--refresh` / `--sync-supabase`).
 3. Targeted `INSERT … ON CONFLICT DO NOTHING` into cards / candidates / versions /

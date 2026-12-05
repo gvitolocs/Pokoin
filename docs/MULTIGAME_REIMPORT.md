@@ -9,7 +9,7 @@ the small Pi.**
 **Ingest point stays Oracle.** `cardtrader-oracle-api` on
 `pokoin-marketplace` GETs CardTrader (blueprint JSON and scan bytes) and
 sends that payload to nezopt. SQL lands on NVMe Postgres through
-`127.0.0.1:15543` → `:25432`. Scan bodies rsync to nezopt; Pillow encodes
+`127.0.0.1:15543` → `:25433`. Scan bodies rsync to nezopt; Pillow encodes
 onto the NVMe leftover tree. The Pi replica only **reads** those databases.
 It is not the write target for leftover JPEGs.
 
@@ -75,7 +75,7 @@ CardTrader ── GET JSON + scan bytes ── Oracle pokoin-marketplace
                                         cardtrader-oracle-api (:18080)
 
               persist SQL ──────────────► nezopt writer (NVMe) isolated DBs
-                                          (tunnel :15543 → :25432)
+                                          (tunnel :15543 → :25433)
 
               rsync raw scans ──────────► nezopt Pillow
                                           write JPEG/webp on the NVMe tree
@@ -182,7 +182,7 @@ Catalogs already exist on Oracle. Images already sit under `one-piece/` and
 2. `pg_dump` Oracle → 15T **or** re-run
    `cardtrader-multigame-import.js --stream-all --ensure-schema --apply`
    with `ONE_PIECE_MARKETPLACE_DATABASE_URL` / `RIFTBOUND_…` pointing at
-   `127.0.0.1:25432`. Prefer dump+restore if Oracle rows are trusted.
+   `127.0.0.1:25433`. Prefer dump+restore if Oracle rows are trusted.
 3. Image bytes: Oracle GET, nezopt encode onto the **NVMe tree**. Skip
    importer `--images` (that path still PutObject to R2). `--backfill-images`
    only for missing `cdn_image_url` keys after files exist on disk.

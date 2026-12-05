@@ -127,8 +127,8 @@ SPA and the CDN map it back (GAMES.md).
 
 ## 3. Facts every game shares
 
-- **Writes happen only on nezopt** (writer Postgres `127.0.0.1:25432`, container
-  `pokoin-marketplace-postgres-15t`; host port `:25432`). Never write the Pi
+- **Writes happen only on nezopt** (writer Postgres `127.0.0.1:25433`, container
+  `pokoin-marketplace-postgres-15t`; host port `:25433`). Never write the Pi
   replica. Never R2 as the image origin. Never Pillow on the Pi.
 - **CardTrader GET only on Oracle** (`ssh pokoin-marketplace`, `130.61.251.250`).
   `pokoin-peer1` gets a Cloudflare 403; the nezopt home IP is rate-limited.
@@ -166,7 +166,7 @@ SPA and the CDN map it back (GAMES.md).
 Order matters; the numbering follows the owning docs (GAMES.md "New CardTrader
 printing", `oracle-marketplace-postgres-workflow.md` "CardTrader Delta Catalog
 Import" in CardVault). Where those two disagree on the writer (GAMES.md: nezopt
-NVMe `:25432`; the workflow: Oracle raw table through a `:15432` tunnel) this
+NVMe `:25433`; the workflow: Oracle raw table through a `:15432` tunnel) this
 document follows GAMES.md, which carries the 2026-09-12/14 topology; the
 workflow wording is older. Confirm before the first apply.
 

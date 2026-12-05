@@ -551,7 +551,7 @@ those contradict the live contract. Page BFFs are **GET**.
 | `GET /api/marketplace-card-page?cardId=` | Detail shell. `includeOffers=0` by default. English `name` / `set` / `rarity`. CLIP key is `version` / `card.version`; `versionCount` is same-artwork `member_count`. `rarities` is same English name + expansion (UR / FA / SIR / Gold), not the CLIP cluster. Neighbor, rarity, and CLIP version rows stamp listed cheapest PKN from `cheapest_homepage_cache_blueprint` so Related cards are not fake Out of stock. The desk also overlays `marketplace-card-tiles` on that grid. |
 | `GET /api/marketplace-listings?cardId=&nativeOnly=1` | Listings table after first paint. HTTP `cache: no-store`. In-memory `listings-cache.js` (empty `[]` is a hit — invalidate after POST). |
 | `GET /api/searchbar-token-predict?warmup=1` | Pokemon idle warmup after home paint (`warmupSearchBar`). Errors swallowed. |
-| `POST /api/marketplace-listings` | Create listing. Bearer Firebase ID token (identity only). Row insert is Postgres `marketplace_user_listings` on the **nezopt NVMe writer** (`MARKETPLACE_WRITER_DATABASE_URL` → `192.168.178.55:25432`), not Firebase and not the Pi replica. |
+| `POST /api/marketplace-listings` | Create listing. Bearer Firebase ID token (identity only). Row insert is Postgres `marketplace_user_listings` on the **nezopt NVMe writer** (`MARKETPLACE_WRITER_DATABASE_URL` → `192.168.178.55:25433`), not Firebase and not the Pi replica. |
 | `POST /api/marketplace-orders` | Paid checkout. Physical holds PKN (`paymentStatus: escrow`) until `confirm-delivery`. NFT-only credits now. |
 | `POST /api/marketplace-orders?action=nft-shipping-request` | NFT shipping intent. Bearer |
 | `POST /api/create-pkn-checkout-session` | Stripe PKN packages |
@@ -1021,7 +1021,7 @@ CardTrader daily (Oracle GET, nezopt NVMe persist, flock)
   GET /marketplace/products?expansion_id=  → one call per set (~834 expansions),
     4 fetches in flight on Oracle `pokoin-marketplace` (1 GB micro, host-network
     Docker). Persist/SQL is nezopt NVMe Postgres (`pokoin-marketplace-postgres-15t`,
-    `:25432`) through reverse tunnel Oracle `127.0.0.1:15543`.
+    `:25433`) through reverse tunnel Oracle `127.0.0.1:15543`.
     `archiveMissing` is real because the writer DB was cloned from the Pi replica
     (~2.1M snapshot rows), not an empty table.
     **Expansion dumps must not `archiveMissing` as sold.** CardTrader
