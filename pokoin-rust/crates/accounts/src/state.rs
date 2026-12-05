@@ -15,6 +15,7 @@ use crate::config::AccountsConfig;
 use crate::email::{EmailConfig, EmailSender, NullEmailSender, ResendEmailSender};
 use crate::firebase::{FirebaseVerifier, ServiceAccount, TokenVerifier};
 use crate::firestore::Firestore;
+use crate::handlers::portfolio_collections::ValuationBudget;
 use crate::http::{ReqwestTransport, RetryPolicy, SharedTransport};
 use crate::identity::FirebaseAuth;
 use crate::r2::{MediaStore, R2MediaStore, UnconfiguredMediaStore};
@@ -110,6 +111,17 @@ pub struct DomainStateInner {
     /// store over the marketplace writer database; tests inject the
     /// in-memory store.
     pub cardrails_store: Option<Arc<dyn crate::domain::cardrails::CardRailsCodeStore>>,
+    /// The environment a non-Pokémon catalog database is looked up in. `None` reads the
+    /// real process environment, which is what the running service does. A state that sets
+    /// it answers that lookup from these pairs alone, so which markets a request of it can
+    /// price is decided by the state and not by whatever the process was started with —
+    /// the per-game URLs are derived from `MARKETPLACE_DATABASE_URL`, and a test that
+    /// inherits one is asking a database nobody handed it.
+    pub game_env: Option<Arc<Vec<(String, String)>>>,
+    /// The valuation admission this state's requests use. `None` is the admission the
+    /// whole process shares — what the service runs with. See
+    /// [`ValuationBudget`].
+    pub valuation_budget: Option<&'static ValuationBudget>,
 }
 
 impl DomainState {
@@ -229,6 +241,8 @@ impl DomainState {
                 marketplace_writer_db,
                 photo_store,
                 cardrails_store: None,
+                game_env: None,
+                valuation_budget: None,
             }),
         }
     }
@@ -307,6 +321,28 @@ impl DomainState {
         Ok(Arc::new(
             crate::domain::cardrails::PostgresCardRailsCodeStore::new(db),
         ))
+    }
+
+    /// The catalog database of one game: the URL this state's environment resolves for
+    /// it, empty when nothing resolves. An empty string is the answer that the game has no
+    /// market to ask, so no route starts a connection the state never handed it.
+    pub fn game_database_url(&self, game: &str) -> String {
+        use crate::domain::marketplace_game::{database_url_for_game, env_pairs};
+        match self.inner.game_env.as_deref() {
+            Some(env) => database_url_for_game(game, env),
+            None => database_url_for_game(game, &env_pairs()),
+        }
+    }
+
+    /// Whether anything resolves a database for this game.
+    pub fn game_has_database(&self, game: &str) -> bool {
+        !self.game_database_url(game).is_empty()
+    }
+
+    /// The valuation admission this state's requests use, or `None` for the one the whole
+    /// process shares.
+    pub fn valuation_budget(&self) -> Option<&'static ValuationBudget> {
+        self.inner.valuation_budget
     }
 
     pub fn service_account(&self) -> Option<&Arc<ServiceAccount>> {
@@ -400,6 +436,28 @@ impl DomainState {
     pub fn with_marketplace_db(mut self, marketplace_db: Option<MarketplaceDb>) -> Self {
         let inner = Arc::get_mut(&mut self.inner).expect("unique state");
         inner.marketplace_db = marketplace_db;
+        self
+    }
+
+    /// Decide this state's game-database lookup: [`game_database_url`](Self::game_database_url)
+    /// reads these pairs and never the process environment. An empty `env` therefore means
+    /// no game but Pokémon has a database, whatever the runner or the developer's shell was
+    /// started with.
+    pub fn with_game_env(mut self, env: Vec<(String, String)>) -> Self {
+        let inner = Arc::get_mut(&mut self.inner).expect("unique state");
+        inner.game_env = Some(Arc::new(env));
+        self
+    }
+
+    /// Give this state a valuation admission of its own: as many concurrent valuations as
+    /// the process allows, and a seller set no other request of the process can fill.
+    /// Without it a request contends with every other request of the binary it runs in, and
+    /// whether a body carries prices then depends on which of them answers beside it. The
+    /// service never calls this and keeps the shared admission.
+    pub fn with_private_valuations(mut self) -> Self {
+        let budget = crate::handlers::portfolio_collections::private_valuations();
+        let inner = Arc::get_mut(&mut self.inner).expect("unique state");
+        inner.valuation_budget = Some(budget);
         self
     }
 
