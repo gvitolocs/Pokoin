@@ -246,7 +246,9 @@ impl Cdp {
             let text = response["result"]["exceptionDetails"]["text"]
                 .as_str()
                 .unwrap_or("evaluate failed");
-            return Err(anyhow::anyhow!(text));
+            // `anyhow!(text)` would store the `&str` in the error, which asks
+            // `response` to be `'static`; the interpolated form formats eagerly.
+            return Err(anyhow::anyhow!("{text}"));
         }
         Ok(response["result"]["result"]
             .get("value")
