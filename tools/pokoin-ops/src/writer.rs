@@ -177,6 +177,14 @@ fn cell<T: DeserializeOwned>(raw: &str, name: &str) -> Result<T> {
     serde_json::from_str(raw.trim()).with_context(|| format!("inspect field `{name}`"))
 }
 
+/// A cell that Docker prints as JSON `null` when the container was created without that
+/// setting: `null` is the empty value, so an absent list differs from the record instead of
+/// failing the parse (`writer-check` would exit 2 and the sentinel would report the check
+/// itself rather than the container).
+fn cell_or_empty<T: DeserializeOwned + Default>(raw: &str, name: &str) -> Result<T> {
+    cell::<Option<T>>(raw, name).map(Option::unwrap_or_default)
+}
+
 /// The one line `INSPECT_FORMAT` prints for a container.
 pub fn parse_inspect(line: &str) -> Result<Live> {
     let cells: Vec<&str> = line.trim_end_matches(['\r', '\n']).split('\t').collect();
@@ -193,7 +201,7 @@ pub fn parse_inspect(line: &str) -> Result<Live> {
             FIELDS[want - 1]
         );
     }
-    let bindings: BTreeMap<String, Vec<Binding>> = cell(cells[9], FIELDS[9])?;
+    let bindings: BTreeMap<String, Vec<Binding>> = cell_or_empty(cells[9], FIELDS[9])?;
     let ports = bindings
         .into_iter()
         .flat_map(|(container, bs)| {
@@ -204,7 +212,7 @@ pub fn parse_inspect(line: &str) -> Result<Live> {
             })
         })
         .collect();
-    let mounts: Vec<MountJson> = cell(cells[10], FIELDS[10])?;
+    let mounts: Vec<MountJson> = cell_or_empty(cells[10], FIELDS[10])?;
     let mounts = mounts
         .into_iter()
         .map(|m| LiveMount {
@@ -214,7 +222,7 @@ pub fn parse_inspect(line: &str) -> Result<Live> {
             rw: m.rw,
         })
         .collect();
-    let nets: BTreeMap<String, NetworkJson> = cell(cells[11], FIELDS[11])?;
+    let nets: BTreeMap<String, NetworkJson> = cell_or_empty(cells[11], FIELDS[11])?;
     let networks = nets
         .into_iter()
         .map(|(name, n)| LiveNetwork {
@@ -224,8 +232,8 @@ pub fn parse_inspect(line: &str) -> Result<Live> {
         .collect();
     Ok(Live {
         image_id: cell(cells[0], FIELDS[0])?,
-        entrypoint: cell(cells[1], FIELDS[1])?,
-        cmd: cell(cells[2], FIELDS[2])?,
+        entrypoint: cell_or_empty(cells[1], FIELDS[1])?,
+        cmd: cell_or_empty(cells[2], FIELDS[2])?,
         user: cell(cells[3], FIELDS[3])?,
         stop_signal: cell(cells[4], FIELDS[4])?,
         restart: cell(cells[5], FIELDS[5])?,
@@ -268,98 +276,124 @@ fn labels(items: impl Iterator<Item = String>) -> String {
     set.into_iter().collect::<Vec<_>>().join(", ")
 }
 
+/// A difference line naming both sides, or none when they agree.
+fn diff<T>(field: &str, want: &T, have: &T) -> Option<String>
+where
+    T: PartialEq + std::fmt::Display + ?Sized,
+{
+    if want == have {
+        return None;
+    }
+    Some(format!("{field}: recorded {want}, live {have}"))
+}
+
+/// An argument list as printed: `-` when there is none, and a token holding a space quoted,
+/// so the line still shows where the tokens are.
+fn argv(items: &[String]) -> String {
+    if items.is_empty() {
+        return "-".to_string();
+    }
+    items
+        .iter()
+        .map(|a| {
+            if a.contains(' ') {
+                format!("'{a}'")
+            } else {
+                a.clone()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// `diff` of two argument lists, compared token by token because a joined line loses the
+/// token borders: one token `"a b"` and two tokens `"a"`, `"b"` print the same.
+fn argv_diff(field: &str, want: &[String], have: &[String]) -> Option<String> {
+    if want == have {
+        return None;
+    }
+    Some(format!(
+        "{field}: recorded {}, live {}",
+        argv(want),
+        argv(have)
+    ))
+}
+
 /// One entry per field the live container differs in, naming both recorded and live values.
-/// Command and entrypoint are ordered lists; ports, mounts and networks are sets, and a
-/// network whose recorded address is absent is compared by name only.
+/// `entrypoint` and `cmd` are compared token by token and printed joined; ports, mounts and
+/// networks are compared as sets, and a network whose record gives no address is compared by
+/// name only. A field the container was created without arrives as JSON `null` and is the
+/// empty list, so it differs from a record that has one.
 pub fn differences(expected: &Expected, live: &Live) -> Vec<String> {
-    let mut out = Vec::new();
-    let mut same = |field: &str, want: String, have: String| {
-        if want != have {
-            out.push(format!("{field}: recorded {want}, live {have}"));
-        }
-    };
-    same("image_id", expected.image_id.clone(), live.image_id.clone());
-    same(
-        "entrypoint",
-        expected.entrypoint.join(" "),
-        live.entrypoint.join(" "),
+    let want_ports = labels(
+        expected
+            .ports
+            .iter()
+            .map(|p| port_label(&p.container, &p.host_ip, &p.host_port)),
     );
-    same("cmd", expected.cmd.join(" "), live.cmd.join(" "));
-    same("user", expected.user.clone(), live.user.clone());
-    same(
-        "stop_signal",
-        expected.stop_signal.clone(),
-        live.stop_signal.clone(),
+    let live_ports = labels(
+        live.ports
+            .iter()
+            .map(|p| port_label(&p.container, &p.host_ip, &p.host_port)),
     );
-    same("restart", expected.restart.clone(), live.restart.clone());
-    same(
-        "memory",
-        expected.memory.to_string(),
-        live.memory.to_string(),
+    let want_mounts = labels(
+        expected
+            .mounts
+            .iter()
+            .map(|m| mount_label(&m.r#type, &m.source, &m.destination, m.rw)),
     );
-    same(
-        "memory_swap",
-        expected.memory_swap.to_string(),
-        live.memory_swap.to_string(),
-    );
-    same(
-        "shm_size",
-        expected.shm_size.to_string(),
-        live.shm_size.to_string(),
-    );
-    same(
-        "ports",
-        labels(
-            expected
-                .ports
-                .iter()
-                .map(|p| port_label(&p.container, &p.host_ip, &p.host_port)),
-        ),
-        labels(
-            live.ports
-                .iter()
-                .map(|p| port_label(&p.container, &p.host_ip, &p.host_port)),
-        ),
-    );
-    same(
-        "mounts",
-        labels(
-            expected
-                .mounts
-                .iter()
-                .map(|m| mount_label(&m.r#type, &m.source, &m.destination, m.rw)),
-        ),
-        labels(
-            live.mounts
-                .iter()
-                .map(|m| mount_label(&m.kind, &m.source, &m.destination, m.rw)),
-        ),
+    let live_mounts = labels(
+        live.mounts
+            .iter()
+            .map(|m| mount_label(&m.kind, &m.source, &m.destination, m.rw)),
     );
     let recorded_nets: BTreeMap<&str, Option<&str>> = expected
         .networks
         .iter()
         .map(|n| (n.name.as_str(), n.ip.as_deref()))
         .collect();
-    same(
-        "networks",
-        labels(
-            expected
-                .networks
-                .iter()
-                .map(|n| network_label(&n.name, n.ip.as_deref())),
-        ),
-        labels(live.networks.iter().map(|n| {
-            let fixed = matches!(recorded_nets.get(n.name.as_str()), Some(Some(_)));
-            network_label(
-                &n.name,
-                if fixed && !n.ip.is_empty() {
-                    Some(n.ip.as_str())
-                } else {
-                    None
-                },
-            )
-        })),
+    let want_networks = labels(
+        expected
+            .networks
+            .iter()
+            .map(|n| network_label(&n.name, n.ip.as_deref())),
     );
+    let live_networks = labels(live.networks.iter().map(|n| {
+        let fixed = matches!(recorded_nets.get(n.name.as_str()), Some(Some(_)));
+        network_label(
+            &n.name,
+            if fixed && !n.ip.is_empty() {
+                Some(n.ip.as_str())
+            } else {
+                None
+            },
+        )
+    }));
+    let mut out = Vec::new();
+    out.extend(diff("image_id", &expected.image_id, &live.image_id));
+    out.extend(argv_diff(
+        "entrypoint",
+        &expected.entrypoint,
+        &live.entrypoint,
+    ));
+    out.extend(argv_diff("cmd", &expected.cmd, &live.cmd));
+    out.extend(diff("user", &expected.user, &live.user));
+    out.extend(diff(
+        "stop_signal",
+        &expected.stop_signal,
+        &live.stop_signal,
+    ));
+    out.extend(diff("restart", &expected.restart, &live.restart));
+    out.extend(diff("memory", &expected.memory, &live.memory));
+    out.extend(diff(
+        "memory_swap",
+        &expected.memory_swap,
+        &live.memory_swap,
+    ));
+    out.extend(diff("shm_size", &expected.shm_size, &live.shm_size));
+    out.extend(diff("ports", &want_ports, &live_ports));
+    out.extend(diff("mounts", &want_mounts, &live_mounts));
+    out.extend(diff("networks", &want_networks, &live_networks));
     out
 }
 
@@ -383,7 +417,12 @@ pub fn run_commands(expected: &Expected, env_file: &str) -> Vec<Vec<String>> {
         ("--memory-swap", expected.memory_swap.to_string()),
         ("--shm-size", expected.shm_size.to_string()),
         ("--stop-signal", expected.stop_signal.clone()),
-        ("--entrypoint", expected.entrypoint.join(" ")),
+        // Docker's --entrypoint takes one executable; the rest of the entrypoint is an
+        // argument, so it goes after the image with the recorded command.
+        (
+            "--entrypoint",
+            expected.entrypoint.first().cloned().unwrap_or_default(),
+        ),
     ] {
         run.push(flag.to_string());
         run.push(value);
@@ -408,6 +447,7 @@ pub fn run_commands(expected: &Expected, env_file: &str) -> Vec<Vec<String>> {
         run.push(first.name.clone());
     }
     run.push(expected.image_ref.clone());
+    run.extend(expected.entrypoint.iter().skip(1).cloned());
     run.extend(expected.cmd.iter().cloned());
     let mut out = vec![run];
     for net in expected.networks.iter().skip(1) {
@@ -464,7 +504,6 @@ mod tests {
     use super::*;
     use crate::sentinel::{self, AlertState, CheckOut, Event, Finding, Sev};
     use regex::Regex;
-    use std::collections::BTreeMap;
 
     const RECORD: &str =
         include_str!("../../../deploy/ops/nezopt-user/writer-postgres.expected.json");
@@ -580,6 +619,30 @@ mod tests {
         assert_eq!(
             diffs_when("cmd", &cmd),
             vec![format!("cmd: recorded {CMD_RECORDED}, live {want}")]
+        );
+    }
+
+    #[test]
+    fn a_command_is_compared_token_by_token_not_as_its_joined_line() {
+        // Merging the first two recorded tokens leaves a command that joins back to exactly
+        // the recorded line, so comparing the joined lines would miss it.
+        let mut tokens = record().cmd;
+        let first = tokens.remove(0);
+        let merged = format!("{first} {}", tokens[0]);
+        tokens[0] = merged;
+        assert_eq!(tokens.join(" "), CMD_RECORDED);
+        let got = diffs_when("cmd", &format!(r#"["{}"]"#, tokens.join("\",\"")));
+        let shown = format!("cmd: recorded {CMD_RECORDED}, live ");
+        assert_eq!(
+            got.len(),
+            1,
+            "the merged command is one difference: {got:?}"
+        );
+        assert!(got[0].starts_with(&shown), "{}", got[0]);
+        assert!(
+            got[0][shown.len()..].starts_with("'-D /var/lib/postgresql/data'"),
+            "the printed line still shows the token borders: {}",
+            got[0]
         );
     }
 
@@ -716,6 +779,42 @@ mod tests {
     }
 
     #[test]
+    fn a_null_command_is_the_recorded_command_missing() {
+        assert_eq!(
+            diffs_when("cmd", "null"),
+            vec![format!("cmd: recorded {CMD_RECORDED}, live -")]
+        );
+    }
+
+    #[test]
+    fn a_null_entrypoint_is_the_recorded_entrypoint_missing() {
+        assert_eq!(
+            diffs_when("entrypoint", "null"),
+            vec!["entrypoint: recorded postgres, live -".to_string()]
+        );
+    }
+
+    #[test]
+    fn null_port_bindings_are_the_recorded_ports_missing() {
+        assert_eq!(
+            diffs_when("ports", "null"),
+            vec![format!("ports: recorded {PORTS_RECORDED}, live -")]
+        );
+    }
+
+    #[test]
+    fn null_mounts_or_networks_are_the_recorded_ones_missing() {
+        assert_eq!(
+            diffs_when("mounts", "null"),
+            vec![format!("mounts: recorded {MOUNTS_RECORDED}, live -")]
+        );
+        assert_eq!(
+            diffs_when("networks", "null"),
+            vec![format!("networks: recorded {NETS_RECORDED}, live -")]
+        );
+    }
+
+    #[test]
     fn the_recorded_run_is_the_command_an_operator_types() {
         let env_file = "/x/writer.env";
         let got = run_commands(&record(), env_file);
@@ -808,23 +907,42 @@ mod tests {
         e.mounts[1].rw = false;
         e.networks[1].ip = None;
         let got = run_commands(&e, "<ENV_FILE>");
-        assert!(got[0].contains(
-            &"-v /home/nez/data/pokoin-marketplace-postgres-t2/run:/var/run/postgresql:ro"
-                .to_string()
-        ));
+        let spec = "/home/nez/data/pokoin-marketplace-postgres-t2/run:/var/run/postgresql:ro";
+        let at = got[0]
+            .iter()
+            .position(|a| a == spec)
+            .expect("the read-only mount is printed as its own -v argument");
+        assert_eq!(got[0][at - 1], "-v");
+        let want = [
+            "docker",
+            "network",
+            "connect",
+            "pokoin-overflow",
+            "pokoin-marketplace-postgres-15t",
+        ];
         assert_eq!(
             got[1],
-            vec![
-                "docker",
-                "network",
-                "connect",
-                "pokoin-overflow",
-                "pokoin-marketplace-postgres-15t"
-            ]
-            .iter()
-            .map(|s| s.to_string())
-            .collect::<Vec<_>>()
+            want.iter().map(|s| s.to_string()).collect::<Vec<_>>()
         );
+    }
+
+    #[test]
+    fn only_the_first_entrypoint_token_is_the_flag_value() {
+        let mut e = record();
+        e.entrypoint = vec!["docker-entrypoint.sh".to_string(), "postgres".to_string()];
+        let got = run_commands(&e, "/x/writer.env");
+        let at = got[0]
+            .iter()
+            .position(|a| a == "--entrypoint")
+            .expect("the entrypoint flag is printed");
+        assert_eq!(got[0][at + 1], "docker-entrypoint.sh");
+        let image = got[0]
+            .iter()
+            .position(|a| a == &e.image_ref)
+            .expect("the image is printed");
+        let mut want = vec!["postgres".to_string()];
+        want.extend(e.cmd.iter().cloned());
+        assert_eq!(&got[0][image + 1..], &want[..]);
     }
 
     #[test]
