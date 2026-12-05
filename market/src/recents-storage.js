@@ -213,6 +213,52 @@ export function mergeRecentIds(...lists) {
   return normalizeRecentCardIds(lists.flatMap((list) => list || []), RECENT_MAX);
 }
 
+/** The tile-quote group `CardTile` reads (market/src/tile-quote.js askFromCard / bidFromCard). */
+export const RECENT_QUOTE_FIELDS = [
+  'askListingId',
+  'askPricePkn',
+  'askCondition',
+  'askLanguage',
+  'offers',
+  'bidPkn',
+  'bids',
+  'bidCondition',
+  'bidLanguage',
+];
+const QUOTE_NUMBERS = new Set(['askPricePkn', 'offers', 'bidPkn', 'bids']);
+const snakeCase = (key) => key.replace(/[A-Z]/g, (c) => `_${c.toLowerCase()}`);
+
+function quoteRaw(card, key) {
+  const value = card?.[key];
+  return value === undefined ? card?.[snakeCase(key)] : value;
+}
+
+/**
+ * The row's quote group as a stored tile keeps it: every key present, '' / 0
+ * when the row has none, so a refreshed tile can clear a stored ask instead of
+ * keeping the old figure. Text is trimmed and a price keeps two decimals, so a
+ * rail of 24 of these costs a few hundred bytes over the ids — the tile stays
+ * compact (no desk JSON), and the quota path still drops the fat caches.
+ */
+export function quoteFields(card) {
+  const out = {};
+  for (const key of RECENT_QUOTE_FIELDS) {
+    const raw = quoteRaw(card, key);
+    if (QUOTE_NUMBERS.has(key)) {
+      const amount = Number(raw);
+      out[key] = Number.isFinite(amount) && amount > 0 ? Math.round(amount * 100) / 100 : 0;
+    } else {
+      out[key] = typeof raw === 'string' ? raw.trim() : '';
+    }
+  }
+  return out;
+}
+
+/** Whether a row carries the quote at all: a stamped tile row does, even with no listings. */
+export function hasQuoteFields(card) {
+  return Boolean(card) && RECENT_QUOTE_FIELDS.some((key) => quoteRaw(card, key) !== undefined);
+}
+
 export function compactRecentTile(card, id = '') {
   const cardId = asId(id || card?.id || card?.card_id || card?.cardId);
   if (!/^\d+$/.test(cardId)) {
@@ -225,6 +271,7 @@ export function compactRecentTile(card, id = '') {
   const price = tilePricePkn(card);
   const set = String(card?.set || card?.set_name || card?.expansion || '');
   const canonicalPath = rewriteCanonicalCardPath(card?.canonicalPath || card?.canonical_path, cardId);
+  const quote = hasQuoteFields(card) ? quoteFields(card) : null;
   return {
     id: cardId,
     card_id: cardId,
@@ -251,6 +298,7 @@ export function compactRecentTile(card, id = '') {
     isMarketAvailable: Boolean(card?.isMarketAvailable || card?.inStock),
     inStock: Boolean(card?.inStock || card?.isMarketAvailable),
     vt: String(card?.vt || ''),
+    ...(quote || {}),
   };
 }
 
