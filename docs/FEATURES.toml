@@ -533,9 +533,10 @@ proof = ["pokoin-rust/crates/accounts/src/email.rs", "pokoin-rust/crates/commerc
 status = "partial"
 
 # PH-C051: a single-card grid/rail tile is the picture plus a compact red Buy pill, the Bid half and a trend chip.
-# The chip ships with its evidence: TREND_MIN_DAYS (5) distinct positive CardTrader sold days in EACH 7-day window,
+# The chip ships with its evidence: TREND_MIN_DAYS (2) distinct positive near-mint sale days in EACH 30-day
+# window, measured in one language (EN, JP or ZH) and named by trendFacet (30d:NM:EN, 30d:NM:JP, 30d:NM:ZH),
 # counted by scripts/sync-marketplace-rails.py and re-checked by market/src/tile-quote.js, which drops the chip
-# rather than trusting a percentage with no day counts beside it.
+# rather than trusting a percentage with no such facet and no day counts beside it.
 [[flow]]
 id = "card-tile-quote"
 name = "Card tile shows a stock quote: buy, bid and trend over the art"
