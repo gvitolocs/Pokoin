@@ -145,13 +145,40 @@ pub(crate) fn apply_cache_prices(rows:&mut [Value],prices:&[Value]){
   }
  }
 }
+/// How often a tile-quote failure that keeps happening may write its own warn
+/// line, so a multi-day outage stays in the log instead of ending at one line.
+const WARN_EVERY_SECS: u64 = 60;
+/// Seconds since this process started: the monotonic clock the warn throttle
+/// reads, so a wall-clock jump can neither widen nor freeze a window.
+fn seconds_since_start() -> u64 {
+    use std::{sync::OnceLock, time::Instant};
+    static START: OnceLock<Instant> = OnceLock::new();
+    START.get_or_init(Instant::now).elapsed().as_secs()
+}
+/// Whether a failure seen at `now_secs` earns its own warn line: the first one
+/// always does (`last` holds 0 until something has been logged) and a later one
+/// only once `every_secs` has passed since the line before it. The slot is claimed
+/// with `compare_exchange`, so of the callers racing on the same instant exactly
+/// one answers `true`; `false` leaves `last` untouched for the next window.
+fn warn_due(last: &std::sync::atomic::AtomicU64, now_secs: u64, every_secs: u64) -> bool {
+    use std::sync::atomic::Ordering;
+    let claim = now_secs + 1; // stored plus one, so 0 keeps meaning "never warned".
+    let stored = last.load(Ordering::Relaxed);
+    if stored != 0 && claim.saturating_sub(stored) < every_secs {
+        return false;
+    }
+    last.compare_exchange(stored, claim, Ordering::Relaxed, Ordering::Relaxed)
+        .is_ok()
+}
 /// PH-C051 N2b: the per-response batch quote read. One call of the shared
 /// `marketplace_tile_quote(card_ids)` function for the whole page (keyed by
 /// public card id, no per-tile lookup). The quote is a nicety, never a reason to
 /// fail the response: `Some` is the answer even when it holds no row, and `None`
 /// says the read never ran — a database without the function, a read past a 300 ms
-/// cap, or any other error — warned about at most once (never to the client). A
-/// caller must not read `Some(vec![])` as "nothing is listed".
+/// cap, or any other error. Any error but a missing relation is warned about at
+/// most once every `WARN_EVERY_SECS` seconds, each line carrying how many failures
+/// it skipped (never to the client). A caller must not read `Some(vec![])` as
+/// "nothing is listed".
 async fn tile_quote(pool: &PgPool, public_ids: &[String]) -> Option<Vec<Value>> {
     if public_ids.is_empty() {
         return Some(vec![]);
@@ -160,10 +187,15 @@ async fn tile_quote(pool: &PgPool, public_ids: &[String]) -> Option<Vec<Value>> 
         Ok(rows) => Some(rows),
         Err(error) => {
             if !missing_relation(&error) {
-                static WARNED: std::sync::atomic::AtomicBool =
-                    std::sync::atomic::AtomicBool::new(false);
-                if !WARNED.swap(true, std::sync::atomic::Ordering::Relaxed) {
-                    tracing::warn!(error=%error,"tile quote read skipped")
+                static WARNED_AT: std::sync::atomic::AtomicU64 =
+                    std::sync::atomic::AtomicU64::new(0);
+                static SUPPRESSED: std::sync::atomic::AtomicU64 =
+                    std::sync::atomic::AtomicU64::new(0);
+                if warn_due(&WARNED_AT, seconds_since_start(), WARN_EVERY_SECS) {
+                    let suppressed = SUPPRESSED.swap(0, std::sync::atomic::Ordering::Relaxed);
+                    tracing::warn!(error = %error, suppressed, "tile quote read skipped")
+                } else {
+                    SUPPRESSED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 }
             }
             None
@@ -833,6 +865,57 @@ async fn neighbors(pool:&PgPool,set:&str,id:i64,radius:i64)->Result<Vec<(i64,i64
         }
         let card = pokoin_catalog::react_record(&row);
         assert!(card.get(TILE_QUOTE_READ).is_none());
+    }
+    #[test]
+    fn a_gate_that_never_warned_is_due_and_moves() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        let last = AtomicU64::new(0);
+        assert!(warn_due(&last, 0, WARN_EVERY_SECS), "never warned");
+        assert_eq!(last.load(Ordering::Relaxed), 1);
+        let last = AtomicU64::new(0);
+        assert!(warn_due(&last, 86_400, WARN_EVERY_SECS), "never warned");
+        assert_eq!(last.load(Ordering::Relaxed), 86_401);
+    }
+    #[test]
+    fn a_warned_gate_holds_the_line_for_one_window() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        let last = AtomicU64::new(0);
+        assert!(warn_due(&last, 100, WARN_EVERY_SECS));
+        for now in [100, 101, 159] {
+            assert!(!warn_due(&last, now, WARN_EVERY_SECS), "logged at {now}");
+        }
+        // A failure that was not logged leaves the clock alone, so the window keeps
+        // running from the line that was actually printed.
+        assert_eq!(last.load(Ordering::Relaxed), 101);
+        for now in [160, 1_000] {
+            let last = AtomicU64::new(0);
+            assert!(warn_due(&last, now - WARN_EVERY_SECS, WARN_EVERY_SECS));
+            assert!(warn_due(&last, now, WARN_EVERY_SECS), "silent at {now}");
+        }
+    }
+    #[test]
+    fn two_failures_at_one_instant_log_once() {
+        use std::sync::atomic::AtomicU64;
+        let last = AtomicU64::new(0);
+        assert!(warn_due(&last, 42, WARN_EVERY_SECS), "never warned");
+        assert!(!warn_due(&last, 42, WARN_EVERY_SECS), "logged twice");
+    }
+    #[test]
+    fn concurrent_failures_on_one_gate_log_once() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        use std::thread;
+        let last = AtomicU64::new(0);
+        let logged = AtomicU64::new(0);
+        thread::scope(|scope| {
+            for _ in 0..8 {
+                scope.spawn(|| {
+                    if warn_due(&last, 7, WARN_EVERY_SECS) {
+                        logged.fetch_add(1, Ordering::Relaxed);
+                    }
+                });
+            }
+        });
+        assert_eq!(logged.load(Ordering::Relaxed), 1, "one log");
     }
 }
 
