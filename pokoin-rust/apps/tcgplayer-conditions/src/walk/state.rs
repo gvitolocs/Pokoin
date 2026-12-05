@@ -16,7 +16,7 @@
 //! Both are rewritten atomically (temp file plus rename) after every page, so a
 //! kill mid-write costs at most the page that was in flight.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use chrono::{DateTime, NaiveDateTime, Timelike, Utc};
@@ -149,7 +149,7 @@ pub fn utc_day(at: Time) -> String {
 /// line with no `rank` keeps the order it arrived in.
 pub fn parse_list(text: &str) -> List {
     let mut list = List::default();
-    let mut seen: HashMap<i64, ()> = HashMap::new();
+    let mut seen: HashSet<i64> = HashSet::new();
     for line in text.lines() {
         let line = line.trim();
         if line.is_empty() {
@@ -163,7 +163,7 @@ pub fn parse_list(text: &str) -> List {
             list.bad += 1;
             continue;
         };
-        if seen.insert((product_id, ())).is_err() {
+        if seen.insert(product_id).is_some() {
             list.bad += 1;
             continue;
         }
