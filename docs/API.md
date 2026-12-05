@@ -192,7 +192,7 @@ Silver is an unexpired `silverUntil` (365 days from purchase) or an admin; admin
 | `pokoin-origin` | OG HTML for card paths, plus homepage rails Cache API (`marketplace-home.js`). Origin 530 / Cloudflare 1033 becomes the working page, not tunnel copy. |
 | `pokoin-working` | **No routes since 2026-10-01** (it ran on every `api.pokoin.com` request, ~68% of the free 100k Worker requests/day, in front of the edge cache). During a Pi outage API clients get Cloudflare 530/1033; the SPA shows its own working page (`market/src/working-page.js`). API reads are edge-cached by zone Cache Rules (public `Cache-Control`, no `Authorization`). |
 | `pokoin-shortlink` | `/{digits}` → canonical card path |
-| `marketplace-home` | Edge rails vector + `marketplace-card-tiles`. Origin is `https://api.pokoin.com`. |
+| `marketplace-home` | Edge rails vector + `marketplace-card-tiles`. Origin is `https://api.pokoin.com`. `marketplace-card-tiles?ids=` answers every requested card with its live quote, not only the cards the rails read model happens to hold. |
 | `marketplace-card-og` | OG **HTML** for link-preview bots (not an image file). Leftover image rewrite; `?og=1` / `?bot=1`; satellite hosts. |
 
 **This repo also**
