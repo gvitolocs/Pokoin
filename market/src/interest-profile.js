@@ -104,12 +104,15 @@ function dropKey(store, key) {
 
 /**
  * `[{ d, id, n, s, p }]`, oldest first: day number, card id, name, expansion, print.
- * Empty without the banner's "Accept all", so a profile an earlier accepted
- * visit left behind stops shaping predictions the moment the answer changes —
- * even where the deletion below cannot reach it.
+ * Empty without the banner's "Accept all", and such a read also deletes the
+ * profile: an answer given before that rule existed, or no answer at all, would
+ * otherwise keep the rows an accepted visit left in localStorage forever.
  */
 export function readInterestEvents(gameId = 'pokemon', store = storage(), options = {}) {
-  if (!fullConsent(options, store)) return [];
+  if (!fullConsent(options, store)) {
+    dropInterestProfile({ store });
+    return [];
+  }
   try {
     const parsed = JSON.parse(store?.getItem(interestKey(gameId)) || '[]');
     if (!Array.isArray(parsed)) return [];
@@ -121,8 +124,9 @@ export function readInterestEvents(gameId = 'pokemon', store = storage(), option
 
 /**
  * Forget the profile of every game, and the bare key an older build wrote.
- * Called by the banner's "Essential only", next to `dropJourneyIds`, so a
- * withdrawal deletes what an accepted visit stored instead of only hiding it.
+ * Called by the banner's "Essential only", next to `dropJourneyIds`, and by
+ * every read or write that finds no full consent, so a withdrawal deletes what
+ * an accepted visit stored instead of only hiding it.
  */
 export function dropInterestProfile({ store = storage() } = {}) {
   const keys = [KEY];
@@ -141,14 +145,20 @@ export function dropInterestProfile({ store = storage() } = {}) {
 /**
  * Note one card desk view. The same card on the same day counts once, so a
  * refresh is not ten views. Returns the stored list, which is empty until the
- * visitor accepts all cookies: without the answer nothing is written at all.
+ * visitor accepts all cookies: without the answer nothing is written, and the
+ * write deletes what an earlier accepted visit left — the deletion covers the
+ * answers given before the banner's "Essential only" button reached here.
  */
 export function noteCardView(
   card,
   { gameId = 'pokemon', now = Date.now(), store = storage(), print = '', consent, cookie } = {},
 ) {
   const options = { consent, cookie };
-  if (!store || !fullConsent(options, store)) return [];
+  if (!store) return [];
+  if (!fullConsent(options, store)) {
+    dropInterestProfile({ store });
+    return [];
+  }
   const name = String(card?.name || '').trim();
   const id = String(card?.id || card?.card_id || card?.cardId || '').trim();
   if (!name || !id) return readInterestEvents(gameId, store, options);
