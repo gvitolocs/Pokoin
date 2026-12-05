@@ -98,8 +98,12 @@ test('lower landing sections render lazily and the hero loops pause off-screen',
 test('the hero art that is not the first paint waits for it', () => {
   const floats = landing.match(/<img[^>]*class="float-card[^>]*>/g) || [];
   assert.equal(floats.length, 3);
-  // Decorative cards at the edges of the hero: not needed to paint the fold.
-  for (const img of floats) {
+  // float-card-a is the measured largest-contentful-paint element, so it loads
+  // with the document; the two cards beside it are decorative and wait for it.
+  assert.match(floats[0], /class="float-card float-card-a"/);
+  assert.doesNotMatch(floats[0], /loading=/);
+  assert.doesNotMatch(floats[0], /fetchpriority=/);
+  for (const img of floats.slice(1)) {
     assert.match(img, /loading="lazy"/);
     assert.match(img, /fetchpriority="low"/);
   }
