@@ -88,7 +88,14 @@ pub async fn cards(pool:&PgPool,ids:&[i64],game:&str)->Result<Vec<Value>,sqlx::E
    }
    row["visual_theme_row"]=themes.get(&ct).cloned().unwrap_or(Value::Null);
   }
-        apply_tile_quote(&mut rows, &quotes);
+        if let Some(quotes) = quotes {
+            apply_tile_quote(&mut rows, &quotes);
+            // A row cannot tell a quote read that ran and found nothing from one
+            // that never ran; this call can, and `tile_cards` reads the marker.
+            for row in &mut rows {
+                row[TILE_QUOTE_READ] = json!(true);
+            }
+        }
   prices?
  }else{
   cache_prices(pool,&ct_ids,&public_ids).await?
@@ -141,15 +148,16 @@ pub(crate) fn apply_cache_prices(rows:&mut [Value],prices:&[Value]){
 /// PH-C051 N2b: the per-response batch quote read. One call of the shared
 /// `marketplace_tile_quote(card_ids)` function for the whole page (keyed by
 /// public card id, no per-tile lookup). The quote is a nicety, never a reason to
-/// fail the response: a database without the function, a read past a 300 ms cap,
-/// or any other error leaves the tiles WITHOUT quote fields, and warns at most
-/// once (never to the client).
-async fn tile_quote(pool: &PgPool, public_ids: &[String]) -> Vec<Value> {
+/// fail the response: `Some` is the answer even when it holds no row, and `None`
+/// says the read never ran — a database without the function, a read past a 300 ms
+/// cap, or any other error — warned about at most once (never to the client). A
+/// caller must not read `Some(vec![])` as "nothing is listed".
+async fn tile_quote(pool: &PgPool, public_ids: &[String]) -> Option<Vec<Value>> {
     if public_ids.is_empty() {
-        return vec![];
+        return Some(vec![]);
     }
     match fetch_tile_quote(pool, public_ids).await {
-        Ok(rows) => rows,
+        Ok(rows) => Some(rows),
         Err(error) => {
             if !missing_relation(&error) {
                 static WARNED: std::sync::atomic::AtomicBool =
@@ -158,7 +166,7 @@ async fn tile_quote(pool: &PgPool, public_ids: &[String]) -> Vec<Value> {
                     tracing::warn!(error=%error,"tile quote read skipped")
                 }
             }
-            vec![]
+            None
         }
     }
 }
@@ -221,14 +229,18 @@ const TILE_QUOTE_FIELDS: [(&str, &str); 9] = [
     ("bid_condition", "bidCondition"),
     ("bid_language", "bidLanguage"),
 ];
-/// Whether the live read produced this card's quote group. [`apply_tile_quote`]
-/// drops a null, so any group key on the row proves the read succeeded; its
-/// absence is a failed read or a card with no book, and neither may be rendered
-/// as the zeros of "no listings".
+/// The marker [`cards`] leaves on every row of a call whose batch quote read ran.
+/// The row's own keys cannot tell "this card has no listing" from "the read
+/// failed" — `marketplace_tile_quote` answers only for a card that has an ask or a
+/// buy order — and only the batch knows which happened. No projection forwards an
+/// unknown snake_case key: `react_record` and `to_react_card` build a fixed field
+/// set and the search page a fixed struct, so this never reaches a response.
+const TILE_QUOTE_READ: &str = "tile_quote_read";
+/// Whether the batch quote read succeeded for this card. A tile whose read did not
+/// run keeps the quote its payload was stamped with: zeros from an outage and
+/// zeros from a sold-out card are not the same answer to the rail.
 fn has_tile_quote(row: &Value) -> bool {
-    TILE_QUOTE_FIELDS
-        .iter()
-        .any(|(snake, _)| row.get(*snake).is_some_and(|v| !v.is_null()))
+    row.get(TILE_QUOTE_READ).and_then(Value::as_bool) == Some(true)
 }
 /// One live quote field in the shape a rail tile already carries: a facet the
 /// listing does not name is the empty string, a count without offers is 0 and a
@@ -260,10 +272,12 @@ fn live_tile(row: &Value) -> Value {
 /// requested order. A card on a homepage rail keeps its prebuilt payload — the
 /// sold-day roll, the trend and the price source only the rails script writes —
 /// and a card the read model never stamped is built from its live candidate row
-/// instead, so it stops reading "No offers" forever. The quote is the live read's
-/// for every emitted card, replacing the stamp the payload was built with. Only
-/// the Pokemon catalog has the read model, so another game keeps answering from
-/// its payload rows alone.
+/// instead, so it stops reading "No offers" forever. When the batch quote read ran,
+/// every emitted card carries that read's nine quote keys, so a card whose last
+/// listing was sold goes back to "No offers" rather than keeping the ask its
+/// payload was stamped with; when it did not run, no quote is stamped at all. Only
+/// the Pokemon catalog has the read model, so another game keeps answering from its
+/// payload rows alone.
 fn tile_cards(
     ids: &[i64],
     payload: &HashMap<String, Value>,
@@ -625,7 +639,7 @@ async fn neighbors(pool:&PgPool,set:&str,id:i64,radius:i64)->Result<Vec<(i64,i64
         let payload: HashMap<String, Value> =
             [("220354".to_string(), stamped)].into_iter().collect();
         let meta = vec![json!({
-            "card_id":"220354","name":"Marill",
+            "card_id":"220354","name":"Marill","tile_quote_read":true,
             "ask_listing_id":"ct-live","ask_price_pkn":650,"ask_condition":"NM",
             "ask_language":"DE","offers":2,"bids":0
         })];
@@ -654,6 +668,7 @@ async fn neighbors(pool:&PgPool,set:&str,id:i64,radius:i64)->Result<Vec<(i64,i64
         // nothing at all, so the tile read "No offers" forever.
         let meta = vec![json!({
             "card_id":262580,"name":"Pikachu","set_name":"Van Gogh",
+            "tile_quote_read":true,
             "lang_scans":"de,es,fr:sv/svsp3/25","art_shade":"#1b2a33",
             "visual_theme_row":Value::Null,
             "ask_listing_id":"ct-7","ask_price_pkn":1234.56,"ask_condition":"NM",
@@ -685,7 +700,10 @@ async fn neighbors(pool:&PgPool,set:&str,id:i64,radius:i64)->Result<Vec<(i64,i64
     fn a_quoted_tile_with_no_listing_sells_the_empty_shape() {
         // The read ran and found no ask: counts are 0 and prices null, so the tile
         // renders the sold form rather than a number nobody is asking.
-        let meta = vec![json!({"card_id":836960,"name":"Charizard","offers":0,"bids":0})];
+        let meta = vec![json!({
+            "card_id":836960,"name":"Charizard","tile_quote_read":true,
+            "offers":0,"bids":0
+        })];
         let payload: HashMap<String, Value> = HashMap::new();
         let cards = tile_cards(&[836960], &payload, &meta, "pokemon");
         assert_eq!(cards.len(), 1);
@@ -702,8 +720,9 @@ async fn neighbors(pool:&PgPool,set:&str,id:i64,radius:i64)->Result<Vec<(i64,i64
     }
     #[test]
     fn a_failed_quote_read_never_invents_zeros() {
-        // Rows left by a capped read or a missing quote function carry no group,
-        // which is not the same answer as "this card has no listings".
+        // Rows left by a read that never ran carry no marker, which is not the same
+        // answer as "this card has no listings": an outage must not look like a
+        // sold-out card.
         let mut stamped = pokoin_catalog::react_record(&json!({
             "card_id":"220354","ask_listing_id":"ct-stale","ask_price_pkn":400,"offers":9
         }));
@@ -730,16 +749,17 @@ async fn neighbors(pool:&PgPool,set:&str,id:i64,radius:i64)->Result<Vec<(i64,i64
         let rail = pokoin_catalog::react_record(&json!({"card_id":"1","name":"One"}));
         let payload: HashMap<String, Value> = [("1".to_string(), rail)].into_iter().collect();
         let meta = vec![
-            json!({"card_id":2,"name":"Two"}),
-            json!({"card_id":1,"name":"One","offers":1}),
+            json!({"card_id":2,"name":"Two","tile_quote_read":true}),
+            json!({"card_id":1,"name":"One","tile_quote_read":true,"offers":1}),
         ];
         let cards = tile_cards(&[3, 2, 1], &payload, &meta, "pokemon");
         assert_eq!(
             cards.iter().map(|c| text(c, &["id"])).collect::<Vec<_>>(),
             vec!["2".to_string(), "1".to_string()]
         );
-        // 3 is in neither source, 2 is live-only and unquoted, 1 takes the live 1.
-        assert!(cards[0].get("offers").is_none());
+        // 3 is in neither source; 2 is live-only with no book and 1 is quoted.
+        assert_eq!(cards[0]["offers"], json!(0));
+        assert_eq!(cards[0]["askListingId"], json!(""));
         assert_eq!(cards[1]["offers"], json!(1));
         assert_eq!(cards[1]["askListingId"], json!(""));
     }
@@ -751,11 +771,68 @@ async fn neighbors(pool:&PgPool,set:&str,id:i64,radius:i64)->Result<Vec<(i64,i64
         let mut payload: HashMap<String, Value> = HashMap::new();
         payload.insert("9".to_string(), rail.clone());
         let meta = vec![
-            json!({"card_id":9,"name":"Sol Ring","offers":2}),
-            json!({"card_id":10,"name":"Black Lotus"}),
+            json!({"card_id":9,"name":"Sol Ring","tile_quote_read":true,"offers":2}),
+            json!({"card_id":10,"name":"Black Lotus","tile_quote_read":true}),
         ];
         let cards = tile_cards(&[9, 10], &payload, &meta, "magic");
         assert_eq!(cards, vec![rail]);
+    }
+    #[test]
+    fn a_sold_out_tile_goes_back_to_no_offers() {
+        // The card's last listing was sold, so `marketplace_tile_quote` answers no row
+        // for it and the meta row carries the marker with no group. The stamped ask is
+        // five minutes old and would otherwise stay on the rail forever.
+        let mut stamped = pokoin_catalog::react_record(&json!({
+            "card_id":"220354","ask_listing_id":"ct-stale","ask_price_pkn":400,
+            "ask_condition":"G","ask_language":"EN","offers":9,"bid_pkn":380,"bids":4
+        }));
+        stamped["salesDay"] = json!("2026-12-04");
+        let payload: HashMap<String, Value> =
+            [("220354".to_string(), stamped)].into_iter().collect();
+        let meta = vec![json!({"card_id":"220354","name":"Marill","tile_quote_read":true})];
+        let cards = tile_cards(&[220354], &payload, &meta, "pokemon");
+        assert_eq!(cards.len(), 1);
+        let card = &cards[0];
+        assert_eq!(card["askListingId"], json!(""));
+        assert!(card.get("askPricePkn").is_some_and(Value::is_null));
+        assert_eq!(card["askCondition"], json!(""));
+        assert_eq!(card["askLanguage"], json!(""));
+        assert_eq!(card["offers"], json!(0));
+        assert!(card.get("bidPkn").is_some_and(Value::is_null));
+        assert_eq!(card["bids"], json!(0));
+        assert_eq!(card["bidCondition"], json!(""));
+        assert_eq!(card["bidLanguage"], json!(""));
+        assert_eq!(card["salesDay"], json!("2026-12-04"));
+    }
+    #[test]
+    fn a_live_tile_with_no_book_is_quoted_as_empty_too() {
+        let meta = vec![json!({"card_id":836960,"name":"Charizard","tile_quote_read":true})];
+        let payload: HashMap<String, Value> = HashMap::new();
+        let cards = tile_cards(&[836960], &payload, &meta, "pokemon");
+        assert_eq!(cards.len(), 1);
+        let card = &cards[0];
+        for (_, camel) in TILE_QUOTE_FIELDS {
+            assert!(card.get(camel).is_some(), "{camel} missing");
+        }
+        assert_eq!(card["askListingId"], json!(""));
+        assert!(card.get("askPricePkn").is_some_and(Value::is_null));
+        assert_eq!(card["offers"], json!(0));
+        assert_eq!(card["bids"], json!(0));
+    }
+    #[test]
+    fn the_read_marker_never_reaches_a_tile() {
+        let row = json!({
+            "card_id":"220354","name":"Marill","tile_quote_read":true,
+            "ask_listing_id":"ct-7","ask_price_pkn":650,"offers":2
+        });
+        let payload: HashMap<String, Value> = HashMap::new();
+        let cards = tile_cards(&[220354], &payload, std::slice::from_ref(&row), "pokemon");
+        assert_eq!(cards.len(), 1);
+        for key in [TILE_QUOTE_READ, "tileQuoteRead"] {
+            assert!(cards[0].get(key).is_none(), "{key} leaked");
+        }
+        let card = pokoin_catalog::react_record(&row);
+        assert!(card.get(TILE_QUOTE_READ).is_none());
     }
 }
 
