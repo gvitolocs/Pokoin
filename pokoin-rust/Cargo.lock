@@ -4120,6 +4120,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "tcgplayer-conditions"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "chrono",
+ "futures-util",
+ "reqwest 0.12.28",
+ "serde",
+ "serde_json",
+ "sqlx",
+ "tokio",
+ "tokio-tungstenite 0.26.2",
+ "tracing",
+]
+
+[[package]]
 name = "tcgplayer-match"
 version = "0.1.0"
 dependencies = [
