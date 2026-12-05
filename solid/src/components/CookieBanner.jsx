@@ -5,9 +5,9 @@ import {
   acceptCookieConsent,
   cookieBannerVisible,
   cookieChoiceLabel,
-  hasCookieConsent,
   hasFullCookieConsent,
   isEmbeddedMarketplace,
+  shouldShowCookieBanner,
 } from '@market/cookie-consent.js';
 import { dropJourneyIds } from '@market/ux-journey.js';
 import AppLink from './AppLink.jsx';
@@ -29,7 +29,7 @@ export function openCookieSettings() {
 }
 
 export default function CookieBanner() {
-  const [answered, setAnswered] = createSignal(hasCookieConsent());
+  const [answered, setAnswered] = createSignal(!shouldShowCookieBanner());
   const [node, setNode] = createSignal(null);
   const open = createMemo(() => cookieBannerVisible({
     hasAnswer: answered(),

@@ -35,6 +35,8 @@ test('the footer reopens the cookie banner so a made answer can be changed', () 
   assert.ok(privacy > -1 && privacy < chrome.indexOf('class="cookie-settings"'));
   assert.match(banner, /export function openCookieSettings\(\)/);
   assert.match(banner, /const \[settingsOpen, setSettingsOpen\] = createSignal\(false\)/);
+  // A first visit is still answered by the shared rule, not by the request.
+  assert.match(banner, /const \[answered, setAnswered\] = createSignal\(!shouldShowCookieBanner\(\)\)/);
   assert.match(banner, /requested: settingsOpen\(\)/);
   // Withdrawing "Accept all" takes Google's store badge down with it.
   assert.match(banner, /const withdraws = hasFullCookieConsent\(\);/);
