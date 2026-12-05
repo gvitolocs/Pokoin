@@ -82,6 +82,7 @@ up() {
   else
     say "create $CONTAINER ($K3S_IMAGE)"
     docker run -d --name "$CONTAINER" --hostname nezopt-k3s --privileged --restart unless-stopped \
+      --memory 8g --memory-swap 8g \
       --tmpfs /run --tmpfs /var/run \
       -v "$BASE/k3s:/var/lib/rancher/k3s" \
       -v "$BASE/data:/srv/pokoin-overflow" \
