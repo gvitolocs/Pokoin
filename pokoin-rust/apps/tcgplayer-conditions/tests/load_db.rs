@@ -149,8 +149,13 @@ impl Drop for Scratch {
             Ok::<(), String>(())
         };
         // The whole cleanup is bounded: a database that stopped answering must not
-        // be the reason a finished test run never ends.
-        match self.runtime.block_on(tokio::time::timeout(WAIT, cleanup)) {
+        // be the reason a finished test run never ends. The timeout is built inside
+        // `block_on` rather than as its argument, because building it registers the
+        // sleep with the reactor and a `Drop` runs outside the runtime context.
+        match self
+            .runtime
+            .block_on(async move { tokio::time::timeout(WAIT, cleanup).await })
+        {
             Ok(Ok(())) => {}
             Ok(Err(error)) => eprintln!("load_db: {} left behind: {error}", self.schema),
             Err(_) => eprintln!(
