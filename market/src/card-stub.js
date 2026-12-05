@@ -1,8 +1,8 @@
 import { rewriteCatalogLang } from './locale.js';
-import { PROVISIONAL_PUBLIC_OFFSET, leftoverCdnId, realPublicCardId } from './card-id.js';
+import { PROVISIONAL_PUBLIC_OFFSET, isPublicCardId, leftoverCdnId, realPublicCardId } from './card-id.js';
 import { catalogImagePrefix, game } from './game.js';
 
-export { PROVISIONAL_PUBLIC_OFFSET, leftoverCdnId, realPublicCardId };
+export { PROVISIONAL_PUBLIC_OFFSET, isPublicCardId, leftoverCdnId, realPublicCardId };
 
 /** First paint for a card desk from the URL. Do not wait on marketplace-card-page. */
 
@@ -301,7 +301,7 @@ export function parseMarketplaceCardSlug(slug) {
 
 export function cardStubFromRoute({ cardId, lang = 'en', slug = '' } = {}) {
   const id = String(cardId || '');
-  if (!/^\d+$/.test(id)) {
+  if (!isPublicCardId(id)) {
     return null;
   }
   const parsed = parseMarketplaceCardSlug(slug);
