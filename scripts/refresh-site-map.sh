@@ -13,9 +13,13 @@
 # resetting that tree is safe; it refuses to run in the canonical checkout or
 # any other worktree.
 #
-#   POKOIN_SITE_MAP_CHECKS_TIMEOUT_S  bounds the required-checks wait (1200)
-#   POKOIN_SITE_MAP_BUSY_WAIT_S       bounds the deploy/publish queue wait (1800)
+#   POKOIN_SITE_MAP_CHECKS_APPEAR_S   bounds the wait for checks to appear (180)
+#   POKOIN_SITE_MAP_CHECKS_POLL_S     how often they are looked for (10)
+#   POKOIN_SITE_MAP_CHECKS_TIMEOUT_S  bounds the required-checks wait (600)
+#   POKOIN_SITE_MAP_BUSY_WAIT_S       bounds the deploy/publish queue wait (600)
 #   POKOIN_SITE_MAP_BUSY_POLL_S       how often that queue is re-checked (60)
+# The sum of those waits, plus the rebuild, has to stay under the unit's
+# 30-minute TimeoutStartSec; the defaults keep it under 25 minutes.
 set -euo pipefail
 
 # shellcheck source=/dev/null
@@ -132,13 +136,34 @@ open_pull_request() {
   printf '%s\n' "$n"
 }
 
+# For a few seconds after the pull request opens GitHub has not registered the
+# workflow runs yet, and `gh pr checks` answers "no checks reported" and exits
+# non-zero. On a healthy pull request that is not a failing check, so the watch
+# below waits for the checks to appear first. checks_appear is the poll the
+# test puts a blanking fake gh behind.
+checks_appear() {
+  local n="$1" out
+  local limit="${POKOIN_SITE_MAP_CHECKS_APPEAR_S:-180}"
+  local poll="${POKOIN_SITE_MAP_CHECKS_POLL_S:-10}"
+  local waited=0
+  while :; do
+    out="$("${GH_CMD[@]}" pr checks "$n" --repo "$GH_REPO" --required 2>&1 || true)"
+    printf '%s\n' "$out" | grep -iE 'no checks reported' >/dev/null || return 0
+    [ "$waited" -lt "$limit" ] || return 1
+    say "the checks are not reported yet; looking again in ${poll}s (${waited}/${limit}s)" >&2
+    sleep "$poll"
+    waited=$((waited + poll))
+  done
+}
+
 # `gh pr checks --watch` is non-zero when a required check fails and timeout
 # gives 124 when the whole wait runs out; either way the pull request stays
 # open for a person and the unit's alert drop-in reports the failure. Progress
 # goes to stderr here: the caller reads the result off stdout.
 wait_for_checks() {
   local n="$1" rc=0
-  local limit="${POKOIN_SITE_MAP_CHECKS_TIMEOUT_S:-1200}"
+  local limit="${POKOIN_SITE_MAP_CHECKS_TIMEOUT_S:-600}"
+  checks_appear "$n" || die "the required checks never appeared on $(pr_url "$n"); the pull request is left open"
   timeout "$limit" "${GH_CMD[@]}" pr checks "$n" --repo "$GH_REPO" --required --watch --fail-fast 1>&2 || rc=$?
   [ "$rc" -ne 124 ] || say "the required checks did not finish within ${limit}s" >&2
   return "$rc"
@@ -154,7 +179,7 @@ busy_now() {
 }
 
 wait_for_idle() {
-  local limit="${POKOIN_SITE_MAP_BUSY_WAIT_S:-1800}"
+  local limit="${POKOIN_SITE_MAP_BUSY_WAIT_S:-600}"
   local poll="${POKOIN_SITE_MAP_BUSY_POLL_S:-60}"
   local waited=0
   while busy_now; do

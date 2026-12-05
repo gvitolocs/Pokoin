@@ -130,7 +130,7 @@ flow() {
 # then the merge commit is what publish() would be handed.
 fresh
 flow 2> "$t/progress.log" || fail "the pull request flow did not complete"
-order="$(awk '/^gh pr (create|checks|merge|view) /{print $3}' "$calls" | tr '\n' ' ')"
+order="$(awk '/^gh pr (create|checks|merge|view) /{print $3}' "$calls" | awk '!seen[$0]++' | tr '\n' ' ')"
 [ "$order" = "create checks merge view " ] || fail "gh calls out of order: $order"
 grep -qF -- 'gh pr checks 731 --repo gvitolocs/pokoin --required --watch --fail-fast' "$calls" \
   || fail "gh pr checks args: $(cat "$calls")"
