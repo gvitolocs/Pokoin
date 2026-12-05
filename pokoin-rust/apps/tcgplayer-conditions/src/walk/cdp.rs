@@ -273,22 +273,18 @@ impl Cdp {
             .send(Command::WaitLoad { reply: reply_tx })
             .map_err(|_| anyhow::anyhow!("browser connection closed"))?;
         let deadline = tokio::time::Instant::now() + load;
-        loop {
-            if stop.load(Ordering::Relaxed) {
-                return Err(anyhow::anyhow!(
-                    "stopped while waiting for the page to load"
-                ));
-            }
-            match tokio::time::timeout_at(deadline, &mut reply_rx).await {
-                Ok(Ok(result)) => return result.map_err(|error| anyhow::anyhow!(error)),
-                Ok(Err(_)) => return Err(anyhow::anyhow!("browser connection closed")),
-                Err(_) => {
-                    return Err(anyhow::anyhow!(
-                        "the page did not load in {} s",
-                        load.as_secs()
-                    ))
-                }
-            }
+        if stop.load(Ordering::Relaxed) {
+            return Err(anyhow::anyhow!(
+                "stopped while waiting for the page to load"
+            ));
+        }
+        match tokio::time::timeout_at(deadline, &mut reply_rx).await {
+            Ok(Ok(result)) => result.map_err(|error| anyhow::anyhow!(error)),
+            Ok(Err(_)) => Err(anyhow::anyhow!("browser connection closed")),
+            Err(_) => Err(anyhow::anyhow!(
+                "the page did not load in {} s",
+                load.as_secs()
+            )),
         }
     }
 
