@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { nextRailScrollLeft, railAtEnd, railAtStart } from './rail-scroll.js';
+import { nextRailScrollLeft, railAtEnd, railAtStart, railWheelAxis } from './rail-scroll.js';
 
 test('back at the start stays put', () => {
   const node = { clientWidth: 1000, scrollWidth: 3000, scrollLeft: 0 };
@@ -35,4 +35,35 @@ test('railAtStart and railAtEnd follow the scroll edges', () => {
   assert.equal(railAtEnd(end), true);
   assert.equal(railAtStart(fits), true);
   assert.equal(railAtEnd(fits), true);
+});
+
+const FRESH_GESTURE = 400;
+
+test('a pure wheel direction keeps its own axis', () => {
+  assert.equal(railWheelAxis(0, 120, null, FRESH_GESTURE), 'y');
+  assert.equal(railWheelAxis(0, -120, null, FRESH_GESTURE), 'y');
+  assert.equal(railWheelAxis(120, 0, null, FRESH_GESTURE), 'x');
+  assert.equal(railWheelAxis(-120, 0, null, FRESH_GESTURE), 'x');
+});
+
+test('a small deltaX is vertical, a clearly larger one slides the rail', () => {
+  assert.equal(railWheelAxis(20, 120, null, FRESH_GESTURE), 'y');
+  assert.equal(railWheelAxis(80, 80, null, FRESH_GESTURE), 'y');
+  assert.equal(railWheelAxis(150, 100, null, FRESH_GESTURE), 'y');
+  assert.equal(railWheelAxis(200, 100, null, FRESH_GESTURE), 'x');
+});
+
+test('the axis decided at the start of a gesture holds through its events', () => {
+  assert.equal(railWheelAxis(200, 0, 'y', 16), 'y');
+  assert.equal(railWheelAxis(200, 0, 'y', 149), 'y');
+  assert.equal(railWheelAxis(0, 200, 'x', 16), 'x');
+});
+
+test('a quiet wheel ends the gesture and the next one picks a fresh axis', () => {
+  assert.equal(railWheelAxis(200, 0, 'y', 150), 'x');
+  assert.equal(railWheelAxis(0, 200, 'x', 600), 'y');
+});
+
+test('shift + wheel keeps the native horizontal rail scroll', () => {
+  assert.equal(railWheelAxis(0, 120, null, FRESH_GESTURE, true), 'x');
 });

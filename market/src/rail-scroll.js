@@ -54,6 +54,24 @@ export function syncRailControls(track) {
   }
 }
 
+// A trackpad scroll carries a small deltaX, so a gesture only counts as
+// horizontal when |deltaX| clearly beats |deltaY|; ties lean vertical.
+const WHEEL_AXIS_RATIO = 1.5;
+// Silence this long ends the gesture and the next wheel picks a fresh axis.
+const WHEEL_GESTURE_GAP_MS = 150;
+
+export function railWheelAxis(deltaX, deltaY, lock, sinceLastWheel, shiftKey) {
+  if (lock && sinceLastWheel < WHEEL_GESTURE_GAP_MS) {
+    return lock;
+  }
+  if (shiftKey) {
+    return 'x';
+  }
+  const x = Math.abs(Number(deltaX) || 0);
+  const y = Math.abs(Number(deltaY) || 0);
+  return x > y * WHEEL_AXIS_RATIO ? 'x' : 'y';
+}
+
 export function bindRailControls(node) {
   if (!node) {
     return () => {};
