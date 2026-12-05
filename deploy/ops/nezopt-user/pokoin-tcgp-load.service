@@ -22,6 +22,8 @@ EnvironmentFile=-%h/.config/pokoin/tcgplayer-conditions.env
 # "Gaps").
 # The two dates are GNU date's own ISO form, so no percent sign is written here
 # for systemd's specifiers to eat.
+# The walk's two paths, made here too, so the day this unit reads is there to read.
+ExecStartPre=/usr/bin/mkdir -p %h/data/tcgplayer-conditions/raw %h/data/tcgplayer-conditions/state
 ExecStart=/usr/bin/bash -c 'r=%h/data/tcgplayer-conditions/raw; x=%h/services/pokoin-cardtrader/current/pokoin-tcgplayer-conditions; for day in $(date -u -d yesterday --iso-8601=date) $(date -u --iso-8601=date); do if [[ -f "$$r/$$day.jsonl" ]]; then "$$x" load --file "$$r/$$day.jsonl" --apply || exit 1; else echo "pokoin-tcgp-load: $$r/$$day.jsonl is not there: nothing walked that day, skipped" >&2; fi; done'
 Nice=10
 TimeoutStartSec=10min

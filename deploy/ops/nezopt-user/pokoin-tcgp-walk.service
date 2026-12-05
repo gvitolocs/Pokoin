@@ -13,6 +13,8 @@ Type=simple
 # that Chrome and keeps the price-history answer the page itself asks for, so all
 # its paths are on the command line below.
 EnvironmentFile=-%h/.config/pokoin/tcgplayer-conditions.env
+# The walk writes raw/ and state/ itself, so it makes them before its first page.
+ExecStartPre=/usr/bin/mkdir -p %h/data/tcgplayer-conditions/raw %h/data/tcgplayer-conditions/state
 ExecStart=%h/services/pokoin-cardtrader/current/pokoin-tcgplayer-conditions walk --list %h/data/tcgplayer-conditions/list.jsonl --cdp http://127.0.0.1:19230 --state-dir %h/data/tcgplayer-conditions/state --raw-dir %h/data/tcgplayer-conditions/raw --cm-active-file %h/pokoin-deploy/cm-price-engine/data/queue/collector-active.json --yield-url http://127.0.0.1:9225
 # The pace is the binary's own promise and no flag here loosens it: one page in
 # flight, 30 s apart, at most 300 a day — and it waits for the Cardmarket
