@@ -22,7 +22,7 @@ function whenIdle(fn) {
 /** Longest a Popular chip waits for its warmed list before filling the box anyway. */
 const CHIP_WAIT_MS = 1500;
 
-/** Idle warming of every Popular chip costs ~200 kB of engine plus their pages: not on slow or metered links. */
+/** The idle chip warm costs ~200 kB of engine plus its pages: not on slow or metered links. */
 function canWarmAtIdle() {
   const link = typeof navigator === 'undefined' ? null : navigator.connection;
   return !(link?.saveData || /(?:^|-)[23]g$/.test(String(link?.effectiveType || '')));
@@ -120,12 +120,13 @@ function mountSearch(form) {
     });
   }
   whenIdle(startQuietly);
-  if (canWarmAtIdle()) {
-    // One chip at a time, after the box mounted; a hovered chip jumps the queue on its own.
+  // A page per chip, for chips most visitors never tap: pay the idle warm for
+  // the first one only. The rest still warm ahead of a click, on their own
+  // pointer, focus or touch.
+  const firstChip = chips[0];
+  if (firstChip && canWarmAtIdle()) {
     whenIdle(() => {
-      chips
-        .reduce((chain, chip) => chain.then(() => warm(chip.getAttribute('data-landing-query') || '', false)).catch(() => {}), Promise.resolve())
-        .catch(() => {});
+      warm(firstChip.getAttribute('data-landing-query') || '', false).catch(() => {});
     });
   }
 }

@@ -247,12 +247,16 @@ function catalogTargets(live, text, lang) {
   });
 }
 
-/** One catalog's cards, remembered: `{ cards }` once landed. */
-function hydrateTarget(live, target, lang, { signal } = {}) {
+/**
+ * One catalog's cards, remembered: `{ cards }` once landed. `thumbs` says whether
+ * those rows are about to paint: a warm that only fills the caches must not spend
+ * the visit's bandwidth on pictures nobody has seen yet.
+ */
+function hydrateTarget(live, target, lang, { signal } = {}, thumbs = true) {
   const landed = (cards, remember) => {
     live.rememberPrintings(target.key, cards);
     if (remember) live.rememberSuggestGroups(live.groupsFromCards(cards));
-    preloadSuggestThumbs(collectPrintingThumbUrls(live.groupsFromCards(cards), suggestThumbSrc));
+    if (thumbs) preloadSuggestThumbs(collectPrintingThumbUrls(live.groupsFromCards(cards), suggestThumbSrc));
     return { cards };
   };
   if (target.kind === 'name') {
@@ -332,7 +336,7 @@ export function prewarmSuggest(text, { lang, printLang: print = 'all', tab = 'si
         await ensureLocalizedNames(live, lang);
         await Promise.all([
           pageUniverse(live, q, { lang, print, signal: controller.signal }),
-          ...catalogTargets(live, q, lang).map((target) => hydrateTarget(live, target, lang, { signal: controller.signal }).catch(() => null)),
+          ...catalogTargets(live, q, lang).map((target) => hydrateTarget(live, target, lang, { signal: controller.signal }, thumbs).catch(() => null)),
           prefetchSearchPage(q, lang, { fetchSearchPage: fetchSearchRecall, tab, printLang: print, signal: controller.signal }).catch(() => null),
         ]);
         return live;

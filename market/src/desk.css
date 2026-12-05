@@ -2029,6 +2029,13 @@
   margin-bottom: 0.8rem;
 }
 
+/* The flag lands with the set info, after the name is already painted: the row
+   keeps its .page-print-flag height from the first frame instead of shifting
+   the browse bar down. */
+.set-desk .page-head .page-title {
+  min-height: 2.7rem;
+}
+
 .set-browse {
   display: grid;
   gap: 0.65rem;

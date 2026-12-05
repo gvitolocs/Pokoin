@@ -119,6 +119,21 @@ test('the opened pile prices a card the way the tiles behind it do', () => {
   assert.doesNotMatch(pile, /formatPkn\(/);
 });
 
+test('the set desk skeleton paints a caption-less quote tile in grid view', () => {
+  const carousel = read('./Carousel.jsx');
+  const skel = carousel.slice(0, carousel.indexOf('export default function Carousel'));
+  // The grid tile that replaces it is a quote: art only, no caption block. A
+  // skeleton that reserves the caption line shifts the whole grid on load.
+  assert.match(skel, /<Show when=\{!props\.quote \|\| props\.layout === 'list'\}>\s*<div class="tile-meta">/);
+  assert.match(read('../pages/Expansion.jsx'), /<SkeletonTile layout=\{view\(\)\} quote=\{view\(\) !== 'list'\} \/>/);
+  // A list row is not a quote: it keeps its caption, and every other skeleton is untouched.
+  assert.match(read('../pages/Home.jsx'), /<SkeletonTile \/>/);
+  assert.match(read('../pages/Artist.jsx'), /<SkeletonTile album \/>/);
+  for (const page of ['Home', 'Artist', 'Search', 'Products', 'Versions', 'PokemonHub', 'RarityHub']) {
+    assert.doesNotMatch(read(`../pages/${page}.jsx`), /<SkeletonTile[^>]*quote/);
+  }
+});
+
 test('PH-C051: a single-card grid tile becomes a stock quote (ask / bid / trend)', () => {
   const css = read('../../../market/src/styles.css');
   const landing = read('../../../home/home.css');
