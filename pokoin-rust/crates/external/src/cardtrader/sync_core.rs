@@ -85,10 +85,7 @@ const KOREAN_EXCLUSIVE_RIFTBOUND_BLUEPRINTS: [&str; 3] = ["403301", "404412", "4
 /// The only printed language of this CardTrader blueprint, when it is one of
 /// the Korean-exclusive Riftbound promos and the product names no language.
 /// An explicit CardTrader language is never overridden.
-pub fn exclusive_print_language_for_blank(
-    blueprint_id: &str,
-    language_raw: &str,
-) -> Option<&'static str> {
+pub fn exclusive_print_language_for_blank(blueprint_id: &str, language_raw: &str) -> Option<&'static str> {
     if !language_raw.trim().is_empty() {
         return None;
     }
@@ -178,11 +175,7 @@ pub fn is_ct_product_id(id: &str) -> bool {
 
 pub fn ct_source_listing_id(product_id: &str) -> String {
     let id = clean_text(Some(product_id), 80);
-    if id.is_empty() {
-        String::new()
-    } else {
-        format!("{CT_PREFIX}{id}")
-    }
+    if id.is_empty() { String::new() } else { format!("{CT_PREFIX}{id}") }
 }
 
 pub fn parse_ct_product_id(source_listing_id: &str) -> String {
@@ -202,13 +195,16 @@ pub fn parse_pokoin_listing_id(user_data_field: &str) -> String {
     let raw = clean_text(Some(user_data_field), 160);
     if let Some(rest) = raw.strip_prefix("pokoin:") {
         if rest.len() == 36 {
-            let ok = rest.chars().enumerate().all(|(index, c)| {
-                if matches!(index, 8 | 13 | 18 | 23) {
-                    c == '-'
-                } else {
-                    c.is_ascii_hexdigit()
-                }
-            });
+            let ok = rest
+                .chars()
+                .enumerate()
+                .all(|(index, c)| {
+                    if matches!(index, 8 | 13 | 18 | 23) {
+                        c == '-'
+                    } else {
+                        c.is_ascii_hexdigit()
+                    }
+                });
             if ok {
                 return rest.to_lowercase();
             }
@@ -254,10 +250,7 @@ pub fn normalize_product(product: &Value) -> NormalizedProduct {
     // CardTrader sends ids as JSON numbers: Node read them with String(value).
     let id = crate::error::clean_text_value(product.get("id").unwrap_or(&Value::Null), 80);
     let blueprint_id = crate::error::clean_text_value(
-        product
-            .get("blueprint_id")
-            .or_else(|| product.get("blueprintId"))
-            .unwrap_or(&Value::Null),
+        product.get("blueprint_id").or_else(|| product.get("blueprintId")).unwrap_or(&Value::Null),
         80,
     );
     let game_id = i64_field(product, &["game_id", "gameId"]);
@@ -271,21 +264,16 @@ pub fn normalize_product(product: &Value) -> NormalizedProduct {
         240,
     );
     let condition = ct_condition_to_pokoin(
-        props
-            .get("condition")
-            .and_then(Value::as_str)
-            .unwrap_or_default(),
+        props.get("condition").and_then(Value::as_str).unwrap_or_default(),
     );
     // Every game names its own facets (`riftbound_language`, `lorcana_foil`,
     // `fow_first_edition`, …); reading only Pokémon's and Magic's made every
     // other game's copy English and non-foil, so a pushed French foil
     // Riftbound card never matched its own product.
     let game_property = |suffix: &str| {
-        props.as_object().and_then(|map| {
-            map.iter()
-                .find(|(name, _)| name.ends_with(suffix))
-                .map(|(_, value)| value)
-        })
+        props
+            .as_object()
+            .and_then(|map| map.iter().find(|(name, _)| name.ends_with(suffix)).map(|(_, value)| value))
     };
     let language_raw = props
         .get("pokemon_language")
@@ -296,16 +284,12 @@ pub fn normalize_product(product: &Value) -> NormalizedProduct {
         .unwrap_or_default();
     let language = exclusive_print_language_for_blank(&blueprint_id, language_raw)
         .unwrap_or_else(|| ct_language_to_pokoin(language_raw));
-    let boolean =
-        |value: &Value| matches!(value, Value::Bool(true)) || value.as_str() == Some("true");
+    let boolean = |value: &Value| matches!(value, Value::Bool(true)) || value.as_str() == Some("true");
     let reverse = props.get("pokemon_reverse").map(truthy).unwrap_or(false)
         || props.get("mtg_foil").map(truthy).unwrap_or(false)
         || props.get("foil").map(truthy).unwrap_or(false)
         || game_property("_foil").is_some_and(boolean);
-    let first_edition = props
-        .get("pokemon_first_edition")
-        .map(truthy)
-        .unwrap_or(false)
+    let first_edition = props.get("pokemon_first_edition").map(truthy).unwrap_or(false)
         || props.get("first_edition").map(truthy).unwrap_or(false)
         || game_property("_first_edition").is_some_and(boolean);
     let graded = product.get("graded").map(truthy).unwrap_or(false);
@@ -324,20 +308,13 @@ pub fn normalize_product(product: &Value) -> NormalizedProduct {
         graded,
         price_pkn: pkn_from_product(product),
         user_data_field: clean_text(
-            product
-                .get("user_data_field")
-                .or_else(|| product.get("userDataField"))
-                .and_then(Value::as_str),
+            product.get("user_data_field").or_else(|| product.get("userDataField")).and_then(Value::as_str),
             160,
         ),
         description: clean_text(product.get("description").and_then(Value::as_str), 500),
-        pokemon_properties: props.get("pokemon_language").is_some()
-            || props.get("pokemon_reverse").is_some(),
+        pokemon_properties: props.get("pokemon_language").is_some() || props.get("pokemon_reverse").is_some(),
         collector_number: clean_text(
-            props
-                .get("collector_number")
-                .or_else(|| props.get("pokemon_number"))
-                .and_then(Value::as_str),
+            props.get("collector_number").or_else(|| props.get("pokemon_number")).and_then(Value::as_str),
             40,
         ),
         expansion_name: product
@@ -348,10 +325,7 @@ pub fn normalize_product(product: &Value) -> NormalizedProduct {
             .to_string(),
         properties_key: props
             .as_object()
-            .map(|map| {
-                serde_json::to_string(&map.iter().collect::<std::collections::BTreeMap<_, _>>())
-                    .unwrap_or_default()
-            })
+            .map(|map| serde_json::to_string(&map.iter().collect::<std::collections::BTreeMap<_, _>>()).unwrap_or_default())
             .unwrap_or_default(),
     }
 }
@@ -367,28 +341,9 @@ pub fn is_pokemon_product(product: &NormalizedProduct) -> bool {
 /// (`normalize_product`, the dry-run sample). Any other key is skipped while
 /// the body is parsed, never built as JSON.
 pub const EXPORT_ROW_KEYS: &[&str] = &[
-    "id",
-    "blueprint_id",
-    "blueprintId",
-    "game_id",
-    "gameId",
-    "quantity",
-    "qty",
-    "name_en",
-    "name",
-    "blueprint",
-    "properties_hash",
-    "properties",
-    "graded",
-    "price",
-    "price_cents",
-    "priceCents",
-    "user_data_field",
-    "userDataField",
-    "description",
-    "expansion",
-    "expansion_name",
-    "state",
+    "id", "blueprint_id", "blueprintId", "game_id", "gameId", "quantity", "qty", "name_en", "name",
+    "blueprint", "properties_hash", "properties", "graded", "price", "price_cents", "priceCents",
+    "user_data_field", "userDataField", "description", "expansion", "expansion_name", "state",
 ];
 
 /// Export rows kept as slim JSON for the dry-run sample.
@@ -553,9 +508,7 @@ impl<'de> serde::Deserialize<'de> for ExportRowKey {
             }
 
             fn visit_str<E: serde::de::Error>(self, key: &str) -> Result<ExportRowKey, E> {
-                Ok(ExportRowKey(
-                    EXPORT_ROW_KEYS.iter().copied().find(|known| *known == key),
-                ))
+                Ok(ExportRowKey(EXPORT_ROW_KEYS.iter().copied().find(|known| *known == key)))
             }
         }
         deserializer.deserialize_str(KeyVisitor)
@@ -576,28 +529,11 @@ pub fn marketplace_game_for_product(product: &NormalizedProduct) -> &'static str
 }
 
 /// `facetKey` — card + condition + language + boolean facet columns.
-pub fn facet_key(
-    card_id: &str,
-    condition: &str,
-    language: &str,
-    reverse: bool,
-    first_edition: bool,
-    signed: bool,
-    altered: bool,
-    graded: bool,
-) -> String {
+pub fn facet_key(card_id: &str, condition: &str, language: &str, reverse: bool, first_edition: bool, signed: bool, altered: bool, graded: bool) -> String {
     [
         clean_text(Some(card_id), 80),
-        if condition.trim().is_empty() {
-            "NM".to_string()
-        } else {
-            clean_text(Some(condition), 20).to_uppercase()
-        },
-        if language.trim().is_empty() {
-            "EN".to_string()
-        } else {
-            clean_text(Some(language), 10).to_uppercase()
-        },
+        if condition.trim().is_empty() { "NM".to_string() } else { clean_text(Some(condition), 20).to_uppercase() },
+        if language.trim().is_empty() { "EN".to_string() } else { clean_text(Some(language), 10).to_uppercase() },
         (if reverse { "1" } else { "0" }).to_string(),
         (if first_edition { "1" } else { "0" }).to_string(),
         (if signed { "1" } else { "0" }).to_string(),
@@ -630,14 +566,8 @@ pub fn listing_row(value: &Value) -> ListingRow {
         card_id: clean_text_value(value.get("card_id").unwrap_or(&Value::Null), 80),
         quantity_available: i64_field(value, &["quantity_available"]).unwrap_or(0),
         status: clean_text_value(value.get("status").unwrap_or(&Value::Null), 40),
-        source_listing_id: clean_text_value(
-            value.get("source_listing_id").unwrap_or(&Value::Null),
-            160,
-        ),
-        created_ms: value
-            .get("created_at")
-            .and_then(Value::as_str)
-            .and_then(crate::time_util::ms_from_iso),
+        source_listing_id: clean_text_value(value.get("source_listing_id").unwrap_or(&Value::Null), 160),
+        created_ms: value.get("created_at").and_then(Value::as_str).and_then(crate::time_util::ms_from_iso),
     }
 }
 
@@ -645,22 +575,12 @@ pub fn listing_row(value: &Value) -> ListingRow {
 /// CardTrader: sold out at zero, its product link already marked missing.
 /// Removing it again changes nothing, yet it re-fetched up to 5,000 CardTrader
 /// orders and rewrote every such row on every run (2026-10-10: 400 rows).
-pub fn settled_absent(
-    listing: &ListingRow,
-    product_id: &str,
-    link_missing: &HashMap<String, bool>,
-) -> bool {
-    listing.status == "sold_out"
-        && listing.quantity_available <= 0
-        && link_missing.get(product_id) == Some(&true)
+pub fn settled_absent(listing: &ListingRow, product_id: &str, link_missing: &HashMap<String, bool>) -> bool {
+    listing.status == "sold_out" && listing.quantity_available <= 0 && link_missing.get(product_id) == Some(&true)
 }
 
 /// `destructiveReconcileGate`.
-pub fn destructive_reconcile_gate(
-    complete: bool,
-    export_ok: bool,
-    products_array: bool,
-) -> (bool, &'static str) {
+pub fn destructive_reconcile_gate(complete: bool, export_ok: bool, products_array: bool) -> (bool, &'static str) {
     if !export_ok {
         return (false, "export_failed");
     }
@@ -676,17 +596,9 @@ pub fn destructive_reconcile_gate(
 /// How one CT product attaches given existing seller listings (`resolveProductAttachment`).
 #[derive(Clone, Debug, PartialEq)]
 pub enum Attachment {
-    AlreadyLinked {
-        listing: ListingRow,
-    },
-    LinkExisting {
-        listing: ListingRow,
-        facet_key: Option<String>,
-    },
-    Unresolved {
-        reason: &'static str,
-        candidates: usize,
-    },
+    AlreadyLinked { listing: ListingRow },
+    LinkExisting { listing: ListingRow, facet_key: Option<String> },
+    Unresolved { reason: &'static str, candidates: usize },
     Import,
 }
 
@@ -710,25 +622,14 @@ impl AttachmentIndex {
             let row = row.clone();
             by_listing_id.insert(row.id.clone(), row.clone());
             if is_ct_linked_source(&row.source_listing_id) {
-                members
-                    .entry(row.source_listing_id.clone())
-                    .or_default()
-                    .push(row);
+                members.entry(row.source_listing_id.clone()).or_default().push(row);
             } else if row.status == "active" || row.status == "paused" || row.status.is_empty() {
                 let facet = listing_facet(&row);
                 unlinked_by_facet.entry(facet).or_default().push(row);
             }
         }
-        let by_source_id = members
-            .iter()
-            .map(|(source, rows)| (source.clone(), group_row(rows)))
-            .collect();
-        Self {
-            by_source_id,
-            members,
-            by_listing_id,
-            unlinked_by_facet,
-        }
+        let by_source_id = members.iter().map(|(source, rows)| (source.clone(), group_row(rows))).collect();
+        Self { by_source_id, members, by_listing_id, unlinked_by_facet }
     }
 }
 
@@ -737,21 +638,12 @@ impl AttachmentIndex {
 fn group_row(rows: &[ListingRow]) -> ListingRow {
     let mut oldest = rows
         .iter()
-        .min_by(|a, b| {
-            a.created_ms
-                .unwrap_or(i64::MAX)
-                .cmp(&b.created_ms.unwrap_or(i64::MAX))
-                .then(a.id.cmp(&b.id))
-        })
+        .min_by(|a, b| a.created_ms.unwrap_or(i64::MAX).cmp(&b.created_ms.unwrap_or(i64::MAX)).then(a.id.cmp(&b.id)))
         .cloned()
         .unwrap_or_else(|| rows[0].clone());
     if rows.len() > 1 {
         oldest.quantity_available = rows.iter().map(|row| row.quantity_available.max(0)).sum();
-        if let Some(live) = rows
-            .iter()
-            .find(|row| row.status == "active")
-            .or_else(|| rows.iter().find(|row| row.status == "paused"))
-        {
+        if let Some(live) = rows.iter().find(|row| row.status == "active").or_else(|| rows.iter().find(|row| row.status == "paused")) {
             oldest.status = live.status.clone();
         }
     }
@@ -784,12 +676,7 @@ fn row_bool(value: &Value, key: &str) -> bool {
 /// facet key computed from a full listing JS row (uses stored facet columns).
 pub fn facet_key_of_row(row: &Value) -> String {
     facet_key(
-        &clean_text_value(
-            row.get("card_id")
-                .or_else(|| row.get("cardId"))
-                .unwrap_or(&Value::Null),
-            80,
-        ),
+        &clean_text_value(row.get("card_id").or_else(|| row.get("cardId")).unwrap_or(&Value::Null), 80),
         &clean_text_value(row.get("condition").unwrap_or(&Value::Null), 20),
         &clean_text_value(row.get("language").unwrap_or(&Value::Null), 10),
         // The finish its CardTrader product carries (foil_state included).
@@ -801,10 +688,7 @@ pub fn facet_key_of_row(row: &Value) -> String {
     )
 }
 
-pub fn resolve_product_attachment(
-    product: &NormalizedProduct,
-    index: &mut AttachmentIndex,
-) -> Attachment {
+pub fn resolve_product_attachment(product: &NormalizedProduct, index: &mut AttachmentIndex) -> Attachment {
     let source_id = ct_source_listing_id(&product.id);
     let card_id = public_card_id_from_blueprint(&product.blueprint_id);
 
@@ -819,15 +703,9 @@ pub fn resolve_product_attachment(
             // and remove it, or flip the link every run; see specs/logika/ReconcilePlan.sc.
             let linked_ct_id = parse_ct_product_id(&listing.source_listing_id);
             if !linked_ct_id.is_empty() && linked_ct_id != product.id {
-                return Attachment::Unresolved {
-                    reason: "listing_linked_elsewhere",
-                    candidates: 0,
-                };
+                return Attachment::Unresolved { reason: "listing_linked_elsewhere", candidates: 0 };
             }
-            return Attachment::LinkExisting {
-                listing,
-                facet_key: None,
-            };
+            return Attachment::LinkExisting { listing, facet_key: None };
         }
     }
 
@@ -842,30 +720,17 @@ pub fn resolve_product_attachment(
             product.altered,
             product.graded,
         );
-        let candidates = index
-            .unlinked_by_facet
-            .get(&facet)
-            .cloned()
-            .unwrap_or_default();
+        let candidates = index.unlinked_by_facet.get(&facet).cloned().unwrap_or_default();
         if candidates.len() == 1 {
-            return Attachment::LinkExisting {
-                listing: candidates[0].clone(),
-                facet_key: Some(facet),
-            };
+            return Attachment::LinkExisting { listing: candidates[0].clone(), facet_key: Some(facet) };
         }
         if candidates.len() > 1 {
-            return Attachment::Unresolved {
-                reason: "ambiguous_facet_match",
-                candidates: candidates.len(),
-            };
+            return Attachment::Unresolved { reason: "ambiguous_facet_match", candidates: candidates.len() };
         }
     }
 
     if card_id.is_none() {
-        return Attachment::Unresolved {
-            reason: "unmapped_blueprint",
-            candidates: 0,
-        };
+        return Attachment::Unresolved { reason: "unmapped_blueprint", candidates: 0 };
     }
 
     Attachment::Import
@@ -874,40 +739,15 @@ pub fn resolve_product_attachment(
 /// Planned action for one reconcile pass (`planInventoryReconcile`).
 #[derive(Clone, Debug)]
 pub enum PlannedAction {
-    Noop {
-        product_id: String,
-        listing_id: String,
-    },
-    UpdateQty {
-        product_id: String,
-        listing_id: String,
-        quantity: i64,
-    },
+    Noop { product_id: String, listing_id: String },
+    UpdateQty { product_id: String, listing_id: String, quantity: i64 },
     /// CardTrader's quantity of a product several listings share, spread over
     /// them (`group::distribute`): (listing id, its new quantity).
-    UpdateGroupQty {
-        product_id: String,
-        primary_id: String,
-        changes: Vec<(String, i64)>,
-    },
-    Link {
-        product_id: String,
-        listing_id: String,
-    },
-    Import {
-        product_id: String,
-        card_id: String,
-        listing_id: String,
-    },
-    Remove {
-        product_id: String,
-        listing_id: String,
-        source_id: String,
-    },
-    Unresolved {
-        product_id: String,
-        reason: &'static str,
-    },
+    UpdateGroupQty { product_id: String, primary_id: String, changes: Vec<(String, i64)> },
+    Link { product_id: String, listing_id: String },
+    Import { product_id: String, card_id: String, listing_id: String },
+    Remove { product_id: String, listing_id: String, source_id: String },
+    Unresolved { product_id: String, reason: &'static str },
 }
 
 pub struct ReconcilePlan {
@@ -927,14 +767,7 @@ pub fn plan_inventory_reconcile(
     export_complete: bool,
     export_ok: bool,
 ) -> ReconcilePlan {
-    plan_inventory_reconcile_with(
-        export,
-        listings,
-        link_missing,
-        Some(&HashSet::new()),
-        export_complete,
-        export_ok,
-    )
+    plan_inventory_reconcile_with(export, listings, link_missing, Some(&HashSet::new()), export_complete, export_ok)
 }
 
 /// [`plan_inventory_reconcile`], leaving the quantity of the products in
@@ -951,8 +784,7 @@ pub fn plan_inventory_reconcile_with(
     export_complete: bool,
     export_ok: bool,
 ) -> ReconcilePlan {
-    let (allow_destructive, gate_reason) =
-        destructive_reconcile_gate(export_complete, export_ok, true);
+    let (allow_destructive, gate_reason) = destructive_reconcile_gate(export_complete, export_ok, true);
     let mut summary = empty_summary();
     summary["inventory"] = json!(export.products.len());
 
@@ -964,9 +796,7 @@ pub fn plan_inventory_reconcile_with(
         .members
         .iter()
         .flat_map(|(source_id, rows)| rows.iter().map(move |row| (source_id, row)))
-        .filter(|(source_id, row)| {
-            !settled_absent(row, &parse_ct_product_id(source_id), link_missing)
-        })
+        .filter(|(source_id, row)| !settled_absent(row, &parse_ct_product_id(source_id), link_missing))
         .count();
     let mut pokoin_only_ids: HashSet<String> = HashSet::new();
     for row in listings {
@@ -1001,14 +831,8 @@ pub fn plan_inventory_reconcile_with(
                 if candidates > 0 {
                     item["candidates"] = json!(candidates);
                 }
-                summary["unresolvedItems"]
-                    .as_array_mut()
-                    .unwrap()
-                    .push(item);
-                actions.push(PlannedAction::Unresolved {
-                    product_id: product.id.clone(),
-                    reason,
-                });
+                summary["unresolvedItems"].as_array_mut().unwrap().push(item);
+                actions.push(PlannedAction::Unresolved { product_id: product.id.clone(), reason });
             }
             Attachment::AlreadyLinked { listing } => {
                 summary["alreadyLinked"].incr(1);
@@ -1019,30 +843,17 @@ pub fn plan_inventory_reconcile_with(
                 };
                 if held {
                     summary["consolidating"].incr(1);
-                    actions.push(PlannedAction::Noop {
-                        product_id: product.id.clone(),
-                        listing_id: listing.id.clone(),
-                    });
+                    actions.push(PlannedAction::Noop { product_id: product.id.clone(), listing_id: listing.id.clone() });
                 } else if let Some(rows) = group {
                     let primary = parse_pokoin_listing_id(&product.user_data_field);
-                    let changes = crate::cardtrader::group::distribute(
-                        &members_of(rows, &primary),
-                        product.quantity,
-                    );
+                    let changes = crate::cardtrader::group::distribute(&members_of(rows, &primary), product.quantity);
                     if changes.is_empty() {
-                        actions.push(PlannedAction::Noop {
-                            product_id: product.id.clone(),
-                            listing_id: listing.id.clone(),
-                        });
+                        actions.push(PlannedAction::Noop { product_id: product.id.clone(), listing_id: listing.id.clone() });
                     } else {
                         summary["updated"].incr(1);
                         actions.push(PlannedAction::UpdateGroupQty {
                             product_id: product.id.clone(),
-                            primary_id: if rows.iter().any(|row| row.id == primary) {
-                                primary
-                            } else {
-                                listing.id.clone()
-                            },
+                            primary_id: if rows.iter().any(|row| row.id == primary) { primary } else { listing.id.clone() },
                             changes,
                         });
                     }
@@ -1054,10 +865,7 @@ pub fn plan_inventory_reconcile_with(
                         quantity: product.quantity,
                     });
                 } else {
-                    actions.push(PlannedAction::Noop {
-                        product_id: product.id.clone(),
-                        listing_id: listing.id.clone(),
-                    });
+                    actions.push(PlannedAction::Noop { product_id: product.id.clone(), listing_id: listing.id.clone() });
                 }
             }
             Attachment::LinkExisting { listing, facet_key } => {
@@ -1065,25 +873,17 @@ pub fn plan_inventory_reconcile_with(
                 if let Some(facet) = facet_key {
                     index.unlinked_by_facet.insert(facet, Vec::new());
                 }
-                index
-                    .by_source_id
-                    .insert(source_id.clone(), listing.clone());
-                index
-                    .members
-                    .insert(source_id.clone(), vec![listing.clone()]);
+                index.by_source_id.insert(source_id.clone(), listing.clone());
+                index.members.insert(source_id.clone(), vec![listing.clone()]);
                 if let Some(entry) = index.by_listing_id.get_mut(&listing.id) {
                     entry.source_listing_id = source_id.clone();
                 }
                 pokoin_only_ids.remove(&listing.id);
-                actions.push(PlannedAction::Link {
-                    product_id: product.id.clone(),
-                    listing_id: listing.id.clone(),
-                });
+                actions.push(PlannedAction::Link { product_id: product.id.clone(), listing_id: listing.id.clone() });
             }
             Attachment::Import => {
                 summary["imported"].incr(1);
-                let card_id =
-                    public_card_id_from_blueprint(&product.blueprint_id).unwrap_or_default();
+                let card_id = public_card_id_from_blueprint(&product.blueprint_id).unwrap_or_default();
                 let synthetic = format!("import:{}", product.id);
                 index.by_source_id.insert(
                     source_id.clone(),
@@ -1121,10 +921,7 @@ pub fn plan_inventory_reconcile_with(
             .by_source_id
             .iter()
             .flat_map(|(source_id, row)| match index.members.get(source_id) {
-                Some(rows) if !rows.is_empty() => rows
-                    .iter()
-                    .map(|member| (source_id.clone(), member.clone()))
-                    .collect::<Vec<_>>(),
+                Some(rows) if !rows.is_empty() => rows.iter().map(|member| (source_id.clone(), member.clone())).collect::<Vec<_>>(),
                 _ => vec![(source_id.clone(), row.clone())],
             })
             .collect();
@@ -1134,11 +931,7 @@ pub fn plan_inventory_reconcile_with(
             if product_id.is_empty() || seen_product_ids.contains(&product_id) {
                 continue;
             }
-            if !is_ct_linked_source(if listing.source_listing_id.is_empty() {
-                &source_id
-            } else {
-                &listing.source_listing_id
-            }) {
+            if !is_ct_linked_source(if listing.source_listing_id.is_empty() { &source_id } else { &listing.source_listing_id }) {
                 continue;
             }
             if settled_absent(&listing, &product_id, link_missing) {
@@ -1155,17 +948,10 @@ pub fn plan_inventory_reconcile_with(
 
     // Safety beyond Node: one run never removes most of a seller's linked
     // listings. A real mass delisting needs a second look, not a timer.
-    let removals = actions
-        .iter()
-        .filter(|a| matches!(a, PlannedAction::Remove { .. }))
-        .count();
+    let removals = actions.iter().filter(|a| matches!(a, PlannedAction::Remove { .. })).count();
     let linked_total = linked_before;
     if removals > MASS_REMOVAL_MIN && removals * 2 > linked_total {
-        tracing::error!(
-            removals,
-            linked_total,
-            "cardtrader reconcile mass removal blocked"
-        );
+        tracing::error!(removals, linked_total, "cardtrader reconcile mass removal blocked");
         actions.retain(|a| !matches!(a, PlannedAction::Remove { .. }));
         summary["removed"] = json!(0);
         summary["massRemovalBlocked"] = json!(removals);
@@ -1189,33 +975,16 @@ pub const MASS_REMOVAL_MIN: usize = 100;
 /// Order states that are not a completed sale.
 pub fn order_is_sale(order: &Value) -> bool {
     let state = clean_text(order.get("state").and_then(Value::as_str), 40).to_lowercase();
-    !matches!(
-        state.as_str(),
-        "pending" | "canceled" | "cancelled" | "request_for_cancel_accepted"
-    )
+    !matches!(state.as_str(), "pending" | "canceled" | "cancelled" | "request_for_cancel_accepted")
 }
 
 /// Order keys sale evidence and sale records read.
 const SALE_ORDER_KEYS: &[&str] = &["id", "code", "state", "order_items"];
 /// Order item keys sale evidence and sale records read.
 const SALE_ITEM_KEYS: &[&str] = &[
-    "id",
-    "order_item_id",
-    "orderItemId",
-    "product_id",
-    "productId",
-    "seller_product_id",
-    "sellerProductId",
-    "product",
-    "quantity",
-    "qty",
-    "seller_price",
-    "name",
-    "created_at",
-    "blueprint_id",
-    "blueprintId",
-    "user_data_field",
-    "userDataField",
+    "id", "order_item_id", "orderItemId", "product_id", "productId", "seller_product_id", "sellerProductId",
+    "product", "quantity", "qty", "seller_price", "name", "created_at", "blueprint_id", "blueprintId",
+    "user_data_field", "userDataField",
 ];
 
 /// A seller order cut to what the reconcile reads (`sale_items_by_product`,
@@ -1229,15 +998,9 @@ pub fn slim_sale_order(order: Value) -> Value {
             .into_iter()
             .filter(|(key, _)| SALE_ORDER_KEYS.contains(&key.as_str()))
             .map(|(key, value)| match value {
-                Value::Array(items) if key == "order_items" => (
-                    key,
-                    Value::Array(
-                        items
-                            .into_iter()
-                            .map(|item| keep_keys(item, SALE_ITEM_KEYS))
-                            .collect(),
-                    ),
-                ),
+                Value::Array(items) if key == "order_items" => {
+                    (key, Value::Array(items.into_iter().map(|item| keep_keys(item, SALE_ITEM_KEYS)).collect()))
+                }
                 value => (key, value),
             })
             .collect(),
@@ -1246,12 +1009,7 @@ pub fn slim_sale_order(order: Value) -> Value {
 
 fn keep_keys(value: Value, keys: &[&str]) -> Value {
     match value {
-        Value::Object(fields) => Value::Object(
-            fields
-                .into_iter()
-                .filter(|(key, _)| keys.contains(&key.as_str()))
-                .collect(),
-        ),
+        Value::Object(fields) => Value::Object(fields.into_iter().filter(|(key, _)| keys.contains(&key.as_str())).collect()),
         other => other,
     }
 }
@@ -1289,10 +1047,7 @@ pub fn sale_items_by_product(orders: &[Value]) -> HashMap<String, Vec<(Value, Va
             if product_id.is_empty() {
                 continue;
             }
-            by_product
-                .entry(product_id)
-                .or_default()
-                .push((header.clone(), item.clone()));
+            by_product.entry(product_id).or_default().push((header.clone(), item.clone()));
         }
     }
     by_product
@@ -1306,11 +1061,7 @@ pub enum VanishedVerdict {
     Unknown,
 }
 
-pub fn classify_vanished_product(
-    product_id: &str,
-    listing_created_at: Option<i64>,
-    sales: Option<&HashMap<String, Vec<(Value, Value)>>>,
-) -> VanishedVerdict {
+pub fn classify_vanished_product(product_id: &str, listing_created_at: Option<i64>, sales: Option<&HashMap<String, Vec<(Value, Value)>>>) -> VanishedVerdict {
     let Some(sales) = sales else {
         return VanishedVerdict::Unknown;
     };
@@ -1319,16 +1070,9 @@ pub fn classify_vanished_product(
         .cloned()
         .unwrap_or_default()
         .into_iter()
-        .filter(|(_, item)| {
-            match (
-                listing_created_at,
-                item.get("created_at")
-                    .and_then(Value::as_str)
-                    .and_then(crate::time_util::ms_from_iso),
-            ) {
-                (Some(listed), Some(sold)) => sold >= listed,
-                _ => true,
-            }
+        .filter(|(_, item)| match (listing_created_at, item.get("created_at").and_then(Value::as_str).and_then(crate::time_util::ms_from_iso)) {
+            (Some(listed), Some(sold)) => sold >= listed,
+            _ => true,
         })
         .collect::<Vec<_>>();
     if matches.is_empty() {
@@ -1383,9 +1127,7 @@ pub fn one_day_ready_totals(rows: &[Value]) -> Value {
         }
         products += 1;
         cards += qty;
-        let price = f64_field(row, &["pricePkn", "price_pkn"])
-            .unwrap_or(0.0)
-            .max(0.0);
+        let price = f64_field(row, &["pricePkn", "price_pkn"]).unwrap_or(0.0).max(0.0);
         if price > 0.0 {
             priced_cards += qty;
         }
@@ -1405,13 +1147,7 @@ pub fn quantity_visible_after_sync(ct_quantity: i64, reserved_quantity: i64) -> 
 }
 
 /// `productLinkNeedsRefresh` — avoid rewriting links on safety syncs.
-pub fn product_link_needs_refresh(
-    link: Option<&Value>,
-    listing_id: &str,
-    blueprint_id: &str,
-    quantity: i64,
-    missing_from_ct: bool,
-) -> bool {
+pub fn product_link_needs_refresh(link: Option<&Value>, listing_id: &str, blueprint_id: &str, quantity: i64, missing_from_ct: bool) -> bool {
     let Some(link) = link else { return true };
     let link_listing = clean_text_value(link.get("listing_id").unwrap_or(&Value::Null), 80);
     if link_listing != listing_id {
@@ -1477,26 +1213,17 @@ mod tests {
         }
         // Any other blueprint keeps the EN default for a blank language.
         assert_eq!(exclusive_print_language_for_blank("403300", ""), None);
-        let blank = normalize_product(
-            &json!({"id": 458540554, "blueprint_id": 403301, "properties_hash": {"condition": "Near Mint"}}),
-        );
+        let blank = normalize_product(&json!({"id": 458540554, "blueprint_id": 403301, "properties_hash": {"condition": "Near Mint"}}));
         assert_eq!(blank.language, "KO");
-        let explicit = normalize_product(
-            &json!({"id": 1, "blueprint_id": 403301, "properties_hash": {"riftbound_language": "en"}}),
-        );
+        let explicit = normalize_product(&json!({"id": 1, "blueprint_id": 403301, "properties_hash": {"riftbound_language": "en"}}));
         assert_eq!(explicit.language, "EN");
-        let other = normalize_product(
-            &json!({"id": 2, "blueprint_id": 400000, "properties_hash": {"condition": "Near Mint"}}),
-        );
+        let other = normalize_product(&json!({"id": 2, "blueprint_id": 400000, "properties_hash": {"condition": "Near Mint"}}));
         assert_eq!(other.language, "EN");
     }
 
     #[test]
     fn card_id_math_is_blueprint_times_two() {
-        assert_eq!(
-            public_card_id_from_blueprint("1234").as_deref(),
-            Some("2468")
-        );
+        assert_eq!(public_card_id_from_blueprint("1234").as_deref(), Some("2468"));
         assert_eq!(public_card_id_from_blueprint("0"), None);
         assert_eq!(public_card_id_from_blueprint("12a"), None);
         assert_eq!(public_card_id_from_blueprint(""), None);
@@ -1507,23 +1234,11 @@ mod tests {
     #[test]
     fn eur_price_variants() {
         assert_eq!(eur_price_from_product(&json!({"price": 3.5})), Some(3.5));
-        assert_eq!(
-            eur_price_from_product(&json!({"price_cents": {"EUR": 350}})),
-            Some(3.5)
-        );
-        assert_eq!(
-            eur_price_from_product(&json!({"price_cents": {"USD": 200}})),
-            Some(2.0)
-        );
-        assert_eq!(
-            eur_price_from_product(&json!({"price_cents": 199})),
-            Some(1.99)
-        );
+        assert_eq!(eur_price_from_product(&json!({"price_cents": {"EUR": 350}})), Some(3.5));
+        assert_eq!(eur_price_from_product(&json!({"price_cents": {"USD": 200}})), Some(2.0));
+        assert_eq!(eur_price_from_product(&json!({"price_cents": 199})), Some(1.99));
         assert_eq!(eur_price_from_product(&json!({})), None);
-        assert_eq!(
-            pkn_from_product(&json!({"price": 1.0})).map(|p| p as i64),
-            Some(200)
-        );
+        assert_eq!(pkn_from_product(&json!({"price": 1.0})).map(|p| p as i64), Some(200));
         assert_eq!(pkn_from_product(&json!({"price": 0.0})), None);
     }
 
@@ -1533,38 +1248,20 @@ mod tests {
         assert_eq!(parse_ct_product_id("ct:42"), "42");
         assert_eq!(parse_ct_product_id("CARDTRADER:7"), "7");
         assert_eq!(parse_ct_product_id("scan:1"), "");
-        assert_eq!(
-            parse_pokoin_listing_id("pokoin:9f8b7c6d-5e4f-4a3b-2c1d-0e9f8a7b6c5d"),
-            "9f8b7c6d-5e4f-4a3b-2c1d-0e9f8a7b6c5d"
-        );
+        assert_eq!(parse_pokoin_listing_id("pokoin:9f8b7c6d-5e4f-4a3b-2c1d-0e9f8a7b6c5d"), "9f8b7c6d-5e4f-4a3b-2c1d-0e9f8a7b6c5d");
         assert_eq!(parse_pokoin_listing_id("pokoin:short"), "");
     }
 
     #[test]
     fn gate_blocks_destructive_on_incomplete_or_failed_exports() {
-        assert_eq!(
-            destructive_reconcile_gate(true, true, true),
-            (true, "complete_ok")
-        );
-        assert_eq!(
-            destructive_reconcile_gate(false, true, true),
-            (false, "incomplete_snapshot")
-        );
-        assert_eq!(
-            destructive_reconcile_gate(true, false, true),
-            (false, "export_failed")
-        );
-        assert_eq!(
-            destructive_reconcile_gate(true, true, false),
-            (false, "invalid_products")
-        );
+        assert_eq!(destructive_reconcile_gate(true, true, true), (true, "complete_ok"));
+        assert_eq!(destructive_reconcile_gate(false, true, true), (false, "incomplete_snapshot"));
+        assert_eq!(destructive_reconcile_gate(true, false, true), (false, "export_failed"));
+        assert_eq!(destructive_reconcile_gate(true, true, false), (false, "invalid_products"));
     }
 
     fn removes(plan: &ReconcilePlan) -> usize {
-        plan.actions
-            .iter()
-            .filter(|a| matches!(a, PlannedAction::Remove { .. }))
-            .count()
+        plan.actions.iter().filter(|a| matches!(a, PlannedAction::Remove { .. })).count()
     }
 
     fn rows(listings: &[Value]) -> Vec<ListingRow> {
@@ -1572,22 +1269,14 @@ mod tests {
     }
 
     fn plan_of(products: &[Value], listings: &[Value], complete: bool) -> ReconcilePlan {
-        plan_inventory_reconcile(
-            &ProductsExport::from_rows(products),
-            &rows(listings),
-            &HashMap::new(),
-            complete,
-            true,
-        )
+        plan_inventory_reconcile(&ProductsExport::from_rows(products), &rows(listings), &HashMap::new(), complete, true)
     }
 
     #[test]
     fn a_group_is_spread_but_a_product_being_consolidated_is_left_alone() {
         let a = "00000000-0000-0000-0000-00000000000a";
-        let products = [
-            json!({"id": 9, "blueprint_id": 100, "game_id": 5, "quantity": 1, "user_data_field": format!("pokoin:{a}"),
-                               "properties_hash": {"condition": "Near Mint", "pokemon_language": "en"}}),
-        ];
+        let products = [json!({"id": 9, "blueprint_id": 100, "game_id": 5, "quantity": 1, "user_data_field": format!("pokoin:{a}"),
+                               "properties_hash": {"condition": "Near Mint", "pokemon_language": "en"}})];
         let listings = [
             json!({"id": a, "card_id": "200", "quantity_available": 1, "status": "active", "source_listing_id": "ct:9", "created_at": "2026-10-20T09:00:00Z"}),
             json!({"id": "b", "card_id": "200", "quantity_available": 1, "status": "active", "source_listing_id": "ct:9", "created_at": "2026-10-20T10:00:00Z"}),
@@ -1597,60 +1286,21 @@ mod tests {
         let plan = plan_inventory_reconcile(&export, &rows(&listings), &HashMap::new(), true, true);
         assert!(
             matches!(&plan.actions[..], [PlannedAction::UpdateGroupQty { primary_id, changes, .. }] if primary_id == a && changes == &vec![("b".to_string(), 0)]),
-            "{:?}",
-            plan.actions
+            "{:?}", plan.actions
         );
         // While `job cardtrader-group-products` folds duplicates into it, the
         // members hold copies CardTrader only gets at the end: hands off.
         let consolidating: HashSet<String> = ["9".to_string()].into();
-        let held = plan_inventory_reconcile_with(
-            &export,
-            &rows(&listings),
-            &HashMap::new(),
-            Some(&consolidating),
-            true,
-            true,
-        );
-        assert!(
-            matches!(&held.actions[..], [PlannedAction::Noop { .. }]),
-            "{:?}",
-            held.actions
-        );
+        let held = plan_inventory_reconcile_with(&export, &rows(&listings), &HashMap::new(), Some(&consolidating), true, true);
+        assert!(matches!(&held.actions[..], [PlannedAction::Noop { .. }]), "{:?}", held.actions);
         assert_eq!(held.summary["consolidating"], 1);
         // The open groups could not be read: every shared product is held,
         // a product of one listing still takes CardTrader's quantity.
-        let unknown = plan_inventory_reconcile_with(
-            &export,
-            &rows(&listings),
-            &HashMap::new(),
-            None,
-            true,
-            true,
-        );
-        assert!(
-            matches!(&unknown.actions[..], [PlannedAction::Noop { .. }]),
-            "{:?}",
-            unknown.actions
-        );
-        let alone = [
-            json!({"id": a, "card_id": "200", "quantity_available": 2, "status": "active", "source_listing_id": "ct:9"}),
-        ];
-        let single = plan_inventory_reconcile_with(
-            &export,
-            &rows(&alone),
-            &HashMap::new(),
-            None,
-            true,
-            true,
-        );
-        assert!(
-            matches!(
-                &single.actions[..],
-                [PlannedAction::UpdateQty { quantity: 1, .. }]
-            ),
-            "{:?}",
-            single.actions
-        );
+        let unknown = plan_inventory_reconcile_with(&export, &rows(&listings), &HashMap::new(), None, true, true);
+        assert!(matches!(&unknown.actions[..], [PlannedAction::Noop { .. }]), "{:?}", unknown.actions);
+        let alone = [json!({"id": a, "card_id": "200", "quantity_available": 2, "status": "active", "source_listing_id": "ct:9"})];
+        let single = plan_inventory_reconcile_with(&export, &rows(&alone), &HashMap::new(), None, true, true);
+        assert!(matches!(&single.actions[..], [PlannedAction::UpdateQty { quantity: 1, .. }]), "{:?}", single.actions);
     }
 
     fn removed_ids(plan: &ReconcilePlan) -> Vec<String> {
@@ -1685,84 +1335,33 @@ mod tests {
         ];
         let body = serde_json::to_vec(&rows).unwrap();
         let export = ProductsExport::from_reader(body.as_slice()).unwrap();
-        assert_eq!(
-            (export.products.len(), export.unparsed_rows, export.rows()),
-            (2, 4, 6)
-        );
+        assert_eq!((export.products.len(), export.unparsed_rows, export.rows()), (2, 4, 6));
 
         // Streaming yields exactly what normalize_product gives the full row.
-        let full: Vec<NormalizedProduct> = rows
-            .iter()
-            .map(normalize_product)
-            .filter(|p| is_ct_product_id(&p.id))
-            .collect();
+        let full: Vec<NormalizedProduct> = rows.iter().map(normalize_product).filter(|p| is_ct_product_id(&p.id)).collect();
         assert_eq!(format!("{:?}", export.products), format!("{full:?}"));
-        assert_eq!(
-            format!("{:?}", ProductsExport::from_rows(&rows).products),
-            format!("{full:?}")
-        );
+        assert_eq!(format!("{:?}", ProductsExport::from_rows(&rows).products), format!("{full:?}"));
 
         let first = &export.products[0];
-        assert_eq!(
-            (
-                first.id.as_str(),
-                first.blueprint_id.as_str(),
-                first.quantity
-            ),
-            ("105513071", "16", 3)
-        );
-        assert_eq!(
-            (first.condition, first.language, first.reverse),
-            ("SP", "JP", true)
-        );
-        assert_eq!(
-            (
-                first.collector_number.as_str(),
-                first.expansion_name.as_str()
-            ),
-            ("025/102", "Base Set")
-        );
+        assert_eq!((first.id.as_str(), first.blueprint_id.as_str(), first.quantity), ("105513071", "16", 3));
+        assert_eq!((first.condition, first.language, first.reverse), ("SP", "JP", true));
+        assert_eq!((first.collector_number.as_str(), first.expansion_name.as_str()), ("025/102", "Base Set"));
         assert_eq!(first.price_pkn, Some(500.0));
         assert!(first.pokemon_properties);
         let second = &export.products[1];
-        assert_eq!(
-            (
-                second.id.as_str(),
-                second.quantity,
-                second.collector_number.as_str(),
-                second.expansion_name.as_str()
-            ),
-            ("42", 2, "7", "Jungle")
-        );
+        assert_eq!((second.id.as_str(), second.quantity, second.collector_number.as_str(), second.expansion_name.as_str()), ("42", 2, "7", "Jungle"));
 
         // The sample keeps read keys only: no images, no tag.
         assert_eq!(export.sample.len(), 6);
-        assert!(
-            export.sample[0].get("uploaded_images").is_none()
-                && export.sample[0].get("tag").is_none()
-        );
-        assert_eq!(
-            export.sample[0]["properties_hash"]["collector_number"],
-            "025/102"
-        );
+        assert!(export.sample[0].get("uploaded_images").is_none() && export.sample[0].get("tag").is_none());
+        assert_eq!(export.sample[0]["properties_hash"]["collector_number"], "025/102");
         assert_eq!(export.sample[3], Value::Null);
     }
 
     #[test]
     fn export_parser_never_coerces_a_non_array() {
-        for body in [
-            "",
-            "{}",
-            "null",
-            "{\"products\": []}",
-            "[{\"id\": 1}",
-            "[] trailing",
-            "[{\"id\": 1},]",
-        ] {
-            assert!(
-                ProductsExport::from_reader(body.as_bytes()).is_err(),
-                "{body:?}"
-            );
+        for body in ["", "{}", "null", "{\"products\": []}", "[{\"id\": 1}", "[] trailing", "[{\"id\": 1},]"] {
+            assert!(ProductsExport::from_reader(body.as_bytes()).is_err(), "{body:?}");
         }
         let empty = ProductsExport::from_reader(" [ ] ".as_bytes()).unwrap();
         assert_eq!(empty.rows(), 0);
@@ -1776,29 +1375,19 @@ mod tests {
         let products = vec![product("1", "100", 1, 2.0)];
         let listings = vec![
             listing("present", "200", 1, "ct:1", "active"),
-            listing("vanished", "202", 2, "ct:2", "active"), // newly gone: remove
-            listing("settled", "204", 0, "ct:3", "sold_out"), // gone, settled last run
-            listing("webhook-sold", "206", 0, "ct:4", "sold_out"), // sold out by the webhook, link not yet missing
-            listing("restocked", "208", 1, "ct:5", "sold_out"), // link missing but stock is back: not settled
-            listing("paused", "210", 0, "ct:6", "paused"), // link missing, not sold out: not settled
+            listing("vanished", "202", 2, "ct:2", "active"),          // newly gone: remove
+            listing("settled", "204", 0, "ct:3", "sold_out"),         // gone, settled last run
+            listing("webhook-sold", "206", 0, "ct:4", "sold_out"),    // sold out by the webhook, link not yet missing
+            listing("restocked", "208", 1, "ct:5", "sold_out"),       // link missing but stock is back: not settled
+            listing("paused", "210", 0, "ct:6", "paused"),            // link missing, not sold out: not settled
         ];
-        let link_missing: HashMap<String, bool> =
-            [("3", true), ("4", false), ("5", true), ("6", true)]
-                .into_iter()
-                .map(|(id, missing)| (id.to_string(), missing))
-                .collect();
-        let plan = plan_inventory_reconcile(
-            &ProductsExport::from_rows(&products),
-            &rows(&listings),
-            &link_missing,
-            true,
-            true,
-        );
+        let link_missing: HashMap<String, bool> = [("3", true), ("4", false), ("5", true), ("6", true)]
+            .into_iter()
+            .map(|(id, missing)| (id.to_string(), missing))
+            .collect();
+        let plan = plan_inventory_reconcile(&ProductsExport::from_rows(&products), &rows(&listings), &link_missing, true, true);
         assert!(plan.allow_destructive);
-        assert_eq!(
-            removed_ids(&plan),
-            vec!["paused", "restocked", "vanished", "webhook-sold"]
-        );
+        assert_eq!(removed_ids(&plan), vec!["paused", "restocked", "vanished", "webhook-sold"]);
         assert_eq!(plan.summary["removed"], json!(4));
 
         // The next run, once those settled: only the sold-out ones settle
@@ -1809,33 +1398,16 @@ mod tests {
             listing("settled", "204", 0, "ct:3", "sold_out"),
             listing("webhook-sold", "206", 0, "ct:4", "sold_out"),
         ];
-        let settled: HashMap<String, bool> = ["2", "3", "4"]
-            .into_iter()
-            .map(|id| (id.to_string(), true))
-            .collect();
-        let plan = plan_inventory_reconcile(
-            &ProductsExport::from_rows(&products),
-            &rows(&next),
-            &settled,
-            true,
-            true,
-        );
+        let settled: HashMap<String, bool> = ["2", "3", "4"].into_iter().map(|id| (id.to_string(), true)).collect();
+        let plan = plan_inventory_reconcile(&ProductsExport::from_rows(&products), &rows(&next), &settled, true, true);
         assert_eq!(removes(&plan), 0);
         assert_eq!(plan.summary["removed"], json!(0));
         assert_eq!(plan.gate_reason, "complete_ok");
 
         // A settled listing whose product is back in the export is updated.
         let back = vec![product("3", "102", 2, 2.0)];
-        let plan = plan_inventory_reconcile(
-            &ProductsExport::from_rows(&back),
-            &rows(&next[2..3]),
-            &settled,
-            true,
-            true,
-        );
-        assert!(
-            matches!(&plan.actions[..], [PlannedAction::UpdateQty { listing_id, quantity: 2, .. }] if listing_id == "settled")
-        );
+        let plan = plan_inventory_reconcile(&ProductsExport::from_rows(&back), &rows(&next[2..3]), &settled, true, true);
+        assert!(matches!(&plan.actions[..], [PlannedAction::UpdateQty { listing_id, quantity: 2, .. }] if listing_id == "settled"));
     }
 
     #[test]
@@ -1845,29 +1417,11 @@ mod tests {
         let mut listings: Vec<Value> = (1..=150)
             .map(|i| listing(&format!("live{i}"), "200", 1, &format!("ct:{i}"), "active"))
             .collect();
-        listings.extend((1000..1900).map(|i| {
-            listing(
-                &format!("gone{i}"),
-                "200",
-                0,
-                &format!("ct:{i}"),
-                "sold_out",
-            )
-        }));
-        let link_missing: HashMap<String, bool> =
-            (1000..1900).map(|i| (i.to_string(), true)).collect();
+        listings.extend((1000..1900).map(|i| listing(&format!("gone{i}"), "200", 0, &format!("ct:{i}"), "sold_out")));
+        let link_missing: HashMap<String, bool> = (1000..1900).map(|i| (i.to_string(), true)).collect();
         let products = vec![product("99999", "100", 1, 2.0)];
-        let plan = plan_inventory_reconcile(
-            &ProductsExport::from_rows(&products),
-            &rows(&listings),
-            &link_missing,
-            true,
-            true,
-        );
-        assert_eq!(
-            (plan.gate_reason, plan.allow_destructive, removes(&plan)),
-            ("mass_removal_guard", false, 0)
-        );
+        let plan = plan_inventory_reconcile(&ProductsExport::from_rows(&products), &rows(&listings), &link_missing, true, true);
+        assert_eq!((plan.gate_reason, plan.allow_destructive, removes(&plan)), ("mass_removal_guard", false, 0));
         assert_eq!(plan.summary["massRemovalBlocked"], json!(150));
     }
 
@@ -1883,22 +1437,12 @@ mod tests {
             ],
         });
         let slim = slim_sale_order(order);
-        assert!(
-            slim.get("buyer").is_none()
-                && slim.get("order_shipping_address").is_none()
-                && slim.get("order_as").is_none()
-        );
+        assert!(slim.get("buyer").is_none() && slim.get("order_shipping_address").is_none() && slim.get("order_as").is_none());
         assert_eq!(slim["order_items"][0]["seller_price"]["cents"], 100);
-        assert!(
-            slim["order_items"][0].get("properties").is_none()
-                && slim["order_items"][0].get("mkm_id").is_none()
-        );
+        assert!(slim["order_items"][0].get("properties").is_none() && slim["order_items"][0].get("mkm_id").is_none());
         let sales = sale_items_by_product(&[slim]);
         let (header, item) = &sales["7"][0];
-        assert_eq!(
-            (header["id"].clone(), header["code"].clone()),
-            (json!(55), json!("A1"))
-        );
+        assert_eq!((header["id"].clone(), header["code"].clone()), (json!(55), json!("A1")));
         assert!(header.get("order_items").is_none());
         assert_eq!(item["quantity"], 2);
         assert_eq!(sales["8"].len(), 1);
@@ -1909,29 +1453,16 @@ mod tests {
         // The real /products/export sends ids as JSON numbers (2026-10-09
         // incident: as_str() emptied them and 12,918 listings were removed).
         let products: Vec<Value> = (1..=150)
-            .map(|i| {
-                json!({
-                    "id": i, "blueprint_id": 100 + i, "game_id": 5, "quantity": 1,
-                    "price": 2.0, "price_currency": "EUR",
-                    "properties": {"condition": "Near Mint", "pokemon_language": "en"},
-                })
-            })
+            .map(|i| json!({
+                "id": i, "blueprint_id": 100 + i, "game_id": 5, "quantity": 1,
+                "price": 2.0, "price_currency": "EUR",
+                "properties": {"condition": "Near Mint", "pokemon_language": "en"},
+            }))
             .collect();
         let first = normalize_product(&products[0]);
-        assert_eq!(
-            (first.id.as_str(), first.blueprint_id.as_str()),
-            ("1", "101")
-        );
+        assert_eq!((first.id.as_str(), first.blueprint_id.as_str()), ("1", "101"));
         let listings: Vec<Value> = (1..=150)
-            .map(|i| {
-                listing(
-                    &format!("l{i}"),
-                    &((100 + i) * 2).to_string(),
-                    1,
-                    &format!("ct:{i}"),
-                    "active",
-                )
-            })
+            .map(|i| listing(&format!("l{i}"), &((100 + i) * 2).to_string(), 1, &format!("ct:{i}"), "active"))
             .collect();
         let plan = plan_of(&products, &listings, true);
         assert_eq!(removes(&plan), 0);
@@ -1945,19 +1476,11 @@ mod tests {
             .collect();
         let garbage = vec![json!({"unexpected": true})];
         let plan = plan_of(&garbage, &listings, true);
-        assert_eq!(
-            (plan.gate_reason, plan.allow_destructive, removes(&plan)),
-            ("unparsed_export", false, 0)
-        );
+        assert_eq!((plan.gate_reason, plan.allow_destructive, removes(&plan)), ("unparsed_export", false, 0));
 
-        let few: Vec<Value> = (1..=10)
-            .map(|i| product(&i.to_string(), "100", 1, 2.0))
-            .collect();
+        let few: Vec<Value> = (1..=10).map(|i| product(&i.to_string(), "100", 1, 2.0)).collect();
         let plan = plan_of(&few, &listings, true);
-        assert_eq!(
-            (plan.gate_reason, plan.allow_destructive, removes(&plan)),
-            ("mass_removal_guard", false, 0)
-        );
+        assert_eq!((plan.gate_reason, plan.allow_destructive, removes(&plan)), ("mass_removal_guard", false, 0));
         assert_eq!(plan.summary["massRemovalBlocked"], json!(140));
     }
 
@@ -1978,15 +1501,9 @@ mod tests {
             listing("l1", "202", 1, "ct:1", "active"),
             listing("l2", "204", 1, "ct:2", "active"),
         ];
-        let products = vec![
-            numeric_product(json!(null), 101, 5),
-            numeric_product(json!(2), 102, 5),
-        ];
+        let products = vec![numeric_product(json!(null), 101, 5), numeric_product(json!(2), 102, 5)];
         let plan = plan_of(&products, &listings, true);
-        assert_eq!(
-            (plan.gate_reason, plan.allow_destructive, removes(&plan)),
-            ("unparsed_export", false, 0)
-        );
+        assert_eq!((plan.gate_reason, plan.allow_destructive, removes(&plan)), ("unparsed_export", false, 0));
         assert_eq!(plan.summary["unparsedRows"], json!(1));
     }
 
@@ -1998,19 +1515,11 @@ mod tests {
             listing("l1", "202", 1, "ct:1", "active"),
             listing("l2", "204", 1, "ct:2", "active"),
         ];
-        let products = vec![
-            numeric_product(json!(1.0), 101, 5),
-            numeric_product(json!(2), 102, 5),
-        ];
+        let products = vec![numeric_product(json!(1.0), 101, 5), numeric_product(json!(2), 102, 5)];
         let plan = plan_of(&products, &listings, true);
         assert_eq!((plan.gate_reason, removes(&plan)), ("unparsed_export", 0));
         assert_eq!(plan.summary["imported"], json!(0));
-        assert!(
-            is_ct_product_id("42")
-                && !is_ct_product_id("")
-                && !is_ct_product_id("4.0")
-                && !is_ct_product_id("-4")
-        );
+        assert!(is_ct_product_id("42") && !is_ct_product_id("") && !is_ct_product_id("4.0") && !is_ct_product_id("-4"));
     }
 
     #[test]
@@ -2021,10 +1530,7 @@ mod tests {
             listing("l1", "202", 1, "ct:1", "active"),
             listing("l2", "204", 1, "ct:2", "active"),
         ];
-        let products = vec![
-            numeric_product(json!(1), 101, 2),
-            numeric_product(json!(2), 102, 5),
-        ];
+        let products = vec![numeric_product(json!(1), 101, 2), numeric_product(json!(2), 102, 5)];
         let plan = plan_of(&products, &listings, true);
         assert_eq!(plan.summary["skippedNonPokemon"], json!(1));
         assert_eq!(removes(&plan), 0);
@@ -2037,24 +1543,11 @@ mod tests {
         // number. 150 linked listings vanish and 150 "new" products would be
         // imported; dividing by linked+imports (300) let all 150 go.
         let listings: Vec<Value> = (1..=150)
-            .map(|i| {
-                listing(
-                    &format!("l{i}"),
-                    &((100 + i) * 2).to_string(),
-                    1,
-                    &format!("ct:{i}"),
-                    "active",
-                )
-            })
+            .map(|i| listing(&format!("l{i}"), &((100 + i) * 2).to_string(), 1, &format!("ct:{i}"), "active"))
             .collect();
-        let products: Vec<Value> = (1..=150)
-            .map(|i| numeric_product(json!(10_000 + i), 100 + i, 5))
-            .collect();
+        let products: Vec<Value> = (1..=150).map(|i| numeric_product(json!(10_000 + i), 100 + i, 5)).collect();
         let plan = plan_of(&products, &listings, true);
-        assert_eq!(
-            (plan.gate_reason, plan.allow_destructive, removes(&plan)),
-            ("mass_removal_guard", false, 0)
-        );
+        assert_eq!((plan.gate_reason, plan.allow_destructive, removes(&plan)), ("mass_removal_guard", false, 0));
         assert_eq!(plan.summary["massRemovalBlocked"], json!(150));
     }
 
@@ -2069,7 +1562,7 @@ mod tests {
         let listings = vec![
             listing("l2", "202", 2, "ct:2", "active"),
             listing("l4", "208", 2, "ct:9", "active"), // linked but absent from export → removed
-            listing("l3", "204", 7, "", "active"),     // unlinked, facet == card 204 NM EN
+            listing("l3", "204", 7, "", "active"),      // unlinked, facet == card 204 NM EN
         ];
         let plan = plan_of(&products, &listings, true);
         assert!(plan.allow_destructive);
@@ -2078,14 +1571,8 @@ mod tests {
         assert_eq!(plan.summary["updated"], 1);
         assert_eq!(plan.summary["matchedExisting"], 1);
         assert_eq!(plan.summary["removed"], 1);
-        assert!(plan
-            .actions
-            .iter()
-            .any(|a| matches!(a, PlannedAction::Remove { product_id, .. } if product_id == "9")));
-        assert!(
-            !plan.pokoin_only_ids.contains(&"l3".to_string()),
-            "facet-matched listing leaves pokoin-only set"
-        );
+        assert!(plan.actions.iter().any(|a| matches!(a, PlannedAction::Remove { product_id, .. } if product_id == "9")));
+        assert!(!plan.pokoin_only_ids.contains(&"l3".to_string()), "facet-matched listing leaves pokoin-only set");
     }
 
     #[test]
@@ -2095,10 +1582,7 @@ mod tests {
         let plan = plan_of(&products, &listings, false);
         assert!(!plan.allow_destructive);
         assert_eq!(plan.gate_reason, "incomplete_snapshot");
-        assert!(!plan
-            .actions
-            .iter()
-            .any(|a| matches!(a, PlannedAction::Remove { .. })));
+        assert!(!plan.actions.iter().any(|a| matches!(a, PlannedAction::Remove { .. })));
     }
 
     #[test]
@@ -2110,7 +1594,8 @@ mod tests {
         ];
         let plan = plan_of(&products, &listings, true);
         assert_eq!(plan.summary["unresolved"], 1);
-        let unresolved = plan.summary["unresolvedItems"]
+        let unresolved = plan
+            .summary["unresolvedItems"]
             .as_array()
             .unwrap()
             .iter()
@@ -2135,34 +1620,20 @@ mod tests {
         let mut sales: HashMap<String, Vec<(Value, Value)>> = HashMap::new();
         sales.insert(
             "7".into(),
-            vec![(
-                json!({"id": 55, "state": "paid"}),
-                json!({"product_id": "7", "quantity": 1, "created_at": "2026-10-01T00:00:00.000Z"}),
-            )],
+            vec![(json!({"id": 55, "state": "paid"}), json!({"product_id": "7", "quantity": 1, "created_at": "2026-10-01T00:00:00.000Z"}))],
         );
         // Sold: linked before the sale.
         assert!(matches!(
-            classify_vanished_product(
-                "7",
-                Some(crate::time_util::ms_from_iso("2026-09-01T00:00:00.000Z").unwrap()),
-                Some(&sales)
-            ),
+            classify_vanished_product("7", Some(crate::time_util::ms_from_iso("2026-09-01T00:00:00.000Z").unwrap()), Some(&sales)),
             VanishedVerdict::Sold { .. }
         ));
         // Delisted: sale happened before the listing existed.
         assert_eq!(
-            classify_vanished_product(
-                "7",
-                Some(crate::time_util::ms_from_iso("2026-10-05T00:00:00.000Z").unwrap()),
-                Some(&sales)
-            ),
+            classify_vanished_product("7", Some(crate::time_util::ms_from_iso("2026-10-05T00:00:00.000Z").unwrap()), Some(&sales)),
             VanishedVerdict::Delisted
         );
         // Unknown: no order data (API failure) — take it down, claim nothing.
-        assert_eq!(
-            classify_vanished_product("7", None, None),
-            VanishedVerdict::Unknown
-        );
+        assert_eq!(classify_vanished_product("7", None, None), VanishedVerdict::Unknown);
         // No sale at all.
         assert_eq!(
             classify_vanished_product("8", None, Some(&HashMap::new())),
@@ -2175,9 +1646,7 @@ mod tests {
         assert!(order_is_sale(&json!({"state": "paid"})));
         assert!(!order_is_sale(&json!({"state": "pending"})));
         assert!(!order_is_sale(&json!({"state": "canceled"})));
-        assert!(!order_is_sale(
-            &json!({"state": "request_for_cancel_accepted"})
-        ));
+        assert!(!order_is_sale(&json!({"state": "request_for_cancel_accepted"})));
         let orders = vec![json!({
             "state": "paid",
             "order_items": [{"product_id": "1", "quantity": 2}, {"product_id": "", "quantity": 1}]
@@ -2211,13 +1680,7 @@ mod tests {
     #[test]
     fn link_refresh_avoids_rewrite_noise() {
         let link = json!({"listing_id": "l1", "blueprint_id": "9", "last_ct_quantity": 4, "missing_from_ct": false});
-        assert!(!product_link_needs_refresh(
-            Some(&link),
-            "l1",
-            "9",
-            4,
-            false
-        ));
+        assert!(!product_link_needs_refresh(Some(&link), "l1", "9", 4, false));
         assert!(product_link_needs_refresh(Some(&link), "l1", "9", 5, false));
         assert!(product_link_needs_refresh(Some(&link), "l2", "9", 4, false));
         assert!(product_link_needs_refresh(None, "l1", "9", 4, false));
@@ -2261,10 +1724,7 @@ mod tests {
 
         // Both products present: no flip of the link between them.
         let plan = plan_of(&[product("111", "16", 2, 3.0), dup], &listings, true);
-        assert!(!plan
-            .actions
-            .iter()
-            .any(|a| matches!(a, PlannedAction::Link { .. })));
+        assert!(!plan.actions.iter().any(|a| matches!(a, PlannedAction::Link { .. })));
         assert_eq!(removes(&plan), 0);
     }
 
@@ -2277,11 +1737,7 @@ mod tests {
         let mut b = product("302", "16", 1, 3.0);
         b["user_data_field"] = json!(format!("pokoin:{l}"));
         let plan = plan_of(&[a, b], &[listing(l, "32", 1, "", "active")], true);
-        let links = plan
-            .actions
-            .iter()
-            .filter(|x| matches!(x, PlannedAction::Link { .. }))
-            .count();
+        let links = plan.actions.iter().filter(|x| matches!(x, PlannedAction::Link { .. })).count();
         assert_eq!(links, 1);
     }
 }
