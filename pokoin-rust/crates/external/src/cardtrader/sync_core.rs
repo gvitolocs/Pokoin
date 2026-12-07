@@ -85,7 +85,10 @@ const KOREAN_EXCLUSIVE_RIFTBOUND_BLUEPRINTS: [&str; 3] = ["403301", "404412", "4
 /// The only printed language of this CardTrader blueprint, when it is one of
 /// the Korean-exclusive Riftbound promos and the product names no language.
 /// An explicit CardTrader language is never overridden.
-pub fn exclusive_print_language_for_blank(blueprint_id: &str, language_raw: &str) -> Option<&'static str> {
+pub fn exclusive_print_language_for_blank(
+    blueprint_id: &str,
+    language_raw: &str,
+) -> Option<&'static str> {
     if !language_raw.trim().is_empty() {
         return None;
     }
@@ -1213,11 +1216,17 @@ mod tests {
         }
         // Any other blueprint keeps the EN default for a blank language.
         assert_eq!(exclusive_print_language_for_blank("403300", ""), None);
-        let blank = normalize_product(&json!({"id": 458540554, "blueprint_id": 403301, "properties_hash": {"condition": "Near Mint"}}));
+        let blank = normalize_product(
+            &json!({"id": 458540554, "blueprint_id": 403301, "properties_hash": {"condition": "Near Mint"}}),
+        );
         assert_eq!(blank.language, "KO");
-        let explicit = normalize_product(&json!({"id": 1, "blueprint_id": 403301, "properties_hash": {"riftbound_language": "en"}}));
+        let explicit = normalize_product(
+            &json!({"id": 1, "blueprint_id": 403301, "properties_hash": {"riftbound_language": "en"}}),
+        );
         assert_eq!(explicit.language, "EN");
-        let other = normalize_product(&json!({"id": 2, "blueprint_id": 400000, "properties_hash": {"condition": "Near Mint"}}));
+        let other = normalize_product(
+            &json!({"id": 2, "blueprint_id": 400000, "properties_hash": {"condition": "Near Mint"}}),
+        );
         assert_eq!(other.language, "EN");
     }
 
