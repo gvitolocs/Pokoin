@@ -101,6 +101,7 @@ import { resolveDealLanguage, writeDealLanguage } from '@market/deal-pref.js';
 import { game, gameHref, publicGamePath } from '@market/game.js';
 import { cardDocumentTitle, displayName, printingIdentity } from '@market/identity.js';
 import { deskLanguageChips, deskLanguageChoice } from '@market/listing-languages.js';
+import { exclusivePrintLanguage, exclusivePrintLabel } from '@market/exclusive-print-language.js';
 import { applyListingLive, subscribeListingLive } from '@market/listing-live.js';
 import { conditionChipSrc, publicShopSellerLabel, sellerHref } from '@market/listing-meta.js';
 import { listingsKnown, rememberListingRows } from '@market/listings-cache.js';
@@ -806,8 +807,12 @@ function CardDesk(props) {
     const row = mergeDeskCard(stubCard(), page()?.card || null);
     if (!row) return { id: cardId, card_id: cardId };
     const nationality = String(row.nationality || setNationality() || '').trim();
-    if (!nationality || row.nationality === nationality) return row;
-    return { ...row, nationality };
+    // A printing that exists in one printed language only (Riftbound's Korean
+    // Fan Festa promos): the desk opens on it and captions the scan.
+    const printLanguage = exclusivePrintLanguage(deskGame, row);
+    const base = (!nationality || row.nationality === nationality) ? row : { ...row, nationality };
+    if (!printLanguage || base.printLanguage === printLanguage) return base;
+    return { ...base, printLanguage };
   });
   const themeCard = () => page()?.card || stubCard() || { id: cardId, card_id: cardId };
   const pageTheme = createMemo(() => deskTheme(themeCard()));
@@ -960,6 +965,8 @@ function CardDesk(props) {
           listed: listedLangData(),
           country: sellerSettings()?.shipFromCountry,
         }),
+      printLanguage: row.printLanguage,
+      pinned: Boolean(langPinned() && dealLang()),
     });
   });
   // A pressed grade is kept as pressed. Before any press: the chosen grade when
@@ -1730,7 +1737,7 @@ function CardDesk(props) {
                   <DeskArtFrame
                     card={card()}
                     art={heroArt()}
-                    note={reverseOn() ? `${REVERSE_SCAN_LABEL} scan` : ''}
+                    note={reverseOn() ? `${REVERSE_SCAN_LABEL} scan` : exclusivePrintLabel(deskGame, card())}
                     offers={shop.offers}
                     onZoom={openZoom}
                   />

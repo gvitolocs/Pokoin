@@ -15,6 +15,7 @@ import {
   sellerCountryFlag,
   sellerHref,
 } from '@market/listing-meta.js';
+import { deskOfferLanguage } from '@market/card-desk.js';
 import { listingSelectId } from '@market/shop-marquee.js';
 import { chatPhotoDisplayUrl } from '@market/user-photo-urls.js';
 import { deskDragReference, registerShop, unregisterShop } from '../../lib/select-band.js';
@@ -164,7 +165,7 @@ export default function ShopListingRow(props) {
   });
   const href = () => sellerHref(offer());
   const country = () => sellerCountryFlag(offer()?.sellerCountry);
-  const language = () => listingLanguageFlag(offer()?.language);
+  const language = () => listingLanguageFlag(deskOfferLanguage(offer(), props.card));
   const tone = () => conditionTone(offer()?.condition) || 'nm';
   const cond = () => conditionLabel(offer()?.condition);
   const tags = () => listingExtraTags(offer());
