@@ -120,10 +120,14 @@ export function deskLanguageChips({ game, nationality, setName, releaseLanguages
  * when this printing exists in it, else the first chip with data, else the
  * printing's first language — ZH for a Chinese one, EN for a western one.
  */
-export function deskLanguageChoice({ game, nationality, setName, releaseLanguages, data, chosen } = {}) {
+export function deskLanguageChoice({ game, nationality, setName, releaseLanguages, data, chosen, printLanguage, pinned = false } = {}) {
   const chips = deskLanguageChips({ game, nationality, setName, releaseLanguages, data });
   const have = new Set(cleanCodes(data));
   const want = String(chosen || '').trim().toUpperCase();
+  // A printing that exists in one language only opens on that language while the
+  // visitor has not pressed a chip: the default EN is not a choice of English.
+  const printed = cleanCodes([printLanguage])[0] || '';
+  if (printed && !pinned && chips.includes(printed) && (!want || want === 'EN')) return printed;
   if (chips.includes(want)) return want;
   return chips.find((code) => have.has(code)) || chips[0];
 }
