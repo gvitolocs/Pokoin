@@ -88,6 +88,29 @@ test('Best Deal shows no seller line for Vault stock and names every other selle
   assert.match(deal, /sellerHref\(dealPick\(\), lang\)/);
 });
 
+test('the hero "Sold by" line labels the seller by handle, not display name (TM-C020)', () => {
+  const at = page.indexOf('class="deal-sold-by"');
+  assert.ok(at > -1, 'the sold-by block is there to test');
+  const deal = page.slice(at, page.indexOf('</p>', at));
+  // ShopListing.jsx, BasketShelf.jsx and basket-format.js all label a seller with
+  // their username, so a shop never wears two names on one page. The desk hero is
+  // publicShopSellerLabel: redshakkio, never the display name RotationMotionTCG.
+  assert.equal(
+    (deal.match(/publicShopSellerLabel\(dealPick\(\)\) \|\| 'seller'/g) || []).length,
+    2,
+    'the link and its fallback both label by handle',
+  );
+  assert.doesNotMatch(deal, /publicListingSellerName/);
+  assert.doesNotMatch(page, /publicListingSellerName/, 'no display-name label survives on the desk');
+  assert.match(page, /import \{ conditionChipSrc, publicShopSellerLabel, sellerHref \} from '@market\/listing-meta\.js';/);
+  // The handle-first helper is the one imported: it reads sellerUsername before anything else.
+  const listingMeta = fs.readFileSync(new URL('../../../market/src/listing-meta.js', import.meta.url), 'utf8');
+  assert.match(listingMeta, /export function publicShopSellerLabel\(offer\) \{\n\s*const handle = sellerHandle\(offer\);/);
+  assert.match(listingMeta, /const claimed = String\(offer\?\.sellerUsername \|\| ''\)/);
+  // The display-name helper would prefer sellerName / sellerDisplayName instead.
+  assert.match(listingMeta, /offer\?\.sellerName \|\| offer\?\.sellerDisplayName/);
+});
+
 test('Best Deal goes price, seller line, then the chips: no grade · language text line', () => {
   const deal = page.slice(page.indexOf(BAND), page.indexOf('class="deal-facets"'));
   assert.ok(deal.includes('deal-sold-by'));

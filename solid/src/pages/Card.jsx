@@ -102,7 +102,7 @@ import { game, gameHref, publicGamePath } from '@market/game.js';
 import { cardDocumentTitle, displayName, printingIdentity } from '@market/identity.js';
 import { deskLanguageChips, deskLanguageChoice } from '@market/listing-languages.js';
 import { applyListingLive, subscribeListingLive } from '@market/listing-live.js';
-import { conditionChipSrc, publicListingSellerName, sellerHref } from '@market/listing-meta.js';
+import { conditionChipSrc, publicShopSellerLabel, sellerHref } from '@market/listing-meta.js';
 import { listingsKnown, rememberListingRows } from '@market/listings-cache.js';
 import { flagSrc, languagesForNationality } from '@market/locale.js';
 import { currencyFromSearch, fiatFromPkn, pknRateLabel } from '@market/pkn.js';
@@ -1904,13 +1904,14 @@ function CardDesk(props) {
                           <Show when={offersReady() && canBuy()}>
                             {/* The Vault is Pokoin's own stock: no seller line, and never the admin account's name. */}
                             <Show when={!isVaultOffer(dealPick())}>
+                              {/* The handle, not the display name: it is what the shop page it links to is addressed by. */}
                               <p class="deal-sold-by">
                                 Sold by{' '}
                                 <Show
                                   when={sellerHref(dealPick(), lang)}
-                                  fallback={<span>{publicListingSellerName(dealPick()) || 'seller'}</span>}
+                                  fallback={<span>{publicShopSellerLabel(dealPick()) || 'seller'}</span>}
                                 >
-                                  <a href={gameHref(sellerHref(dealPick(), lang))}>{publicListingSellerName(dealPick()) || 'seller'}</a>
+                                  <a href={gameHref(sellerHref(dealPick(), lang))}>{publicShopSellerLabel(dealPick()) || 'seller'}</a>
                                 </Show>
                               </p>
                             </Show>
