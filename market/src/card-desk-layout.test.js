@@ -257,3 +257,75 @@ test('a narrow desktop keeps the graph readable: tightened filters, then the gra
     'the 1000px stack must precede the phone restack so the phone wins below 720',
   );
 });
+
+test('a narrow desktop band gives the buy side its own line instead of eating the price', () => {
+  // Above 720px the desk keeps its fixed 300px art column, so at e.g. 817px the
+  // band track is about 470px while the offer bar (17rem) plus the cart button
+  // (9.5rem) plus their gap is already 434px: on the shared "price actions" line
+  // the actions track took the price track and the two painted over each other.
+  const at = css.indexOf('@media (min-width: 721px) and (max-width: 1020px) {');
+  assert.notEqual(at, -1, 'the narrow-desktop band rule must exist');
+  const block = css.slice(at, css.indexOf('\n}', at));
+  // Price and links on the first line, the buy side alone on the second, chips last.
+  assert.match(
+    block,
+    /html:root \.desk-band \{[^}]*grid-template-columns:\s*minmax\(0, auto\) minmax\(0, 1fr\)[^}]*grid-template-areas:\s*"price head"\s*"actions actions"\s*"facets facets"/,
+  );
+  // Neither track may push out of the band, and the buy side wraps instead of
+  // overflowing when the bar and the button together are wider than the desk.
+  assert.match(block, /\.desk-band \.band-actions \{[^}]*flex-wrap:\s*wrap/);
+  assert.doesNotMatch(block, /\.desk-band \.band-actions \{[^}]*flex-wrap:\s*nowrap/);
+  assert.match(block, /\.desk-band \.band-actions \{[^}]*justify-content:\s*flex-start/);
+  assert.match(block, /\.desk-band \.band-actions \{[^}]*max-width:\s*100%/);
+  assert.match(block, /\.desk-band \.band-actions \.offer-wrap \{ width: min\(17rem, 100%\); \}/);
+  // Same selectors as the rules it overrides, so it has to come after both of them.
+  assert.ok(
+    at > css.indexOf('@media (min-width: 721px) and (max-width: 1279px) {'),
+    'the 1020 rule must follow the 1279 rule so it wins between 721 and 1020',
+  );
+  assert.ok(
+    at > css.indexOf('.desk-band .band-actions {\n    grid-area: actions;'),
+    'the 1020 rule must follow the desktop band rule so the buy side can wrap',
+  );
+  // The phone stack keeps its own column layout for the buy side, untouched here.
+  const phone = css.indexOf('@media (max-width: 720px) {\n  .card-desk {\n    grid-template-columns: 1fr;');
+  assert.match(
+    css.slice(phone, css.indexOf('\n}', phone)),
+    /\.desk-band \.band-actions \{\s*flex: none;\s*flex-direction: column;/,
+  );
+});
+
+test('1021–1279px the price keeps its own width and the buy side folds instead', () => {
+  // The 721–1279 line stays "price actions"; what must not stay is a price track
+  // that shrinks below its own words (a 61px track for a 140px price at 1021px,
+  // painting the digits over the offer bar).
+  const at = css.indexOf('@media (min-width: 1021px) and (max-width: 1279px) {');
+  assert.notEqual(at, -1, 'the 1021–1279 rule must exist');
+  const block = css.slice(at, css.indexOf('\n}', at));
+  // Price hugs its content, the buy side takes what is left and wraps inside it.
+  assert.match(block, /html:root \.desk-band \{\s*grid-template-columns:\s*auto minmax\(0, 1fr\);\s*\}/);
+  assert.match(block, /\.desk-band \.band-actions \{[^}]*flex-wrap:\s*wrap/);
+  assert.match(block, /\.desk-band \.band-actions \{[^}]*min-width: 0/);
+  assert.match(block, /\.desk-band \.band-actions \.offer-wrap \{ width: min\(17rem, 100%\); \}/);
+  // It refines the shared line, so it must not restack the areas, and the wide
+  // desk above it keeps the one-line band.
+  assert.doesNotMatch(block, /grid-template-areas/);
+  assert.ok(at > css.indexOf('@media (min-width: 721px) and (max-width: 1279px) {'));
+  assert.ok(at > css.indexOf('.desk-band .band-actions {\n    grid-area: actions;'));
+});
+
+test('a version shortcut can never scale past the icon cap the clamp gives it', () => {
+  // The shortcuts size from container query units, which resolve against a
+  // container that may not have a height yet (or an empty --set-count, which
+  // invalidates the whole min() and leaves the icon box auto-sized).
+  // The row clips whatever the container query hands it. The symbol cap below is
+  // what actually stops a runaway scan; the clip is the backstop.
+  assert.match(css, /\.hero-art-col \.version-links \{[^}]*overflow:\s*hidden/);
+  const sym = css.match(/\.hero-art-col \.set-shortcut-sym \{([^}]*)\}/);
+  assert.ok(sym, 'the desk symbol has a bounding rule of its own');
+  assert.match(sym[1], /max-width:\s*4\.6rem/);
+  assert.match(sym[1], /max-height:\s*4\.6rem/);
+  // The cap is the one the desktop clamp already uses, so a bounded symbol is
+  // still the size the row was designed for.
+  assert.match(css, /--shortcut-size: min\(clamp\(2\.5rem, 62cqh, 4\.6rem\)/);
+});
