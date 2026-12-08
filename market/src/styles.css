@@ -4133,6 +4133,21 @@ a.era-link:focus-visible {
   }
 }
 
+/* The icons size themselves from container query units, so they are only as
+   well-behaved as the container they resolve against: an art column whose height
+   has not resolved yet (or a --set-count that arrives empty, which makes the
+   whole min() invalid and the icon box auto-sized) lets a symbol image scale
+   across the desk instead of into a 4.6rem circle. The row clips, and a symbol
+   can never outgrow the cap the clamp above already gives it. */
+.hero-art-col .version-links {
+  overflow: hidden;
+}
+
+.hero-art-col .set-shortcut-sym {
+  max-width: 4.6rem;
+  max-height: 4.6rem;
+}
+
 .desk-graph {
   grid-area: graph;
   display: flex;
@@ -4754,6 +4769,50 @@ html:root:root .card-page.flutter-page .card-desk .desk-cell {
     grid-area: facets;
     flex: none;
   }
+}
+
+/* 721–1020px the band is barely half a desk: the art column keeps its 300px and
+   the track left over is around 470px at 817px. The buy side needs 17rem for the
+   offer bar plus 9.5rem for the cart button plus their gap, so on the
+   "price actions" line the actions track ate the price track and the price and
+   the Sold-by line painted on top of the bar. The buy side takes a line of its
+   own under the price, and it wraps rather than overflowing when the desk is
+   narrower than the bar and the button together. This must stay after both the
+   721–1279 rule and the min-width: 721px band rule: same selectors, so source
+   order is what makes it win. */
+@media (min-width: 721px) and (max-width: 1020px) {
+  html:root .desk-band {
+    grid-template-columns: minmax(0, auto) minmax(0, 1fr);
+    grid-template-areas:
+      "price head"
+      "actions actions"
+      "facets facets";
+  }
+  .desk-band .band-actions {
+    justify-content: flex-start;
+    flex-wrap: wrap;
+    width: auto;
+    max-width: 100%;
+  }
+  .desk-band .band-actions .offer-wrap { width: min(17rem, 100%); }
+  .desk-band .band-actions .buy-btn { flex: 1 1 auto; }
+}
+
+/* 1021–1279px the two keep the same line, but the price track was the shrinkable
+   one: with a long handle or price the actions track ate it below its own words
+   and the digits painted over the offer bar (measured: a 61px track for a 140px
+   price at 1021px). Here the price hugs what it has to say and the buy side
+   shrinks and folds instead, so the line only splits where it cannot fit. */
+@media (min-width: 1021px) and (max-width: 1279px) {
+  html:root .desk-band {
+    grid-template-columns: auto minmax(0, 1fr);
+  }
+  .desk-band .band-actions {
+    justify-content: flex-end;
+    flex-wrap: wrap;
+    min-width: 0;
+  }
+  .desk-band .band-actions .offer-wrap { width: min(17rem, 100%); }
 }
 
 .prod-layout {
