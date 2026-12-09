@@ -237,23 +237,31 @@ test('the set desk title reserves its print-flag row', () => {
   assert.match(rule[1], /min-height:\s*2\.7rem/);
 });
 
-test('a narrow desktop keeps the graph readable: tightened filters, then the graph takes its row', () => {
+test('a narrow desktop keeps the graph readable: tightened filters, then the cells take the full desk', () => {
   // Half a desk is not enough for the overlay filter line at its desktop size.
   const at = css.indexOf('@media (max-width: 1200px) {');
   const tight = css.slice(at, css.indexOf('\n}', at));
   assert.match(tight, /\.sold-graph-filters select \{[^}]*flex:\s*1 1 0/);
   assert.match(tight, /\.sold-graph-filters select,\s*\.sold-graph-filters button,\s*\.sold-graph-units \{[^}]*font-size: 0\.64rem/);
-  const stack = css.slice(css.indexOf('@media (max-width: 1000px) {'));
+  const stackAt = css.indexOf('@media (max-width: 1000px) {');
+  const stack = css.slice(stackAt, css.indexOf('\n}', stackAt));
   assert.match(
     stack,
     /grid-template-areas:\s*"art band band"\s*"graph graph graph"\s*"cheap cheap cheap"\s*"offers offers offers"\s*"form form form"/,
   );
-  // The art column stops spanning here: beside five stacked rows it would be one long strip.
-  assert.doesNotMatch(stack.slice(0, 600), /"art graph/);
+  // The coarse map spans nothing: here no row at all sits beside the art column.
+  assert.doesNotMatch(stack, /"art (graph|cheap|offers|form)/);
+  // 721–1000px refines it and must therefore come after it: the graph returns to the
+  // card's lower half, and only the cheap / offers / form rows stay full-width.
+  const mediumAt = css.indexOf('@media (min-width: 721px) and (max-width: 1000px) {');
+  assert.ok(mediumAt > stackAt, 'the medium map must refine the stacked one');
+  assert.match(
+    css.slice(mediumAt, css.indexOf('\n}', mediumAt)),
+    /grid-template-areas:\s*"art band band"\s*"art graph graph"\s*"cheap cheap cheap"/,
+  );
   // The phone restack (720) still wins over this one, so it must come later.
   assert.ok(
-    css.indexOf('@media (max-width: 1000px) {')
-      < css.indexOf('@media (max-width: 720px) {\n  .card-desk {\n    grid-template-columns: 1fr;'),
+    stackAt < css.indexOf('@media (max-width: 720px) {\n  .card-desk {\n    grid-template-columns: 1fr;'),
     'the 1000px stack must precede the phone restack so the phone wins below 720',
   );
 });
@@ -322,7 +330,7 @@ test('a narrow desktop band gives the buy side its own line, on one compact row'
   );
 });
 
-test('721–1000px the art column follows the viewport so the graph stays above the fold', () => {
+test('721–1000px the art column follows the viewport and the graph sits back beside it', () => {
   // Stacked under 1000px the desk kept paying the wide art column: ~480px of card
   // beside a band that had ~470px left, which pushed the sold graph off the first
   // screen. The track is fluid here instead, so at 850px the column is ~230px wide
@@ -334,6 +342,22 @@ test('721–1000px the art column follows the viewport so the graph stays above 
     block,
     /\.card-desk \{\s*grid-template-columns:\s*clamp\(190px, 27vw, 240px\) minmax\(0, 1fr\) minmax\(0, 1fr\);/,
   );
+  // A band that buys on one row is ~200px against a ~390px column, so the stacked map
+  // left ~180px of empty tile beside the lower half of the scan and put the chart
+  // below the fold again. The graph returns beside the art, and the art spans ONLY
+  // band + graph: a half-desk listing cell still cuts the price out of a Shop row.
+  assert.match(
+    block,
+    /grid-template-areas:\s*"art band band"\s*"art graph graph"\s*"cheap cheap cheap"\s*"offers offers offers"\s*"form form form";/,
+  );
+  assert.doesNotMatch(block, /"art (cheap|offers|form)/, 'the column must stop above the cells');
+  // The graph row is the elastic one, exactly as above 1001px: it absorbs whatever
+  // the column has left, down to a floor that still draws a readable plot.
+  assert.match(block, /grid-template-rows:\s*auto minmax\(11\.5rem, 1fr\) auto auto auto;/);
+  // The plot floor drops with the row, so it fills it instead of bursting past it:
+  // the 12rem floor belongs to the wide desk, where the form sizes the row.
+  assert.match(block, /\.desk-graph \.sold-graph \{\s*min-height: 11\.5rem;/);
+  assert.match(css.match(/\.desk-graph \.sold-graph \{([^}]*)\}/)[1], /min-height: 12rem/);
   // It refines both the stacked areas and the 1100px cap, so it must sit after them…
   assert.ok(at > css.indexOf('@media (max-width: 1000px) {'));
   assert.ok(at > css.indexOf('@media (max-width: 1100px) {'));

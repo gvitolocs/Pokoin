@@ -8708,10 +8708,11 @@ dialog.zoom:not([open]) {
 }
 
 /* Below 1000px even the tightened line is wider than half the desk, and a
-   half-desk listing cell cuts the price out of a compact Shop row. The rows
-   take the full desk and the art column stops spanning them, the way the desk
-   already behaved here: a column that ran beside five stacked rows would be
-   one long empty strip. */
+   half-desk listing cell cuts the price out of a compact Shop row. The cheap,
+   offers and form rows take the full desk here and never sit beside the art
+   column; 721–1000px puts the graph back into the card's lower half, and below
+   720px the phone restacks the whole desk. The rows go to `none` because the
+   wide desk's elastic `auto 1fr auto auto` no longer describes this map. */
 @media (max-width: 1000px) {
   .card-desk {
     grid-template-areas:
@@ -8724,15 +8725,36 @@ dialog.zoom:not([open]) {
   }
 }
 
-/* Stacked, the desk has no reason to keep paying for the wide art column: at its
+/* The desk has no reason to keep paying for the wide art column here: at its
    widest the scan stood ~480px tall beside a band only ~470px wide, and the sold
    graph fell below the fold. Here the column follows the viewport instead —
    ~230px at 850px, so the scan is ~320px, the band gains ~80px and the graph
    lifts into the first screen. Above 1001px the desk keeps its wide column and
-   under 720px it has none, so this sits after the 1100px cap and before the phone. */
+   under 720px it has none, so this sits after the 1100px cap and before the phone.
+
+   The same range must not keep the fully stacked rows either. With the buy side on
+   one row the band is ~200px while the shortened column is still ~390px, so the
+   map above left ~180px of empty tile under the band beside the lower half of the
+   scan, and the chart started below the 720px fold again. The graph goes back
+   beside the art: the column spans band + graph and stops there, because a
+   half-desk listing cell still cuts the price out of a compact Shop row. The graph
+   row is the elastic one, as it is above 1001px — minmax(11.5rem, 1fr) keeps a
+   readable plot and takes whatever the column has left — and the plot's own floor
+   drops to match, so it fills the row instead of bursting past it by 8px. */
 @media (min-width: 721px) and (max-width: 1000px) {
   .card-desk {
     grid-template-columns: clamp(190px, 27vw, 240px) minmax(0, 1fr) minmax(0, 1fr);
+    grid-template-areas:
+      "art band band"
+      "art graph graph"
+      "cheap cheap cheap"
+      "offers offers offers"
+      "form form form";
+    grid-template-rows: auto minmax(11.5rem, 1fr) auto auto auto;
+  }
+
+  .desk-graph .sold-graph {
+    min-height: 11.5rem;
   }
 }
 
