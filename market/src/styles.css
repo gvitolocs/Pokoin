@@ -4771,15 +4771,18 @@ html:root:root .card-page.flutter-page .card-desk .desk-cell {
   }
 }
 
-/* 721–1020px the band is barely half a desk: the art column keeps its 300px and
-   the track left over is around 470px at 817px. The buy side needs 17rem for the
-   offer bar plus 9.5rem for the cart button plus their gap, so on the
-   "price actions" line the actions track ate the price track and the price and
-   the Sold-by line painted on top of the bar. The buy side takes a line of its
-   own under the price, and it wraps rather than overflowing when the desk is
-   narrower than the bar and the button together. This must stay after both the
-   721–1279 rule and the min-width: 721px band rule: same selectors, so source
-   order is what makes it win. */
+/* 721–1020px the band is barely half a desk: the track left over beside the art
+   column was around 470px at 817px. The buy side needs 17rem for the offer bar
+   plus 9.5rem for the cart button plus their gap, so on the "price actions" line
+   the actions track ate the price track and the price and the Sold-by line
+   painted on top of the bar. The buy side therefore takes a line of its own under
+   the price, and on that line it stays one row: the bar gives width down to
+   10rem and the button keeps its own content width, so Add to cart can never be
+   stretched into a full-desk pill the way `flex: 1 1 auto` did. The chips get the
+   same treatment one line lower: shorter flags and padding so Condition, Language
+   and Finish sit in two compact rows instead of a header taller than the card.
+   This must stay after both the 721–1279 rule and the min-width: 721px band rule:
+   same selectors, so source order is what makes it win. */
 @media (min-width: 721px) and (max-width: 1020px) {
   html:root .desk-band {
     grid-template-columns: minmax(0, auto) minmax(0, 1fr);
@@ -4787,15 +4790,39 @@ html:root:root .card-page.flutter-page .card-desk .desk-cell {
       "price head"
       "actions actions"
       "facets facets";
+    align-items: baseline;
+    gap: 0.35rem 0.6rem;
   }
   .desk-band .band-actions {
     justify-content: flex-start;
-    flex-wrap: wrap;
-    width: auto;
+    flex-wrap: nowrap;
+    width: 100%;
     max-width: 100%;
+    gap: 0.45rem;
   }
-  .desk-band .band-actions .offer-wrap { width: min(17rem, 100%); }
-  .desk-band .band-actions .buy-btn { flex: 1 1 auto; }
+  .desk-band .band-actions .offer-wrap {
+    flex: 1 1 10rem;
+    width: auto;
+    min-width: 0;
+    max-width: 17rem;
+  }
+  .desk-band .band-actions .buy-btn {
+    flex: 0 0 auto;
+    width: auto;
+    min-width: 7.75rem;
+    padding-inline: 0.95rem;
+  }
+  .desk-band .deal-facets { gap: 0.28rem 0.45rem; }
+  .desk-band .deal-chip { padding: 0.2rem 0.36rem; }
+  .desk-band .deal-chip .deal-flag { width: 16px; height: 16px; }
+  .desk-band .deal-facet-row[aria-label="Condition"] {
+    grid-template-columns: repeat(5, minmax(0, 2.25rem));
+  }
+  /* The finish chips borrow the flagged language chips' height, so they follow
+     the smaller flag and padding instead of holding the row at the old size. */
+  .desk-band .deal-facet-row[aria-label="Finish"] .deal-chip {
+    min-height: calc(16px + 0.4rem + 4px);
+  }
 }
 
 /* 1021–1279px the two keep the same line, but the price track was the shrinkable
@@ -8694,6 +8721,18 @@ dialog.zoom:not([open]) {
       "offers offers offers"
       "form form form";
     grid-template-rows: none;
+  }
+}
+
+/* Stacked, the desk has no reason to keep paying for the wide art column: at its
+   widest the scan stood ~480px tall beside a band only ~470px wide, and the sold
+   graph fell below the fold. Here the column follows the viewport instead —
+   ~230px at 850px, so the scan is ~320px, the band gains ~80px and the graph
+   lifts into the first screen. Above 1001px the desk keeps its wide column and
+   under 720px it has none, so this sits after the 1100px cap and before the phone. */
+@media (min-width: 721px) and (max-width: 1000px) {
+  .card-desk {
+    grid-template-columns: clamp(190px, 27vw, 240px) minmax(0, 1fr) minmax(0, 1fr);
   }
 }
 

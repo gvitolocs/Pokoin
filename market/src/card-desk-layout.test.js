@@ -258,11 +258,13 @@ test('a narrow desktop keeps the graph readable: tightened filters, then the gra
   );
 });
 
-test('a narrow desktop band gives the buy side its own line instead of eating the price', () => {
-  // Above 720px the desk keeps its fixed 300px art column, so at e.g. 817px the
-  // band track is about 470px while the offer bar (17rem) plus the cart button
-  // (9.5rem) plus their gap is already 434px: on the shared "price actions" line
-  // the actions track took the price track and the two painted over each other.
+test('a narrow desktop band gives the buy side its own line, on one compact row', () => {
+  // Even with the art column compacted, the band track here is around 470–550px
+  // while the offer bar (17rem) plus the cart button (9.5rem) plus their gap is
+  // already 434px: on the shared "price actions" line the actions track took the
+  // price track and the two painted over each other. So the buy side takes a line
+  // of its own under the price — and on that line it stays one row, the bar giving
+  // width and the button keeping its own, instead of wrapping or ballooning.
   const at = css.indexOf('@media (min-width: 721px) and (max-width: 1020px) {');
   assert.notEqual(at, -1, 'the narrow-desktop band rule must exist');
   const block = css.slice(at, css.indexOf('\n}', at));
@@ -271,13 +273,38 @@ test('a narrow desktop band gives the buy side its own line instead of eating th
     block,
     /html:root \.desk-band \{[^}]*grid-template-columns:\s*minmax\(0, auto\) minmax\(0, 1fr\)[^}]*grid-template-areas:\s*"price head"\s*"actions actions"\s*"facets facets"/,
   );
-  // Neither track may push out of the band, and the buy side wraps instead of
-  // overflowing when the bar and the button together are wider than the desk.
-  assert.match(block, /\.desk-band \.band-actions \{[^}]*flex-wrap:\s*wrap/);
-  assert.doesNotMatch(block, /\.desk-band \.band-actions \{[^}]*flex-wrap:\s*nowrap/);
-  assert.match(block, /\.desk-band \.band-actions \{[^}]*justify-content:\s*flex-start/);
+  // Price and the marketplace links read as one line: a shared baseline, tight rows.
+  assert.match(block, /html:root \.desk-band \{[^}]*align-items:\s*baseline/);
+  assert.match(block, /html:root \.desk-band \{[^}]*gap:\s*0\.35rem 0\.6rem/);
+  // Neither track may push out of the band.
   assert.match(block, /\.desk-band \.band-actions \{[^}]*max-width:\s*100%/);
-  assert.match(block, /\.desk-band \.band-actions \.offer-wrap \{ width: min\(17rem, 100%\); \}/);
+  assert.match(block, /\.desk-band \.band-actions \{[^}]*justify-content:\s*flex-start/);
+  // One row at every width in the range: the bar folds to its 10rem basis (it may
+  // shrink further), so nothing is left to break and no full-width pill appear.
+  assert.match(block, /\.desk-band \.band-actions \{[^}]*flex-wrap:\s*nowrap/);
+  assert.doesNotMatch(block, /\.desk-band \.band-actions \{[^}]*flex-wrap:\s*wrap/);
+  assert.match(block, /\.desk-band \.band-actions \.offer-wrap \{[^}]*flex:\s*1 1 10rem/);
+  assert.match(block, /\.desk-band \.band-actions \.offer-wrap \{[^}]*min-width:\s*0/);
+  assert.match(block, /\.desk-band \.band-actions \.offer-wrap \{[^}]*max-width:\s*17rem/);
+  assert.doesNotMatch(block, /\.desk-band \.band-actions \.offer-wrap \{[^}]*flex:\s*none/);
+  // The cart button is content-sized: `flex: 1 1 auto` handed it the whole line.
+  assert.match(block, /\.desk-band \.band-actions \.buy-btn \{[^}]*flex:\s*0 0 auto/);
+  assert.doesNotMatch(block, /\.desk-band \.band-actions \.buy-btn \{[^}]*flex:\s*1 1 auto/);
+  assert.match(block, /\.desk-band \.band-actions \.buy-btn \{[^}]*width:\s*auto/);
+  assert.match(block, /\.desk-band \.band-actions \.buy-btn \{[^}]*min-width:\s*7\.75rem/);
+  // The chips are two short rows, not a header taller than the card beside it.
+  assert.match(block, /\.desk-band \.deal-facets \{\s*gap:\s*0\.28rem 0\.45rem;\s*\}/);
+  assert.match(block, /\.desk-band \.deal-chip \{\s*padding:\s*0\.2rem 0\.36rem;\s*\}/);
+  assert.match(block, /\.desk-band \.deal-chip \.deal-flag \{\s*width:\s*16px;\s*height:\s*16px;\s*\}/);
+  assert.match(
+    block,
+    /\.desk-band \.deal-facet-row\[aria-label="Condition"\] \{[^}]*grid-template-columns:\s*repeat\(5,\s*minmax\(0,\s*2\.25rem\)\)/,
+  );
+  // The finish chips follow the smaller flag instead of holding the row at the old height.
+  assert.match(
+    block,
+    /\.desk-band \.deal-facet-row\[aria-label="Finish"\] \.deal-chip \{[^}]*min-height:\s*calc\(16px \+ 0\.4rem \+ 4px\)/,
+  );
   // Same selectors as the rules it overrides, so it has to come after both of them.
   assert.ok(
     at > css.indexOf('@media (min-width: 721px) and (max-width: 1279px) {'),
@@ -285,13 +312,46 @@ test('a narrow desktop band gives the buy side its own line instead of eating th
   );
   assert.ok(
     at > css.indexOf('.desk-band .band-actions {\n    grid-area: actions;'),
-    'the 1020 rule must follow the desktop band rule so the buy side can wrap',
+    'the 1020 rule must follow the desktop band rule so the buy side can fold',
   );
   // The phone stack keeps its own column layout for the buy side, untouched here.
   const phone = css.indexOf('@media (max-width: 720px) {\n  .card-desk {\n    grid-template-columns: 1fr;');
   assert.match(
     css.slice(phone, css.indexOf('\n}', phone)),
     /\.desk-band \.band-actions \{\s*flex: none;\s*flex-direction: column;/,
+  );
+});
+
+test('721–1000px the art column follows the viewport so the graph stays above the fold', () => {
+  // Stacked under 1000px the desk kept paying the wide art column: ~480px of card
+  // beside a band that had ~470px left, which pushed the sold graph off the first
+  // screen. The track is fluid here instead, so at 850px the column is ~230px wide
+  // (~320px of scan) and the band gains ~80px.
+  const at = css.indexOf('@media (min-width: 721px) and (max-width: 1000px) {');
+  assert.notEqual(at, -1, 'the medium desk must size its art column dynamically');
+  const block = css.slice(at, css.indexOf('\n}', at));
+  assert.match(
+    block,
+    /\.card-desk \{\s*grid-template-columns:\s*clamp\(190px, 27vw, 240px\) minmax\(0, 1fr\) minmax\(0, 1fr\);/,
+  );
+  // It refines both the stacked areas and the 1100px cap, so it must sit after them…
+  assert.ok(at > css.indexOf('@media (max-width: 1000px) {'));
+  assert.ok(at > css.indexOf('@media (max-width: 1100px) {'));
+  // …and the phone restack must still come last so 1fr wins below 720.
+  assert.ok(
+    at < css.indexOf('@media (max-width: 720px) {\n  .card-desk {\n    grid-template-columns: 1fr;'),
+    'the phone restack must follow the medium track',
+  );
+  // The wide desk and the phone keep the tracks the other tests pin.
+  assert.match(css.match(/\n\.card-desk \{([^}]*)\}/)[1], /grid-template-columns:\s*300px/);
+  // The shortcuts only grow into a spanning column, so a medium desk keeps them at
+  // their normal size: the height-driven clamp lives inside a wide-desk block.
+  const tall = css.indexOf('--shortcut-size: min(clamp(2.5rem, 62cqh, 4.6rem)');
+  const enclosing = css.slice(0, tall).match(/^@media [^\n]*\{$/gm);
+  assert.equal(
+    enclosing[enclosing.length - 1],
+    '@media (min-width: 1001px) {',
+    'the scaling shortcuts must stay a wide-desk rule',
   );
 });
 
