@@ -798,7 +798,7 @@ pub async fn stripe_connect_onboard_post(
     }
 
     let site = state.config().public_site_url.trim_end_matches('/').to_string();
-    let allowed = pokoin_api_common::security::allowed_origins();
+    let allowed = pokoin_api_common::security::first_party_origins();
     let return_url = onboarding_url(
         body.get("returnUrl").and_then(Value::as_str),
         format!("{site}/profile?stripe=return"),
@@ -909,6 +909,23 @@ mod tests {
         dev.push("http://localhost:5173".to_string());
         let url = onboarding_url(Some(local), DEFAULT_RETURN.to_string(), &dev);
         assert_eq!(url, local);
+    }
+
+    #[test]
+    fn connect_onboard_only_trusts_first_party_origins() {
+        let allowed = pokoin_api_common::security::first_party_origins_for(None);
+        let foreign = onboarding_url(
+            Some("https://extra.example.invalid/profile"),
+            DEFAULT_RETURN.to_string(),
+            &allowed,
+        );
+        assert_eq!(foreign, DEFAULT_RETURN);
+        let own = onboarding_url(
+            Some("https://pokoin.com/x"),
+            DEFAULT_RETURN.to_string(),
+            &allowed,
+        );
+        assert_eq!(own, "https://pokoin.com/x");
     }
 }
 
