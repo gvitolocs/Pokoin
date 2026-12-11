@@ -15,6 +15,6 @@ EnvironmentFile=-%h/.config/pokoin/tcgplayer-conditions.env
 # The directory of --out and the two the walk and the load write into: all three
 # units make them, since any one of them may be the first a machine ever runs.
 ExecStartPre=/usr/bin/mkdir -p %h/data/tcgplayer-conditions/raw %h/data/tcgplayer-conditions/state
-ExecStart=%h/services/pokoin-cardtrader/current/pokoin-tcgplayer-conditions map --cm-watchlist %h/scratch/cm-watchlist/watchlist.jsonl --out %h/data/tcgplayer-conditions/list.jsonl
+ExecStart=%h/services/pokoin-cardtrader/current/pokoin-tcgplayer-conditions map --cm-watchlist %h/pokoin-deploy/cardmarket/watchlist/watchlist.jsonl --out %h/data/tcgplayer-conditions/list.jsonl
 Nice=10
 TimeoutStartSec=10min
