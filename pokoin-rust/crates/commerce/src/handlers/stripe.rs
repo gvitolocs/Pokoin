@@ -37,6 +37,23 @@ pub async fn handle_completed_checkout(
     if session_id.is_empty() {
         return Err(ApiError::bad_request("Invalid checkout metadata."));
     }
+    // A completed session is not always a paid one: a delayed payment method
+    // completes first and pays later (`async_payment_succeeded`).
+    let payment_status = session
+        .get("payment_status")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    if payment_status != "paid" {
+        tracing::info!(
+            %session_id,
+            payment_status,
+            "checkout session is not paid yet; nothing credited"
+        );
+        return Ok(json!({
+            "status": "awaiting_payment",
+            "credited": false,
+        }));
+    }
     let metadata = session.get("metadata").cloned().unwrap_or(json!({}));
     let uid = metadata.get("uid").and_then(Value::as_str).unwrap_or_default();
     let pkn_amount = metadata
@@ -200,7 +217,11 @@ pub async fn create_pkn_checkout_session(
         }
     }
 
-    let session = stripe.create_checkout_session(form).await?;
+    let idempotency_key = format!("pkn_checkout:{}:{}", claims.uid, uuid::Uuid::new_v4());
+    let session = stripe
+        .create_checkout_session(form, &idempotency_key)
+        .await
+        .map_err(|e| *e)?;
     Ok(private_json(json!({
         "id": session.get("id").cloned().unwrap_or(Value::Null),
         "url": session.get("url").cloned().unwrap_or(Value::Null),
@@ -667,6 +688,23 @@ pub async fn stripe_connect_onboard_get(
     })))
 }
 
+/// A Connect onboarding return/refresh URL the caller asked for, or `default`
+/// when it is not https on one of the `allowed` web origins (http only on
+/// localhost, which `allowed` lists in dev builds alone).
+fn onboarding_url(requested: Option<&str>, default: String, allowed: &[String]) -> String {
+    let Some(url) = requested.and_then(|value| reqwest::Url::parse(value).ok()) else {
+        return default;
+    };
+    let local = matches!(url.host_str(), Some("localhost" | "127.0.0.1"));
+    let scheme_ok = url.scheme() == "https" || (url.scheme() == "http" && local);
+    let origin = url.origin().ascii_serialization();
+    if scheme_ok && allowed.contains(&origin) {
+        url.to_string()
+    } else {
+        default
+    }
+}
+
 pub async fn stripe_connect_onboard_post(
     State(state): State<DomainState>,
     super::PublicAuthedUser(claims): super::PublicAuthedUser,
@@ -760,16 +798,17 @@ pub async fn stripe_connect_onboard_post(
     }
 
     let site = state.config().public_site_url.trim_end_matches('/').to_string();
-    let return_url = body
-        .get("returnUrl")
-        .and_then(Value::as_str)
-        .map(|value| value.to_string())
-        .unwrap_or_else(|| format!("{site}/profile?stripe=return"));
-    let refresh_url = body
-        .get("refreshUrl")
-        .and_then(Value::as_str)
-        .map(|value| value.to_string())
-        .unwrap_or_else(|| format!("{site}/profile?stripe=refresh"));
+    let allowed = pokoin_api_common::security::allowed_origins();
+    let return_url = onboarding_url(
+        body.get("returnUrl").and_then(Value::as_str),
+        format!("{site}/profile?stripe=return"),
+        &allowed,
+    );
+    let refresh_url = onboarding_url(
+        body.get("refreshUrl").and_then(Value::as_str),
+        format!("{site}/profile?stripe=refresh"),
+        &allowed,
+    );
     let link = stripe
         .create_account_link(vec![
             ("account".into(), account_id.clone()),
@@ -817,6 +856,59 @@ mod tests {
             ("pending", false)
         );
         assert_eq!(connect_status(&json!({})), ("onboarding", false));
+    }
+
+    fn web_origins() -> Vec<String> {
+        vec![
+            "https://pokoin.com".to_string(),
+            "https://dashboard.pokoin.com".to_string(),
+        ]
+    }
+
+    const DEFAULT_RETURN: &str = "https://pokoin.com/profile?stripe=return";
+
+    #[test]
+    fn connect_onboard_keeps_an_allowed_return_url() {
+        let url = onboarding_url(
+            Some("https://dashboard.pokoin.com/profile?stripe=done"),
+            DEFAULT_RETURN.to_string(),
+            &web_origins(),
+        );
+        assert_eq!(url, "https://dashboard.pokoin.com/profile?stripe=done");
+    }
+
+    #[test]
+    fn connect_onboard_replaces_a_foreign_return_url() {
+        for foreign in [
+            "https://example.test/profile",
+            "https://pokoin.com.example.test/profile",
+            "https://pokoin.com@example.test/profile",
+            "not a url",
+        ] {
+            let url = onboarding_url(Some(foreign), DEFAULT_RETURN.to_string(), &web_origins());
+            assert_eq!(url, DEFAULT_RETURN, "{foreign}");
+        }
+        let absent = onboarding_url(None, DEFAULT_RETURN.to_string(), &web_origins());
+        assert_eq!(absent, DEFAULT_RETURN);
+    }
+
+    #[test]
+    fn connect_onboard_replaces_a_non_https_url() {
+        let plain = onboarding_url(
+            Some("http://pokoin.com/profile"),
+            DEFAULT_RETURN.to_string(),
+            &web_origins(),
+        );
+        assert_eq!(plain, DEFAULT_RETURN);
+        // http on localhost passes only when the allow-list names it, which
+        // it does in dev builds alone.
+        let local = "http://localhost:5173/profile";
+        let production = onboarding_url(Some(local), DEFAULT_RETURN.to_string(), &web_origins());
+        assert_eq!(production, DEFAULT_RETURN);
+        let mut dev = web_origins();
+        dev.push("http://localhost:5173".to_string());
+        let url = onboarding_url(Some(local), DEFAULT_RETURN.to_string(), &dev);
+        assert_eq!(url, local);
     }
 }
 
