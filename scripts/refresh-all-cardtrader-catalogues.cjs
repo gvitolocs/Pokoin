@@ -66,8 +66,11 @@ async function project(pool,target,categories){
 async function main(){
  const admin=poolFor('pokoin_marketplace'), games=await api.get('/games'), categories=await api.get('/categories');
  const dbs=(await admin.query("select datname from pg_database where datname like 'pokoin_%' order by (datname='pokoin_marketplace') desc,datname")).rows;
- const report={skipped:[],startedAt:new Date().toISOString(),apply,games:[],errors:[],deferred:[]};
  const only=process.argv.find(a=>a.startsWith('--database='))?.split('=')[1];
+ const expected=dbs.map(r=>r.datname).filter(db=>!only||db===only);
+ // Written before the first game too: a run killed part way still names the databases it never reached.
+ const report={expected,skipped:[],startedAt:new Date().toISOString(),apply,games:[],errors:[],deferred:[]};
+ fs.writeFileSync(path.join(root,only?'pokemon-status.json':'status.json'),JSON.stringify(report,null,2));
  for(const {datname:db} of dbs){
   if(only&&db!==only)continue;
   const pool=poolFor(db);
