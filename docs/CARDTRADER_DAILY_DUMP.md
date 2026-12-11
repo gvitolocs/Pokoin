@@ -283,3 +283,9 @@ done ~02:40), which has its own failure mail. So the summary's analytics state i
 | `missing` / `unknown` | no rows, or the writer probe failed | partial |
 
 A failed stage or an incomplete dump still makes the run `partial` / `failed`.
+The catalogue `status.json` carries `expected`, the game databases this run goes
+through, written before the first game, so a run killed part way can still be
+read: the summary names the `expected` games in none of `games`, `errors` or
+`skipped` as "Catalogue games not reached", and such a run is never `complete`.
+An older file with no `expected` says "Catalogue run did not finish" instead when
+the catalogue stage failed and left no `finishedAt`.
