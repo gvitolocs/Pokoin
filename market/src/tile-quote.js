@@ -119,23 +119,30 @@ export function bidFromCard(card) {
  * The trend chip (PH-C051): a real non-zero move measured over enough data.
  *
  * It measures ONE printing facet — near mint, in the card's own language — over a
- * 30-day month against the month before. `trendFacet` names that facet, so a payload
- * stamped by the older all-conditions weekly rule (no facet, or `blend` / `facet`)
- * draws no chip: the tile shows a figure only when it can say what it was measured on.
+ * 30-day month against the month before. A card with no near-mint market in those
+ * languages falls back to the same month measured over every condition and language
+ * together, and `trendFacet` says which of the two it is (`30d:NM:EN`, `30d:NM:JP`,
+ * `30d:NM:ZH`, `30d:ALL`). The returned `label` is that facet in words, so the chip
+ * never looks like a near-mint figure when it is the pooled one. A payload stamped by
+ * the older all-conditions WEEKLY rule (no facet, or `blend` / `facet`) still draws no
+ * chip: the tile shows a figure only when it can say what it was measured on.
  *
  * The figure is only shown with its own evidence: TREND_MIN_DAYS DISTINCT positive
- * near-mint sale days in EACH 30-day window, carried beside the percentage by the
- * producer (scripts/sync-marketplace-rails.py, the one place the rule is
- * computed). Both counts must be present and clear the bar, so a payload stamped by
- * an older, looser rule — or by a run whose trend read failed — draws no badge
- * instead of a stale or thin percentage.
+ * sale days in EACH 30-day window, carried beside the percentage by the producer
+ * (scripts/sync-marketplace-rails.py, the one place the rule is computed). Both counts
+ * must be present and clear the bar, so a payload stamped by an older, looser rule — or
+ * by a run whose trend read failed — draws no badge instead of a stale or thin
+ * percentage.
  */
 export const TREND_MIN_DAYS = 2;
 
 const TREND_WINDOW_DAYS = 30;
 const TREND_CONDITION = 'NM';
-/** The facets the producer stamps, mapped to the language they measured. */
-const TREND_FACETS = { '30D:NM:EN': 'EN', '30D:NM:JP': 'JP', '30D:NM:ZH': 'ZH' };
+const TREND_FALLBACK_CONDITION = 'ALL';
+/** The near-mint facets the producer stamps, mapped to the language they measured. */
+const TREND_NEAR_MINT_FACETS = { '30D:NM:EN': 'EN', '30D:NM:JP': 'JP', '30D:NM:ZH': 'ZH' };
+/** The pooled facet: every condition and every language, so no language is claimed. */
+const TREND_FALLBACK_FACET = '30D:ALL';
 
 export function trendFromCard(card) {
   const pct = Number(card?.trendPct);
@@ -150,16 +157,18 @@ export function trendFromCard(card) {
   if (!Number.isInteger(baselineDays) || baselineDays < TREND_MIN_DAYS) {
     return null;
   }
-  const language = TREND_FACETS[CODE(card?.trendFacet)];
-  if (!language) {
+  const facet = CODE(card?.trendFacet);
+  const language = TREND_NEAR_MINT_FACETS[facet] || null;
+  if (!language && facet !== TREND_FALLBACK_FACET) {
     return null;
   }
   return {
     pct,
     dir: pct > 0 ? 'up' : 'down',
     windowDays: TREND_WINDOW_DAYS,
-    condition: TREND_CONDITION,
+    condition: language ? TREND_CONDITION : TREND_FALLBACK_CONDITION,
     language,
+    label: language ? `${TREND_CONDITION} ${language}` : 'All',
     recentDays,
     baselineDays,
   };

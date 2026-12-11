@@ -1323,6 +1323,10 @@ html:not(.js) .home-rail {
 .landing-rail .tile-quote .quote-trend.is-down { color: #ff7a7a; }
 .landing-rail .tile-quote .quote-trend-arrow { font-size: 0.55rem; flex: none; }
 .landing-rail .tile-quote .quote-trend-value { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+/* The facet says what the figure measured, so it never reads as the other scope:
+   one size class under the value, and the chip's own gap is its left spacing.
+   flex: none keeps it whole — an extreme figure ellipsises the value instead. */
+.landing-rail .tile-quote .quote-trend-facet { font-size: 0.8em; opacity: 0.8; flex: none; white-space: nowrap; }
 
 .landing-rail .tile-meta {
   position: relative;

@@ -136,7 +136,8 @@ test('PH-C051 trendFromCard only reports a real move and says which facet', () =
   assert.equal(trendFromCard({ trendPct: NaN, ...enough }), null);
   assert.equal(trendFromCard({ trendPct: 'x', ...enough }), null);
   assert.deepEqual(trendFromCard({ trendPct: -4.2, ...enough }), {
-    pct: -4.2, dir: 'down', windowDays: 30, condition: 'NM', language: 'JP', recentDays: 6, baselineDays: 5,
+    pct: -4.2, dir: 'down', windowDays: 30, condition: 'NM', language: 'JP',
+    label: 'NM JP', recentDays: 6, baselineDays: 5,
   });
 });
 
@@ -147,7 +148,8 @@ test('PH-C051 trendFromCard needs TREND_MIN_DAYS sold days in EACH window', () =
   assert.equal(n, 2);
   assert.deepEqual(
     trendFromCard({ trendPct: 4, trendFacet: '30d:NM:EN', trendRecentDays: n, trendBaselineDays: n }),
-    { pct: 4, dir: 'up', windowDays: 30, condition: 'NM', language: 'EN', recentDays: n, baselineDays: n },
+    { pct: 4, dir: 'up', windowDays: 30, condition: 'NM', language: 'EN',
+      label: 'NM EN', recentDays: n, baselineDays: n },
     'exactly the minimum in both windows is enough',
   );
   assert.equal(trendFromCard({ trendPct: 4, trendFacet: '30d:NM:EN', trendRecentDays: n - 1, trendBaselineDays: n }), null);
@@ -155,19 +157,38 @@ test('PH-C051 trendFromCard needs TREND_MIN_DAYS sold days in EACH window', () =
   assert.equal(trendFromCard({ trendPct: -4, trendFacet: '30d:NM:ZH', trendRecentDays: 40, trendBaselineDays: 40 }).dir, 'down');
 });
 
-test('trendFromCard measures only a 30-day near-mint EN, JP or ZH window', () => {
+test('the chip labels the facet it measured: near mint by language, or all', () => {
   const enough = { trendRecentDays: 6, trendBaselineDays: 5 };
-  // The old vocabulary says nothing about what was measured, so it draws no chip.
-  for (const trendFacet of ['blend', 'facet', '', undefined, '7d:NM:EN', '30d:SP:EN', '30d:NM:IT', '30d:NM:', 'x']) {
+  const labels = { '30d:NM:EN': 'NM EN', '30d:NM:JP': 'NM JP', '30d:NM:ZH': 'NM ZH', '30d:ALL': 'All' };
+  for (const [trendFacet, label] of Object.entries(labels)) {
+    const trend = trendFromCard({ trendPct: 12.5, ...enough, trendFacet });
+    assert.equal(trend.label, label, `${trendFacet} is shown as ${label}`);
+    assert.equal(trend.condition, label === 'All' ? 'ALL' : 'NM');
+    // The pooled figure claims no language; a near-mint one names its own.
+    assert.equal(trend.language, label === 'All' ? null : label.slice(3));
+  }
+  // The all-conditions scope is still the last month, never a different window.
+  assert.equal(trendFromCard({ trendPct: 12.5, ...enough, trendFacet: '30d:ALL' }).windowDays, 30);
+});
+
+test('trendFromCard measures only a 30-day near-mint facet or the all-conditions one', () => {
+  const enough = { trendRecentDays: 6, trendBaselineDays: 5 };
+  // The old vocabulary, another window and any other scope say nothing about what
+  // was measured, so they draw no chip.
+  for (const trendFacet of [
+    'blend', 'facet', '', undefined, '7d:NM:EN', '30d:SP:EN', '30d:NM:IT', '30d:NM:', 'x',
+    '7d:ALL', 'ALL', '30d:ALL:EN', '30D:NM', 'all',
+  ]) {
     assert.equal(
       trendFromCard({ trendPct: 12.5, ...enough, trendFacet }),
       null,
-      `${trendFacet} is not a monthly near-mint facet`,
+      `${trendFacet} is not a monthly facet the producer stamps`,
     );
   }
   // The stamped facet is lower case; case is not a reason to drop a chip.
   assert.equal(trendFromCard({ trendPct: 2, ...enough, trendFacet: ' 30d:nm:jp ' }).language, 'JP');
   assert.equal(trendFromCard({ trendPct: 2, ...enough, trendFacet: '30D:NM:zh' }).language, 'ZH');
+  assert.equal(trendFromCard({ trendPct: 2, ...enough, trendFacet: ' 30d:all ' }).label, 'All');
 });
 
 test('PH-C051 trendFromCard fails closed when the evidence is absent', () => {

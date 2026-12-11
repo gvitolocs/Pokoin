@@ -21,7 +21,13 @@ import { useCardSelect } from './CardSelectGrid.jsx';
 import PriceStack from './PriceStack.jsx';
 import { gameHref } from '@market/game.js';
 
-const TREND_FACET_WORDS = { NM: 'near mint', EN: 'English', JP: 'Japanese', ZH: 'Chinese' };
+const TREND_FACET_WORDS = {
+  NM: 'near mint',
+  ALL: 'all conditions and languages',
+  EN: 'English',
+  JP: 'Japanese',
+  ZH: 'Chinese',
+};
 
 /**
  * Grid / rail / list tile. A plain anchor:
@@ -43,8 +49,10 @@ const TREND_FACET_WORDS = { NM: 'near mint', EN: 'English', JP: 'Japanese', ZH: 
  * act on it is static and reads "Last sold" / "No offers". The offer count and the
  * listing facet are not painted on the face; they ride in the accessible name and
  * the tooltip.
- * The trend chip is the near-mint sold median of the card's own language over the
- * last month, and appears only where the producer shipped that evidence (`trendFromCard`).
+ * The trend chip is the near-mint sold median of the card's own language over the last
+ * month, or — where that market is empty — the same month measured over every condition
+ * and language. The facet printed beside the figure says which one it is, and the chip
+ * appears only where the producer shipped that evidence (`trendFromCard`).
  * Bid is a real link to the desk's sell flow carrying the best buy offer's facet.
  * Sealed products, album (cut) tiles, list rows and bundles keep their text
  * footer. The tile uses no router hook, so it renders on the landing island too.
@@ -107,16 +115,23 @@ export default function CardTile(props) {
   const trend = () => trendFromCard(card());
   // A trend chip is drawn only for a real non-zero move (unknown or 0 → none).
   const showTrend = () => trend() != null;
-  // The chip is the arrow and the figure only; the month, the near mint condition and
-  // the language it measured ride in the accessible name and the tooltip.
+  // The chip is the arrow, the figure and the facet it measured; the month and the
+  // sale-day evidence ride in the accessible name and the tooltip.
   function trendName() {
     const t = trend();
     const move = `${t.dir === 'up' ? 'Up' : 'Down'} ${Math.abs(t.pct)}`;
-    const facet = `${TREND_FACET_WORDS[t.condition]} ${TREND_FACET_WORDS[t.language]}`;
+    // A near-mint chip names the condition AND the language; the pooled fallback has
+    // no language to name, and its own condition already says all of them.
+    const spoken = t.language
+      ? `${TREND_FACET_WORDS[t.condition]} ${TREND_FACET_WORDS[t.language]}`
+      : TREND_FACET_WORDS[t.condition];
+    const written = t.language
+      ? `${TREND_FACET_WORDS[t.condition]}, ${TREND_FACET_WORDS[t.language]}`
+      : TREND_FACET_WORDS[t.condition];
     const days = `${t.recentDays} sale days against ${t.baselineDays} the month before`;
     return {
-      label: `${move} percent over the last month, ${facet}, ${days}`,
-      title: `${move}% over the last month (${TREND_FACET_WORDS[t.condition]}, ${TREND_FACET_WORDS[t.language]}; ${days})`,
+      label: `${move} percent over the last month, ${spoken}, ${days}`,
+      title: `${move}% over the last month (${written}; ${days})`,
     };
   }
   const showBid = () => bidView() != null && bidAmount() != null;
@@ -277,6 +292,7 @@ export default function CardTile(props) {
               >
                 <span class="quote-trend-arrow" aria-hidden="true">{trend().dir === 'up' ? '▲' : '▼'}</span>
                 <span class="quote-trend-value">{`${Math.abs(trend().pct)}%`}</span>
+                <span class="quote-trend-facet">{trend().label}</span>
               </span>
             </Show>
             <div class={['quote-bar', showBid() ? '' : 'is-full']}>

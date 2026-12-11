@@ -215,6 +215,12 @@ test('PH-C051: a single-card grid tile becomes a stock quote (ask / bid / trend)
   assert.match(tile, /aria-label=\{trendName\(\)\.label\}/);
   assert.match(tile, /title=\{trendName\(\)\.title\}/);
   assert.doesNotMatch(tile, /over the last week/);
+  // The facet the chip measured is painted after the figure, not only in the
+  // tooltip: a pooled figure must never read as a near-mint one.
+  assert.match(
+    tile,
+    /<span class="quote-trend-value">\{`\$\{Math\.abs\(trend\(\)\.pct\)\}%`\}<\/span>\s*<span class="quote-trend-facet">\{trend\(\)\.label\}<\/span>/,
+  );
 
   // The bar is a ROW OF CONTROLS at the bottom inset, never a full-width strip.
   assert.match(css, /\.tile-quote \.quote-bar \{[^}]*position: absolute;[^}]*bottom: 0/);
@@ -245,8 +251,18 @@ test('PH-C051: a single-card grid tile becomes a stock quote (ask / bid / trend)
   // line and ellipsises an extreme figure inside the art instead of overflowing.
   assert.match(css, /\.tile-quote \.quote-trend \{[^}]*line-height: 1\.25;[^}]*white-space: nowrap;[^}]*max-width: calc\(100% - 0\.9rem\)/);
   assert.match(css, /\.tile-quote \.quote-trend-value \{[^}]*text-overflow: ellipsis/);
+  // The facet caption sits under the value and keeps its own room: the chip clips the
+  // figure, never the words that say what it measured (the chip's gap spaces it).
+  assert.match(
+    css,
+    /\.tile-quote \.quote-trend-facet \{[^}]*font-size: 0\.8em;[^}]*opacity: 0\.8;[^}]*flex: none;[^}]*white-space: nowrap;/,
+  );
   assert.match(landing, /\.landing-rail \.tile-quote \.quote-trend \{[^}]*line-height: 1\.25;[^}]*white-space: nowrap;/);
   assert.match(landing, /\.landing-rail \.tile-quote \.quote-trend-value \{[^}]*text-overflow: ellipsis/);
+  assert.match(
+    landing,
+    /\.landing-rail \.tile-quote \.quote-trend-facet \{[^}]*font-size: 0\.8em;[^}]*opacity: 0\.8;[^}]*flex: none;[^}]*white-space: nowrap;/,
+  );
   // D8: focus-within (not focus-visible on the div) drives the keyboard zoom + rings.
   assert.match(css, /\.tile-quote:focus-within > \.tile-art:has\(> img\) \{[\s\S]*?transform: scale\(1\.12\)/);
   assert.match(css, /\.tile-quote \.tile-link:focus-visible,[\s\S]*?outline: 2px solid var\(--yellow\)/);
@@ -304,6 +320,40 @@ test('the trend chip says month, near mint and language for up and for down', ()
   assert.equal(
     zh.title,
     'Up 4% over the last month (near mint, Chinese; 4 sale days against 7 the month before)',
+  );
+});
+
+test('the fallback chip names all conditions and languages, never near mint', () => {
+  const words = new Function(`return ${tile.match(/const TREND_FACET_WORDS = (\{[^}]*\});/)[1]}`)();
+  assert.equal(words.ALL, 'all conditions and languages');
+  const start = tile.indexOf('function trendName() {');
+  const end = tile.indexOf('\n  }', start);
+  const trendName = (trend) =>
+    new Function('trend', 'TREND_FACET_WORDS', `${tile.slice(start, end + 4)}\nreturn trendName();`)(
+      () => trend,
+      words,
+    );
+
+  // `trendFromCard` hands the pooled facet with no language, so nothing may be
+  // claimed about condition or language beyond "all of them".
+  const up = trendName({ dir: 'up', pct: 12.5, condition: 'ALL', language: null, recentDays: 6, baselineDays: 5 });
+  assert.equal(
+    up.label,
+    'Up 12.5 percent over the last month, all conditions and languages, 6 sale days against 5 the month before',
+  );
+  assert.equal(
+    up.title,
+    'Up 12.5% over the last month (all conditions and languages; 6 sale days against 5 the month before)',
+  );
+
+  const down = trendName({ dir: 'down', pct: -3.5, condition: 'ALL', language: null, recentDays: 2, baselineDays: 3 });
+  assert.equal(
+    down.label,
+    'Down 3.5 percent over the last month, all conditions and languages, 2 sale days against 3 the month before',
+  );
+  assert.equal(
+    down.title,
+    'Down 3.5% over the last month (all conditions and languages; 2 sale days against 3 the month before)',
   );
 });
 
