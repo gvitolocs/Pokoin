@@ -323,7 +323,8 @@ test('the two listing cells are the third desk row, capped by the viewport and w
   assert.doesNotMatch(cells, /HOUSE_OFFER_PKN|sellTarget\(\{ house: true \}/);
   // PH-C072: the strip sells into an offer of a buyer and nothing else. The 1 PKN
   // starting offer names no order, so it is never a target and never a sentence.
-  assert.match(page, /const sellNowProblem = \(\) => sellIntoProblem\(sellNowBid\(\), buy\.mine\(\)\);/);
+  // A book read that failed says it is unavailable instead of that nobody offered.
+  assert.match(page, /const sellNowProblem = \(\) => buy\.error\(\) \|\| sellIntoProblem\(sellNowBid\(\), buy\.mine\(\)\);/);
   assert.match(page, /const sellNowRow = \(\) => \(sellNowProblem\(\) \? null : sellNowBid\(\)\);/);
   assert.doesNotMatch(page, /withHouseOffer/);
   const bar = fs.readFileSync(new URL('../components/desk/OfferBar.jsx', import.meta.url), 'utf8');
@@ -1056,7 +1057,8 @@ test('the sell strip names the buyer offer and never Pokoin (PH-C072)', () => {
   assert.ok(sell.length > 100, 'the sell block exists');
   // The gate is a buyer's offer for the chips' facet; without one there is no row,
   // so the price of Pokoin's starting offer never reaches a sentence on the desk.
-  assert.match(sell, /const sellNowProblem = \(\) => sellIntoProblem\(sellNowBid\(\), buy\.mine\(\)\);/);
+  // A book read that failed says it is unavailable, never that nobody offered.
+  assert.match(sell, /const sellNowProblem = \(\) => buy\.error\(\) \|\| sellIntoProblem\(sellNowBid\(\), buy\.mine\(\)\);/);
   assert.match(sell, /const sellNowRow = \(\) => \(sellNowProblem\(\) \? null : sellNowBid\(\)\);/);
   assert.match(sell, /if \(!row\) return '';/);
   // The one note left is the buyer's, in the seller's own currency.

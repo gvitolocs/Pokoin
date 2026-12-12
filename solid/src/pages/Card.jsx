@@ -1256,7 +1256,8 @@ function CardDesk(props) {
   // says it buys the card. So the strip sells when a buyer's own offer stands,
   // and says why it cannot otherwise.
   const sellNowBid = () => selectionBid(buy.book(), { condition: shownCond(), language: shownLang() });
-  const sellNowProblem = () => sellIntoProblem(sellNowBid(), buy.mine());
+  // A read that failed says so rather than that nobody offered, like the cell beside it.
+  const sellNowProblem = () => buy.error() || sellIntoProblem(sellNowBid(), buy.mine());
   const sellNowRow = () => (sellNowProblem() ? null : sellNowBid());
   const sellNowNote = () => {
     const row = sellNowRow();
