@@ -493,7 +493,11 @@ async fn walk(config: &Config, base: &str, client: &Cdp, stop: &AtomicBool) -> E
         // pages after a crash were faster and more of them than the day allowed.
         guard.take_page(at);
         if let Err(error) = state::save_guard(&guard_path, &guard) {
-            eprintln!("walk: guard.json was not written: {error}");
+            // Item 14: a day the walk cannot write down is a day it cannot pace. The
+            // page stays closed — opening it would spend the owner's traffic on a
+            // count that the next restart will not see — and the unit is told.
+            eprintln!("walk: guard.json was not written, so no page was opened: {error}");
+            return ExitCode::from(EXIT_ARGS);
         }
         let visit = page::visit(&desk, &product, want_annual).await;
         if !stop.load(Ordering::Relaxed) {
