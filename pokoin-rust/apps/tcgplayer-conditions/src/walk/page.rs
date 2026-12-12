@@ -430,7 +430,7 @@ const BUTTON_TEMPLATE: &str = r#"(() => {
   if (!button) {
     return { title: document.title, heading: true, found: false, x: 0, y: 0, reason: 'no button' };
   }
-  heading.scrollIntoView({ block: 'center', inline: 'nearest' });
+  heading.scrollIntoView({ block: 'center', inline: 'nearest', behavior: 'instant' });
   const box = button.getBoundingClientRect();
   const x = (box.left + box.right) / 2;
   const y = (box.top + box.bottom) / 2;
@@ -439,6 +439,10 @@ const BUTTON_TEMPLATE: &str = r#"(() => {
   }
   if (x < 0 || y < 0 || x > window.innerWidth || y > window.innerHeight) {
     return { title: document.title, heading: true, found: false, x: 0, y: 0, reason: 'off screen' };
+  }
+  const hit = document.elementFromPoint(x, y);
+  if (!hit || (hit !== button && !button.contains(hit))) {
+    return { title: document.title, heading: true, found: false, x: 0, y: 0, reason: 'covered' };
   }
   return { title: document.title, heading: true, found: true, x, y, reason: '' };
 })()
@@ -475,6 +479,31 @@ fn probe_verdict(probe: &Probe, document: Option<u16>) -> Option<(Status, String
     None
 }
 
+/// Item 7: how far apart in time two looks at one button have to be to count as two
+/// looks, and how far apart in CSS pixels they may differ.
+const STABLE_AFTER: Duration = Duration::from_millis(200);
+const STABLE_PX: f64 = 2.0;
+
+/// Item 7: did the page report this button in the same place as it did last look? A
+/// chart still sizing itself, a header still sliding in, gives the walk a point the
+/// button is about to leave, and pressing that point is pressing the page.
+fn same_point(previous: &Probe, current: &Probe) -> bool {
+    (previous.x - current.x).abs() < STABLE_PX && (previous.y - current.y).abs() < STABLE_PX
+}
+
+/// Item 7: a button the walk saw once and never confirmed is one it may not press, so
+/// it is reported as a section whose button cannot be reached: `probe_verdict` turns
+/// that into a page the walk failed to read, and no click follows.
+fn unconfirmed(mut probe: Probe) -> Probe {
+    if probe.found {
+        probe.found = false;
+        probe.reason = "moving".to_string();
+        probe.x = 0.0;
+        probe.y = 0.0;
+    }
+    probe
+}
+
 /// Ask the page for one of its range buttons until it answers, the section is
 /// there and the button can be reached, the wait is over, or the page turns out
 /// to be a check page.
@@ -482,9 +511,14 @@ fn probe_verdict(probe: &Probe, document: Option<u16>) -> Option<(Status, String
 /// Item 3: when the wait runs out the last probe is handed back rather than turned
 /// into an error, because `probe_verdict` is what says which of the two answers it
 /// was. Only a failed evaluate, and a stop, are errors of the walk's own.
+///
+/// Item 7: both buttons are waited on the same way, and neither is handed back on the
+/// first look that found it: the walk presses a point the page reported twice in a
+/// row, at least `STABLE_AFTER` apart and less than `STABLE_PX` apart.
 async fn find_button(desk: &Desk<'_>, label: &str, timeout: Duration) -> anyhow::Result<Probe> {
     let script = button_script(SECTION, label);
     let deadline = tokio::time::Instant::now() + timeout;
+    let mut looked: Option<(Probe, tokio::time::Instant)> = None;
     loop {
         if desk.stop.load(Ordering::Relaxed) {
             return Err(anyhow::anyhow!("stopped before pressing {label}"));
@@ -499,15 +533,28 @@ async fn find_button(desk: &Desk<'_>, label: &str, timeout: Duration) -> anyhow:
                 continue;
             }
         };
-        // A title that needs a person is answered at once, and so is a section the
-        // walk can press: there is nothing to gain from looking again. The wait
-        // running out is the third way out, and the caller reads the answer off the
-        // probe rather than guessing it from an error.
-        if classify(&probe.title, None).is_some()
-            || (probe.heading && (probe.found || label != MONTH_LABEL))
-            || tokio::time::Instant::now() >= deadline
-        {
+        let at = tokio::time::Instant::now();
+        // A title that needs a person, or one that says there is no such product, is
+        // answered at once: looking again cannot turn a check page into a page.
+        if classify(&probe.title, None).is_some() {
             return Ok(probe);
+        }
+        if at >= deadline {
+            return Ok(unconfirmed(probe));
+        }
+        if probe.found {
+            let twice = match &looked {
+                Some((previous, since)) => {
+                    same_point(previous, &probe) && at >= *since + STABLE_AFTER
+                }
+                None => false,
+            };
+            if twice {
+                return Ok(probe);
+            }
+            looked = Some((probe.clone(), at));
+        } else {
+            looked = None;
         }
         tokio::time::sleep(Duration::from_millis(500)).await;
     }
@@ -1193,6 +1240,12 @@ mod tests {
         assert!(script.contains("\"Market Price History\""));
         assert!(script.contains("\"1M\""));
         assert!(script.contains("scrollIntoView"));
+        // Item 7: the scroll lands at once, so the box the page reports is the box
+        // the button is in when the click arrives, and a button something else is
+        // painted over is not found at all.
+        assert!(script.contains("behavior: 'instant'"));
+        assert!(script.contains("document.elementFromPoint(x, y)"));
+        assert!(script.contains("reason: 'covered'"));
         assert!(!script.contains("__SECTION__"));
         assert!(!script.contains("__LABEL__"));
     }
@@ -1206,6 +1259,47 @@ mod tests {
             y: 20.0,
             reason: reason.to_string(),
         }
+    }
+
+    fn probe_at(x: f64, y: f64) -> Probe {
+        Probe {
+            title: "Charizard".to_string(),
+            heading: true,
+            found: true,
+            x,
+            y,
+            reason: String::new(),
+        }
+    }
+
+    #[test]
+    fn a_button_is_pressed_where_the_page_reported_it_twice() {
+        // Item 7: two looks, `STABLE_AFTER` apart, agreeing to within `STABLE_PX`, are
+        // what a press needs — a page that is still moving reports a point its button
+        // is about to leave.
+        let here = probe_at(120.0, 340.0);
+        assert!(same_point(&here, &probe_at(121.9, 341.9)));
+        assert!(same_point(&here, &here));
+        // Two pixels apart is not less than two, and one axis is enough to say so.
+        assert!(!same_point(&here, &probe_at(122.0, 340.0)));
+        assert!(!same_point(&here, &probe_at(120.0, 342.0)));
+        assert!(!same_point(&here, &probe_at(190.0, 340.0)));
+        // A first look is not a press. The walk says the button could not be reached,
+        // which is a page it failed to read rather than a wall it stops on.
+        let once = unconfirmed(here.clone());
+        assert!(!once.found);
+        assert_eq!(once.reason, "moving");
+        assert_eq!((once.x, once.y), (0.0, 0.0));
+        assert!(once.heading);
+        assert_eq!(
+            probe_verdict(&once, Some(200)),
+            Some((Status::Error, "moving".to_string()))
+        );
+        assert!(!Status::Error.halts());
+        // A button the page covers keeps the reason the page gave.
+        let kept = unconfirmed(probe("Charizard", true, false, "covered"));
+        assert_eq!(kept.reason, "covered");
+        assert!(!kept.found);
     }
 
     #[test]
