@@ -21,6 +21,9 @@
 #   1. set this CronJob to suspend: true;
 #   2. the timer at the other place may be enabled again.
 #
+# Applying this file suspends the job. If it is running, set `suspend: false` again
+# afterwards and check the next run.
+#
 # startingDeadlineSeconds: 120: a run missed while the job was suspended does not start at once when the job is switched on.
 # activeDeadlineSeconds: 1200: the timeout the systemd unit gives the job (deploy/systemd/pokoin-rust-job@.service, TimeoutStartSec=20min).
 #

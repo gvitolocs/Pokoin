@@ -16,6 +16,9 @@
 #   1. set this CronJob to suspend: true;
 #   2. the other place may be enabled again.
 #
+# Applying this file suspends the job. If it is running, set `suspend: false` again
+# afterwards and check the next run.
+#
 # startingDeadlineSeconds: 300: a run missed while the job was suspended does not start at once when the job is switched on.
 #
 # The pod requests 100m CPU and 256Mi memory and is limited to 1 CPU and 512Mi.
