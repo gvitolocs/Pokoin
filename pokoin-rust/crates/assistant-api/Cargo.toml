@@ -3,7 +3,7 @@ name = "pokoin-assistant-api"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "Native assistant endpoints (pokoin-assistant, trainingai-card-classify)."
+description = "Native assistant endpoints (trainingai-card-classify)."
 
 # Dependencies are preset for the porting workers. Ask the coordinator before adding any.
 [dependencies]

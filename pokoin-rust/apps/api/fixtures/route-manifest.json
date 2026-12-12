@@ -695,14 +695,6 @@
   "purpose": "Create, list, pay, decline, cancel, and mark notifications for authenticated PKN requests."
  },
  {
-  "path": "/api/pokoin-assistant",
-  "methods": [
-   "POST"
-  ],
-  "file": "pokoin-assistant.js",
-  "purpose": "Answer Pokontact assistant chat requests with marketplace grounding and optional service handoff."
- },
- {
   "path": "/api/user-current-page",
   "methods": [
    "GET",

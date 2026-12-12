@@ -7,6 +7,8 @@
 //! produces a reply through the Poko service, resolves the cards Poko names
 //! against the catalog, and stores the turn in
 //! `poko_conversations/{uid}/events` so web clients sync across devices.
+//! `sessionId` is accepted and not read: the conversation is the signed-in
+//! account's.
 //! `GET /api/poko-chat?action=history&before=` pages that transcript.
 //!
 //! There are no local scripted replies: when the assistant is unreachable the
@@ -529,7 +531,6 @@ async fn hermes_reply(
     personal_intent: &str,
     personal: Option<&Json>,
     user_id: &str,
-    session_id: &str,
     display_name: &str,
 ) -> Result<HermesReply> {
     let url = resolve_hermes_chat_url(
@@ -574,7 +575,7 @@ async fn hermes_reply(
         "message": enriched,
         "userMessage": message,
         "userId": user_id,
-        "sessionId": session_id,
+        "sessionId": user_id,
         "user": { "id": user_id, "displayName": display_name },
         "pageContext": page_with_personal,
         "personalIntent": personal_intent,
@@ -732,14 +733,8 @@ async fn poko_chat_inner(
         "Tell me about the attached card with Pokoin sold/ask/liquidity analytics first."
             .to_string()
     };
-    let session_id = {
-        let raw = clean_text(&string_field(&body, "sessionId"), 80);
-        if raw.is_empty() {
-            claims.uid.clone()
-        } else {
-            raw
-        }
-    };
+    // The conversation is always the signed-in account's; if an account ever gets
+    // several conversations, a request value may only name a part below the account.
     let user_visible = if message.is_empty() {
         prompt.clone()
     } else {
@@ -791,7 +786,7 @@ async fn poko_chat_inner(
                 game,
                 display_name: display_name.clone(),
                 user_id: claims.uid.clone(),
-                session_id: session_id.clone(),
+                session_id: claims.uid.clone(),
                 memory_peer_id: None,
                 memory_session_id: None,
             },
@@ -836,7 +831,6 @@ async fn poko_chat_inner(
             &personal_intent,
             personal.as_ref(),
             &claims.uid,
-            &session_id,
             &display_name,
         )
         .await

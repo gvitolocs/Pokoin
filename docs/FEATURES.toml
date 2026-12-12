@@ -521,7 +521,7 @@ id = "poko-assistant"
 name = "User chats with the Poko assistant and plays poko bets"
 money = false
 entry = ["solid/src/lib/poko-thread.js", "solid/src/components/profile/TelegramConnectPanel.jsx"]
-proof = ["pokoin-rust/crates/accounts/tests/router_contract.rs"]
+proof = ["pokoin-rust/crates/accounts/tests/router_contract.rs", "pokoin-rust/crates/accounts/tests/poko_chat_conversation.rs"]
 status = "partial"
 
 [[flow]]

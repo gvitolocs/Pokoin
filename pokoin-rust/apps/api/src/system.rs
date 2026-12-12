@@ -229,7 +229,7 @@ pub(crate) fn family_for_path(path: &str) -> &'static str {
             (r"listings|marketplace-cart|marketplace-orders|marketplace-wallet-activity|watchlist|marketplace-recents|marketplace-event", "commerce"),
             (r"auth-login|account-me|change-display-name|user-current-page|cache-google|ensure-username|cardrails-(authorize|token|membership)", "auth"),
             (r"stripe|create-pkn|crypto-pkn|earn-pkn|top-up|wpkn|bitcoin", "payments"),
-            (r"pokoin-assistant|trainingai", "assistant"),
+            (r"trainingai", "assistant"),
             (r"social", "social"),
             (r"debug|flutter-debug|image-log", "debug"),
             (r"expansion|artist|hot-blueprint|limitless|competitive", "catalog"),
@@ -386,7 +386,7 @@ mod tests {
 
     #[test]
     fn manifest_and_families() {
-        assert_eq!(route_count(), 169);
+        assert_eq!(route_count(), 168);
         assert_eq!(route_rows("page-bff").len(), 5);
         assert_eq!(family_for_path("/api/marketplace-card-page"), "page-bff");
         assert_eq!(family_for_path("/api/searchbar-cards"), "search");
@@ -399,6 +399,14 @@ mod tests {
         assert_eq!(family_for_path("/api/cardrails-membership"), "auth");
         let grouped = group_routes(&route_rows(""));
         assert_eq!(grouped[0]["id"], "page-bff");
+    }
+
+    #[test]
+    fn the_assistant_route_is_absent_from_the_fixtures() {
+        assert!(manifest_match("/api/pokoin-assistant").is_none());
+        assert!(!MANIFEST.contains("pokoin-assistant"));
+        assert!(!CONTRACT.contains("pokoin-assistant"));
+        assert!(MANIFEST.contains("/api/trainingai-card-classify"));
     }
 
     #[test]
