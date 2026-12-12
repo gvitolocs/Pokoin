@@ -124,7 +124,7 @@ def import_check_lines(catalog):
     if not isinstance(games, list):
         return []
     totals = dict.fromkeys(("set", "name", "number", "identity"), 0)
-    identity_ids, new_sets, failed = [], [], []
+    identity_ids, new_sets, thin_days, failed = [], [], [], []
     for game in games:
         if not isinstance(game, dict):
             continue
@@ -158,25 +158,35 @@ def import_check_lines(catalog):
                     continue
                 name = row.get("set")
                 new_sets.append((cards, name if isinstance(name, str) and name else "unknown set", database, row))
+                days = row.get("thinDays")
+                if isinstance(days, list):
+                    thin_days += [day for day in days if isinstance(day, str) and day]
     lines = []
     if any(totals.values()):
         changed = (f"Changed at CardTrader since we imported: {totals['set']} sets, "
                    f"{totals['name']} names, {totals['number']} numbers")
         if totals["identity"]:
-            changed += f"; {totals['identity']} may now be a different card ({', '.join(identity_ids[:3])})."
+            changed += f"; {totals['identity']} may now be a different card ({', '.join(identity_ids[:3])})"
         lines.append(changed + ".")
     for cards, name, database, row in sorted(new_sets, key=lambda item: (-item[0], item[1], item[2]))[:6]:
         line = f"New set {name} ({database}): {cards} cards, {count(row.get('withoutPicture'))} without a picture"
         if row.get("withSale") is None:
             lines.append(line + ". No sale history yet.")
             continue
-        chips = count(row.get("withChip"))
-        line += f", {count(row.get('withSale'))} with a sale, {chips} with a price-change chip."
-        if chips == 0:
-            day = row.get("firstChipDay")
-            line += (f" First chip possible {day}." if isinstance(day, str) and day
-                     else " No sale history yet.")
+        sales = count(row.get("withSale"))
+        line += (f", {sales} with a near-mint sale, {count(row.get('withWeek'))} with a week figure, "
+                 f"{count(row.get('withMonth'))} with a month figure")
+        day = row.get("firstMonthDay")
+        if sales == 0:
+            line += ". No sale history yet."
+        elif count(row.get("withMonth")) == 0 and isinstance(day, str) and day:
+            line += f". First month figure possible {day}."
+        else:
+            line += "."
         lines.append(line)
+    if thin_days:
+        days = sorted(set(thin_days))[:5]
+        lines.append(f"Sales data looks incomplete on {', '.join(days)}: the figures above may be too low.")
     if failed:
         lines.append("Import check failed for: " + ", ".join(failed) + ".")
     return lines
