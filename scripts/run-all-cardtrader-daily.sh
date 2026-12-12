@@ -36,6 +36,11 @@ POKOIN_DAILY_MEM_NEWSET="${POKOIN_DAILY_MEM_NEWSET-6G}"
 # layout pass over the printings of one night, and the quota is what keeps it from taking the box
 # from the rest of the run. Set it empty and the stage gets no CPUQuota at all.
 POKOIN_DAILY_CPU_NEWSET="${POKOIN_DAILY_CPU_NEWSET-400%}"
+# How many cards one night of the newset stage reads: the OCR work list holds about 14,000 cards and
+# a night that read them all would run past the morning. The stage passes it as --limit, and the
+# same command line carries --skip-layout, which leaves the artwork-layout script out of the night
+# until it logs in as the same database role as the other steps.
+POKOIN_NEWSET_LIMIT="${POKOIN_NEWSET_LIMIT:-300}"
 POKOIN_DAILY_MEM_CARDS="${POKOIN_DAILY_MEM_CARDS-6G}"
 POKOIN_DAILY_MEM_PRICES="${POKOIN_DAILY_MEM_PRICES-2G}"
 POKOIN_DAILY_MEM_SOLD="${POKOIN_DAILY_MEM_SOLD-8G}"
@@ -433,17 +438,19 @@ fi
 stage_args+=(--stage-result "artwork=$artwork_result")
 # The newset nightly: the printings the picture stages added today get their OCR rows, their
 # artist names and their artwork layout here, in one run of `pokoin-newset nightly` with --apply,
-# so nothing of this needs a manual step the morning after. Off by default and it says so, because
-# it writes the catalog: POKOIN_NEWSET_STAGE=on opts in. The stage is skipped, not failed, when
-# the binary is not installed, exactly as the cards stage below it. Its work lists, its OCR jsonl
-# and one log per step land under the run root, in newset/.
+# so nothing of this needs a manual step the morning after. The layout script is left out of that
+# run by --skip-layout until it logs in as the same database role as the other steps, and its work
+# list is still made and counted. Off by default and it says so, because it writes the catalog:
+# POKOIN_NEWSET_STAGE=on opts in. The stage is skipped, not failed, when the binary is not
+# installed, exactly as the cards stage below it. Its work lists, its OCR jsonl and one log per step
+# land under the run root, in newset/.
 newset_result=0
 if [[ "${POKOIN_NEWSET_STAGE:-off}" != on ]]; then
   echo "run-all-cardtrader-daily: newset: skipped (POKOIN_NEWSET_STAGE=${POKOIN_NEWSET_STAGE:-off})" >&2
 elif [[ ! -x "$POKOIN_NEWSET_BIN" ]]; then
   echo "run-all-cardtrader-daily: newset: skipped (not executable: $POKOIN_NEWSET_BIN)" >&2
 else
-  run_stage newset "$POKOIN_DAILY_MEM_NEWSET" -- "$POKOIN_NEWSET_BIN" nightly --run-root "$POKOIN_CATALOG_RUN_ROOT/newset" --repo "$PWD" --python "$AI_PYTHON" --device cpu --apply || newset_result=$?
+  run_stage newset "$POKOIN_DAILY_MEM_NEWSET" -- "$POKOIN_NEWSET_BIN" nightly --run-root "$POKOIN_CATALOG_RUN_ROOT/newset" --repo "$PWD" --python "$AI_PYTHON" --device cpu --limit "${POKOIN_NEWSET_LIMIT:-300}" --skip-layout --apply || newset_result=$?
 fi
 (( newset_result == 0 )) || result=1
 stage_args+=(--stage-result "newset=$newset_result")

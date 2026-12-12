@@ -1019,7 +1019,7 @@ fi
   || fail "newset on: not started through the marker wrapper: $newset_line"
 newset_payload="${newset_line#* -- bash -c }" newset_payload="${newset_payload#* _ }"
 newset_payload="${newset_payload#* }"
-[[ "$newset_payload" == "$tmp/bin/say-newset nightly --run-root $tmp/run/newset --repo $tmp/repo --python $tmp/bin/ai-python --device cpu --apply" ]] \
+[[ "$newset_payload" == "$tmp/bin/say-newset nightly --run-root $tmp/run/newset --repo $tmp/repo --python $tmp/bin/ai-python --device cpu --limit 300 --skip-layout --apply" ]] \
   || fail "newset on: command line: $newset_line"
 # 25d. It sits after the artwork scope and before the cards scope, and the summary names it
 #      between those two stages.
@@ -1099,5 +1099,14 @@ env "${scoped[@]}" bash "$runner" >/dev/null 2>&1 || true
 [[ "$(grep -- '--unit=pokoin-daily-' "$log" | grep -c -- '-p MemorySwapMax=0 -- ')" == 10 ]] \
   || fail "cpu quota: a stage other than newset carries one: $(grep -- '--unit=pokoin-daily-' "$log" | grep -c -- '-p MemorySwapMax=0 -- ') of 10"
 grep -q 'CPUQuota' "$log" && fail "cpu quota: CPUQuota reached a run that never opted in"
+# 25j. The night's card cut comes from the environment like every other mark of the stage:
+#      POKOIN_NEWSET_LIMIT=5 reaches the command line between --device and --skip-layout, and the
+#      layout script is left out just the same.
+: >"$log"
+env "${scoped[@]}" "${newset_env[@]}" POKOIN_NEWSET_STAGE=on POKOIN_NEWSET_LIMIT=5 \
+  bash "$runner" >/dev/null 2>&1 || true
+newset_line="$(grep -- '--unit=pokoin-daily-newset-[0-9]\{8\}T[0-9]\{6\}Z ' "$log" || true)"
+[[ "$newset_line" == *"--device cpu --limit 5 --skip-layout --apply"* ]] \
+  || fail "newset limit: the cut does not reach the command line: $newset_line"
 
 echo "run-all-cardtrader-daily: ok"
