@@ -3,7 +3,7 @@
 const fs=require('node:fs'), path=require('node:path'), cp=require('node:child_process'), readline=require('node:readline');
 const sibling='/home/nez/Projects/Startup/Pokoin/cardvault/pokemon_card_vault';
 const importer=require(sibling+'/scripts/cardtrader-multigame-import.js');
-const {drift,coverage,readRawRows}=require('./catalogue-import-check.cjs');
+const {drift,gameExports,coverage,readRawRows}=require('./catalogue-import-check.cjs');
 const {Pool}=require(sibling+'/node_modules/pg');
 const apply=process.argv.includes('--apply');
 const root=process.env.POKOIN_CATALOG_RUN_ROOT||'/home/nez/data/pokoin-catalog-refresh/'+new Date().toISOString().slice(0,10);
@@ -64,26 +64,23 @@ async function project(pool,target,categories){
  // Every game: a set without a count row has no set page and is missing from the set index.
  await pool.query('select refresh_marketplace_set_catalog_counts()');
 }
-// The exports this run already fetched, from its own cache: the check makes no
-// CardTrader request of its own.
-async function cachedExports(){
- const prefix='/blueprints/export', exports=[];
+// The exports this run already fetched for this game, from its own cache: the check
+// makes no CardTrader request of its own. The cache is shared by the whole run, so
+// gameExports keeps only the expansions of the game being reported.
+async function cachedExports(ids){
+ const entries=[];
  for(const [key,promise] of cache){
-  if(!key.startsWith(prefix))continue;
-  const expansion=JSON.parse(key.slice(prefix.length)).expansion_id;
-  for(const row of await promise){
-   // The export can leave expansion_id out; the cache key names the expansion it came from.
-   if(row.expansion_id==null&&expansion!=null)row.expansion_id=expansion;
-   exports.push(row);
-  }
+  if(!key.startsWith('/blueprints/export'))continue;
+  entries.push([key,await promise]);
  }
- return exports;
+ return gameExports(entries,ids);
 }
 // Read-only and never fatal: a failed check leaves the import result and the exit code alone.
 async function importCheck(pool,schema,table,dry){
  try{
-  const names=Object.fromEntries((dry.expansionProgress||[]).map(p=>[String(p.expansion_id),p.expansion_name]));
-  return {drift:drift(await cachedExports(),await readRawRows(pool,schema,table),names),
+  const progress=dry.expansionProgress||[];
+  const names=Object.fromEntries(progress.map(p=>[String(p.expansion_id),p.expansion_name]));
+  return {drift:drift(await cachedExports(progress.map(p=>p.expansion_id)),await readRawRows(pool,schema,table),names),
    coverage:await coverage(pool,{schema,table})};
  }catch(e){return {error:e.message};}
 }
