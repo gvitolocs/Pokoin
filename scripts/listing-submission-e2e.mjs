@@ -652,8 +652,8 @@ async function main() {
       assert.equal(await textOf(page, '#listing-drawer-title'), CARD.name, 'the editor is on the card of that listing');
       assert.equal(digits(await page.locator('.listing-drawer label.sell-field.price input').inputValue()), digits(PRICE_C),
         `the editor holds the price of the first press (${storedPkn}), not the one that was refused`);
-      await page.waitForSelector(`.inv-tile[data-listing-id="${listingId}"]`, { timeout: 20_000 });
-      assert.equal(digits(await textOf(page, `.inv-tile[data-listing-id="${listingId}"] .inv-price`)), digits(PRICE_C),
+      await page.waitForSelector(`.inv-row[data-listing-id="${listingId}"]`, { timeout: 20_000 });
+      assert.equal(digits(await textOf(page, `.inv-row[data-listing-id="${listingId}"] .inv-price`)), digits(PRICE_C),
         'the board row beside it is the same listing');
       const drawer = flatten(await page.locator('.listing-drawer').textContent().catch(() => ''));
       assert.ok(!drawer.includes(OTHER.name), 'not another listing of the seller');
