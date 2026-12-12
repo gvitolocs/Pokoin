@@ -24,6 +24,7 @@ import {
   soldGraphScale,
   soldGraphSpansYears,
   soldGraphTailBridge,
+  soldGraphTipBox,
   soldGraphTipMods,
   soldGraphTone,
   soldGraphY,
@@ -156,6 +157,7 @@ function SoldGraphFilters(props) {
 export default function SoldPriceGraph(props) {
   let wrap;
   let legendEl;
+  let tipEl;
   let touchPointerActive = false;
   let pointerStart = null;
   const [size, setSize] = createSignal(null);
@@ -455,11 +457,6 @@ export default function SoldPriceGraph(props) {
     return geo && day ? (geo.atDay.get(day) || []) : [];
   };
   const tipMods = () => (activePt() ? soldGraphTipMods(activePt()[0], activePt()[1], plot().width, plot().pad) : []);
-  const tipSide = () => {
-    const geo = plot();
-    const mark = hoverMark();
-    return geo && mark && mark.x > geo.width / 2 ? 'is-end' : 'is-start';
-  };
   const formatValue = (pkn) => ((props.formatPrice ? props.formatPrice(pkn) : formatPkn(pkn)) || '0 PKN');
   // The rows can round the PKN amount themselves (props.formatRowPrice); the
   // visitor-currency part is whatever the desk's own formatter says.
@@ -525,6 +522,31 @@ export default function SoldPriceGraph(props) {
       bounds: bounds(),
     });
   });
+  // The rows box is as wide as the row that needs the most room, and that is only known
+  // once the rows are laid out: measure the box and place it from the number, so the
+  // space beside the guide decides neither its width nor — where the content is wider
+  // than it — its place. The cap the box is measured under (--sold-graph-tip-span, set
+  // with it) comes from the plot and never from this number, so a day with longer prices
+  // is not left narrowed by the shorter one before it.
+  const [tipWidth, setTipWidth] = createSignal(0);
+  const tipBox = createMemo(() => soldGraphTipBox({
+    x: guideX(),
+    width: plot()?.width,
+    tipWidth: tipWidth(),
+    pad: plot()?.pad,
+  }));
+  const tipSide = () => (tipBox()?.side === 'is-end' ? 'is-end' : 'is-start');
+  createEffect(
+    () => ({ guide: guideX(), rows: tipRows(), span: plot()?.plotW }),
+    ({ guide, rows, span }) => {
+      // span is the CSS cap the box is measured under: a panel that changed width
+      // changes what the box fits, so it belongs with the row content here.
+      if (guide == null || !rows.rows.length || span == null || !tipEl?.isConnected) return undefined;
+      const measured = tipEl.getBoundingClientRect().width;
+      setTipWidth((prev) => (prev === measured ? prev : measured));
+      return undefined;
+    },
+  );
 
   onSettled(() => {
     if (!wrap) return undefined;
@@ -859,14 +881,17 @@ export default function SoldPriceGraph(props) {
               </Show>
             </Show>
             {/* Several lines: the day, and one row for each of them. The box sits at
-                the top of the plot, on the free side of the guide. */}
+                the top of the plot, on the free side of the guide, as wide as its rows
+                and kept inside the plot box the two axis labels stand on. */}
             <Show when={compareLines() && hoverDay()}>
               {(day) => (
                 <div
+                  ref={(el) => { tipEl = el; }}
                   class={['sold-graph-tip', 'is-rows', tipSide()]}
                   style={{
-                    left: `${((guideX() || 0) / geo().width) * 100}%`,
+                    left: `${tipBox()?.left || 0}px`,
                     top: `${(geo().pad.t / geo().height) * 100}%`,
+                    '--sold-graph-tip-span': `${geo().plotW}px`,
                   }}
                   role="status"
                 >
