@@ -110,13 +110,55 @@ Weekly refresh: `pokoin-site-map-refresh.timer` (systemd user unit on nezopt,
 Mondays 04:30 UTC) runs `scripts/refresh-site-map.sh` inside its own Paseo
 worktree (`~/.paseo/worktrees/2n15xc8c/site-map-refresh`, used by nothing
 else). It checks out `origin/main`, rebuilds `site-map.json` and
-`site-map-images.json`, and only when either file changed commits both, pushes
-to `main`, uploads with `scripts/publish-web.sh`, smoke-checks the version
-preview (`/`, `/marketplace`, `/sitemap`, `/market/data/site-map.json`), then
-promotes that version. A failed preview check leaves the version unpromoted and
-the unit fails (OnFailure alert). The builder leaves the files alone when only
-the date would change, so quiet weeks publish nothing. Log:
-`journalctl --user -u pokoin-site-map-refresh`.
+`site-map-images.json`, and only when either file changed commits both, pushes a
+`site-map-refresh/<timestamp>` branch and opens a pull request against `main`.
+
+Before it merges it waits for each of the four required checks — `rust-gate`,
+`repo-gate`, `secret-gate`, `js-gate` — to report success on that pull request by
+name: a check GitHub has not created yet (the two that wait for other jobs appear
+late) is waited for, and one that failed, was cancelled or was skipped stops the
+job and leaves the pull request open. That wait carries a limit of its own, ten
+minutes counted from the moment it starts and not from the start of the run. It
+waits out any deploy or publish already running, and makes no merge attempt later
+than 12 minutes into the run: the deadline is looked at before the waits and
+before every attempt, the retries included, so a run that spent its time waiting
+stops there with the pull request open. It then squash-merges with no admin rights
+(three more tries when GitHub refuses it although the four are green).
+
+Before it publishes it asks three questions and publishes nothing unless all three
+agree: `origin/main` is still the merge commit; the version with traffic now is
+known, together with the commit it was built from; and between that commit and the
+merge commit only the two site map files differ, or files of a folder the website
+build reads nothing from (`docs`, `bench`, `brand`, `specs`, `pokoin-rust`,
+`tools`, `deploy`, `.github`, `.githooks`). The comparison names both sides of a
+move, so a file that left a folder the build reads is still reported when git
+would call it a rename into a blind one. Two of those answers leave the merge
+in place and the run succeeding — main has moved on, and main also holds other
+website changes — and in both the new site map goes out with the next website
+deploy.
+
+Before it uploads it reads the site map of the merge commit as the bytes of its own
+blob, so a run that cannot read it uploads nothing. It then uploads with
+`scripts/publish-web.sh`, whose own wait for the merge commit's checks is capped at
+what is left of the run's 22-minute promote deadline, smoke-checks the version
+preview (`/`, `/marketplace`, `/sitemap`, `/market/data/site-map.json`), looks once
+more at `origin/main` and at the version with traffic, and only then promotes. A
+promote that fails is not taken for a version that stayed down: what has traffic is
+read, and the live look below goes on only when the new version has it; otherwise
+the run fails and names the version that is up.
+
+Afterwards it asks the live site for the same four paths, five looks ten seconds
+apart, and `/market/data/site-map.json` has to be the merge commit's own file; when
+it is not, the version with traffic is read once more and goes back only while it is
+still the one this run promoted. Going back may not replace somebody else's
+version: when another one has traffic, or none can be read, nothing is promoted,
+that version and the command are named, and the run fails either way (OnFailure
+alert). A failed preview check leaves the version unpromoted. The builder leaves
+the files alone when only the date would change, so quiet weeks publish nothing.
+Log: `journalctl --user -u pokoin-site-map-refresh`, plus the job's own copy of
+the run in `~/.local/state/pokoin-site-map/site-map-refresh-<UTC start time>.log`,
+the newest twelve kept; every message the job makes is in that file with its UTC
+time in front of it, while what a command answered is in it as it came.
 
 Site map v2: **Market** view colours card stars by the cheapest listed PKN
 (`cheapest_homepage_cache_blueprint`, quintile ramp, snapshot date in the
