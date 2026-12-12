@@ -873,7 +873,7 @@ async fn execute(options: &Options, summary: &mut Summary) -> Vec<String> {
     match step_worklist_layout(options, &mut db).await {
         Ok(cards) => {
             summary.layout_cards = Some(cards);
-            if let Err(error) = layout_stage(options, cards) {
+            if let Some(error) = layout_stage(options, cards) {
                 died(summary, &mut failures, STEP_LAYOUT, error);
             }
         }
