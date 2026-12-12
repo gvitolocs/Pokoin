@@ -100,6 +100,36 @@ test('Try again asks once more and the quote is back', () => {
   assert.equal(report.retryError, '');
 });
 
+test('a refused card payment asks once more and keeps the quote on the page', () => {
+  assert.equal(report.refuseChanged, 1);
+  assert.equal(report.refuseKept, true);
+  assert.equal(report.refuseQuiet, 0);
+});
+
+test('a pkn_paused refusal drops the quote and asks once more', () => {
+  assert.equal(report.pausedDropped, null);
+  assert.equal(report.pausedAsks, 1);
+});
+
+test('a network error, a 401 and a 503 ask nothing', () => {
+  assert.equal(report.refuseNothing, 0);
+  assert.equal(report.refuseNothingQuote, true);
+});
+
+test('only a status the server wrote between 400 and 499, and not 401, asks again', () => {
+  assert.deepEqual(report.refusalDecision, {
+    400: true,
+    401: false,
+    409: true,
+    422: true,
+    499: true,
+    500: false,
+    503: false,
+    network: false,
+    nothing: false,
+  });
+});
+
 test('an answer naming another country for the seller changes the request once', () => {
   assert.equal(report.originsTotal, 2);
   assert.equal(report.originsQuiet, 0);
@@ -120,11 +150,18 @@ test('the wiring the page had asks over and over while it is quiet', () => {
 });
 
 test('checkout asks through lib/checkout-quote.js and retries from the shipping panel', () => {
-  assert.match(checkout, /import \{ createCheckoutQuote \} from '\.\.\/lib\/checkout-quote\.js';/);
+  assert.match(checkout, /import \{ createCheckoutQuote, refusalAsksAgain \} from '\.\.\/lib\/checkout-quote\.js';/);
   assert.match(checkout, /ask: async \(request\) => quoteMarketplaceCheckout\(request, await getBearer\(\)\),/);
-  // The refused card payment drops the quote and asks for a new round.
-  assert.match(checkout, /setQuote\(quoteAfterCardPause\(\{ paused, quote: quote\(\) \}\)\);\s*\n\s*askAgain\(\);/);
+  // The refused card payment asks for a new round, and only the pause drops the quote.
+  assert.match(checkout, /if \(refusalAsksAgain\(err\)\) \{\s*\n\s*setQuote\(quoteAfterCardPause\(\{ paused, quote: quote\(\) \}\)\);\s*\n\s*askAgain\(\);\s*\n\s*\}/);
   assert.match(checkout, /<button class="btn ghost" type="button" onClick=\{\(\) => askAgain\(\)\}>\s*\n\s*Try again/);
+});
+
+test('the quote body waits for the addresses before it reads the rest of the page', () => {
+  const body = checkout.slice(checkout.indexOf('body: () => {'));
+  const guard = body.slice(0, body.indexOf('return null;'));
+  // The addresses gate stays first: it starts false and ends the pass before the page's later values exist.
+  assert.match(guard, /if \(!addressesLoaded\(\) \|\| /);
 });
 
 test('checkout re-asks an old quote when the tab comes back', () => {

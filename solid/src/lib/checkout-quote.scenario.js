@@ -5,7 +5,8 @@
 // condition, where Solid's effects do run, and prints one line of JSON.
 import { mock } from 'node:test';
 import { createEffect, createMemo, createRoot, createSignal, flush } from 'solid-js';
-import { createCheckoutQuote } from './checkout-quote.js';
+import { createCheckoutQuote, refusalAsksAgain } from './checkout-quote.js';
+import { quoteAfterCardPause } from './pkn-pause-flow.js';
 import {
   checkoutParcelShipping,
   checkoutRequestBody,
@@ -191,6 +192,17 @@ function wiredBefore() {
 
     return { asks, setLoaded, quote };
   });
+}
+
+/**
+ * What Checkout.jsx's placeStripe does with a refused payment, as far as the rails
+ * go: on every 4xx but a 401, drop the quote only for pkn_paused and ask once.
+ */
+function refuse(p, err) {
+  if (!refusalAsksAgain(err)) return;
+  const paused = err?.body?.code === 'pkn_paused';
+  p.setQuote(quoteAfterCardPause({ paused, quote: p.quote() }));
+  p.askAgain();
 }
 
 const report = {};
@@ -439,6 +451,69 @@ const report = {};
   await quiet(6000);
   report.freshError = p.asks.length - before;
 }
+
+// 16. The server refuses the card payment with a 409: the quote on the page stays
+//     while the new one is on its way, one request goes out, then quiet.
+{
+  const p = wired();
+  p.setLoaded(true);
+  await drain();
+  await quiet(6000);
+  const before = p.asks.length;
+  refuse(p, { status: 409, message: 'Listing price changed. Refresh your cart.' });
+  await drain();
+  report.refuseKept = Boolean(p.quote());
+  await quiet(6000);
+  report.refuseChanged = p.asks.length - before;
+  const after = p.asks.length;
+  await quiet(6000);
+  report.refuseQuiet = p.asks.length - after;
+}
+
+// 17. The refusal is the purchases pause: the discounted quote goes with it and
+//     one more request goes out.
+{
+  const p = wired();
+  p.setLoaded(true);
+  await drain();
+  await quiet(6000);
+  const before = p.asks.length;
+  refuse(p, { status: 409, body: { code: 'pkn_paused' }, message: 'Purchases are paused.' });
+  await drain();
+  report.pausedDropped = p.quote();
+  await quiet(6000);
+  report.pausedAsks = p.asks.length - before;
+}
+
+// 18. A network error, a 401 and a 503 are not the server refusing this order:
+//     no request goes out for any of them.
+{
+  const p = wired();
+  p.setLoaded(true);
+  await drain();
+  await quiet(6000);
+  const before = p.asks.length;
+  refuse(p, new TypeError('Failed to fetch'));
+  refuse(p, { status: 401, message: 'Your card was declined.' });
+  refuse(p, { status: 503, message: 'Gateway timeout.' });
+  await drain();
+  await quiet(6000);
+  report.refuseNothing = p.asks.length - before;
+  report.refuseNothingQuote = Boolean(p.quote());
+}
+
+// 19. The decision itself, over the statuses the rails can carry.
+report.refusalDecision = {
+  '400': refusalAsksAgain({ status: 400 }),
+  '401': refusalAsksAgain({ status: 401 }),
+  '409': refusalAsksAgain({ status: 409, body: { code: 'pkn_paused' } }),
+  '422': refusalAsksAgain({ status: 422 }),
+  '499': refusalAsksAgain({ status: 499 }),
+  '500': refusalAsksAgain({ status: 500 }),
+  '503': refusalAsksAgain({ status: 503 }),
+  network: refusalAsksAgain(new TypeError('Failed to fetch')),
+  nothing: refusalAsksAgain(undefined),
+};
 
 // The counter check: the wiring the page had, over the same six quiet seconds.
 {

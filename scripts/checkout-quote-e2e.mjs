@@ -8,8 +8,9 @@
 // POST /api/marketplace-checkout-quote, counting every quote request and keeping its body.
 // The page asks once for the first price and then only for a chosen address, a ticked
 // balance box, a refused quote, a "Try again" press, a refused card payment or a tab
-// that comes back to a quote older than five minutes — and a 409 pkn_paused on the
-// Stripe session re-prices without anything ever reaching Stripe.
+// that comes back to a quote older than five minutes — and a 409 on the Stripe session
+// re-prices once without anything ever reaching Stripe, whether it is the purchases
+// pause or a changed listing price.
 //
 // Start it (this script starts Vite and its own throwaway API; nothing else has to run):
 //   node scripts/checkout-quote-e2e.mjs
@@ -59,6 +60,10 @@ const SESSION_PATH = '/api/create-order-checkout-session';
 // quote with: a step passes when the page shows exactly these.
 const PKN_PAUSED = 'PKN payment is paused at the moment; card payment works.';
 const QUOTE_REFUSED = 'The shipping lane is closed at the moment.';
+// The text orders.rs writes when the listing price moved, and the clause
+// market/src/checkout-model.js adds to any 409 the session route answers with.
+const PRICE_CHANGED = 'Listing price changed. Refresh your cart.';
+const SESSION_REFUSED = `${PRICE_CHANGED} Refresh the card in your cart and try again — nothing was charged.`;
 
 // Two saved addresses, both mailed to Denmark: the seller ships from Italy and IT → DK is
 // a lane the rate table knows (market/src/shipping-rates.json, it-dk-small), so only the
@@ -222,6 +227,9 @@ function createApi() {
   const quotes = [];
   const sessions = [];
   let refuseNextQuote = false;
+  // Set once by a step: the next session is refused with a changed listing price,
+  // which is not the pause and leaves the purchases open.
+  let refuseNextSession = false;
   // Set once this stand-in has refused a session with pkn_paused: its quotes then offer
   // no PKN discount, as the real server does while purchases are paused.
   let purchasesPaused = false;
@@ -252,7 +260,8 @@ function createApi() {
       if (route === ADDRESSES_PATH) return send(200, { addresses: ADDRESSES });
       // One path, told apart by its `sellers` query. The pause is answered as
       // market/src/pkn-pause.js reads it and stays off: the pause reaches the page
-      // only through step 6's refusal, so no step before it is about a paused account.
+      // only through the refusal that pauses purchases, so no step before it is
+      // about a paused account.
       if (route === SETTINGS_PATH) {
         if (url.searchParams.has('sellers')) return send(200, { pknRefused: [] });
         return send(200, { pknPaused: { purchases: false, payouts: false, topUps: false } });
@@ -268,6 +277,10 @@ function createApi() {
       }
       if (route === SESSION_PATH && req.method === 'POST') {
         sessions.push(body());
+        if (refuseNextSession) {
+          refuseNextSession = false;
+          return send(409, { error: PRICE_CHANGED });
+        }
         purchasesPaused = true;
         return send(409, { code: 'pkn_paused', error: PKN_PAUSED });
       }
@@ -300,6 +313,7 @@ function createApi() {
     sessions,
     others,
     refuseNextQuote: () => { refuseNextQuote = true; },
+    refuseNextSession: () => { refuseNextSession = true; },
     listen: (port) => new Promise((resolve) => server.listen(port, '127.0.0.1', resolve)),
     waitForQuotes: (count) => waitFor(count, quotes),
     waitForSessions: (count) => waitFor(count, sessions),
@@ -550,10 +564,30 @@ async function main() {
       await shot(page, '05-try-again');
     });
 
+    await step('a 409 on the session asks once more and leaves its message on the page', async () => {
+      const before = api.quotes.length;
+      api.refuseNextSession();
+      await payButton(page).click();
+      assert.ok(await api.waitForSessions(1), `the Stripe session was never asked (${api.sessions.length})`);
+      await expectAlert(page, SESSION_REFUSED, 'the page after the refused session');
+      assert.ok(await api.waitForQuotes(before + 1), `the refusal asked for no new quote (${api.quotes.length})`);
+      // This refusal is not the pause, so the quote on the page stays while the new
+      // one is on its way.
+      const total = await waitForFeeLine(page, 'Total');
+      assert.equal(total, pricedTotal, 'the total went with the refusal');
+      const after = api.quotes.length;
+      await sleep(2000);
+      assert.equal(api.quotes.length, after, 'two quiet seconds asked again');
+      const shown = await alertTexts(page);
+      assert.ok(shown.includes(SESSION_REFUSED), `the message left the page: ${shown.join(' / ') || '(no alert)'}`);
+      assert.equal(await payButton(page).isDisabled(), false, 'the pay button cannot be pressed again');
+      await shot(page, '06-price-changed');
+    });
+
     await step('a refused card payment asks once more and never reaches Stripe', async () => {
       const before = api.quotes.length;
       await payButton(page).click();
-      assert.ok(await api.waitForSessions(1), `the Stripe session was never asked (${api.sessions.length})`);
+      assert.ok(await api.waitForSessions(2), `the Stripe session was never asked (${api.sessions.length})`);
       await expectAlert(page, PKN_PAUSED, 'the page after the refusal');
       assert.ok(await api.waitForQuotes(before + 1), `the refusal asked for no new quote (${api.quotes.length})`);
       const total = await waitForFeeLine(page, 'Total');
@@ -566,13 +600,13 @@ async function main() {
       const after = api.quotes.length;
       await sleep(2000);
       assert.equal(api.quotes.length, after, 'two quiet seconds asked again');
-      assert.equal(api.sessions.length, 1, 'the Stripe session was asked more than once');
+      assert.equal(api.sessions.length, 2, 'the Stripe session was asked more than once');
       assert.ok(
         page.url().startsWith(`http://127.0.0.1:${vitePort}`),
         `the page left for ${page.url()}`,
       );
       assert.deepEqual(pageErrors, [], 'the page threw while it paid');
-      await shot(page, '06-card-refused');
+      await shot(page, '07-card-refused');
     });
 
     // Six minutes in the background and back to the foreground: one more request.
@@ -600,7 +634,7 @@ async function main() {
       await sleep(1000);
       assert.equal(api.quotes.length, after, 'five quiet seconds asked again');
       assert.deepEqual(pageErrors, [], 'the page threw while it came back');
-      await shot(page, '07-back-in-the-foreground');
+      await shot(page, '08-back-in-the-foreground');
     });
   } finally {
     await browser.close().catch(() => {});

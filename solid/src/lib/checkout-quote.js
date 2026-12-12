@@ -3,6 +3,16 @@ import { createEffect, createMemo, createSignal, untrack } from 'solid-js';
 const NO_ROUTE = 'Shipping is not available for this route.';
 
 /**
+ * Whether a refused card payment asks for one new quote: every status the server
+ * wrote between 400 and 499, except a 401. A gateway answer, a 5xx and a network
+ * error (which carries no status) are not the server refusing this order.
+ */
+export function refusalAsksAgain(err) {
+  const status = Number(err?.status);
+  return Number.isInteger(status) && status >= 400 && status <= 499 && status !== 401;
+}
+
+/**
  * The checkout's server quote. One request per change of the request, of the
  * purchases pause or of the round: the memo's string is the guard, and an
  * unchanged string never runs the effect again, so an answer that leaves the

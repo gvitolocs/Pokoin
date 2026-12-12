@@ -1,6 +1,6 @@
 import { createEffect, createMemo, createSignal, For, Match, onSettled, Show, Switch, untrack } from 'solid-js';
 import { useLocation, useSearchParams } from '@solidjs/router';
-import { createCheckoutQuote } from '../lib/checkout-quote.js';
+import { createCheckoutQuote, refusalAsksAgain } from '../lib/checkout-quote.js';
 import { useGameNavigate } from '../lib/game-navigate.js';
 import { digitalOnly, quoteAfterCardPause } from '../lib/pkn-pause-flow.js';
 import {
@@ -467,10 +467,10 @@ function CheckoutDesk() {
         code: String(err?.body?.code || err?.code || 'checkout_failed'),
       });
       const paused = err?.body?.code === 'pkn_paused';
-      if (paused) {
-        setPknPause((current) => ({ ...(current || {}), purchases: true }));
-        // The old total carried the PKN discount: the buyer cannot pay on it.
-        // The quote goes, and a new round asks for one without the discount.
+      if (paused) setPknPause((current) => ({ ...(current || {}), purchases: true }));
+      // Every 4xx but a 401 asks for one new quote; a paused refusal's discounted total
+      // goes with it, another refusal keeps the quote on the page until the new one lands.
+      if (refusalAsksAgain(err)) {
         setQuote(quoteAfterCardPause({ paused, quote: quote() }));
         askAgain();
       }
