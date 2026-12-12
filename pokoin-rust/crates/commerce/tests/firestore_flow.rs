@@ -5200,11 +5200,14 @@ async fn a_repeated_order_gets_its_first_answer_while_purchases_are_paused() {
     })
     .await;
     let saved = json!({ "orderId": "order-repeat-1", "status": "paid", "totalPkn": 500 });
-    assert!(
-        store::claim_idempotency(&firestore, "order:buyer-1:repeat-c1", Some("buyer-1"), &saved)
-            .await
-            .unwrap()
-    );
+    assert!(store::claim_idempotency(
+        &firestore,
+        "order:buyer-1:repeat-c1",
+        Some("buyer-1"),
+        &saved
+    )
+    .await
+    .unwrap());
     let before = store_snapshot(&mock);
     let app = pokoin_commerce::router(state);
     let (status, body) = call(
@@ -5254,7 +5257,10 @@ async fn a_card_checkout_that_asks_for_the_pkn_discount_is_refused_while_purchas
         "unitPricePkn": 500,
     }]);
     // Both discount asks are refused with the same code and message.
-    for extra in [json!({ "usePknDiscount": true }), json!({ "pknDiscount": 500 })] {
+    for extra in [
+        json!({ "usePknDiscount": true }),
+        json!({ "pknDiscount": 500 }),
+    ] {
         let mut payload = json!({ "items": items.clone() });
         for (key, value) in extra.as_object().unwrap() {
             payload[key] = value.clone();
@@ -5333,7 +5339,8 @@ async fn the_checkout_quote_answers_with_no_discount_while_purchases_are_paused(
         for (key, value) in extra.as_object().unwrap() {
             body[key] = value.clone();
         }
-        let (status, quote) = call(&app, "POST", "/api/marketplace-checkout-quote", Some(body)).await;
+        let (status, quote) =
+            call(&app, "POST", "/api/marketplace-checkout-quote", Some(body)).await;
         assert_eq!(status, StatusCode::OK, "{quote}");
         assert_eq!(quote["pknVoucher"]["pkn"], json!(0), "{quote}");
         assert_eq!(quote["pknDiscount"]["applied"], json!(false), "{quote}");
@@ -5463,10 +5470,7 @@ async fn a_paid_webhook_still_consumes_the_discount_held_before_the_pause() {
 async fn the_seller_settings_answer_carries_the_pause_switches() {
     let pause = json!({ "purchases": true, "payouts": false, "topUps": false });
     let open = json!({ "purchases": false, "payouts": false, "topUps": false });
-    for (purchases, expected) in [
-        (PknSwitch::Open, open.clone()),
-        (PknSwitch::Paused, pause),
-    ] {
+    for (purchases, expected) in [(PknSwitch::Open, open.clone()), (PknSwitch::Paused, pause)] {
         let (app, firestore) = harness_with_store(move |config| {
             config.pkn_purchases = purchases;
         })

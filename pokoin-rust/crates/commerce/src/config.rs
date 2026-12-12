@@ -278,13 +278,34 @@ mod tests {
     #[test]
     fn the_pkn_switches_parse_trimmed_case_insensitively_and_count_typos_as_paused() {
         for name in ["PKN_PURCHASES", "PKN_PAYOUTS", "PKN_TOP_UPS"] {
-            assert!(!pkn_switch_from(name, None).is_paused(), "{name} missing is open");
-            assert!(!pkn_switch_from(name, Some("")).is_paused(), "{name} empty is open");
-            assert!(!pkn_switch_from(name, Some("open")).is_paused(), "{name} open");
-            assert!(!pkn_switch_from(name, Some(" OPEN ")).is_paused(), "{name} trimmed open");
-            assert!(pkn_switch_from(name, Some("paused")).is_paused(), "{name} paused");
-            assert!(pkn_switch_from(name, Some(" PAUSED ")).is_paused(), "{name} trimmed paused");
-            assert!(pkn_switch_from(name, Some("ture")).is_paused(), "{name} a typo counts as paused");
+            assert!(
+                !pkn_switch_from(name, None).is_paused(),
+                "{name} missing is open"
+            );
+            assert!(
+                !pkn_switch_from(name, Some("")).is_paused(),
+                "{name} empty is open"
+            );
+            assert!(
+                !pkn_switch_from(name, Some("open")).is_paused(),
+                "{name} open"
+            );
+            assert!(
+                !pkn_switch_from(name, Some(" OPEN ")).is_paused(),
+                "{name} trimmed open"
+            );
+            assert!(
+                pkn_switch_from(name, Some("paused")).is_paused(),
+                "{name} paused"
+            );
+            assert!(
+                pkn_switch_from(name, Some(" PAUSED ")).is_paused(),
+                "{name} trimmed paused"
+            );
+            assert!(
+                pkn_switch_from(name, Some("ture")).is_paused(),
+                "{name} a typo counts as paused"
+            );
         }
     }
 
