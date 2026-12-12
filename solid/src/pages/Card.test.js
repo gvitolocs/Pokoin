@@ -312,10 +312,12 @@ test('the two listing cells are the third desk row, capped by the viewport and w
   // The visitor's own offer is deleted with the red cross in its row.
   assert.match(cells, /class="deal-offer-cancel"[\s\S]*onClick=\{\(\) => cancelOffer\(row\.best_order_id\)\}/);
   assert.match(cells, /props\.buy\.pickSell\(sellTarget\(row\)\)/);
-  // Never an empty hole: no offers is one line that opens the Define offer popup.
-  // With no buyer's offer the cell names Pokoin's starting offer and lets the seller sell into it.
-  assert.match(cells, /Pokoin buys it for \$\{offerPriceLabel\(HOUSE_OFFER_PKN, buyerCurrency\(props\.pinned\) \|\| 'PKN'\)\}/);
-  assert.match(cells, /props\.buy\.pickSell\(sellTarget\(\{ house: true \}, \{ condition: props\.condition, language: props\.language \}\)\)\}>/);
+  // PH-C072: no offers is one line that says there are none and opens the Define
+  // offer popup. The cell names no price and no Sell there: Pokoin's starting
+  // offer is not a buyer, so the desk never claims the card is bought.
+  assert.match(cells, /No buy offers yet\./);
+  assert.doesNotMatch(cells, /Pokoin buys/);
+  assert.doesNotMatch(cells, /HOUSE_OFFER_PKN|sellTarget\(\{ house: true \}/);
   assert.match(page, /if \(!row\) return withHouseOffer\(null\);/);
   const bar = fs.readFileSync(new URL('../components/desk/OfferBar.jsx', import.meta.url), 'utf8');
   // Selling is not a popup setting: no house-only form, no direct house sale here.
@@ -324,7 +326,7 @@ test('the two listing cells are the third desk row, capped by the viewport and w
   assert.match(cells, /props\.buy\.askOffer\(\)/);
   // The cell is on the page from the first paint. Since CARD-01 P4 the book it
   // paints into is never nothing — an unknown book is an empty one, and the
-  // empty branch names Pokoin's own starting offer — so the three-slot skeleton
+  // empty branch says nobody has offered — so the three-slot skeleton
   // below is the fallback for a book that is not a row list at all.
   assert.match(cells, /<Show\s+when=\{Array\.isArray\(book\(\)\)\}\s+fallback=\{\(/);
   assert.match(cells, /class="panel desk-cell cell-offers is-loading"[\s\S]*class="cell-rows cell-skel"/);

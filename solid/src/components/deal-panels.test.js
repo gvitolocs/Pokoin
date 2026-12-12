@@ -13,14 +13,19 @@ const css = read('../../../market/src/styles.css');
  * `marketplace-buy-orders` answer arrives — and the row it later gives up to a
  * real offer must cost the same, or the pair moves (P3).
  */
-test('the Buy offers cell paints Pokoin line with nothing known about the book', () => {
+test('the Buy offers cell names no buyer with nothing known about the book', () => {
   // The gate is the row list, which `createBuyBook` seeds to `[]` on a card this
   // device has never seen: `known()` is false here and the line is still there.
   assert.match(cells, /<Show\s+when=\{Array\.isArray\(book\(\)\)\}\s+fallback=\{\(/);
   assert.doesNotMatch(cells, /<Show\s+when=\{props\.buy\.known\(\)/);
   assert.match(cells, /when=\{rows\(\)\.length\}\s+fallback=\{\(\s*<p class="cell-empty">/);
-  assert.match(cells, /Pokoin buys it for \$\{offerPriceLabel\(HOUSE_OFFER_PKN, buyerCurrency\(props\.pinned\) \|\| 'PKN'\)\}/);
-  assert.match(cells, /sellTarget\(\{ house: true \}, \{ condition: props\.condition, language: props\.language \}\)/);
+  // PH-C072: with no buyer's offer the cell counts zero and says there are none.
+  // It shows no price, no Sell and no sentence about Pokoin buying the card.
+  assert.match(cells, /No buy offers yet\.\{' '\}\s*<button type="button" class="linkish" onClick=\{\(\) => props\.buy\.askOffer\(\)\}>\s*Make offer/);
+  assert.doesNotMatch(cells, /Pokoin buys/);
+  assert.doesNotMatch(cells, /HOUSE_OFFER_PKN|sellTarget\(\{ house: true \}/);
+  // The count stays: a card nobody offered for is counted as 0, not hidden.
+  assert.match(cells, /<span class="cell-count">\{dealBookCount\(rows\(\)\.length, total\(\)\)\}<\/span>/);
   assert.match(cells, /props\.buy\.askOffer\(\)/);
 });
 
@@ -32,8 +37,8 @@ test('a book read that failed says so in the cell and asks again', () => {
   assert.match(cells, /Buy offers unavailable\./);
   assert.match(cells, /data-testid="desk-buyoffers-retry"[\s\S]*?props\.buy\.reload\(\{ fresh: true \}\)/);
   assert.match(cells, /Try again/);
-  // The house line is the empty answer, not the failed one.
-  assert.match(cells, /fallback=\{\(\s*<>\n\s*\{\/\* Never an empty cell/);
+  // The no-offers line is the empty answer, not the failed one.
+  assert.match(cells, /fallback=\{\(\s*<>\n\s*\{\/\* Nobody has offered this card/);
 });
 
 test('one offer row replaces that line without changing the cell height', () => {
