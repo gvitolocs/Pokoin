@@ -21,7 +21,7 @@ use std::time::{Duration, Instant};
 use chrono::Utc;
 use serde_json::{json, Value};
 
-use crate::walk::cdp::{Cdp, Matcher};
+use crate::walk::cdp::{ids_agree, Cdp, LoadTarget, Matcher};
 use crate::walk::state::{
     fmt_time, parse_time, utc_day, Product, Time, STATUS_CHECK_PAGE, STATUS_ERROR,
     STATUS_NOT_FOUND, STATUS_NO_HISTORY, STATUS_OK, STATUS_REFUSED,
@@ -241,12 +241,21 @@ pub fn history_matcher(product: i64, range: &str) -> Matcher {
     })
 }
 
-/// The document's own response, which carries the status the walk classifies.
-pub fn document_matcher() -> Matcher {
-    Arc::new(|event: &Value| {
-        event["method"].as_str() == Some("Network.responseReceived")
-            && event["params"]["type"].as_str() == Some("Document")
-    })
+/// Item 5: the document the walk's own navigation brought back, and not the one an
+/// ad frame or an embed answered beside it. A frame's `Document` response is of the
+/// same type and arrives on the same load: its 403 would halt the walk over a page
+/// that answered fine, and its 200 would hide a refusal on the page itself.
+pub fn is_page_document(event: &Value, target: &LoadTarget) -> bool {
+    let params = &event["params"];
+    event["method"].as_str() == Some("Network.responseReceived")
+        && params["type"].as_str() == Some("Document")
+        && ids_agree(params, "loaderId", &target.loader_id)
+}
+
+/// Item 5: the document's own response, which carries the status the walk classifies.
+pub fn document_matcher(target: &LoadTarget) -> Matcher {
+    let target = target.clone();
+    Arc::new(move |event: &Value| is_page_document(event, &target))
 }
 
 fn response_status(event: &Value) -> Option<u16> {
@@ -542,17 +551,23 @@ fn finish(
 pub async fn visit(desk: &Desk<'_>, product: &Product, want_annual: bool) -> Visit {
     let started = Instant::now();
     let url = format!("{}/{}", PRODUCT_BASE, product.product_id);
-    if let Err(error) = desk.cdp.navigate(&url, desk.limits.load, desk.stop).await {
-        return closed(
-            desk,
-            product,
-            started,
-            Status::Error,
-            None,
-            format!("load: {error}"),
-        );
-    }
-    let documents = desk.cdp.events_now(document_matcher()).await;
+    // Item 5: the navigation says which frame and which loader it owns, and
+    // everything the walk reads off the page is limited to those. A `Page.navigate`
+    // that answers with an `errorText` never got a page, and that text is the note.
+    let target = match desk.cdp.navigate(&url, desk.limits.load, desk.stop).await {
+        Ok(target) => target,
+        Err(error) => {
+            return closed(
+                desk,
+                product,
+                started,
+                Status::Error,
+                None,
+                format!("load: {error}"),
+            )
+        }
+    };
+    let documents = desk.cdp.events_now(document_matcher(&target)).await;
     let document = documents.last().and_then(response_status);
     let title = desk
         .cdp
@@ -873,6 +888,63 @@ mod tests {
             662185,
             RANGE_ANNUAL
         ));
+    }
+
+    fn document_response(loader: &str, kind: &str, status: u16) -> Value {
+        json!({
+            "method": "Network.responseReceived",
+            "params": {
+                "requestId": format!("r-{loader}-{kind}"),
+                "loaderId": loader,
+                "type": kind,
+                "response": {
+                    "status": status,
+                    "url": "https://www.tcgplayer.com/product/662185",
+                },
+            }
+        })
+    }
+
+    #[test]
+    fn a_document_response_is_the_pages_own_and_not_a_frames() {
+        // Item 5: the walk navigated under loader L1. A frame on the page answers
+        // with a `Document` of its own under another loader, and reading it as the
+        // page's status is wrong in both directions.
+        let page = LoadTarget {
+            frame_id: "MAIN".to_string(),
+            loader_id: "L1".to_string(),
+        };
+        let refused = document_response("L1", "Document", 403);
+        let frame = document_response("L9", "Document", 200);
+        assert!(is_page_document(&refused, &page));
+        assert!(!is_page_document(&frame, &page));
+        // The page's own loader carries plenty that is not its document.
+        assert!(!is_page_document(
+            &document_response("L1", "XHR", 200),
+            &page
+        ));
+        assert!(!is_page_document(
+            &json!({"method": "Page.frameAttached", "params": {"loaderId": "L1", "type": "Document"}}),
+            &page
+        ));
+        assert_eq!(response_status(&refused), Some(403));
+        // A navigation that named no loader keeps reading the first document, which
+        // is what it can tell.
+        let open = LoadTarget {
+            frame_id: "MAIN".to_string(),
+            loader_id: String::new(),
+        };
+        assert!(is_page_document(&frame, &open));
+        // The queue pass takes the page's refusal and leaves the frame's 200 behind,
+        // so the frame neither hides it nor stands in for it.
+        let matcher = document_matcher(&page);
+        let taken: Vec<Value> = [frame, refused, document_response("L1", "Script", 200)]
+            .iter()
+            .filter(|event| matcher(event))
+            .cloned()
+            .collect();
+        assert_eq!(taken.len(), 1);
+        assert_eq!(taken.last().and_then(response_status), Some(403));
     }
 
     #[test]

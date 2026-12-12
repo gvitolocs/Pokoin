@@ -31,6 +31,40 @@ const POLL: Duration = Duration::from_millis(200);
 /// Chrome's DevTools HTTP endpoints answer on these hosts only.
 pub const LOOPBACK_HOSTS: [&str; 3] = ["127.0.0.1", "localhost", "::1"];
 
+/// Item 5: the navigation the walk waits on. `Page.navigate` names the frame it
+/// took and the loader it started, and a load or a document response belonging to
+/// anything else — an ad frame, an embed — is not the page's own answer.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct LoadTarget {
+    pub frame_id: String,
+    pub loader_id: String,
+}
+
+impl LoadTarget {
+    /// What `Page.navigate` answered. An answer that names nothing leaves the
+    /// matchers open rather than wait out every page for an id nobody gave.
+    pub fn of(navigation: &Value) -> LoadTarget {
+        LoadTarget {
+            frame_id: navigation["frameId"].as_str().unwrap_or("").to_string(),
+            loader_id: navigation["loaderId"].as_str().unwrap_or("").to_string(),
+        }
+    }
+}
+
+/// Item 5: does this event name the frame or loader the walk navigated to? An
+/// event that names none of the field at all cannot be ruled out — the documented
+/// `Page.loadEventFired` carries only a timestamp — and a target whose own id is
+/// empty says nothing about it.
+pub(crate) fn ids_agree(event: &Value, field: &str, want: &str) -> bool {
+    if want.is_empty() {
+        return true;
+    }
+    match event[field].as_str().filter(|value| !value.is_empty()) {
+        Some(given) => given == want,
+        None => true,
+    }
+}
+
 /// An event the session queue is asked to hand over.
 pub type Matcher = Arc<dyn Fn(&Value) -> bool + Send + Sync + 'static>;
 
@@ -169,6 +203,7 @@ enum Command {
         reply: oneshot::Sender<Result<Value, String>>,
     },
     WaitLoad {
+        target: LoadTarget,
         reply: oneshot::Sender<Result<(), String>>,
     },
     TakeEvents {
@@ -256,21 +291,39 @@ impl Cdp {
             .unwrap_or(Value::Null))
     }
 
+    /// Item 5: opens the url and hands back what the navigation says it owns, so
+    /// that what the caller reads afterwards can be pinned to this page and to
+    /// nothing else. A `Page.navigate` that answers with an `errorText` failed
+    /// before anything loaded, and that text is the whole reason.
     pub async fn navigate(
         &self,
         url: &str,
         load: Duration,
         stop: &AtomicBool,
-    ) -> anyhow::Result<()> {
+    ) -> anyhow::Result<LoadTarget> {
         self.clear_events().await?;
-        self.call("Page.navigate", json!({"url": url})).await?;
-        self.wait_for_load(load, stop).await
+        let response = self.call("Page.navigate", json!({"url": url})).await?;
+        let result = &response["result"];
+        if let Some(text) = result["errorText"].as_str().filter(|text| !text.is_empty()) {
+            return Err(anyhow::anyhow!("Page.navigate: {text}"));
+        }
+        let target = LoadTarget::of(result);
+        self.wait_for_load(load, stop, &target).await?;
+        Ok(target)
     }
 
-    pub async fn wait_for_load(&self, load: Duration, stop: &AtomicBool) -> anyhow::Result<()> {
+    pub async fn wait_for_load(
+        &self,
+        load: Duration,
+        stop: &AtomicBool,
+        target: &LoadTarget,
+    ) -> anyhow::Result<()> {
         let (reply_tx, mut reply_rx) = oneshot::channel();
         self.tx
-            .send(Command::WaitLoad { reply: reply_tx })
+            .send(Command::WaitLoad {
+                target: target.clone(),
+                reply: reply_tx,
+            })
             .map_err(|_| anyhow::anyhow!("browser connection closed"))?;
         let deadline = tokio::time::Instant::now() + load;
         if stop.load(Ordering::Relaxed) {
@@ -369,12 +422,28 @@ impl Cdp {
     }
 }
 
-fn is_load(event: &Value) -> bool {
+/// Item 5: is this the load of the page the walk navigated to? A frame — an ad, an
+/// embed — fires the very same events for itself, and its load used to end the
+/// walk's wait while the page was still coming, or a stale document of the main
+/// frame ended it for good.
+fn is_load(event: &Value, target: &LoadTarget) -> bool {
+    let params = &event["params"];
     match event["method"].as_str() {
-        Some("Page.loadEventFired") => true,
-        Some("Page.lifecycleEvent") => event["params"]["name"] == "load",
+        Some("Page.loadEventFired") => ids_agree(params, "frameId", &target.frame_id),
+        Some("Page.lifecycleEvent") => {
+            params["name"] == "load"
+                && ids_agree(params, "frameId", &target.frame_id)
+                && ids_agree(params, "loaderId", &target.loader_id)
+        }
         _ => false,
     }
+}
+
+/// Who is waiting for which navigation to load. The target travels with the waiter
+/// so that a frame's load cannot answer for the page.
+struct LoadWaiter {
+    target: LoadTarget,
+    reply: oneshot::Sender<Result<(), String>>,
 }
 
 async fn session(
@@ -386,7 +455,7 @@ async fn session(
     let (mut write, mut read) = stream.split();
     let mut pending: HashMap<u64, oneshot::Sender<Result<Value, String>>> = HashMap::new();
     let mut events: VecDeque<Value> = VecDeque::new();
-    let mut load_waiter: Option<oneshot::Sender<Result<(), String>>> = None;
+    let mut load_waiter: Option<LoadWaiter> = None;
     let mut next = 1u64;
     loop {
         tokio::select! {
@@ -395,12 +464,12 @@ async fn session(
                 let Some(command) = command else { break };
                 match command {
                     Command::ClearEvents => events.clear(),
-                    Command::WaitLoad { reply } => {
-                        if events.iter().any(is_load) {
-                            events.retain(|event| !is_load(event));
+                    Command::WaitLoad { target, reply } => {
+                        if events.iter().any(|event| is_load(event, &target)) {
+                            events.retain(|event| !is_load(event, &target));
                             let _ = reply.send(Ok(()));
-                        } else if let Some(previous) = load_waiter.replace(reply) {
-                            let _ = previous.send(Err("another load waiter took its place".to_string()));
+                        } else if let Some(previous) = load_waiter.replace(LoadWaiter { target, reply }) {
+                            let _ = previous.reply.send(Err("another load waiter took its place".to_string()));
                         }
                     }
                     Command::TakeEvents { matcher, reply } => {
@@ -435,11 +504,15 @@ async fn session(
                                 let _ = reply.send(Ok(value));
                             }
                         } else if value.get("method").is_some() {
-                            if is_load(&value) {
-                                if let Some(reply) = load_waiter.take() {
-                                    let _ = reply.send(Ok(()));
-                                } else {
-                                    push_event(&mut events, value);
+                            // Item 5: a load answers only for the navigation it
+                            // belongs to. A frame's load stays queued, where no
+                            // matcher asks for it, instead of ending the wait.
+                            let loaded = load_waiter
+                                .as_ref()
+                                .is_some_and(|waiter| is_load(&value, &waiter.target));
+                            if loaded {
+                                if let Some(waiter) = load_waiter.take() {
+                                    let _ = waiter.reply.send(Ok(()));
                                 }
                             } else {
                                 push_event(&mut events, value);
@@ -461,8 +534,10 @@ async fn session(
     for (_, reply) in pending {
         let _ = reply.send(Err("browser connection closed".to_string()));
     }
-    if let Some(reply) = load_waiter {
-        let _ = reply.send(Err("browser connection closed".to_string()));
+    if let Some(waiter) = load_waiter {
+        let _ = waiter
+            .reply
+            .send(Err("browser connection closed".to_string()));
     }
 }
 
@@ -507,5 +582,89 @@ mod tests {
         assert!(!is_loopback("127.0.0.2"));
         assert!(!is_loopback("localhost.example.com"));
         assert!(!is_loopback(""));
+    }
+
+    #[test]
+    fn a_navigation_names_the_frame_and_the_loader_it_took() {
+        let target = LoadTarget::of(
+            &json!({"frameId": "MAIN", "loaderId": "L1", "errorText": "net::ERR_FAILED"}),
+        );
+        assert_eq!(target.frame_id, "MAIN");
+        assert_eq!(target.loader_id, "L1");
+        // A navigation that was stopped before it started names no loader.
+        let partial = LoadTarget::of(&json!({"frameId": "MAIN"}));
+        assert_eq!(partial.loader_id, "");
+        assert_eq!(LoadTarget::of(&Value::Null), LoadTarget::default());
+    }
+
+    #[test]
+    fn a_load_is_the_pages_own_and_not_a_frames() {
+        // Item 5: a page full of ads and embeds reports every one of these events
+        // twice over, and the walk may only end its wait on the document it asked
+        // for — in either of the two shapes Chrome fires it.
+        let target = LoadTarget {
+            frame_id: "MAIN".to_string(),
+            loader_id: "L1".to_string(),
+        };
+        assert!(is_load(
+            &json!({"method": "Page.loadEventFired", "params": {"frameId": "MAIN", "timestamp": 1.0}}),
+            &target
+        ));
+        assert!(is_load(
+            &json!({"method": "Page.lifecycleEvent", "params": {"frameId": "MAIN", "loaderId": "L1", "name": "load"}}),
+            &target
+        ));
+        // A frame's own load, by either route.
+        assert!(!is_load(
+            &json!({"method": "Page.loadEventFired", "params": {"frameId": "AD", "timestamp": 1.0}}),
+            &target
+        ));
+        assert!(!is_load(
+            &json!({"method": "Page.lifecycleEvent", "params": {"frameId": "AD", "loaderId": "L9", "name": "load"}}),
+            &target
+        ));
+        // The main frame, an older document of it: not what this navigation loaded.
+        assert!(!is_load(
+            &json!({"method": "Page.lifecycleEvent", "params": {"frameId": "MAIN", "loaderId": "L0", "name": "load"}}),
+            &target
+        ));
+        // The main frame, this document, a later stage of it.
+        assert!(!is_load(
+            &json!({"method": "Page.lifecycleEvent", "params": {"frameId": "MAIN", "loaderId": "L1", "name": "networkIdle"}}),
+            &target
+        ));
+        assert!(!is_load(
+            &json!({"method": "Page.frameStartedLoading", "params": {"frameId": "MAIN"}}),
+            &target
+        ));
+        assert!(!is_load(
+            &json!({"method": "Network.responseReceived", "params": {"loaderId": "L1"}}),
+            &target
+        ));
+    }
+
+    #[test]
+    fn a_load_the_walk_cannot_pin_down_is_still_counted() {
+        // An event that names no frame cannot be ruled out, and a target that names
+        // nothing asks for nothing: either way the walk must not sit out the whole
+        // load wait on a page that loaded.
+        let target = LoadTarget {
+            frame_id: "MAIN".to_string(),
+            loader_id: "L1".to_string(),
+        };
+        assert!(is_load(
+            &json!({"method": "Page.loadEventFired", "params": {"timestamp": 1.0}}),
+            &target
+        ));
+        let unknown = LoadTarget::default();
+        assert!(is_load(
+            &json!({"method": "Page.lifecycleEvent", "params": {"frameId": "AD", "loaderId": "L9", "name": "load"}}),
+            &unknown
+        ));
+        // The one shape the walk does pin down still has to name the load itself.
+        assert!(!is_load(
+            &json!({"method": "Page.lifecycleEvent", "params": {"frameId": "MAIN", "loaderId": "L1", "name": "DOMContentLoaded"}}),
+            &unknown
+        ));
     }
 }
