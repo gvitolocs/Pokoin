@@ -17,6 +17,10 @@ cream/gold batches on the 7900 XTX (HIP 0). Do not scandir mybook on a pass.
 
   HIP_VISIBLE_DEVICES=0 /home/nez/Projects/AI/ai-toolkit/venv/bin/python \\
     scripts/artwork-layout.py --repair-no-chrome --apply --gpu --workers 12
+
+--writer-url sends every read and write through one psycopg connection built
+from MARKETPLACE_WRITER_DATABASE_URL and never through the database container;
+without the flag the psql-in-container path is used unchanged.
 """
 from __future__ import annotations
 
@@ -48,6 +52,11 @@ NVME_OBJECT_ROOTS = [
 MYBOOK_OBJECTS = Path("/home/nez/mnt/mybook/pokoin-pi-card-images/objects")
 NVME_CACHE = Path("/home/nez/data/pokoin-artwork-layout-objects")
 POSTGRES = os.environ.get("POKOIN_MARKETPLACE_POSTGRES", "pokoin-marketplace-postgres-15t")
+WRITER_URL_ENV = "MARKETPLACE_WRITER_DATABASE_URL"
+# Set by main() only with --writer-url. Both come from that one environment
+# variable; the container psql path stays the default.
+_WRITER_URL: str | None = None
+_PSYCOPG = None
 
 BLEED_CATALOG_RE = re.compile(
     r"illustration|full\s*art|full-art|fullart|\bart rare\b|special art|"
@@ -725,6 +734,43 @@ def psql(sql: str) -> str:
     return proc.stdout.decode()
 
 
+def _writer_connect():
+    try:
+        return _PSYCOPG.connect(_WRITER_URL)
+    except Exception as exc:
+        # The driver's message can carry the URL, user, or password: print none of it.
+        sys.stderr.write(
+            f"artwork-layout: --writer-url connection failed ({type(exc).__name__}); "
+            "the connection URL was not printed\n"
+        )
+        raise SystemExit(2)
+
+
+def _writer_rows(sql: str) -> list:
+    conn = _writer_connect()
+    try:
+        with conn.cursor() as cur:
+            cur.execute(sql)
+            return cur.fetchall()
+    finally:
+        conn.close()
+
+
+def _writer_group(row) -> dict:
+    """Same group the container path builds from tab text; NULL prints as ''."""
+    version, ct_id, card_id, name, number, rarity, nationality, set_name = row
+    return {
+        "version": version,
+        "ct_id": int(ct_id),
+        "card_id": int(card_id),
+        "name": "" if name is None else name,
+        "number": "" if number is None else number,
+        "rarity": "" if rarity is None else rarity,
+        "nationality": "" if nationality is None else nationality,
+        "set_name": "" if set_name is None else set_name,
+    }
+
+
 def load_groups(limit: int = 0, versions: list[str] | None = None) -> dict[str, list[dict]]:
     where = "c.product_type = 'card' and c.item_kind = 'single'"
     if versions:
@@ -746,6 +792,11 @@ order by c.version, c.ct_id
     if limit:
         sql += f"\nlimit {int(limit)}"
     groups: dict[str, list[dict]] = defaultdict(list)
+    if _WRITER_URL is not None:
+        for row in _writer_rows(sql):
+            member = _writer_group(row)
+            groups[member["version"]].append(member)
+        return groups
     for line in psql(sql).splitlines():
         parts = line.split("\t")
         if len(parts) != 8:
@@ -804,7 +855,100 @@ def parse_ct_id_lines(text: str) -> list[str]:
     return tokens
 
 
+# --writer-url apply: the same three statements as the container SQL inside
+# apply_rows() below, with the temp tables replaced by unnest bind arrays.
+# The two must stay the same: same conditions, same columns, manual: rows protected.
+# Literal % is doubled because these run through psycopg with parameters.
+_WRITER_UPDATE_VERSIONS_SQL = """
+update public.pokoin_version_sets s
+   set art_layout = v.layout,
+       art_layout_source = v.source,
+       updated_at = now()
+  from unnest(%s::text[], %s::text[], %s::text[]) as v(version, layout, source)
+ where s.version = v.version
+   and coalesce(s.art_layout_source, '') not like 'manual:%%'
+   and v.layout in ('window','bleed','landscape','halfart')
+"""
+
+_WRITER_INSERT_LEFTOVERS_SQL = """
+insert into public.marketplace_leftover_art_layouts (ct_id, layout, source, version, sampled_at)
+select ct_id, layout, source, coalesce(version, ''), now()
+  from unnest(%s::bigint[], %s::text[], %s::text[], %s::text[])
+       as l(ct_id, layout, source, version)
+ where layout in ('window','bleed','landscape','halfart')
+on conflict (ct_id) do update
+  set layout = excluded.layout,
+      source = excluded.source,
+      version = coalesce(nullif(excluded.version, ''), public.marketplace_leftover_art_layouts.version),
+      sampled_at = now()
+ where public.marketplace_leftover_art_layouts.source not like 'manual:%%';
+"""
+
+_WRITER_UPDATE_CANDIDATES_SQL = """
+update public.marketplace_search_candidates c
+   set art_layout = coalesce(
+     (select nullif(l.layout, '') from public.marketplace_leftover_art_layouts l where l.ct_id = c.ct_id),
+     nullif(s.art_layout, ''),
+     c.art_layout
+   )
+  from public.pokoin_version_sets s
+ where s.version = c.version
+   and (
+     c.version in (select unnest(%s::text[]))
+     or c.ct_id in (select unnest(%s::bigint[]))
+   );
+"""
+
+
+def _apply_rows_writer(
+    version_rows: list[tuple[str, str, str]], leftover_rows: list[tuple[int, str, str, str]]
+) -> None:
+    if not version_rows and not leftover_rows:
+        return
+    conn = _writer_connect()
+    try:
+        with conn.cursor() as cur:
+            cur.execute(
+                _WRITER_UPDATE_VERSIONS_SQL,
+                (
+                    [row[0] for row in version_rows],
+                    [row[1] for row in version_rows],
+                    [row[2] for row in version_rows],
+                ),
+            )
+            cur.execute(
+                _WRITER_INSERT_LEFTOVERS_SQL,
+                (
+                    [row[0] for row in leftover_rows],
+                    [row[1] for row in leftover_rows],
+                    [row[2] for row in leftover_rows],
+                    [row[3] for row in leftover_rows],
+                ),
+            )
+            cur.execute(
+                _WRITER_UPDATE_CANDIDATES_SQL,
+                (
+                    [row[0] for row in version_rows],
+                    [row[0] for row in leftover_rows],
+                ),
+            )
+        conn.commit()
+    except Exception as exc:
+        conn.rollback()
+        conn.close()
+        # The driver's message can carry the URL, user, or password: print none of it.
+        sys.stderr.write(
+            f"artwork-layout: --writer-url apply failed ({type(exc).__name__}); "
+            "the transaction was rolled back; the connection URL was not printed\n"
+        )
+        raise SystemExit(2)
+    conn.close()
+
+
 def apply_rows(version_rows: list[tuple[str, str, str]], leftover_rows: list[tuple[int, str, str, str]]) -> None:
+    if _WRITER_URL is not None:
+        _apply_rows_writer(version_rows, leftover_rows)
+        return
     handle = tempfile.NamedTemporaryFile("w", suffix=".csv", delete=False, encoding="utf-8")
     path = Path(handle.name)
     leftover_path_csv = Path(str(path) + ".leftover.csv")
@@ -821,6 +965,7 @@ def apply_rows(version_rows: list[tuple[str, str, str]], leftover_rows: list[tup
         remote_left = "/tmp/pokoin-art-layout-leftovers.csv"
         subprocess.run(["docker", "cp", str(path), f"{POSTGRES}:{remote}"], check=True)
         subprocess.run(["docker", "cp", str(leftover_path_csv), f"{POSTGRES}:{remote_left}"], check=True)
+        # Same three statements as the _WRITER_*_SQL constants above; the two must stay the same.
         psql(
             f"""
 create temp table art_layout_versions (version text, layout text, source text);
@@ -1216,6 +1361,11 @@ where c.product_type = 'card' and c.item_kind = 'single'
 order by c.version, c.ct_id
 """
     groups: dict[str, list[dict]] = defaultdict(list)
+    if _WRITER_URL is not None:
+        for row in _writer_rows(sql):
+            member = _writer_group(row)
+            groups[member["version"]].append(member)
+        return groups
     for line in psql(sql).splitlines():
         parts = line.split("\t")
         if len(parts) != 8:
@@ -1337,7 +1487,30 @@ def main() -> int:
         action="store_true",
         help="Copy leftover JPEGs the NVMe tree lacks from 15T mybook. Prefer scripts/sync-nvme-leftovers-from-15t.sh once.",
     )
+    parser.add_argument(
+        "--writer-url",
+        action="store_true",
+        help=f"Read and write through one psycopg connection from {WRITER_URL_ENV} instead of the database container.",
+    )
     args = parser.parse_args()
+    global _WRITER_URL, _PSYCOPG
+    if args.writer_url:
+        # Checked before any scan or database read; never falls back to the container.
+        url = (os.environ.get(WRITER_URL_ENV) or "").strip()
+        if not url:
+            sys.stderr.write(
+                f"artwork-layout: --writer-url needs {WRITER_URL_ENV} set to a non-blank connection URL\n"
+            )
+            return 2
+        try:
+            import psycopg
+        except ImportError:
+            sys.stderr.write(
+                "artwork-layout: --writer-url needs the psycopg module, which could not be imported\n"
+            )
+            return 2
+        _WRITER_URL = url
+        _PSYCOPG = psycopg
     ids_given = bool(args.ct_ids) or args.ct_id_file is not None
     if args.repair_no_chrome and ids_given:
         parser.error(
