@@ -261,7 +261,7 @@ impl RawFile {
 /// `"174.92"` to 17492, `"245"` to 24500, `"0.5"` to 50, `"1.005"` to 101.
 pub fn cents(raw: &str) -> Option<i64> {
     let text = raw.trim();
-    let (sign, body) = match text.strip_prefix('-') {
+    let (sign, body): (i64, &str) = match text.strip_prefix('-') {
         Some(rest) => (-1, rest),
         None => (1, text.strip_prefix('+').unwrap_or(text)),
     };
@@ -296,7 +296,7 @@ pub fn cents(raw: &str) -> Option<i64> {
         // the same is true of the sign below: an absurd string is not a price.
         value = value.checked_add(1)?;
     }
-    Some(sign.checked_mul(value)?)
+    sign.checked_mul(value)
 }
 
 /// The text of a JSON scalar: a string as written, a number as printed. The
