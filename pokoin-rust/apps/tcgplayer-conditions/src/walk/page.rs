@@ -750,7 +750,20 @@ pub async fn visit(desk: &Desk<'_>, product: &Product, want_annual: bool) -> Vis
             )
         }
     };
-    wrote(desk, product, &month, RANGE_MONTH);
+    // Item 9: a line the raw file refused means the capture is not on disk, and a
+    // capture that is not on disk has no answer. The product stays due: the month is
+    // not claimed, and only a refusal keeps its status, because a lost line must not
+    // hide a refusal from the guard.
+    if let Err(error) = wrote(desk, product, &month, RANGE_MONTH) {
+        let status = unfounded(month.status, Status::Error);
+        return finish(
+            status,
+            None,
+            None,
+            started,
+            Some(format!("the raw file refused the month line: {error}")),
+        );
+    }
     if month.status != Status::Ok {
         return finish(
             month.status,
@@ -785,7 +798,20 @@ pub async fn visit(desk: &Desk<'_>, product: &Product, want_annual: bool) -> Vis
             return annual_missed(desk, product, started, month.buckets, error.to_string())
         }
     };
-    wrote(desk, product, &annual, RANGE_ANNUAL);
+    if let Err(error) = wrote(desk, product, &annual, RANGE_ANNUAL) {
+        // Item 9: weekly buckets that never reached the raw file were not recorded, so
+        // the visit does not claim them and `annualDone` stays false: the next cycle
+        // asks for the annual sweep again. The month keeps its answer, because that
+        // line is on disk.
+        let status = unfounded(annual.status, Status::Ok);
+        return finish(
+            status,
+            month.buckets,
+            None,
+            started,
+            Some(format!("the raw file refused the annual line: {error}")),
+        );
+    }
     if annual.status.halts() {
         // Item 4: a refusal of the annual request stops the walk the way a refusal
         // of the month one does. The month line stands, and the annual sweep stays
@@ -863,9 +889,23 @@ fn closed(
     finish(status, None, None, started, Some(note))
 }
 
-/// Item 9: one line per capture. A line is never written for a capture that did
-/// not happen, and the failure of the write is said out loud rather than hidden.
-fn wrote(desk: &Desk<'_>, product: &Product, capture: &Capture, range: &str) {
+/// Item 9: what a capture whose line the raw file refused is worth. A refusal or a
+/// check page is an answer about the browser and stands on its own — losing a line must
+/// not hide a refusal from the guard. Anything else becomes what the walk cannot prove:
+/// a page it failed to read, so the queue does not believe it was answered.
+fn unfounded(capture: Status, kept: Status) -> Status {
+    if capture.halts() {
+        capture
+    } else {
+        kept
+    }
+}
+
+/// Item 9: one line per capture. A line is never written for a capture that did not
+/// happen, and a write that failed is handed back to the visit rather than only said
+/// out loud: the capture then has nothing on disk, and no line is an answer the queue
+/// may believe.
+fn wrote(desk: &Desk<'_>, product: &Product, capture: &Capture, range: &str) -> anyhow::Result<()> {
     let at = Utc::now();
     let line = raw_line(
         product,
@@ -876,9 +916,7 @@ fn wrote(desk: &Desk<'_>, product: &Product, capture: &Capture, range: &str) {
         capture.history.as_ref(),
         capture.note.as_deref(),
     );
-    if let Err(error) = desk.raw.append(&line, at) {
-        eprintln!("walk: the raw file refused a {range} line: {error}");
-    }
+    desk.raw.append(&line, at)
 }
 
 #[cfg(test)]
@@ -1139,6 +1177,27 @@ mod tests {
             capture.note.as_deref(),
             Some("the month request did not finish")
         );
+    }
+
+    #[test]
+    fn a_lost_raw_line_keeps_a_refusal_and_forgets_the_rest() {
+        // Item 9: the raw file refusing a line says nothing about the site, so the
+        // answer a refusal carries stands and an answer the walk can no longer prove
+        // does not.
+        assert_eq!(unfounded(Status::Refused, Status::Error), Status::Refused);
+        assert_eq!(
+            unfounded(Status::CheckPage, Status::Error),
+            Status::CheckPage
+        );
+        assert_eq!(unfounded(Status::Ok, Status::Error), Status::Error);
+        assert_eq!(unfounded(Status::NoHistory, Status::Error), Status::Error);
+        // The annual leg keeps the month, so a lost annual line costs only the sweep.
+        assert_eq!(unfounded(Status::Ok, Status::Ok), Status::Ok);
+        assert_eq!(unfounded(Status::Error, Status::Ok), Status::Ok);
+        assert_eq!(unfounded(Status::NotFound, Status::Ok), Status::Ok);
+        // What stands is what stops the walk, and what falls back does not.
+        assert!(unfounded(Status::Refused, Status::Ok).halts());
+        assert!(!unfounded(Status::Ok, Status::Error).halts());
     }
 
     #[test]
