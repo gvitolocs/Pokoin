@@ -27,7 +27,7 @@ import {
   writeShippingCountry,
   writeShippingService,
 } from '@market/shipping-choice.js';
-import { cartItems, updateCart } from './cart.js';
+import { cartItems, rememberPaidRows, updateCart } from './cart.js';
 
 /**
  * Cart actions beyond stores/cart.js for the cart, checkout,
@@ -154,7 +154,16 @@ export function markCheckoutPending(ids) {
 export function settleCheckout({ listingIds = [] } = {}) {
   const rowIds = readPendingCheckoutIds();
   if (!rowIds.length && !(listingIds || []).length) return false;
-  updateCart((items, saved) => [settleCheckoutRows(items, { rowIds, listingIds }), saved, false]);
+  let paid = [];
+  updateCart((items, saved) => {
+    const next = settleCheckoutRows(items, { rowIds, listingIds });
+    const kept = new Set(next.map((row) => String(row.id)));
+    paid = items.map((row) => String(row.id)).filter((id) => !kept.has(id));
+    return [next, saved, false];
+  });
+  // The account may still hold these lines: the first join of a browser that
+  // remembers nothing is told to take them out again.
+  rememberPaidRows(paid);
   writePendingCheckout([]);
   return true;
 }

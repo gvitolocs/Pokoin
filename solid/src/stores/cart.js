@@ -1,22 +1,16 @@
-import { createEffect, createRoot, createSignal, runWithOwner } from 'solid-js';
+import { createEffect, createMemo, createRoot, createSignal, runWithOwner } from 'solid-js';
 import { cartTotals } from '@market/cart-totals.js';
 import {
   CART_KEY,
   CART_MAX,
-  GIFT_KEY,
-  SAVED_KEY,
   SAVED_MAX,
   addCartRow,
   dropSavedRow,
   fromAccountRows,
-  readCartGift,
-  readCartRows,
   removeCartRow,
   setCartRowQty,
-  writeCartFlag,
-  writeCartRows,
-  writeSavedRows,
 } from '@market/cart-rows.js';
+import { createCartStorage } from '@market/cart-storage.js';
 import { authUser, getBearer, signedIn } from './auth.js';
 import { authSession } from './session.js';
 
@@ -24,66 +18,29 @@ export { CART_KEY };
 
 /**
  * The browser cart: same localStorage keys, same row
- * rules (market/src/cart-rows.js), same account-cart sync engine. Plain
- * module variables are the source of truth so a burst of adds in one tick
- * (a dropped artist) folds into one list; the signals publish it and the
- * storage write is coalesced to one per tick, like React's single render.
+ * rules (market/src/cart-rows.js), same account-cart sync engine. The basket
+ * itself lives in market/src/cart-storage.js, which holds the rows, decides when
+ * they are on disk and when another tab's rows come first; the signals publish it
+ * and the storage write is coalesced to one per tick, like React's single render.
  */
 const browser = typeof window !== 'undefined';
-let rows = browser ? readCartRows(CART_KEY) : [];
-let savedRows = browser ? readCartRows(SAVED_KEY) : [];
-let giftOn = browser ? readCartGift() : false;
 
-const [items, setItems] = createSignal(rows);
-const [saved, setSaved] = createSignal(savedRows);
-const [gift, setGift] = createSignal(giftOn);
+const cart = browser ? createCartStorage({ publish }) : null;
+// What the page was last told. A signal shows a new value only after Solid's
+// next flush, so a change is compared with these and not with the signals.
+let shown = cart ? cart.state() : { items: [], saved: [], gift: false };
 
-let writeQueued = false;
-function persistSoon() {
-  if (writeQueued) return;
-  writeQueued = true;
-  queueMicrotask(() => {
-    writeQueued = false;
-    writeCartRows(rows);
-    writeSavedRows(savedRows);
-    writeCartFlag(GIFT_KEY, giftOn ? '1' : '');
-  });
-}
+const [items, setItems] = createSignal(shown.items);
+const [saved, setSaved] = createSignal(shown.saved);
+const [gift, setGift] = createSignal(shown.gift);
 
-function commit(nextItems, nextSaved = savedRows, nextGift = giftOn) {
-  const changed = nextItems !== rows || nextSaved !== savedRows || nextGift !== giftOn;
-  if (!changed) return;
-  if (nextItems !== rows) {
-    rows = nextItems;
-    setItems(() => nextItems);
-  }
-  if (nextSaved !== savedRows) {
-    savedRows = nextSaved;
-    setSaved(() => nextSaved);
-  }
-  if (nextGift !== giftOn) {
-    giftOn = nextGift;
-    setGift(nextGift);
-  }
-  persistSoon();
-}
-
-if (browser) {
-  // Another tab changed the cart.
-  window.addEventListener('storage', (event) => {
-    if (event.key === CART_KEY || event.key === null) {
-      rows = readCartRows(CART_KEY);
-      setItems(() => rows);
-    }
-    if (event.key === SAVED_KEY || event.key === null) {
-      savedRows = readCartRows(SAVED_KEY);
-      setSaved(() => savedRows);
-    }
-    if (event.key === GIFT_KEY || event.key === null) {
-      giftOn = readCartGift();
-      setGift(giftOn);
-    }
-  });
+/** Only the signal whose value moved is written, so a tick of adds renders once. */
+function publish(nextItems, nextSaved, nextGift) {
+  const was = shown;
+  shown = { items: nextItems, saved: nextSaved, gift: nextGift };
+  if (nextItems !== was.items) setItems(() => nextItems);
+  if (nextSaved !== was.saved) setSaved(() => nextSaved);
+  if (nextGift !== was.gift) setGift(nextGift);
 }
 
 export const cartItems = items;
@@ -93,18 +50,18 @@ export const cartCount = () => cartTotals(items()).count;
 
 /** useCart().addItem: a copy already in the cart gains qty; a saved copy moves back. */
 export function addCartItem(next) {
-  if (!next?.id) return;
-  commit(addCartRow(rows, next), dropSavedRow(savedRows, next.id));
+  if (!next?.id || !cart) return;
+  cart.edit((its, sav) => [addCartRow(its, next), dropSavedRow(sav, next.id)]);
 }
 
 /** useCart().setQty: below 1 removes the row. */
 export function setCartQty(id, qty) {
-  commit(setCartRowQty(rows, id, qty));
+  cart?.edit((its) => [setCartRowQty(its, id, qty)]);
 }
 
 /** useCart().removeItem. */
 export function removeCartItem(id) {
-  commit(removeCartRow(rows, id));
+  cart?.edit((its) => [removeCartRow(its, id)]);
 }
 
 /**
@@ -113,8 +70,23 @@ export function removeCartItem(id) {
  * the current lists in one commit.
  */
 export function updateCart(fn) {
-  const [nextItems, nextSaved = savedRows, nextGift = giftOn] = fn(rows, savedRows, giftOn);
-  commit(nextItems, nextSaved, nextGift);
+  cart?.edit(fn);
+}
+
+// The rows checkout took out in this page load, for the first join only: the
+// account may still hold them, and only this page knows they were paid for.
+let paidRows = [];
+
+/** cart-actions.js (settleCheckout) notes what it removed; the sync engine is told. */
+export function rememberPaidRows(ids) {
+  paidRows = [...new Set([...paidRows, ...(ids || []).map(String)])];
+}
+
+export const paidCheckoutIds = () => paidRows;
+
+if (browser) {
+  // Another tab changed the cart.
+  window.addEventListener('storage', (event) => cart.heard(event));
 }
 
 // ---------------------------------------------------------------------------
@@ -136,19 +108,23 @@ export async function startCartSync() {
   syncStarted = true;
   const { createAccountCartSync } = await import('@market/cart-sync-engine.js');
   const engine = createAccountCartSync({
-    state: () => ({ items: rows, saved: savedRows, gift: giftOn }),
-    apply: (state) => commit(
-      state.items.slice(0, CART_MAX),
-      state.saved.slice(0, SAVED_MAX),
-      Boolean(state.gift),
-    ),
+    state: cart.state,
+    apply: (state) => {
+      cart.commit(state.items.slice(0, CART_MAX), state.saved.slice(0, SAVED_MAX), Boolean(state.gift));
+      cart.flushWrite();
+    },
     normalize: fromAccountRows,
     bearer,
+    refresh: cart.refresh,
+    persisted: cart.persisted,
+    paidIds: paidCheckoutIds,
   });
-  const uid = () => (signedIn() ? String(authUser()?.uid || authSession()?.uid || '') : '');
   // App-lifetime: detached from whichever owner happened to call this.
   runWithOwner(null, () => createRoot(() => {
-    createEffect(uid, (owner) => {
+    // The account as a memo: writing the sign-in again with the same account is
+    // not a change, so a visit asks for the account's basket once.
+    const account = createMemo(() => (signedIn() ? String(authUser()?.uid || authSession()?.uid || '') : ''));
+    createEffect(account, (owner) => {
       const cancel = engine.begin(owner);
       const unwatch = engine.watch(owner);
       return () => {
@@ -157,7 +133,7 @@ export async function startCartSync() {
       };
     });
     createEffect(
-      () => [uid(), items(), saved(), gift()],
+      () => [account(), items(), saved(), gift()],
       ([owner]) => {
         engine.changed(owner);
       },

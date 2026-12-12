@@ -14,6 +14,10 @@ ExecStart=/usr/bin/ssh -N \
   pokoin-marketplace
 Restart=always
 RestartSec=5
+# The remote side can hold the forwarded port for a while after a dropped connection, so retries back off.
+# systemd keeps the step until the unit is started by hand or `systemctl --user reset-failed` runs.
+RestartSteps=6
+RestartMaxDelaySec=120
 
 [Install]
 WantedBy=default.target

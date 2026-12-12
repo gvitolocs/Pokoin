@@ -1,0 +1,277 @@
+# The listing sync worker: three objects, the Deployment running the same image as
+# the pokoin-api pods with the outbox worker on, that pod's network rules, and the
+# rule that lets the pod reach Redis. They are applied together and removed
+# together, by hand: scripts/nezopt-k3s.sh apply reads
+# infra/k3s/pokoin-overflow.yaml and infra/k3s/pokoin-security.yaml only, so
+# nothing applies this file.
+#
+# The pod accepts no connections: its NetworkPolicy has no ingress rule. Policy
+# redis in infra/k3s/pokoin-security.yaml admits 6379 from the pokoin-api pods and
+# from job pods only, so the third object here is the Redis side of that rule.
+#
+# The rule: the listing sync runs in exactly one place. This Deployment is never
+# scaled above 1 replica, and the worker is off in every other place.
+#
+# replicas: 0 in this file. Going to 1 is a separate step, done by hand.
+#
+# Switching on, in this order:
+#   1. the worker is stopped and disabled in every other place, and that is checked;
+#   2. only then this Deployment is scaled to 1.
+#
+# Going back, in two steps:
+#   1. scale this Deployment to 0;
+#   2. the other place may be enabled again.
+#
+# The pod requests and is limited to 1 CPU and 1536Mi memory.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: pokoin-listing-sync
+  namespace: pokoin-overflow
+spec:
+  replicas: 0
+  selector:
+    matchLabels:
+      app: pokoin-listing-sync
+  strategy:
+    type: Recreate
+  template:
+    metadata:
+      labels:
+        app: pokoin-listing-sync
+    spec:
+      automountServiceAccountToken: false
+      containers:
+      - command:
+        - /app/pokoin-api
+        env:
+        - name: POKOIN_EDGE_BIND
+          value: 0.0.0.0:8080
+        - name: POKOIN_RUST_BIND
+          value: 127.0.0.1:18082
+        - name: POKOIN_TRUSTED_PROXY_CIDRS
+          value: 10.42.0.0/16
+        - name: POKOIN_LISTING_SYNC_WORKER
+          value: '1'
+        # The rule for these four is in infra/k3s/pokoin-overflow.yaml.
+        - name: PKN_PURCHASES
+          value: paused
+        - name: PKN_PAYOUTS
+          value: paused
+        - name: PKN_TOP_UPS
+          value: paused
+        - name: PKN_CARD_SALES
+          value: open
+        - name: POKOIN_RUST_RELEASE
+          value: nez-k3s-listing-sync
+        - name: POKOIN_CDN_ROOT
+          value: /srv/pokoin/card-images/objects
+        - name: POKOIN_CDN_NAME
+          value: nez-k3s
+        - name: POKOIN_CDN_BIND
+          value: 0.0.0.0:8081
+        - name: POKOIN_CDN_FALLBACK_ORIGIN
+          value: http://172.31.250.15:18181
+        - name: POKOIN_CDN_FALLBACK_EXTRA_PREFIXES
+          value: poko-video/
+        - name: MARKETPLACE_DATABASE_URL
+          valueFrom:
+            secretKeyRef:
+              key: MARKETPLACE_OVERFLOW_DATABASE_URL
+              name: pokoin-api-env
+        - name: MARKETPLACE_NAME_SEARCH_DATABASE_URL
+          valueFrom:
+            secretKeyRef:
+              key: MARKETPLACE_OVERFLOW_DATABASE_URL
+              name: pokoin-api-env
+        - name: MARKETPLACE_DATABASE_SSL
+          value: '1'
+        - name: MARKETPLACE_DATABASE_SSL_VERIFY
+          value: '1'
+        - name: MARKETPLACE_WRITER_DATABASE_SSL
+          value: '1'
+        - name: MARKETPLACE_WRITER_DATABASE_SSL_VERIFY
+          value: '1'
+        - name: POKOIN_RUST_DB_POOL_MAX
+          value: '6'
+        - name: POKOIN_RUST_DOMAIN_DB_POOL_MAX
+          value: '3'
+        - name: POKOIN_RUST_GAME_DB_POOL_MAX
+          value: '1'
+        - name: POKOIN_RUST_GAME_DB_IDLE_SECS
+          value: '30'
+        - name: MEILI_HOST
+          value: http://meili.pokoin-overflow.svc.cluster.local:7700
+        - name: REDIS_HOST
+          value: redis.pokoin-overflow.svc.cluster.local
+        - name: REDIS_PORT
+          value: '6379'
+        - name: POKOIN_CDN_HEALTH_URL
+          value: https://cdn.pokoin.com/health
+        - name: PIPELINE_HEALTH_TIMEOUT_MS
+          value: '2000'
+        - name: SCAN_PRIMARY_URL
+          value: http://172.31.250.12:18151
+        - name: SCAN_FALLBACK_URL
+          value: http://172.31.250.12:18151
+        - name: RUST_LOG
+          value: info
+        envFrom:
+        - secretRef:
+            name: pokoin-api-env
+        image: gcr.io/distroless/cc-debian12:nonroot@sha256:9dac0a79194e45a7da0158a9c6da57b217585af0786db3845d1f0ec1a0dd182f
+        livenessProbe:
+          failureThreshold: 6
+          httpGet:
+            path: /livez
+            port: 8080
+            scheme: HTTP
+          periodSeconds: 10
+          successThreshold: 1
+          timeoutSeconds: 2
+        name: api
+        ports:
+        - containerPort: 8080
+          name: http
+          protocol: TCP
+        - containerPort: 8081
+          name: cdn
+          protocol: TCP
+        readinessProbe:
+          failureThreshold: 3
+          httpGet:
+            path: /readyz
+            port: 8080
+            scheme: HTTP
+          periodSeconds: 5
+          successThreshold: 1
+          timeoutSeconds: 3
+        resources:
+          limits:
+            cpu: '1'
+            memory: 1536Mi
+          requests:
+            cpu: '1'
+            memory: 1536Mi
+        securityContext:
+          allowPrivilegeEscalation: false
+          capabilities:
+            drop:
+            - ALL
+          readOnlyRootFilesystem: true
+          runAsGroup: 1000
+          runAsNonRoot: true
+          runAsUser: 1000
+        volumeMounts:
+        - mountPath: /etc/pokoin/pg-ca
+          name: pg-ca
+          readOnly: true
+        - mountPath: /app
+          name: app
+          readOnly: true
+        - mountPath: /srv/pokoin/seo
+          name: seo
+          readOnly: true
+        - mountPath: /srv/pokoin/extension
+          name: extension
+          readOnly: true
+        - mountPath: /srv/pokoin/card-images/objects
+          name: cdn
+          readOnly: true
+        - mountPath: /tmp
+          name: tmp
+        workingDir: /app
+      securityContext:
+        runAsGroup: 1000
+        runAsNonRoot: true
+        runAsUser: 1000
+        seccompProfile:
+          type: RuntimeDefault
+      serviceAccount: pokoin-api
+      serviceAccountName: pokoin-api
+      volumes:
+      - name: pg-ca
+        secret:
+          defaultMode: 292
+          secretName: pokoin-pg-ca
+      - emptyDir:
+          sizeLimit: 64Mi
+        name: tmp
+      - hostPath:
+          path: /srv/pokoin-overflow/rust/current
+          type: Directory
+        name: app
+      - hostPath:
+          path: /srv/pokoin-overflow/seo
+          type: DirectoryOrCreate
+        name: seo
+      - hostPath:
+          path: /srv/pokoin-overflow/extension
+          type: DirectoryOrCreate
+        name: extension
+      - hostPath:
+          path: /srv/pokoin-cdn
+          type: Directory
+        name: cdn
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: pokoin-listing-sync
+  namespace: pokoin-overflow
+spec:
+  egress:
+  - ports:
+    - port: 6379
+      protocol: TCP
+    to:
+    - podSelector:
+        matchLabels:
+          app: redis
+  - ports:
+    - port: 5432
+      protocol: TCP
+    to:
+    - ipBlock:
+        cidr: 172.31.250.10/32
+  - ports:
+    - port: 443
+      protocol: TCP
+    to:
+    - ipBlock:
+        cidr: 0.0.0.0/0
+        except:
+        - 10.0.0.0/8
+        - 172.16.0.0/12
+        - 192.168.0.0/16
+        - 100.64.0.0/10
+        - 169.254.0.0/16
+        - 127.0.0.0/8
+        - 0.0.0.0/8
+        - 224.0.0.0/4
+  podSelector:
+    matchLabels:
+      app: pokoin-listing-sync
+  policyTypes:
+  - Ingress
+  - Egress
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: redis-from-listing-sync
+  namespace: pokoin-overflow
+spec:
+  ingress:
+  - from:
+    - podSelector:
+        matchLabels:
+          app: pokoin-listing-sync
+    ports:
+    - port: 6379
+      protocol: TCP
+  podSelector:
+    matchLabels:
+      app: redis
+  policyTypes:
+  - Ingress

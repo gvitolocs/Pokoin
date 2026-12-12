@@ -32,6 +32,7 @@ const ROOTS = [
   'cart-rows.js',
   'cart-add.js',
   'cart-drop-add.js',
+  'cart-storage.js',
   'cart-sync-engine.js',
   'desktop-hold.js',
   'desktop-drop-add.js',

@@ -1,7 +1,10 @@
 import { createEffect, createMemo, createSignal, For, onSettled, Show } from 'solid-js';
 import { useLocation } from '@solidjs/router';
 import { useGameNavigate } from '../lib/game-navigate.js';
-import { createPknCheckout } from '@market/api.js';
+import { buyPauseNotice } from '../lib/pkn-buy-notice.js';
+import { createPknCheckout, fetchSellerSettings } from '@market/api.js';
+import { pknPauseOf } from '@market/pkn-pause.js';
+import { PKN_CARD_SALES_PAUSED_MESSAGE } from '@market/pkn-pause.js';
 import { formatPknNumber } from '@market/pkn.js';
 import { PKN_PACKAGE_RATE, PKN_PACKAGES, buyReturnPath, pknPackageAmount } from '@market/pkn-packages.js';
 import { authFrom } from '@market/punchouts.js';
@@ -21,6 +24,34 @@ export default function Buy() {
 
   const sessionId = () => new URLSearchParams(location.search).get('session_id') || '';
   const preview = createMemo(() => pknPackageAmount(selected()));
+
+  // PKN pause: undefined = not asked yet, null = the question failed (the page
+  // looks and behaves as today), object = the API's answer.
+  const [pknPause, setPknPause] = createSignal(undefined);
+
+  // Buying PKN by card is its own switch: it stops a new purchase, never a
+  // payment that Stripe already took.
+  const cardSalesPaused = () => pknPause()?.cardSales === true;
+
+  // One question per page load, once signed in: what do the PKN pause switches
+  // say? The sentence above the packages reads it.
+  createEffect(
+    () => {
+      if (pknPause() !== undefined || !signedIn()) return undefined;
+      return 'ask';
+    },
+    (ask) => {
+      if (!ask) return undefined;
+      let cancelled = false;
+      getBearer()
+        .then((token) => fetchSellerSettings(token))
+        .then((data) => { if (!cancelled) setPknPause(pknPauseOf(data)); })
+        .catch(() => { if (!cancelled) setPknPause(null); });
+      return () => {
+        cancelled = true;
+      };
+    },
+  );
 
   onSettled(() => {
     document.title = 'Buy PKN · Pokoin';
@@ -83,7 +114,8 @@ export default function Buy() {
         type: 'checkout_topup',
         code: String(err?.code || err?.body?.code || 'checkout_failed'),
       });
-      setError(err.message || 'Checkout failed.');
+      const cardSalePaused = err?.body?.code === 'pkn_card_sales_paused';
+      setError(cardSalePaused ? PKN_CARD_SALES_PAUSED_MESSAGE : err.message || 'Checkout failed.');
       setBusy(false);
     }
   }
@@ -110,11 +142,14 @@ export default function Buy() {
       <DeskPanel
         title="Packages"
         actions={(
-          <button class="btn" type="button" disabled={busy()} onClick={pay}>
+          <button class="btn" type="button" disabled={busy() || cardSalesPaused()} onClick={pay}>
             {busy() ? 'Opening Stripe…' : (signedIn() ? 'Pay with card' : 'Sign in to buy')}
           </button>
         )}
       >
+        <Show when={buyPauseNotice(pknPause())}>
+          <p class="ct-token-hint is-warn">{buyPauseNotice(pknPause())}</p>
+        </Show>
         <div class="pkg-grid">
           <For each={PKN_PACKAGES}>
             {(item) => (

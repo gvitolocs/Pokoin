@@ -31,7 +31,7 @@ counter is bounded.
 | Spec | Real system |
 | --- | --- |
 | `Pi`, `HostsFile = {Pi}` | `pi-home`: connector `cloudflared-cdn.service` (`cloudflared tunnel run --token-file …`). Origin: the Rust CDN in `pokoin-rust-api.service` on `127.0.0.1:18081` (`pokoin-rust/crates/edge/src/cdn.rs:486` `router`, `:577` `serve`) |
-| `K3s` | nezopt `pokoin-k3s` container, namespace `pokoin-overflow`. Connector: Deployment `cloudflared-cdn` (`infra/k3s/pokoin-security.yaml:427`). Origin: Service `pokoin-cdn-origin` (`infra/k3s/pokoin-overflow.yaml:384`) → API pods' CDN listener `:8081` (`POKOIN_CDN_BIND`, `pokoin-overflow.yaml:212`) |
+| `K3s` | nezopt `pokoin-k3s` container, namespace `pokoin-overflow`. Connector: Deployment `cloudflared-cdn` (`infra/k3s/pokoin-security.yaml:427`). Origin: Service `pokoin-cdn-origin` (`infra/k3s/pokoin-overflow.yaml:406`) → API pods' CDN listener `:8081` (`POKOIN_CDN_BIND`, `pokoin-overflow.yaml:223`) |
 | `live[h]` | Pi: `pi-home:/etc/hosts` has `127.0.0.1 pokoin-cdn-origin`. K3s: the Service exists |
 | `tmpl[h]` | Pi: `pi-home:/etc/cloud/templates/hosts.debian.tmpl` (the Pi's cloud-init config has `manage_etc_hosts: True`). K3s: the applied manifest `infra/k3s/pokoin-overflow.yaml` (always `TRUE`) |
 | `up[h]` | the origin process answers on its CDN port |
@@ -62,7 +62,7 @@ counter is bounded.
   pods behind the Service are one origin. They fail together for this model's
   purposes (the Service has no endpoints, or the namespace is down).
 - **The k3s → Pi fallback** for objects the nezopt mirror lacks
-  (`POKOIN_CDN_FALLBACK_ORIGIN`, `pokoin-overflow.yaml:214`, via
+  (`POKOIN_CDN_FALLBACK_ORIGIN`, `pokoin-overflow.yaml:225`, via
   `deploy/ops/nezopt-user/pokoin-pi-cdn-tunnel.service`) is not modelled. The
   mirror is assumed complete. The one-hop loop guard (`cdn.rs:534`
   `FALLBACK_AGENT`, `:588` `nested`) is static invariant S5, not dynamics.

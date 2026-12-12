@@ -49,7 +49,7 @@ id = "checkout-quote"
 name = "Checkout quote with per-seller shipping cost"
 money = true
 entry = ["solid/src/pages/Checkout.jsx", "solid/src/pages/Cart.jsx", "market/src/api.js"]
-proof = ["pokoin-rust/crates/commerce/tests/firestore_flow.rs::the_checkout_quote_prices_the_balance_discount_from_the_server_balance", "pokoin-rust/crates/commerce/tests/firestore_flow.rs::the_checkout_quote_prices_each_seller_parcel_with_its_own_service", "pokoin-rust/crates/commerce/src/domain/shipping.rs::each_seller_parcel_is_priced_with_its_own_service"]
+proof = ["pokoin-rust/crates/commerce/tests/firestore_flow.rs::the_checkout_quote_prices_the_balance_discount_from_the_server_balance", "pokoin-rust/crates/commerce/tests/firestore_flow.rs::the_checkout_quote_prices_each_seller_parcel_with_its_own_service", "pokoin-rust/crates/commerce/src/domain/shipping.rs::each_seller_parcel_is_priced_with_its_own_service", "solid/src/lib/checkout-quote.test.js"]
 status = "proved"
 
 [[flow]]
@@ -73,7 +73,7 @@ id = "stripe-connect-onboarding"
 name = "Seller starts Stripe Connect onboarding and returns to Pokoin"
 money = true
 entry = ["market/src/api.js"]
-proof = ["pokoin-rust/crates/commerce/src/handlers/stripe.rs::connect_onboard_keeps_an_allowed_return_url", "pokoin-rust/crates/commerce/src/handlers/stripe.rs::connect_onboard_replaces_a_foreign_return_url", "pokoin-rust/crates/commerce/src/handlers/stripe.rs::connect_onboard_replaces_a_non_https_url", "pokoin-rust/crates/commerce/src/handlers/stripe.rs::connect_onboard_only_trusts_first_party_origins"]
+proof = ["pokoin-rust/crates/commerce/src/handlers/stripe.rs::connect_onboard_keeps_an_allowed_return_url", "pokoin-rust/crates/commerce/src/handlers/stripe.rs::connect_onboard_replaces_a_foreign_return_url", "pokoin-rust/crates/commerce/src/handlers/stripe.rs::connect_onboard_replaces_a_non_https_url"]
 status = "partial"
 
 [[flow]]
@@ -81,7 +81,7 @@ id = "cart-sync"
 name = "Buyer cart, watchlist and recents persist across devices"
 money = true
 entry = ["solid/src/pages/Cart.jsx", "solid/src/stores/cart.js", "market/src/cart-api.js", "market/src/recents.js"]
-proof = ["market/src/recents.test.js", "pokoin-rust/crates/commerce/src/handlers/cart.rs::recent_ids_are_deduped_capped_and_positive"]
+proof = ["market/src/cart-join.test.js", "market/src/cart-sync-engine.test.js", "market/src/recents.test.js", "pokoin-rust/crates/commerce/src/handlers/cart.rs::recent_ids_are_deduped_capped_and_positive"]
 status = "partial"
 
 [[flow]]
@@ -449,7 +449,7 @@ id = "signup-email"
 name = "Visitor registers with an emailed code"
 money = false
 entry = ["solid/src/pages/Auth.jsx", "market/src/email-signup.js"]
-proof = ["pokoin-rust/crates/accounts/tests/router_contract.rs", "pokoin-rust/crates/accounts/src/domain/pending_signup.rs", "market/src/email-signup.test.js"]
+proof = ["pokoin-rust/crates/accounts/tests/router_contract.rs", "pokoin-rust/crates/accounts/src/domain/pending_signup.rs", "market/src/email-signup.test.js", "pokoin-rust/crates/accounts/tests/register_email.rs::a_sign_up_answers_503_and_stores_nothing_when_no_mail_service_is_configured"]
 status = "partial"
 
 [[flow]]
@@ -521,7 +521,7 @@ id = "poko-assistant"
 name = "User chats with the Poko assistant and plays poko bets"
 money = false
 entry = ["solid/src/lib/poko-thread.js", "solid/src/components/profile/TelegramConnectPanel.jsx"]
-proof = ["pokoin-rust/crates/accounts/tests/router_contract.rs"]
+proof = ["pokoin-rust/crates/accounts/tests/router_contract.rs", "pokoin-rust/crates/accounts/tests/poko_chat_conversation.rs"]
 status = "partial"
 
 [[flow]]

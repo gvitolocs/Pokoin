@@ -8,6 +8,28 @@ and rollback: [RUST_RUNTIME.md](RUST_RUNTIME.md). `pokoin.com/api/*` goes to
 `https://api.pokoin.com/api/*` — **not** serverless functions. The Node API
 (`pokoin-oracle-api`) is retired; do not add Node handlers.
 
+## PKN pause switches
+
+Four independent switches read once when the API starts and logged as one
+line (`pkn_purchases=… pkn_payouts=… pkn_top_ups=… pkn_card_sales=…`); a
+change needs a restart, not a new build. Values are trimmed and
+case-insensitive: `open` or missing/empty runs as now, `paused` refuses, and
+any other value counts as `paused` and logs an error with the setting name. A
+refusal happens before any write, lock, send, mark-used or chain call, and a
+repeat of a known `clientOrderId` / `requestId` still gets its first answer.
+`GET /api/marketplace-seller-settings` answers `pknPaused: { purchases,
+payouts, topUps, cardSales }` on every form (a missing field means false,
+older API). The field is display-only: `POST
+/api/marketplace-seller-settings` ignores it and never stores it, and each
+refused route reads the switch itself.
+
+| Setting | While `paused` |
+| --- | --- |
+| `PKN_PURCHASES` | PKN orders (`POST /api/marketplace-orders`) and card checkouts that ask the PKN balance as a discount are refused **409** `pkn_paused`; `POST /api/marketplace-checkout-quote` answers with no voucher and no discount. Card payment without the discount works. |
+| `PKN_PAYOUTS` | `POST /api/request-pkn-withdraw` and the `quote` and `request` of `/api/wpkn-exchange/{action}` and `/api/crypto-pkn-sale/{action}`, both directions, are refused **409** `pkn_payouts_paused` before the balance lock, the marker, the record or the chain call; the balance is unchanged. The `status` action of each, the balance and activity reads and `GET /api/wpkn-pkn-quote` still work. While `CRYPTO_PKN_SELL_ENABLED` is off, the sale route answers 403 first. |
+| `PKN_TOP_UPS` | `POST /api/top-up-account-balance` is refused **409** `pkn_top_ups_paused` in both forms (with a transaction id, and `reconcileRecent`), before the wallet read, any chain call or the deposit claim. Buying PKN with crypto is a top-up from a wallet, so the `quote` and `request` of `/api/crypto-pkn-purchase/{action}` are refused by the same switch and code, with a text of their own; its `status` action still works. A refused transaction id works normally once the switch is open again. |
+| `PKN_CARD_SALES` | A new card purchase of PKN (`POST /api/create-pkn-checkout-session` without `checkoutSessionId`) is refused **409** `pkn_card_sales_paused` before the package check and before any call to Stripe, so no new checkout starts. The return from Stripe — the same route with `checkoutSessionId` — and Stripe's own report of a paid session still credit the PKN; nothing about a payment already made changes. |
+
 ## Clients vs shared backend
 
 ```text

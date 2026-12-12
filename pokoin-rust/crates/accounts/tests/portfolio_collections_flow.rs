@@ -478,7 +478,20 @@ async fn price_a_wishlist(app: &axum::Router, token: &str, store: &Store) {
             if id == first { 4 } else { 1 },
             "{id} lost or gained a card"
         );
-        let stored = serde_json::to_string(&fields).unwrap_or_default();
+        let instant = if id == first {
+            "2026-10-08T12:00:00.000000Z"
+        } else {
+            "2026-10-08T12:00:00.001000Z"
+        };
+        let expected = json!({ "timestampValue": instant });
+        assert_eq!(fields["createdAt"], expected, "{id} creation time");
+        assert_eq!(fields["updatedAt"], expected, "{id} last change");
+        // The two times are compared exactly just above, and the digits of a time can
+        // spell a price, so the search below reads every field but those two.
+        let mut others = fields.as_object().cloned().unwrap_or_default();
+        others.remove("createdAt");
+        others.remove("updatedAt");
+        let stored = serde_json::to_string(&others).unwrap_or_default();
         for leak in [
             "pricePkn",
             "blueprint",
