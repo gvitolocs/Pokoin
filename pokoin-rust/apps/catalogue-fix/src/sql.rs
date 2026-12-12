@@ -224,7 +224,7 @@ mod tests {
         let both = both_write(SOURCE);
         assert!(both.contains("set name = $2"), "{both}");
         assert!(both.contains("expansion_id = $3::integer"), "{both}");
-        assert!(both.contains("jsonb_set(jsonb_set("), "{both}");
+        assert_eq!(both.matches("jsonb_set(").count(), 2, "{both}");
     }
 
     #[test]

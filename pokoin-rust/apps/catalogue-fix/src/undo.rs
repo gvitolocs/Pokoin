@@ -19,10 +19,7 @@ pub struct Undo {
 impl Undo {
     /// The file `--apply` named, or nothing at all for a dry run.
     pub fn new(path: Option<&Path>) -> Undo {
-        let owned = match path {
-            Some(given) => Some(given.to_path_buf()),
-            None => None,
-        };
+        let owned = path.map(Path::to_path_buf);
         Undo {
             path: owned,
             written: false,
@@ -50,7 +47,7 @@ impl Undo {
         }
         let mut writer = OpenOptions::new();
         let opened = match self.written {
-            true => writer.write(true).append(true).open(path),
+            true => writer.append(true).open(path),
             false => writer.write(true).create_new(true).open(path),
         };
         let mut file = match opened {
