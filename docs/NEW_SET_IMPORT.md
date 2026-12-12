@@ -678,6 +678,16 @@ contains it. The message adds these lines (wording from `import_check_lines`):
   many blueprints we hold differ from CardTrader's export in set, name or
   collector number. When the name and the number changed together it also adds
   `; N may now be a different card (ids)`; that one needs a person.
+- `Full list: <database>-differences.tsv in the run folder, for databases.` —
+  directly after that line, for the games whose count of differences is above
+  zero, up to six names and then ` and N more`. Each of those games wrote
+  `<run root>/<database>-differences.tsv`: a header line and one line per card
+  and field that differs, tab-separated — `id`, `field` (set, name or number),
+  `ours` and `theirs` (what we hold and what CardTrader has now), `card`
+  (CardTrader's name of the card) and `setId` (the set the export files it
+  under), ordered by field and then by id. A set is `<id> <name>`, or the id
+  alone when the run read no name for it. The nightly only writes the file:
+  nothing applies what it says.
 - `New set NAME (database): N cards, N without a picture, N with a near-mint sale,
   N with a week figure, N with a month figure.` — one line per new set, up to six.
   A card without a picture waits for CardTrader: the site lists only cards that

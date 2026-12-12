@@ -133,6 +133,38 @@ class DailySummaryTest(unittest.TestCase):
         for phrase in ["Changed at CardTrader", "New set ", "Import check failed", "Sales data looks incomplete"]:
             self.assertNotIn(phrase, result["message"])
 
+    def test_the_full_list_line_follows_the_changed_line(self):
+        message = self.summary_with([
+            self.game("pokoin_magic", drift=self.drift(set=1), differences=1),
+            self.game("pokoin_digimon", drift=self.drift(name=2), differences=4),
+            self.game("pokoin_yugioh", drift=self.drift(number=3), differences=0)])["message"]
+        self.assertEqual(self.check_line(message, "Full list:"),
+                         "Full list: <database>-differences.tsv in the run folder, "
+                         "for pokoin_digimon, pokoin_magic.")
+        lines = message.splitlines()
+        self.assertEqual(lines.index(self.check_line(message, "Full list:")),
+                         lines.index(self.check_line(message, "Changed at CardTrader")) + 1)
+
+    def test_the_full_list_names_at_most_six_databases(self):
+        games = [self.game("pokoin_game_" + str(index), drift=self.drift(name=1), differences=index)
+                 for index in range(1, 9)]
+        message = self.summary_with(games)["message"]
+        self.assertEqual(self.check_line(message, "Full list:"),
+                         "Full list: <database>-differences.tsv in the run folder, for pokoin_game_1, "
+                         "pokoin_game_2, pokoin_game_3, pokoin_game_4, pokoin_game_5, pokoin_game_6 and 2 more.")
+
+    def test_a_missing_or_malformed_differences_count_adds_no_full_list_line(self):
+        message = self.summary_with([self.game("pokoin_magic", drift=self.drift(name=3))])["message"]
+        self.assertEqual(self.check_line(message, "Changed at CardTrader"),
+                         "Changed at CardTrader since we imported: 0 sets, 3 names, 0 numbers.")
+        self.assertNotIn("Full list:", message)
+        for differences in [None, "4", True, -2, 0, {}]:
+            with self.subTest(differences=differences):
+                counted = self.summary_with([
+                    self.game("pokoin_magic", drift=self.drift(name=3), differences=differences)])["message"]
+                self.assertIn("Changed at CardTrader", counted)
+                self.assertNotIn("Full list:", counted)
+
     def test_a_new_set_line_names_what_its_tiles_still_need(self):
         result = self.summary_with([self.game("pokoin_digimon", coverage=[
             {"set": "Delta Reign", "cards": 12, "withCtId": 12, "withoutPicture": 3, "withSale": 4,

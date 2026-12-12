@@ -80,47 +80,115 @@ function setName(names, id) {
   return value === null || value === undefined ? null : text(value);
 }
 
-function drift(exportRows, rawRows, expansionNames) {
+// The one place that decides what CardTrader changed on a card we hold; `drift` counts
+// and names it, `driftRows` writes it out in full. `compared` holds both sides of every
+// id the export and our rows share, with the two values of each field and whether they
+// differ, so a difference can never be judged one way here and another way there.
+function driftCards(exportRows, rawRows) {
   const held = new Map();
   for (const row of rawRows || []) {
     const key = rowKey(row);
     if (key) held.set(key, row);
   }
+  const missing = [];
+  const compared = [];
+  for (const row of exportRows || []) {
+    const key = rowKey(row);
+    if (!key) continue;
+    const ours = held.get(key);
+    if (!ours) {
+      missing.push({ id: exampleId(key), name: text(row.name), set: expansionOf(row) });
+      continue;
+    }
+    held.delete(key);
+    const exportedSet = expansionOf(row);
+    const ourSet = expansionOf(ours);
+    const exportedName = text(row.name);
+    const ourName = text(ours.name);
+    const exportedNumber = collectorNumber(row);
+    const ourNumber = collectorNumber(ours);
+    compared.push({
+      id: exampleId(key), name: exportedName, exportedSet, ourSet, exportedName, ourName, exportedNumber, ourNumber,
+      setChanged: !!(exportedSet && ourSet && exportedSet !== ourSet),
+      nameChanged: nameDiffers(exportedName, ourName),
+      numberChanged: !!exportedNumber && !!ourNumber && numberKey(exportedNumber) !== numberKey(ourNumber),
+    });
+  }
+  const gone = [];
+  for (const [key, row] of held) gone.push({ id: exampleId(key), name: text(row.name), set: expansionOf(row) });
+  return { compared, missing, gone };
+}
+
+function drift(exportRows, rawRows, expansionNames) {
+  const { compared, missing, gone } = driftCards(exportRows, rawRows);
   const kinds = {};
   for (const kind of DRIFT_KINDS) kinds[kind] = { count: 0, examples: [] };
   const note = (kind, example) => {
     kinds[kind].count += 1;
     if (kinds[kind].examples.length < EXAMPLE_LIMIT) kinds[kind].examples.push(example);
   };
-  for (const row of exportRows || []) {
-    const key = rowKey(row);
-    if (!key) continue;
-    const ours = held.get(key);
-    if (!ours) {
-      note('missing', { id: exampleId(key), name: text(row.name), set: expansionOf(row) });
-      continue;
+  for (const card of missing) note('missing', card);
+  for (const card of compared) {
+    const { id, name, exportedSet, ourSet, exportedName, ourName, exportedNumber, ourNumber } = card;
+    if (card.setChanged) {
+      note('set', { id, name, exportedSet, ourSet,
+        exportedSetName: setName(expansionNames, exportedSet), ourSetName: setName(expansionNames, ourSet) });
     }
-    held.delete(key);
-    const exportedSet = expansionOf(row);
-    const ourSet = expansionOf(ours);
-    if (exportedSet && ourSet && exportedSet !== ourSet) {
-      note('set', { id: exampleId(key), name: text(row.name),
-        exportedSet, ourSet, exportedSetName: setName(expansionNames, exportedSet), ourSetName: setName(expansionNames, ourSet) });
-    }
-    const exportedName = text(row.name);
-    const ourName = text(ours.name);
-    const nameChanged = nameDiffers(exportedName, ourName);
-    const exportedNumber = collectorNumber(row);
-    const ourNumber = collectorNumber(ours);
-    const numberChanged = !!exportedNumber && !!ourNumber && numberKey(exportedNumber) !== numberKey(ourNumber);
-    if (nameChanged) note('name', { id: exampleId(key), name: exportedName, exportedName, ourName });
-    if (numberChanged) note('number', { id: exampleId(key), name: exportedName, exportedNumber, ourNumber });
-    if (nameChanged && numberChanged) {
-      note('identity', { id: exampleId(key), name: exportedName, exportedName, ourName, exportedNumber, ourNumber });
+    if (card.nameChanged) note('name', { id, name, exportedName, ourName });
+    if (card.numberChanged) note('number', { id, name, exportedNumber, ourNumber });
+    if (card.nameChanged && card.numberChanged) {
+      note('identity', { id, name, exportedName, ourName, exportedNumber, ourNumber });
     }
   }
-  for (const [key, row] of held) note('gone', { id: exampleId(key), name: text(row.name), set: expansionOf(row) });
+  for (const card of gone) note('gone', card);
   return kinds;
+}
+
+// A set is named by its id plus the title this run read, or by the id alone when the
+// run never saw a name for it.
+function setLabel(expansionNames, id) {
+  const name = setName(expansionNames, id);
+  return name ? id + ' ' + name : id;
+}
+
+const byFieldThenId = (left, right) => {
+  if (left.field !== right.field) return left.field < right.field ? -1 : 1;
+  const distance = Number(left.id) - Number(right.id);
+  return Number.isNaN(distance) ? 0 : distance;
+};
+
+// Every set, name and number difference of the same two lists, one entry per card and
+// field, with what we hold and what CardTrader has: the count of `drift` says how much
+// drifted, this says which cards. Not capped at ten examples.
+function driftRows(exportRows, rawRows, expansionNames) {
+  const rows = [];
+  for (const card of driftCards(exportRows, rawRows).compared) {
+    if (card.setChanged) {
+      rows.push({ id: card.id, field: 'set', ours: setLabel(expansionNames, card.ourSet),
+        theirs: setLabel(expansionNames, card.exportedSet), card: card.name, setId: card.exportedSet });
+    }
+    if (card.nameChanged) {
+      rows.push({ id: card.id, field: 'name', ours: card.ourName, theirs: card.exportedName,
+        card: card.name, setId: card.exportedSet });
+    }
+    if (card.numberChanged) {
+      rows.push({ id: card.id, field: 'number', ours: card.ourNumber, theirs: card.exportedNumber,
+        card: card.name, setId: card.exportedSet });
+    }
+  }
+  return rows.sort(byFieldThenId);
+}
+
+const DRIFT_TSV_COLUMNS = ['id', 'field', 'ours', 'theirs', 'card', 'setId'];
+
+// The entries as one tab-separated file: a header line, then a line per entry, ended by a
+// line feed. The three separators of that format become a space inside a value, so a
+// long CardTrader name cannot move the columns of the row it sits in.
+function driftTsv(rows) {
+  const cell = value => text(value).replace(/[\t\r\n]/g, ' ');
+  const lines = [DRIFT_TSV_COLUMNS.join('\t')];
+  for (const row of rows || []) lines.push(DRIFT_TSV_COLUMNS.map(column => cell(row[column])).join('\t'));
+  return lines.join('\n') + '\n';
 }
 
 // The export rows the cache entries of THIS game hold, and no other game's: `cache`
@@ -384,4 +452,4 @@ function readRawRows(pool, schema, table) {
     .then(result => result.rows || []);
 }
 
-module.exports = { drift, gameExports, coverage, readRawRows };
+module.exports = { drift, driftRows, driftTsv, gameExports, coverage, readRawRows };
