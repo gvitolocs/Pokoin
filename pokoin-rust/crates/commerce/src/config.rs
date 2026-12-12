@@ -1,6 +1,8 @@
 //! Commerce configuration: every value comes from the environment, exactly like
 //! the Node runtime. Secrets are never logged.
 
+use crate::error::ApiError;
+
 fn env_first(names: &[&str]) -> Option<String> {
     names.iter().find_map(|name| {
         std::env::var(name)
@@ -33,6 +35,50 @@ fn env_bool(name: &str, fallback: bool) -> bool {
     }
 }
 
+/// One of the three PKN switches (`PKN_PURCHASES`, `PKN_PAYOUTS`,
+/// `PKN_TOP_UPS`), read when the API starts: a change needs a restart, not a
+/// new build. `open` (or missing) lets the flows run; `paused` refuses them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PknSwitch {
+    Open,
+    Paused,
+}
+
+impl PknSwitch {
+    pub fn is_paused(self) -> bool {
+        matches!(self, Self::Paused)
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Open => "open",
+            Self::Paused => "paused",
+        }
+    }
+}
+
+/// Parse one switch value: trim and ignore case, empty counts as missing, and
+/// any other value counts as `paused` and logs an error.
+pub fn pkn_switch_from(name: &str, raw: Option<&str>) -> PknSwitch {
+    let value = raw.map(str::trim).unwrap_or("").to_ascii_lowercase();
+    if value.is_empty() || value == "open" {
+        return PknSwitch::Open;
+    }
+    if value == "paused" {
+        return PknSwitch::Paused;
+    }
+    tracing::error!(
+        name = name,
+        value = raw.unwrap_or(""),
+        "unknown PKN switch value; treating it as paused"
+    );
+    PknSwitch::Paused
+}
+
+pub fn pkn_switch(name: &str) -> PknSwitch {
+    pkn_switch_from(name, env_first(&[name]).as_deref())
+}
+
 /// `stripe_api_base` is the root every Stripe request is built from
 /// (`STRIPE_API_BASE`, default `https://api.stripe.com`). It must be https;
 /// plain http is accepted only for `127.0.0.1` or `localhost`, so tests can
@@ -50,6 +96,10 @@ pub struct CommerceConfig {
     // --- PKN checkout ------------------------------------------------------
     pub pkn_checkout_usdt_price: Option<f64>,
     pub pkn_checkout_currency: String,
+    // --- PKN pause switches --------------------------------------------------
+    pub pkn_purchases: PknSwitch,
+    pub pkn_payouts: PknSwitch,
+    pub pkn_top_ups: PknSwitch,
     // --- native PKN chain --------------------------------------------------
     pub pokoin_rpc_url: String,
     pub pokoin_bank_address: String,
@@ -124,6 +174,9 @@ impl CommerceConfig {
                 .and_then(|value| value.parse::<f64>().ok()),
             pkn_checkout_currency: env_first(&["PKN_CHECKOUT_CURRENCY"])
                 .unwrap_or_else(|| "eur".into()),
+            pkn_purchases: pkn_switch("PKN_PURCHASES"),
+            pkn_payouts: pkn_switch("PKN_PAYOUTS"),
+            pkn_top_ups: pkn_switch("PKN_TOP_UPS"),
             pokoin_rpc_url: env_first(&["POKOIN_RPC_URL"])
                 .unwrap_or_else(|| "https://rpc.pokoin.com/rpc".into()),
             pokoin_bank_address: env_first(&["POKOIN_BANK_ADDRESS"])
@@ -263,6 +316,37 @@ impl Default for CommerceConfig {
     fn default() -> Self {
         Self::from_env()
     }
+}
+
+/// The refusal messages, word for word; `market/src/pkn-pause.js` shows the
+/// same three, and the parity test below compares them.
+pub const PKN_PURCHASES_PAUSED_MESSAGE: &str =
+    "PKN payment is paused for a short time; card payment works";
+pub const PKN_PAYOUTS_PAUSED_MESSAGE: &str =
+    "Withdrawals and exchanges are paused for a short time. Your balance is unchanged.";
+pub const PKN_TOP_UPS_PAUSED_MESSAGE: &str =
+    "PKN top-ups are paused for a short time. Please don't send PKN now. If you already sent some, keep the transaction id. Your balance is unchanged.";
+
+pub fn pkn_purchases_paused_error() -> ApiError {
+    ApiError::conflict(PKN_PURCHASES_PAUSED_MESSAGE).with_code("pkn_paused")
+}
+
+pub fn pkn_payouts_paused_error() -> ApiError {
+    ApiError::conflict(PKN_PAYOUTS_PAUSED_MESSAGE).with_code("pkn_payouts_paused")
+}
+
+pub fn pkn_top_ups_paused_error() -> ApiError {
+    ApiError::conflict(PKN_TOP_UPS_PAUSED_MESSAGE).with_code("pkn_top_ups_paused")
+}
+
+/// The one startup line: `pkn_purchases=… pkn_payouts=… pkn_top_ups=…`.
+pub fn log_pkn_switches(config: &CommerceConfig) {
+    tracing::info!(
+        "pkn_purchases={} pkn_payouts={} pkn_top_ups={}",
+        config.pkn_purchases.label(),
+        config.pkn_payouts.label(),
+        config.pkn_top_ups.label(),
+    );
 }
 
 #[cfg(test)]

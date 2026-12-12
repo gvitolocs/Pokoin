@@ -493,14 +493,26 @@ pub async fn marketplace_checkout_quote(
     let refused = crate::domain::money::pkn_refused_sellers(
         seller_docs.iter().map(|(uid, doc)| (uid.as_str(), doc)),
     );
-    let balance = store::balance(state.firestore()?, &claims.uid).await?;
-    let discount = crate::domain::money::checkout_pkn_discount(
-        balance.available_pkn,
-        &shipping::json_items(&items),
-        &refused,
-        quote.grand_total_cents,
-        crate::domain::money::wants_pkn_discount(&body),
-    );
+    // PKN purchases paused: the quote answers with no voucher and no discount,
+    // even when asked, and the balance is not read.
+    let discount = if state.config().pkn_purchases.is_paused() {
+        crate::domain::money::checkout_pkn_discount(
+            0,
+            &[],
+            &refused,
+            quote.grand_total_cents,
+            false,
+        )
+    } else {
+        let balance = store::balance(state.firestore()?, &claims.uid).await?;
+        crate::domain::money::checkout_pkn_discount(
+            balance.available_pkn,
+            &shipping::json_items(&items),
+            &refused,
+            quote.grand_total_cents,
+            crate::domain::money::wants_pkn_discount(&body),
+        )
+    };
 
     Ok(private_json(json!({
         "shipments": quote.shipments.iter().map(|shipment| json!({

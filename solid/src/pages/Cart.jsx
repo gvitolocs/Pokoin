@@ -1,4 +1,4 @@
-import { createMemo, createSignal, For, onSettled, Show } from 'solid-js';
+import { createEffect, createMemo, createSignal, For, onSettled, Show } from 'solid-js';
 import { buyAgainFallback, removedNoteSlot, rowCardStub } from '@market/basket-format.js';
 import {
   balanceDiscount,
@@ -12,6 +12,8 @@ import {
 import { cartItemFromOffer } from '@market/cart-rows.js';
 import { nudgeFromParcels } from '@market/cart-shipping.js';
 import { eurCentsFromPkn } from '@market/shipping-quote.js';
+import { fetchSellerSettings } from '@market/api.js';
+import { pknPauseOf } from '@market/pkn-pause.js';
 import {
   BasketRow,
   BasketSummary,
@@ -41,7 +43,7 @@ import {
 } from '../lib/cart-rails.js';
 import { createDeliveryCountry, createLiveShipping } from '../lib/cart-shipping.js';
 import { availablePkn } from '../stores/account.js';
-import { authUser, signedIn } from '../stores/auth.js';
+import { authUser, getBearer, signedIn } from '../stores/auth.js';
 import { buyerCurrency } from '../stores/buyer.js';
 import {
   cartGift,
@@ -130,6 +132,22 @@ export default function Cart() {
     items: items(),
     shippingCents: liveShip.shipping().cents,
   }));
+  // PKN purchases pause: undefined = not asked yet, null = the question
+  // failed (behave as now), object = the API's answer. The buyer's saved
+  // useBalance choice stays stored; the discount just is not shown or spent.
+  const [pknPause, setPknPause] = createSignal(undefined);
+  createEffect(() => {
+    if (pknPause() !== undefined || !signedIn()) return undefined;
+    let cancelled = false;
+    getBearer()
+      .then((token) => fetchSellerSettings(token))
+      .then((data) => { if (!cancelled) setPknPause(pknPauseOf(data)); })
+      .catch(() => { if (!cancelled) setPknPause(null); });
+    return () => {
+      cancelled = true;
+    };
+  });
+  const discountPaused = () => pknPause()?.purchases === true;
 
   const live = createCartLive({ items, saved, applyLive: applyCartLive, excludeSellerUid: uid });
   const liveByRow = createMemo(() => {
@@ -327,6 +345,7 @@ export default function Cart() {
               availablePkn={availablePkn()}
               discount={discount()}
               useBalance={cartUseBalance()}
+              discountPaused={discountPaused()}
               onUseBalance={setCartUseBalance}
               gift={cartGift()}
               onGift={setCartGift}

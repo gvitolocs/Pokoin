@@ -8,6 +8,22 @@ and rollback: [RUST_RUNTIME.md](RUST_RUNTIME.md). `pokoin.com/api/*` goes to
 `https://api.pokoin.com/api/*` — **not** serverless functions. The Node API
 (`pokoin-oracle-api`) is retired; do not add Node handlers.
 
+## PKN pause switches
+
+Three independent switches read once when the API starts and logged as one
+line (`pkn_purchases=… pkn_payouts=… pkn_top_ups=…`); a change needs a
+restart, not a new build. Values are trimmed and case-insensitive: `open` or
+missing/empty runs as now, `paused` refuses, and any other value counts as
+`paused` and logs an error. A refusal happens before any write, lock, send,
+mark-used or chain call, and a repeat of a known `clientOrderId` /
+`requestId` still gets its first answer. `GET
+/api/marketplace-seller-settings` answers `pknPaused: { purchases, payouts,
+topUps }` on every form (a missing field means false, older API).
+
+| Setting | While `paused` |
+| --- | --- |
+| `PKN_PURCHASES` | PKN orders (`POST /api/marketplace-orders`) and card checkouts that ask the PKN balance as a discount are refused **409** `pkn_paused`; `POST /api/marketplace-checkout-quote` answers with no voucher and no discount. Card payment without the discount works. |
+
 ## Clients vs shared backend
 
 ```text

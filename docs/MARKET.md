@@ -284,7 +284,7 @@ Do not send `listingId` in `marketplace-event`.
 | `/auth` | Email/password, Google, return `?from=` |
 | `/profile` | Session, site PKN, Silver, sign out, admin link if role |
 | `/cart` | Amazon basket layout: tick rows to check out (unticked stay), qty pill, Delete + Undo, Delete all, Save for later, Share, live price/stock re-check with Important messages and cheaper-copy swap, seller parcels with shipping preview, Subtotal + gift + Checkout, Your Items tabs, personal carousels |
-| `/checkout` | Bearer `POST /api/marketplace-orders`. Physical: PKN escrow until the buyer confirms delivery. NFT-only: pay now. Tax 8%. Physical shipping 2000 PKN. |
+| `/checkout` | Bearer `POST /api/marketplace-orders`. Physical: PKN escrow until the buyer confirms delivery. NFT-only: pay now. Tax 8%. Physical shipping 2000 PKN. With `PKN_PURCHASES=paused`: PKN orders and card checkouts that spend the PKN balance are refused **409** `pkn_paused` before anything is written; card payment without the discount works and the page hides the Site PKN choice and the discount. |
 | `/orders` | Buyer confirm / report; seller mark shipped. |
 | `/protection` | Buyer protection: escrow, 7-day no-ship refund, dispute times. |
 | `/orders` | Firestore `orders` for uid |

@@ -5199,6 +5199,15 @@ async fn a_repeated_order_gets_its_first_answer_while_purchases_are_paused() {
         config.pkn_purchases = PknSwitch::Paused;
     })
     .await;
+    // The replay still reads the treasury (the 3% markup needs its uid), so
+    // the username registry is seeded exactly as in the refusal test above.
+    firestore
+        .set_document(
+            &firestore.document_path("usernames", "pokoin").unwrap(),
+            &json!({ "uid": "treasury-1" }),
+        )
+        .await
+        .unwrap();
     let saved = json!({ "orderId": "order-repeat-1", "status": "paid", "totalPkn": 500 });
     assert!(store::claim_idempotency(
         &firestore,

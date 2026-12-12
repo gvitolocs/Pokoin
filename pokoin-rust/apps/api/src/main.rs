@@ -535,8 +535,12 @@ async fn build_full_router(state: AppState) -> Router {
             };
             match (read_pool, write_pool) {
                 (Ok(read_db), Ok(write_db)) => {
+                    let commerce_config = pokoin_commerce::CommerceConfig::from_env();
+                    // The three PKN pause switches are read here, once, and said
+                    // out loud at start; a change needs a restart, not a rebuild.
+                    pokoin_commerce::config::log_pkn_switches(&commerce_config);
                     let commerce_state = pokoin_commerce::DomainState::with_pools(
-                            pokoin_commerce::CommerceConfig::from_env(),
+                        commerce_config,
                             read_db.clone(),
                             write_db.clone(),
                             commerce_redis,
