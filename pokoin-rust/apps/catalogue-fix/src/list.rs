@@ -279,7 +279,8 @@ mod tests {
     fn a_set_column_may_hold_the_id_alone() {
         let listed = text(&["12\tset\t7\t9\t12\t7"]);
         let lines = parse_text(&listed).expect("the list parses");
-        let set = lines[0].field(FIELD_SET).expect("the set line");
+        let grouped = cards(&lines);
+        let set = grouped[0].field(FIELD_SET).expect("the set line");
         assert_eq!(set.ours(), "7");
     }
 

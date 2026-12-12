@@ -44,6 +44,7 @@ struct Verdict {
 }
 
 /// Why a card stopped. A refusal is the card's own; a fatal reason ends the run.
+#[derive(Debug)]
 enum Stop {
     Refused(String),
     Fatal(String),

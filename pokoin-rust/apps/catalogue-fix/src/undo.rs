@@ -48,7 +48,7 @@ impl Undo {
             text.push_str(&line_for(line));
             text.push('\n');
         }
-        let writer = OpenOptions::new();
+        let mut writer = OpenOptions::new();
         let opened = match self.written {
             true => writer.write(true).append(true).open(path),
             false => writer.write(true).create_new(true).open(path),

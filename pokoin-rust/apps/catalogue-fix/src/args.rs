@@ -190,14 +190,14 @@ mod tests {
     fn apply_needs_an_undo_file_that_is_not_there_yet() {
         let mut argv = game();
         argv.push("--apply".to_string());
-        let error = parse(argv).expect_err("--apply without --undo");
+        let error = parse(argv.clone()).expect_err("--apply without --undo");
         assert!(error.contains("--undo"), "{error}");
         let free = Temporary::named("free.tsv");
         argv.push("--undo".to_string());
         argv.push(free.0.to_string_lossy().to_string());
         let command = parse(argv).expect("a file that is not there yet");
         assert!(command.apply);
-        assert_eq!(command.undo.as_path(), free.0.as_path());
+        assert_eq!(command.undo.as_deref(), Some(free.0.as_path()));
     }
 
     #[test]

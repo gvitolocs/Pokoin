@@ -190,17 +190,17 @@ mod tests {
             sample(Status::AlreadyRight, None),
             sample(Status::Refused, Some("no source row")),
         ];
-        let totals = totals(&rows);
-        assert!(totals.contains("cards=4"), "{totals}");
-        assert!(totals.contains("changed=1"), "{totals}");
-        assert!(totals.contains("would_change=1"), "{totals}");
-        assert!(totals.contains("already_right=1"), "{totals}");
-        assert!(totals.contains("refused=1"), "{totals}");
-        assert!(totals.contains("exit=2"), "{totals}");
+        let summary = totals(&rows);
+        assert!(summary.contains("cards=4"), "{summary}");
+        assert!(summary.contains("changed=1"), "{summary}");
+        assert!(summary.contains("would_change=1"), "{summary}");
+        assert!(summary.contains("already_right=1"), "{summary}");
+        assert!(summary.contains("refused=1"), "{summary}");
+        assert!(summary.contains("exit=2"), "{summary}");
         assert_eq!(exit_code(&rows), 2);
         let quiet = sample(Status::Changed, None);
         let also = sample(Status::AlreadyRight, None);
-        assert_eq!(exit_code(&[quiet, also]), 0);
-        assert!(totals(&[quiet, also]).contains("exit=0"));
+        assert_eq!(exit_code(&[quiet.clone(), also.clone()]), 0);
+        assert!(totals(&[quiet.clone(), also.clone()]).contains("exit=0"));
     }
 }
