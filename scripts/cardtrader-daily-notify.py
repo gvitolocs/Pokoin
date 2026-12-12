@@ -92,6 +92,27 @@ def analytics_state(row, started_at):
     return "stale"
 
 
+def catalogue_gaps(catalog, stages):
+    """(expected games the catalogue never reached, whether an older report shows an unfinished run).
+
+    Since 2026-12 status.json carries `expected`, so a run killed part way can still name the games
+    it never reached: those in none of games, errors or skipped. An older file has no `expected`,
+    and only a non-zero catalogue stage with no `finishedAt` can say the run did not finish.
+    """
+    expected = catalog.get("expected")
+    if isinstance(expected, list):
+        reached = set()
+        for key in ("games", "errors", "skipped"):
+            rows = catalog.get(key)
+            if isinstance(rows, list):
+                reached.update(row["database"] for row in rows
+                               if isinstance(row, dict) and isinstance(row.get("database"), str))
+        return sorted({name for name in expected if isinstance(name, str) and name} - reached), False
+    if stages.get("catalog", 0) != 0 and not catalog.get("finishedAt"):
+        return [], True
+    return [], False
+
+
 def build_summary(root, started_at, exit_code, stages, analytics, code=None):
     listing = read_report(root / "listing-dump-status.json")
     catalog = read_report(root / "status.json")
@@ -105,8 +126,10 @@ def build_summary(root, started_at, exit_code, stages, analytics, code=None):
     raw_complete = bool(current_report and total > 0 and completed == total
                         and isinstance(listing.get("errors"), list) and not listing["errors"]
                         and stages.get("dump") == 0)
+    not_reached, catalogue_unfinished = catalogue_gaps(catalog, stages)
     failed_stages = [name for name, code in stages.items() if code != 0]
     status = "complete" if raw_complete and not failed_stages and exit_code == 0 \
+        and not not_reached and not catalogue_unfinished \
         and analytics.get("state") in ("fresh", "expected") else "partial" if raw_complete else "failed"
     lines = [f"CardTrader daily update: {status} ({root.name})."]
     if raw_complete:
@@ -145,6 +168,11 @@ def build_summary(root, started_at, exit_code, stages, analytics, code=None):
     if isinstance(errors, list) and errors:
         games = sorted({str(row.get("database", "unknown game")) for row in errors if isinstance(row, dict)})
         lines.append("Catalogue failures: " + ", ".join(games) + ".")
+    if not_reached:
+        lines.append("Catalogue games not reached: " + ", ".join(not_reached)
+                     + ". No new listing book for them tonight.")
+    elif catalogue_unfinished:
+        lines.append("Catalogue run did not finish; games after the last finished one were not reached.")
     deferred = catalog.get("deferred")
     if isinstance(deferred, list) and deferred:
         parts = []

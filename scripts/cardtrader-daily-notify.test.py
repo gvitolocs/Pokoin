@@ -18,6 +18,12 @@ spec.loader.exec_module(notify)
 START = "2026-10-01T23:00:10Z"
 FRESH = {"state": "fresh", "dumpDay": "2026-10-01", "sourceTimestamp": "2026-10-02T02:27:50+00:00", "printings": 62125}
 STAGES = dict.fromkeys(["preflight", "catalog", "pictures", "picture-sync", "artwork", "search", "dump"], 0)
+# The 16 game databases the catalogue stage goes through; the run of 2026-12-03 was killed
+# after the first 14, so pokoin_vanguard and pokoin_yugioh were never reached.
+CATALOG_DATABASES = ["pokoin_marketplace", "pokoin_cyberpunk", "pokoin_digimon", "pokoin_dragon_ball_super",
+                     "pokoin_flesh_and_blood", "pokoin_gundam", "pokoin_lorcana", "pokoin_magic",
+                     "pokoin_one_piece", "pokoin_palworld", "pokoin_riftbound", "pokoin_sorcery",
+                     "pokoin_star_wars", "pokoin_union_arena", "pokoin_vanguard", "pokoin_yugioh"]
 
 
 class DailySummaryTest(unittest.TestCase):
@@ -79,6 +85,75 @@ class DailySummaryTest(unittest.TestCase):
         self.assertIn("deferred to the next run (CardTrader export not ready): pokoin_flesh_and_blood 4908.",
                       result["message"])
         self.assertNotIn("Catalogue failures", result["message"])
+
+    def write_catalog(self, **report):
+        (self.root / "status.json").write_text(json.dumps(report))
+
+    def test_killed_catalogue_names_the_games_it_never_reached(self):
+        self.write_catalog(expected=CATALOG_DATABASES, startedAt=START, errors=[],
+                           games=[{"database": db, "finishedAt": START} for db in CATALOG_DATABASES[:14]])
+        result = self.summary(137, {**STAGES, "catalog": 137})
+        self.assertEqual(result["status"], "partial")
+        self.assertIn("Catalogue games not reached: pokoin_vanguard, pokoin_yugioh."
+                      " No new listing book for them tonight.", result["message"])
+        self.assertNotIn("Catalogue failures", result["message"])
+        self.assertNotIn("did not finish", result["message"])
+
+    def test_expected_games_that_finished_failed_or_skipped_add_no_line(self):
+        self.write_catalog(expected=CATALOG_DATABASES, finishedAt="2026-10-02T00:10:00Z",
+                           games=[{"database": db} for db in CATALOG_DATABASES[:10]],
+                           errors=[{"database": db, "error": "Unfetched expansions: 1"}
+                                   for db in CATALOG_DATABASES[10:13]],
+                           skipped=[{"database": db, "reason": "Empty placeholder database"}
+                                    for db in CATALOG_DATABASES[13:]])
+        result = self.summary(1, {**STAGES, "catalog": 1})
+        self.assertEqual(result["status"], "partial")
+        self.assertIn("Catalogue failures:", result["message"])
+        self.assertNotIn("not reached", result["message"])
+
+    def test_a_complete_catalogue_run_adds_no_not_reached_line(self):
+        self.write_catalog(expected=CATALOG_DATABASES, startedAt=START, errors=[],
+                           finishedAt="2026-10-02T00:20:00Z",
+                           games=[{"database": db, "finishedAt": START} for db in CATALOG_DATABASES])
+        result = self.summary()
+        self.assertEqual(result["status"], "complete")
+        self.assertNotIn("not reached", result["message"])
+
+    def test_games_not_reached_never_report_complete_with_zero_stage_codes(self):
+        self.write_catalog(expected=CATALOG_DATABASES, startedAt=START, errors=[],
+                           games=[{"database": db} for db in CATALOG_DATABASES[:14]])
+        result = self.summary()
+        self.assertTrue(result["rawDumpComplete"])
+        self.assertEqual(result["status"], "partial")
+        self.assertIn("Catalogue games not reached: pokoin_vanguard, pokoin_yugioh.", result["message"])
+        self.assertNotIn("Catalogue, pictures and artwork stages completed.", result["message"])
+
+    def test_older_report_with_an_unfinished_catalogue_run_says_so(self):
+        unfinished = "Catalogue run did not finish; games after the last finished one were not reached."
+        cases = [({"errors": []}, {**STAGES, "catalog": 137}, 137, unfinished),
+                 ({"errors": [], "finishedAt": "2026-10-02T00:20:00Z"}, {**STAGES, "catalog": 137}, 137, None),
+                 ({"errors": []}, STAGES, 0, None)]
+        for report, stages, code, expected_line in cases:
+            with self.subTest(report=report, catalog=stages.get("catalog", 0)):
+                self.write_catalog(**report)
+                result = self.summary(code, stages)
+                if expected_line:
+                    self.assertIn(expected_line, result["message"])
+                else:
+                    self.assertNotIn("did not finish", result["message"])
+                self.assertNotIn("Catalogue games not reached", result["message"])
+
+    def test_malformed_expected_is_ignored_without_inventing_names(self):
+        for expected in ["pokoin_marketplace", [1, 2, 3], {"database": "pokoin_vanguard"}, None, 16]:
+            with self.subTest(expected=expected):
+                self.write_catalog(expected=expected, errors=[], finishedAt="2026-10-02T00:20:00Z")
+                result = self.summary(1, {**STAGES, "catalog": 1})
+                self.assertNotIn("Catalogue games not reached", result["message"])
+        self.write_catalog(expected=["pokoin_marketplace", 42, None, "pokoin_vanguard"], errors=[],
+                           games=[{"database": "pokoin_marketplace"}])
+        result = self.summary(1, {**STAGES, "catalog": 1})
+        self.assertIn("Catalogue games not reached: pokoin_vanguard."
+                      " No new listing book for them tonight.", result["message"])
 
     def test_partial_or_failed_dump_never_reports_completion(self):
         for change in [{"completed": 3000}, {"errors": [{"expansionId": 4678}]}, {"totalExpansions": 0}]:
