@@ -467,6 +467,11 @@ sync_once() {
     kc -n "$NS" rollout restart deploy/pokoin-api >/dev/null
     kc -n "$NS" rollout status deploy/pokoin-api --timeout=180s
   fi
+  if [[ -n "$roll" ]] && kc -n "$NS" get deploy pokoin-listing-sync >/dev/null 2>&1; then
+    say "rolling pokoin-listing-sync ($roll changed)"
+    kc -n "$NS" rollout restart deploy/pokoin-listing-sync >/dev/null
+    kc -n "$NS" rollout status deploy/pokoin-listing-sync --timeout=180s
+  fi
   rm -f "$STATE/env.changed"
   prune_pods
 }

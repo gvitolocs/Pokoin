@@ -189,6 +189,10 @@ test('the seller reconcile CronJob is suspended and forbids two runs at once', (
   assert.match(sellerReconcile, /^  concurrencyPolicy: Forbid$/m);
 });
 
+test('the seller reconcile CronJob holds a 300 second start deadline', () => {
+  assert.match(onlyObject(SELLER_RECONCILE), /^  startingDeadlineSeconds: 300$/m);
+});
+
 test('the new Deployment lists the api Deployment env names in the same order', () => {
   const expected = envNames(apiDeployment());
   assert.ok(expected.length > 0);

@@ -16,6 +16,8 @@
 #   1. set this CronJob to suspend: true;
 #   2. the other place may be enabled again.
 #
+# startingDeadlineSeconds: 300: a run missed while the job was suspended does not start at once when the job is switched on.
+#
 # The pod requests 100m CPU and 256Mi memory and is limited to 1 CPU and 512Mi.
 apiVersion: batch/v1
 kind: CronJob
@@ -102,5 +104,6 @@ spec:
               type: Directory
             name: app
   schedule: '*/10 * * * *'
+  startingDeadlineSeconds: 300
   successfulJobsHistoryLimit: 1
   suspend: true
