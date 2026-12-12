@@ -195,9 +195,18 @@ spec:
           value: 127.0.0.1:18082
         - name: POKOIN_TRUSTED_PROXY_CIDRS
           value: 10.42.0.0/16
-        # The outbox worker runs on the Pi only.
+        # Never switch this on here: this deployment runs 2 to 4 pods, and each would send listing
+        # changes to CardTrader. The listing sync runs in exactly one place (infra/k3s/pokoin-listing-sync.yaml).
         - name: POKOIN_LISTING_SYNC_WORKER
           value: '0'
+        # Part of the manifest: a value here wins over the same name in the secret, and the
+        # three change only on purpose, in this file and infra/k3s/pokoin-listing-sync.yaml.
+        - name: PKN_PURCHASES
+          value: paused
+        - name: PKN_PAYOUTS
+          value: paused
+        - name: PKN_TOP_UPS
+          value: paused
         - name: POKOIN_RUST_RELEASE
           value: nez-k3s
         # cdn.pokoin.com second origin (Cloudflare LB with the Pi): the

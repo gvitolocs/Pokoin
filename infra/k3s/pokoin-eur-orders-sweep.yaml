@@ -1,0 +1,114 @@
+# The timed EUR order sweep: a CronJob running `/app/pokoin-api job
+# eur-orders-sweep` every 5 minutes in the pokoin-overflow namespace.
+#
+# The job reads the orders still pending on Stripe and the orders whose fulfilment is
+# half done: it releases the hold of a missing or expired session, and commits and fulfils a paid one.
+#
+# Nothing applies this file. scripts/nezopt-k3s.sh apply reads
+# infra/k3s/pokoin-overflow.yaml and infra/k3s/pokoin-security.yaml only, so this
+# file is applied by hand, and so is every change to it.
+#
+# The rule: the order sweep runs in exactly one place. suspend: true in this
+# file; it is set to false only while no other place runs that job. The other
+# place runs it as a systemd timer: deploy/systemd/pokoin-rust-job-eur-orders-sweep.timer.
+#
+# Switching on, in this order:
+#   1. the timer at the other place is stopped and disabled;
+#   2. it is checked that no run of the job is active there;
+#   3. only then this CronJob is set to suspend: false.
+#
+# Going back, in two steps:
+#   1. set this CronJob to suspend: true;
+#   2. the timer at the other place may be enabled again.
+#
+# Applying this file suspends the job. If it is running, set `suspend: false` again
+# afterwards and check the next run.
+#
+# startingDeadlineSeconds: 120: a run missed while the job was suspended does not start at once when the job is switched on.
+# activeDeadlineSeconds: 1200: the timeout the systemd unit gives the job (deploy/systemd/pokoin-rust-job@.service, TimeoutStartSec=20min).
+#
+# The pod requests 100m CPU and 256Mi memory and is limited to 1 CPU and 512Mi.
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: eur-orders-sweep
+  namespace: pokoin-overflow
+spec:
+  concurrencyPolicy: Forbid
+  failedJobsHistoryLimit: 3
+  jobTemplate:
+    spec:
+      activeDeadlineSeconds: 1200
+      backoffLimit: 0
+      template:
+        spec:
+          automountServiceAccountToken: false
+          containers:
+          - command:
+            - /app/pokoin-api
+            - job
+            - eur-orders-sweep
+            env:
+            - name: MARKETPLACE_DATABASE_URL
+              valueFrom:
+                secretKeyRef:
+                  key: MARKETPLACE_OVERFLOW_DATABASE_URL
+                  name: pokoin-jobs-env
+            # Both of the job's database addresses name the main database: the
+            # writer URL is the read URL when the two are equal, one pool.
+            - name: MARKETPLACE_WRITER_DATABASE_URL
+              valueFrom:
+                secretKeyRef:
+                  key: MARKETPLACE_OVERFLOW_DATABASE_URL
+                  name: pokoin-jobs-env
+            - name: RUST_LOG
+              value: info
+            envFrom:
+            - secretRef:
+                name: pokoin-jobs-env
+            image: gcr.io/distroless/cc-debian12:nonroot@sha256:9dac0a79194e45a7da0158a9c6da57b217585af0786db3845d1f0ec1a0dd182f
+            name: eur-orders-sweep
+            resources:
+              limits:
+                cpu: '1'
+                memory: 512Mi
+              requests:
+                cpu: 100m
+                memory: 256Mi
+            securityContext:
+              allowPrivilegeEscalation: false
+              capabilities:
+                drop:
+                - ALL
+              readOnlyRootFilesystem: true
+              runAsGroup: 1000
+              runAsNonRoot: true
+              runAsUser: 1000
+            volumeMounts:
+            - mountPath: /etc/pokoin/pg-ca
+              name: pg-ca
+              readOnly: true
+            - mountPath: /app
+              name: app
+              readOnly: true
+            workingDir: /app
+          restartPolicy: Never
+          securityContext:
+            runAsGroup: 1000
+            runAsNonRoot: true
+            runAsUser: 1000
+            seccompProfile:
+              type: RuntimeDefault
+          volumes:
+          - name: pg-ca
+            secret:
+              defaultMode: 292
+              secretName: pokoin-pg-ca
+          - hostPath:
+              path: /srv/pokoin-overflow/rust/current
+              type: Directory
+            name: app
+  schedule: '*/5 * * * *'
+  startingDeadlineSeconds: 120
+  successfulJobsHistoryLimit: 1
+  suspend: true

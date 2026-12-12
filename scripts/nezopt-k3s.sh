@@ -225,6 +225,50 @@ sync_secret() {
   apply_secret
 }
 
+# Name-only lines comparing the three PKN settings the manifests pin with the
+# settings file. A value is never printed: only names and fixed wording.
+pkn_setting_notices() {
+  local manifest="$1"
+  ( env_rows || true ) | python3 -c '
+import re, sys
+
+names = ("PKN_PURCHASES", "PKN_PAYOUTS", "PKN_TOP_UPS")
+try:
+    text = open(sys.argv[1], encoding="utf-8").read()
+except (OSError, UnicodeDecodeError):
+    print("the manifest could not be read")
+    sys.exit(0)
+
+lines = text.splitlines()
+pinned = {}
+for index, line in enumerate(lines):
+    entry = re.match(r"^\s*-\s+name:\s+(\S+)\s*$", line)
+    if not entry or entry.group(1) not in names or entry.group(1) in pinned:
+        continue
+    for following in lines[index + 1:]:
+        value = re.match(r"^\s+value:\s*(.*?)\s*$", following)
+        if value:
+            pinned[entry.group(1)] = value.group(1).strip(chr(34) + chr(39))
+            break
+        if re.match(r"^\s*-\s+name:", following):
+            break
+
+settings = {}
+for row in sys.stdin.buffer.read().split(b"\0"):
+    key, _, value = row.decode("utf-8", "replace").partition("=")
+    if key in names:
+        settings[key] = value.strip()
+
+for name in names:
+    if name not in pinned:
+        continue
+    if name not in settings:
+        print(f"{name}: the manifest sets it and the settings file does not")
+    elif settings[name].casefold() != pinned[name].casefold():
+        print(f"{name}: the settings file and the manifest differ")
+' "$manifest"
+}
+
 apply_secret() {
   local current manifest
   current="$(kc -n "$NS" get secret pokoin-api-env -o jsonpath='{.metadata.annotations.pokoin\.com/env-sha256}' 2>/dev/null || true)"
@@ -243,6 +287,9 @@ skip = {
     "ORACLE_API_HOST", "POKOIN_TRUSTED_PROXY_CIDRS", "POKOIN_RUST_BIND", "POKOIN_EDGE_BIND",
     "POKOIN_CDN_BIND", "POKOIN_CT_DEALS_BIND", "POKOIN_CDN_ROOT", "POKOIN_CDN_NAME",
     "POKOIN_CDN_FALLBACK_ORIGIN", "POKOIN_SEO_DIR", "CT_DEALS_ROOT", "POKOIN_LISTING_SYNC_WORKER",
+    # Pinned by the manifests: infra/k3s/pokoin-overflow.yaml,
+    # infra/k3s/pokoin-listing-sync.yaml.
+    "PKN_PURCHASES", "PKN_PAYOUTS", "PKN_TOP_UPS",
     # POKOIN_API_SERVICE_NAME stays: pods are the same public API as the Pi
     # (pokoin-oracle-api), which keeps e.g. the non-Pokemon game ingest guard on.
     "POKOIN_RUST_RELEASE", "MEILI_HOST",
@@ -362,6 +409,13 @@ print(digest)
 print(json.dumps({"apiVersion": "v1", "kind": "List",
                   "items": [secret("pokoin-api-env", api), secret("pokoin-jobs-env", jobs)]}))
 ' "$WRITER_NET_IP" "$TCGCSV_NET_IP" "$HERMES_BRIDGE_IP:$HERMES_PORT" "$PG_ROLES_DIR")" || die "env secret not built ($ENV_SOURCE)"
+  # The three PKN settings the manifests pin: the secret holds none of them, and a
+  # difference between the settings file and the manifest is said by name only.
+  local notices notice
+  notices="$(pkn_setting_notices "$MANIFEST")" || notices=""
+  while IFS= read -r notice; do
+    if [[ -n "$notice" ]]; then say "$notice"; fi
+  done <<<"$notices"
   local digest="${manifest%%$'\n'*}"
   if [[ -n "${POKOIN_SECRET_DRY_RUN:-}" ]]; then
     say "env secrets from $ENV_SOURCE: ${digest:0:12} (applied: ${current:0:12}); dry run, nothing applied"
@@ -466,6 +520,11 @@ sync_once() {
     say "rolling pokoin-api ($roll changed)"
     kc -n "$NS" rollout restart deploy/pokoin-api >/dev/null
     kc -n "$NS" rollout status deploy/pokoin-api --timeout=180s
+  fi
+  if [[ -n "$roll" ]] && kc -n "$NS" get deploy pokoin-listing-sync >/dev/null 2>&1; then
+    say "rolling pokoin-listing-sync ($roll changed)"
+    kc -n "$NS" rollout restart deploy/pokoin-listing-sync >/dev/null
+    kc -n "$NS" rollout status deploy/pokoin-listing-sync --timeout=180s
   fi
   rm -f "$STATE/env.changed"
   prune_pods
