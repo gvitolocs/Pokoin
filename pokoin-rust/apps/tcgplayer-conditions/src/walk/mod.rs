@@ -25,6 +25,7 @@ mod cdp;
 mod page;
 mod state;
 
+use std::fs::{File, OpenOptions, TryLockError};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -256,6 +257,21 @@ pub async fn main(args: Vec<String>) -> ExitCode {
             return ExitCode::from(EXIT_ARGS);
         }
     }
+    // One walk at a time, and the answer comes before anything is asked of the
+    // browser: the refused run must not open a tab it has no right to drive.
+    let _holder = match WalkLock::take(&config.state_dir) {
+        Ok(Some(holder)) => holder,
+        Ok(None) => {
+            let who = holder(&config.state_dir.join("walk.lock"))
+                .map_or_else(String::new, |owner| format!(" (pid {owner})"));
+            eprintln!("walk: another walk holds the browser{who}: this one opens nothing");
+            return ExitCode::from(EXIT_ARGS);
+        }
+        Err(error) => {
+            eprintln!("walk: {error}");
+            return ExitCode::from(EXIT_ARGS);
+        }
+    };
     let stop = stop_on_signals();
     if !cdp::version_ok(&base).await {
         eprintln!("walk: no browser answering at {base}: open Chrome with a loopback debug port, then run the walk again");
@@ -329,6 +345,59 @@ enum Busy {
     Free,
     Held(String),
     Stopped,
+}
+
+/// One walk at a time: `walk.lock` in the state directory, held for the life of
+/// the process. Two walks would share one guard — one day's count, one pace — and
+/// open the same product page twice inside a minute the owner meant to spread over
+/// an hour. The timer and a person at the shell are the usual pair.
+struct WalkLock {
+    /// The lock belongs to the open file: nothing reads this, and dropping it is
+    /// what gives the walk back to the next one.
+    _file: File,
+}
+
+impl WalkLock {
+    /// Taken without waiting, and once: a second walk is refused, not made to queue.
+    /// The kernel drops the lock when the process that took it ends, killed or
+    /// otherwise, so a run that died leaves nothing to recover from.
+    fn take(dir: &Path) -> anyhow::Result<Option<WalkLock>> {
+        let path = dir.join("walk.lock");
+        let mut file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&path)
+            .map_err(|error| anyhow::anyhow!("{}: {error}", path.display()))?;
+        match file.try_lock() {
+            Err(TryLockError::WouldBlock) => return Ok(None),
+            Err(error) => return Err(anyhow::anyhow!("{}: {error}", path.display())),
+            Ok(()) => {}
+        }
+        named(&mut file).map_err(|error| anyhow::anyhow!("{}: {error}", path.display()))?;
+        Ok(Some(WalkLock { _file: file }))
+    }
+}
+
+/// The pid of the walk that holds the lock, written for whoever looks next: in the
+/// state directory, or in the line the refused walk prints. The cursor is at zero.
+fn named(file: &mut File) -> std::io::Result<()> {
+    use std::io::Write;
+    file.set_len(0)?;
+    file.write_all(format!("{}\n", std::process::id()).as_bytes())
+}
+
+/// The pid the lock names, for the line the refused walk prints. A refusal already
+/// means a running process holds the lock, so this only says which one.
+fn holder(path: &Path) -> Option<u64> {
+    let text = std::fs::read_to_string(path).ok()?;
+    let digits = text
+        .trim()
+        .chars()
+        .take_while(|ch| ch.is_ascii_digit())
+        .collect::<String>();
+    digits.parse::<u64>().ok()
 }
 
 /// The browser is not ours right now, and whether we have said so already.
@@ -1323,6 +1392,47 @@ mod tests {
             .collect();
         assert!(kept.is_empty(), "the unreadable list lost {kept:?}");
         assert_eq!(status(&config), ExitCode::SUCCESS);
+    }
+
+    #[test]
+    fn one_walk_holds_the_lock_and_the_next_is_refused_at_once() {
+        let dir = scratch("lock");
+        let _cleanup = Scratch(dir.clone());
+        let first = WalkLock::take(&dir).expect("a state directory that can be locked");
+        assert!(first.is_some(), "the first walk owns the day");
+        // Two handles inside one process: the lock is on the file, not on the
+        // program, so the timer and a person at the shell cannot both spend the
+        // owner's pace — and neither can this test and the walk it runs beside.
+        let second = WalkLock::take(&dir).expect("a held lock is an answer, not a failure");
+        assert!(second.is_none(), "a second walk is refused");
+        // Asking how far the walk got is not walking: it answers while the lock is
+        // held by the very run it is asking about.
+        let config = status_config(&dir.join("list.jsonl"), &dir, &dir);
+        assert!(status_answer(&config, Utc::now()).0.is_object());
+        drop(first);
+        let again = WalkLock::take(&dir).expect("a released lock is free again");
+        assert!(
+            again.is_some(),
+            "the lock goes back with the walk that held it"
+        );
+    }
+
+    #[test]
+    fn a_refused_walk_names_the_process_that_holds_the_lock() {
+        let dir = scratch("lock-holder");
+        let _cleanup = Scratch(dir.clone());
+        let path = dir.join("walk.lock");
+        let first = WalkLock::take(&dir).expect("a state directory that can be locked");
+        assert!(first.is_some(), "the first walk owns the day");
+        assert_eq!(
+            holder(&path),
+            Some(u64::from(std::process::id())),
+            "the lock says which walk holds it"
+        );
+        std::fs::write(&path, "walk\n").expect("a lock that names nothing");
+        assert_eq!(holder(&path), None, "a lock with no pid in it says nothing");
+        std::fs::write(&path, "").expect("an empty lock");
+        assert_eq!(holder(&path), None, "an empty file is no process");
     }
 
     fn status_config(list: &Path, state_dir: &Path, raw_dir: &Path) -> Config {
