@@ -357,6 +357,8 @@ async fn walk(config: &Config, base: &str, client: &Cdp, stop: &AtomicBool) -> E
     let mut share = Share::default();
     let mut started: Option<Instant> = None;
     let mut errors: u64 = 0;
+    // Item 2: the first look at the halt is a person having started this process.
+    let mut opening = true;
     guard.roll_day(now());
     loop {
         if stopped(stop, &queue_path, &queue, &guard_path, &guard) {
@@ -383,7 +385,17 @@ async fn walk(config: &Config, base: &str, client: &Cdp, stop: &AtomicBool) -> E
                 list = fresh;
             }
         }
-        let mut step = state::halt_step(&guard, at, config.recheck_min, config.halt_max_hours);
+        // Item 2: a process started into an expired halt gets one test page before
+        // it exits, so the owner who fixed the browser is not answered with a
+        // refusal to look. Later looks, in the same process, are the ceiling.
+        let mut step = state::start_step(
+            &guard,
+            at,
+            config.recheck_min,
+            config.halt_max_hours,
+            opening,
+        );
+        opening = false;
         if config.once && step != HaltStep::Walking {
             // Item 13: a one-page walk pokes whatever is on file instead of waiting.
             step = HaltStep::Test;

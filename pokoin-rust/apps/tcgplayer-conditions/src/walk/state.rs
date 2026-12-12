@@ -269,6 +269,26 @@ pub fn halt_step(guard: &Guard, at: Time, recheck_min: i64, max_hours: i64) -> H
     HaltStep::Waiting
 }
 
+/// Item 2: the step the walk takes at the start of a process, which is the only
+/// place a restart is distinguishable from a run that has been going all along.
+///
+/// An expired halt found on the first look is a person who fixed the browser and
+/// started the walk again, so it gets one test page: a page that answers ends the
+/// halt, and anything else exits 3 without a second page. A process that was
+/// already running when the ceiling passed gets no further page at all.
+pub fn start_step(
+    guard: &Guard,
+    at: Time,
+    recheck_min: i64,
+    max_hours: i64,
+    opening: bool,
+) -> HaltStep {
+    match (halt_step(guard, at, recheck_min, max_hours), opening) {
+        (HaltStep::Expired, true) => HaltStep::Test,
+        (step, _) => step,
+    }
+}
+
 /// Seconds left in `at`'s UTC day: how long a used-up cap has to sleep (item 5).
 pub fn seconds_to_midnight(at: Time) -> i64 {
     i64::from(86_400 - at.num_seconds_from_midnight())
@@ -891,6 +911,31 @@ mod tests {
             clock = shift(clock, 30);
         }
         assert!(pages <= 12, "six hours of halt asked for {pages} pages");
+    }
+
+    #[test]
+    fn restarting_into_an_expired_halt_gets_exactly_one_page() {
+        let mut guard = Guard::default();
+        guard.start_halt(STATUS_CHECK_PAGE, at("2026-12-05T10:00:00Z"));
+        guard.take_page(at("2026-12-05T10:00:00Z"));
+        let past = at("2026-12-05T16:30:00Z");
+        assert_eq!(halt_step(&guard, past, 30, 6), HaltStep::Expired);
+        // The first look of a process is a person having started it: one page.
+        assert_eq!(start_step(&guard, past, 30, 6, true), HaltStep::Test);
+        // Every later look, in that same process, is the ceiling it was: exit, and
+        // the halt the page could not end stays on file for the next person.
+        assert_eq!(start_step(&guard, past, 30, 6, false), HaltStep::Expired);
+        // Nothing else about the halt is changed by the restart.
+        assert_eq!(
+            start_step(&guard, at("2026-12-05T10:10:00Z"), 30, 6, true),
+            HaltStep::Waiting
+        );
+        assert_eq!(
+            start_step(&guard, at("2026-12-05T10:30:00Z"), 30, 6, false),
+            HaltStep::Test
+        );
+        let walking = Guard::default();
+        assert_eq!(start_step(&walking, past, 30, 6, true), HaltStep::Walking);
     }
 
     #[test]
