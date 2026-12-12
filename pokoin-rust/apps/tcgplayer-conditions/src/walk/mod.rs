@@ -474,8 +474,15 @@ async fn walk(config: &Config, base: &str, client: &Cdp, stop: &AtomicBool) -> E
         // The page starts here: both the pace and the guard count from this moment.
         let at = now();
         started = Some(Instant::now());
-        let visit = page::visit(&desk, &product, want_annual).await;
+        // Item 8: the page is counted, and the count is put on disk, before the page
+        // is opened. A walk that died partway through a page used to leave both the
+        // day's cap and the gap as if the page had never been asked for, and the
+        // pages after a crash were faster and more of them than the day allowed.
         guard.take_page(at);
+        if let Err(error) = state::save_guard(&guard_path, &guard) {
+            eprintln!("walk: guard.json was not written: {error}");
+        }
+        let visit = page::visit(&desk, &product, want_annual).await;
         if !stop.load(Ordering::Relaxed) {
             state::record(
                 &mut queue,
