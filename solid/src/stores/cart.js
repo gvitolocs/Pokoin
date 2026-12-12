@@ -25,21 +25,22 @@ export { CART_KEY };
  */
 const browser = typeof window !== 'undefined';
 
-const [items, setItems] = createSignal([]);
-const [saved, setSaved] = createSignal([]);
-const [gift, setGift] = createSignal(false);
+const cart = browser ? createCartStorage({ publish }) : null;
+// What the page was last told. A signal shows a new value only after Solid's
+// next flush, so a change is compared with these and not with the signals.
+let shown = cart ? cart.state() : { items: [], saved: [], gift: false };
+
+const [items, setItems] = createSignal(shown.items);
+const [saved, setSaved] = createSignal(shown.saved);
+const [gift, setGift] = createSignal(shown.gift);
 
 /** Only the signal whose value moved is written, so a tick of adds renders once. */
 function publish(nextItems, nextSaved, nextGift) {
-  if (nextItems !== items()) setItems(() => nextItems);
-  if (nextSaved !== saved()) setSaved(() => nextSaved);
-  if (nextGift !== gift()) setGift(nextGift);
-}
-
-const cart = browser ? createCartStorage({ publish }) : null;
-if (cart) {
-  const first = cart.state();
-  publish(first.items, first.saved, first.gift);
+  const was = shown;
+  shown = { items: nextItems, saved: nextSaved, gift: nextGift };
+  if (nextItems !== was.items) setItems(() => nextItems);
+  if (nextSaved !== was.saved) setSaved(() => nextSaved);
+  if (nextGift !== was.gift) setGift(nextGift);
 }
 
 export const cartItems = items;
