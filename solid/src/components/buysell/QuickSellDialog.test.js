@@ -237,3 +237,37 @@ test('the desk lets the seller change condition, language and finish, and the of
   // Each pick is that printing's best buyer offer, never your own, else Pokoin's 1 PKN.
   assert.match(page, /sellableBid\(buy\.book\(\), buy\.mine\(\), facets\) \|\| \{ house: true \}/);
 });
+
+test('one dialog sends one listing, under a key it keeps between presses', () => {
+  // The holder belongs to this dialog, not to the module: two dialogs opened at
+  // once cannot send the same key, and the row's Sell button unmounts this one.
+  assert.match(dialog, /import \{ createSubmissionKey, listingAlreadySent, listingEditHref \} from '@market\/listing-submission\.js';/);
+  assert.match(dialog, /let submission = createSubmissionKey\(\);/);
+  assert.equal(dialog.match(/createSubmissionKey\(\)/g).length, 2, 'the dialog and a card that moves under it');
+  assert.match(dialog, /createEffect\(\(\) => props\.cardId, \(\) => \{\n\s*submission = createSubmissionKey\(\);\n\s*setSentListingId\(''\);\n\s*\}\);/);
+  assert.match(dialog, /\}\), token, submission\);/, 'the listing call carries the key');
+  // The other two paths are sales, not listings: they name no submission.
+  const sale = dialog.slice(dialog.indexOf('const result = ownPrice()'), dialog.indexOf('setDone(true);\n      props.onDone?.(result);'));
+  assert.doesNotMatch(sale, /submission/, 'only the listing path is keyed');
+});
+
+test('a key the server already spent says the card is listed, and the dialog links to it', () => {
+  assert.match(dialog, /const listed = ownPrice\(\) \? listingAlreadySent\(err\) : null;/);
+  assert.match(dialog, /setError\(listed\.line\);\n\s*setSentListingId\(listed\.listingId\);/);
+  // No error line is a node: JSX made in the catch has no component owner, and
+  // AppLink needs the router context it only has inside the rendered tree.
+  assert.doesNotMatch(dialog, /setError\([^)]*<[A-Za-z/]/, 'setError is given text, never JSX');
+  // An old link never stands next to another message: showing a line spends it.
+  assert.match(dialog, /function setError\(text\) \{\n\s*setSentListingId\(''\);\n\s*setErrorLine\(text\);\n\s*\}/);
+  // The link is the component's own JSX, directly after the error line, and it is
+  // not the ask's problem sentence it ever stands under.
+  assert.match(dialog, /\{askProblem\(\) \|\| error\(\)\}<\/p><\/Show>\n\s*<Show when=\{sentListingId\(\) && !askProblem\(\)\}>/);
+  assert.match(dialog, /<p class="qs-help">\n\s*<AppLink to=\{listingEditHref\(sentListingId\(\)\)\}>Open the listing<\/AppLink>/);
+  // The listing the key made is left exactly as it is: no edit is sent, and the
+  // dialog stays open instead of closing into the done panel a 409 usually takes.
+  assert.ok(dialog.indexOf('const listed = ownPrice()') < dialog.indexOf('if (err.status === 409) props.onDone?.();'), 'answered before the 409 that closes');
+  const reuse = dialog.slice(dialog.indexOf('const listed = ownPrice()'), dialog.indexOf('setError(errorMessage(err));'));
+  assert.doesNotMatch(reuse, /onDone|updateListing|navigate\(/, 'nothing is changed for the seller');
+  assert.match(dialog, /<Show when=\{askProblem\(\) \|\| error\(\)\}><p class="sell-msg error">\{askProblem\(\) \|\| error\(\)\}<\/p><\/Show>/);
+  assert.equal(dialog.match(/class="sell-msg error"/g).length, 1, 'the sentence is the line the dialog already has');
+});

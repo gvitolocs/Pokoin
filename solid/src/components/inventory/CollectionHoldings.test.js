@@ -41,3 +41,21 @@ test('MyPokoin owns the page head and the sign-in gate; holdings load over the B
   assert.doesNotMatch(src, /firebase\/firestore/);
   assert.doesNotMatch(src, /Missing or insufficient permissions/);
 });
+
+// One press makes one listing: the key that names the send, and when the server
+// spends it, are unit-tested in market/src/listing-submission.test.js. Held here is
+// whose key it is.
+
+test('a row is listed under a key of its own, and the desk says so when it exists', () => {
+  assert.match(src, /import \{ createSubmissionKey, listingAlreadySent \} from '@market\/listing-submission\.js';/);
+  // One holder per row being listed: two holdings of one card are two listings, and
+  // a row sent again keeps its key until the server settles it.
+  assert.match(src, /const submissions = new Map\(\);/);
+  assert.match(src, /function submissionFor\(holdingId\) \{\n\s*const id = String\(holdingId \|\| ''\);\n\s*const held = submissions\.get\(id\);\n\s*if \(held\) return held;\n\s*const holder = createSubmissionKey\(\);\n\s*submissions\.set\(id, holder\);\n\s*return holder;\n\s*\}/);
+  assert.match(src, /\}, token, submissionFor\(holding\.id\)\);/);
+  // The sentence is the line this desk already has, and it names where the listing is
+  // because this desk shows no link to it; nothing of the key is written down.
+  assert.match(src, /setError\(listingAlreadySent\(err\)\?\.boardLine \|\| err\?\.message \|\| "Couldn't move that card\. Try again\."\)/);
+  assert.doesNotMatch(src, /setError\([^)]*<[A-Za-z/]/, 'the error line of this desk is text');
+  assert.doesNotMatch(src, /localStorage|sessionStorage|document\.cookie/, 'the key is memory only');
+});

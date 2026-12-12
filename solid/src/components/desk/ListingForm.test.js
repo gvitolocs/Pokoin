@@ -80,3 +80,43 @@ test('a box name cannot be typed in the sell form, so the ask only ever meets a 
   assert.match(form, /<label class="sell-field location-pick">\n\s*<span class="sell-drawer-label">Location · private<\/span>\n\s*<select/);
   assert.doesNotMatch(form, /onInput=\{\(event\) => (setBox|chooseBox)/, 'no typing writes a box');
 });
+
+// One press makes one listing, however often it is pressed. The key and when the
+// server spends it are unit-tested in market/src/listing-submission.test.js; these
+// lines pin that this form holds one holder, sends its key, and hands the seller to
+// the listing a spent key already made instead of listing a second copy.
+
+test('the form sends one listing under one key, and another card gets another', () => {
+  assert.match(form, /import \{ createSubmissionKey, listingAlreadySent, listingEditHref \} from '@market\/listing-submission\.js';/);
+  assert.match(form, /let submission = createSubmissionKey\(\);/);
+  assert.equal(form.match(/createSubmissionKey\(\)/g).length, 2, 'one holder, replaced when the form moves');
+  assert.match(form, /collectorNumber: props\.identity\.number,\n\s*\}\), token, submission\);/);
+  // The reset that clears the row the form moved off is what replaces the holder:
+  // another card or another listing is another send, a typed price is the same one.
+  const reset = between(form, 'createEffect(resetKey, () => {', 'const edited = createMemo(');
+  assert.match(reset, /listingStarted = false;\n\s*submission = createSubmissionKey\(\);/);
+});
+
+test('a spent key says the card is listed already, and the form links to it', () => {
+  assert.match(form, /const listed = editing \? null : listingAlreadySent\(err\);/);
+  assert.match(form, /setError\(listed\.line\);\n\s*setSentListingId\(listed\.listingId\);/);
+  // No error line is a node: JSX made in the catch has no component owner, and
+  // AppLink needs the router context it only has inside the rendered tree.
+  assert.doesNotMatch(form, /setError\([^)]*<[A-Za-z/]/, 'setError is given text, never JSX');
+  // The link is the component's own JSX, right after the line it belongs to.
+  assert.match(form, /import AppLink from '\.\.\/AppLink\.jsx';/);
+  assert.match(form, /<Show when=\{sentListingId\(\)\}>\n\s*<p class="sell-msg">\n\s*<AppLink to=\{listingEditHref\(sentListingId\(\)\)\}>Open the listing<\/AppLink>/);
+  // An old link never stands next to another message: every line shown spends it,
+  // and so does the reset that moves the form to another card.
+  assert.match(form, /function setError\(text\) \{\n\s*setSentListingId\(''\);\n\s*setErrorLine\(text\);\n\s*\}/);
+  const reset = between(form, 'createEffect(resetKey, () => {', 'const edited = createMemo(');
+  assert.match(reset, /submission = createSubmissionKey\(\);\n\s*setSentListingId\(''\);/);
+  // The gate is handed the text, as every other surface of the site.
+  assert.match(form, /error=\{error\(\)\}/);
+  // Nothing is changed on the seller's behalf: the line is the only act.
+  const reuse = between(form, 'const listed = editing', 'setError(\n');
+  assert.doesNotMatch(reuse, /onListed|updateListing|navigate\(|setQty/, 'the listing that exists is left as it is');
+  // The sentence rides the error line the form already shows, in both layouts.
+  assert.match(form, /<Show when=\{error\(\)\}>\n\s*<p class="sell-msg error"/);
+  assert.equal(form.match(/\{messages\(\)\}/g).length, 2, 'both layouts read it');
+});

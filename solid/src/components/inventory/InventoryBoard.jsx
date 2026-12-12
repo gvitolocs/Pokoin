@@ -596,6 +596,20 @@ export default function InventoryBoard(props) {
     (rowEditButton(id) || search)?.focus();
   }
 
+  /**
+   * `?listing=<id>` opens that row's editor: a sell form whose listing already
+   * exists sends the seller here to change its price. The book can be the one from
+   * before that listing, so the request waits for the row and is taken once.
+   */
+  let openedListing = '';
+  createEffect(() => [String(props.openListingId || ''), props.rows || []], ([id, list]) => {
+    if (!id || openedListing === id) return;
+    const row = list.find((entry) => rowId(entry) === id);
+    if (!row) return;
+    openedListing = id;
+    openEditRow(row);
+  });
+
   /** The board row follows a saved listing; the editor stays where it is. */
   function applySavedRow(saved) {
     props.onRowSaved?.(saved);

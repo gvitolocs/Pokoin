@@ -200,8 +200,8 @@ status = "partial"
 id = "listing-create"
 name = "Seller lists copies of a card"
 money = true
-entry = ["solid/src/components/desk/ListingForm.jsx", "solid/src/components/BoxNameAsk.jsx", "solid/src/components/buysell/QuickSellDialog.jsx", "market/src/api.js", "market/src/box-name.js", "market/src/listing-languages.js", "market/src/listing-row-edit.js"]
-proof = ["pokoin-rust/crates/commerce/tests/listing_game_flow.rs::a_listing_is_stored_under_the_catalog_that_holds_its_card", "pokoin-rust/crates/commerce/tests/seller_api_flow.rs::a_grant_connects_sets_stock_lists_and_hears_every_event", "market/src/listing-languages.test.js", "market/src/box-name.test.js", "market/src/listing-row-edit.test.js", "solid/src/components/desk/ListingForm.test.js", "solid/src/components/buysell/QuickSellDialog.test.js"]
+entry = ["solid/src/components/desk/ListingForm.jsx", "solid/src/components/BoxNameAsk.jsx", "solid/src/components/buysell/QuickSellDialog.jsx", "solid/src/components/inventory/CollectionHoldings.jsx", "solid/src/pages/SyncReview.jsx", "solid/src/pages/Inventory.jsx", "solid/src/components/inventory/InventoryBoard.jsx", "market/src/api.js", "market/src/box-name.js", "market/src/listing-languages.js", "market/src/listing-row-edit.js", "market/src/listing-submission.js"]
+proof = ["pokoin-rust/crates/commerce/tests/listing_game_flow.rs::a_listing_is_stored_under_the_catalog_that_holds_its_card", "pokoin-rust/crates/commerce/tests/seller_api_flow.rs::a_grant_connects_sets_stock_lists_and_hears_every_event", "market/src/listing-languages.test.js", "market/src/box-name.test.js", "market/src/listing-row-edit.test.js", "market/src/listing-submission.test.js", "solid/src/components/desk/ListingForm.test.js", "solid/src/components/buysell/QuickSellDialog.test.js", "solid/src/components/inventory/CollectionHoldings.test.js", "solid/src/pages/SyncReview.test.js", "solid/src/components/inventory/listing-edit-drawer.test.js"]
 status = "proved"
 
 [[flow]]
