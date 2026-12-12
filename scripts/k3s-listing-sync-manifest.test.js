@@ -4,6 +4,7 @@ import { readFileSync } from 'node:fs';
 
 const LISTING_SYNC = readFileSync(new URL('../infra/k3s/pokoin-listing-sync.yaml', import.meta.url), 'utf8');
 const SELLER_RECONCILE = readFileSync(new URL('../infra/k3s/pokoin-seller-reconcile.yaml', import.meta.url), 'utf8');
+const EUR_ORDERS_SWEEP = readFileSync(new URL('../infra/k3s/pokoin-eur-orders-sweep.yaml', import.meta.url), 'utf8');
 const OVERFLOW = readFileSync(new URL('../infra/k3s/pokoin-overflow.yaml', import.meta.url), 'utf8');
 const SECURITY = readFileSync(new URL('../infra/k3s/pokoin-security.yaml', import.meta.url), 'utf8');
 
@@ -191,6 +192,58 @@ test('the seller reconcile CronJob is suspended and forbids two runs at once', (
 
 test('the seller reconcile CronJob holds a 300 second start deadline', () => {
   assert.match(onlyObject(SELLER_RECONCILE), /^  startingDeadlineSeconds: 300$/m);
+});
+
+test('the EUR order sweep file holds one CronJob of that name', () => {
+  assert.deepEqual(kinds(EUR_ORDERS_SWEEP), ['CronJob']);
+  const sweep = onlyObject(EUR_ORDERS_SWEEP);
+  assert.match(sweep, /^  name: eur-orders-sweep$/m);
+  assert.match(sweep, /^  namespace: pokoin-overflow$/m);
+});
+
+test('the EUR order sweep CronJob is suspended and forbids two runs at once', () => {
+  const sweep = onlyObject(EUR_ORDERS_SWEEP);
+  assert.match(sweep, /^  suspend: true$/m);
+  assert.match(sweep, /^  concurrencyPolicy: Forbid$/m);
+});
+
+test('the EUR order sweep CronJob runs every 5 minutes with a 120 second start deadline', () => {
+  const sweep = onlyObject(EUR_ORDERS_SWEEP);
+  assert.match(sweep, /^  schedule: '\*\/5 \* \* \* \*'$/m);
+  assert.match(sweep, /^  startingDeadlineSeconds: 120$/m);
+  assert.match(sweep, /^      activeDeadlineSeconds: 1200$/m);
+  assert.match(sweep, /^      backoffLimit: 0$/m);
+});
+
+test('the EUR order sweep runs the job command of its own name', () => {
+  assert.match(
+    withoutComments(onlyObject(EUR_ORDERS_SWEEP)),
+    /^          - command:\n            - \/app\/pokoin-api\n            - job\n            - eur-orders-sweep$/m
+  );
+});
+
+test('both database addresses of the EUR order sweep come from the jobs secret', () => {
+  const sweep = onlyObject(EUR_ORDERS_SWEEP);
+  assert.deepEqual(envNames(sweep), [
+    'MARKETPLACE_DATABASE_URL',
+    'MARKETPLACE_WRITER_DATABASE_URL',
+    'RUST_LOG',
+  ]);
+  assert.match(sweep, /^            envFrom:\n            - secretRef:\n                name: pokoin-jobs-env$/m);
+  for (const name of ['MARKETPLACE_DATABASE_URL', 'MARKETPLACE_WRITER_DATABASE_URL']) {
+    const entry = sweep.match(new RegExp(
+      `- name: ${name}\\n\\s+valueFrom:\\n\\s+secretKeyRef:\\n\\s+key: MARKETPLACE_OVERFLOW_DATABASE_URL\\n\\s+name: pokoin-jobs-env`
+    ));
+    assert.ok(entry, `${name} reads MARKETPLACE_OVERFLOW_DATABASE_URL from pokoin-jobs-env`);
+  }
+});
+
+test('the EUR order sweep runs the same image as the seller reconcile', () => {
+  const sweep = onlyObject(EUR_ORDERS_SWEEP).match(/^            image: (\S+)$/m);
+  const seller = onlyObject(SELLER_RECONCILE).match(/^            image: (\S+)$/m);
+  assert.ok(sweep, 'the sweep CronJob names an image');
+  assert.ok(seller, 'the seller CronJob names an image');
+  assert.equal(sweep[1], seller[1]);
 });
 
 test('the new Deployment lists the api Deployment env names in the same order', () => {
