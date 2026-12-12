@@ -244,6 +244,11 @@ pub fn last_page_at(guard: &Guard) -> Option<Time> {
 
 /// Item 10: the ceiling is weighed before the recheck interval, so a walk that
 /// was stopped for hours exits instead of spending one more test page.
+///
+/// Item 1: the interval is measured from the later of the halt and the last page
+/// the walk opened. A test page is the start of the next wait just as the halt is
+/// the start of the first one, so a halt asks for one page per interval and not
+/// one page per turn of the loop.
 pub fn halt_step(guard: &Guard, at: Time, recheck_min: i64, max_hours: i64) -> HaltStep {
     if !guard.halted() {
         return HaltStep::Walking;
@@ -255,7 +260,10 @@ pub fn halt_step(guard: &Guard, at: Time, recheck_min: i64, max_hours: i64) -> H
     if held >= max_hours.saturating_mul(3600) {
         return HaltStep::Expired;
     }
-    if held >= recheck_min.saturating_mul(60) {
+    let waited = last_page_at(guard)
+        .filter(|page| *page > since)
+        .unwrap_or(since);
+    if at.timestamp() - waited.timestamp() >= recheck_min.saturating_mul(60) {
         return HaltStep::Test;
     }
     HaltStep::Waiting
@@ -839,6 +847,50 @@ mod tests {
         );
         assert!(!guard.halted());
         assert!(guard.halt_kind.is_none() && guard.halt_since.is_none());
+    }
+
+    #[test]
+    fn one_test_page_per_recheck_interval_and_no_more() {
+        let mut guard = Guard::default();
+        let started = at("2026-12-05T10:00:00Z");
+        guard.start_halt(STATUS_REFUSED, started);
+        // The page that halted the walk went out at 10:00, so 10:30 is the next one.
+        guard.take_page(started);
+        assert_eq!(
+            halt_step(&guard, at("2026-12-05T10:30:00Z"), 30, 6),
+            HaltStep::Test
+        );
+        // That test page found the same wall, so it starts the next interval: the
+        // loop turning every --gap-s seconds must not buy a page each time.
+        guard.take_page(at("2026-12-05T10:30:00Z"));
+        assert_eq!(
+            halt_step(&guard, at("2026-12-05T10:30:30Z"), 30, 6),
+            HaltStep::Waiting
+        );
+        assert_eq!(
+            halt_step(&guard, at("2026-12-05T10:59:00Z"), 30, 6),
+            HaltStep::Waiting
+        );
+        assert_eq!(
+            halt_step(&guard, at("2026-12-05T11:00:00Z"), 30, 6),
+            HaltStep::Test
+        );
+        // Six hours of the walk looking every 30 s: twelve pages is the ceiling,
+        // and one page per interval is well inside it.
+        let mut pages = 0;
+        let mut clock = started;
+        while clock < at("2026-12-05T16:00:00Z") {
+            match halt_step(&guard, clock, 30, 6) {
+                HaltStep::Test => {
+                    pages += 1;
+                    guard.take_page(clock);
+                }
+                HaltStep::Expired => break,
+                _ => {}
+            }
+            clock = shift(clock, 30);
+        }
+        assert!(pages <= 12, "six hours of halt asked for {pages} pages");
     }
 
     #[test]
