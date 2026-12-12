@@ -257,9 +257,19 @@ fn request_id(event: &Value) -> Option<&str> {
     event["params"]["requestId"].as_str()
 }
 
+/// Item 4: the page's own range request, refused, is an answer about the browser
+/// and not a page the walk failed to read. It needs no body to say so.
+fn refusal(http: Option<u16>) -> bool {
+    http.is_some_and(|code| REFUSAL_CODES.contains(&code))
+}
+
 /// Item 8: the answer to a range request. A 200 whose `result` is an array is
 /// history, an empty array says the product has none, and anything else is a
 /// page the walk could not read.
+///
+/// Item 4: a 403, 429 or 503 on the page's own request is the site refusing the
+/// visit, which is what a refusal means everywhere else in the walk. Any other
+/// code stays an error: a 500 is not the site saying no, it is the site failing.
 pub fn capture_status(
     http: Option<u16>,
     body: Option<&Value>,
@@ -279,6 +289,9 @@ pub fn capture_status(
             None,
             Some("the answer was not json".to_string()),
         ),
+        (Some(code), _) if refusal(Some(code)) => {
+            (Status::Refused, None, Some(format!("http {code}")))
+        }
         (Some(code), _) => (Status::Error, None, Some(format!("http {code}"))),
         (None, _) => (
             Status::Error,
@@ -480,6 +493,18 @@ async fn press(
         });
     };
     let http = response_status(event);
+    if refusal(http) {
+        // Item 4: the page's own request was refused, which the walk reads off the
+        // response without waiting for a body it will not need.
+        let (status, buckets, note) = capture_status(http, None);
+        return Ok(Capture {
+            status,
+            http,
+            buckets,
+            history: None,
+            note,
+        });
+    }
     let body = match request_id(event) {
         Some(id) => desk.cdp.response_body(id).await.ok(),
         None => None,
@@ -613,6 +638,18 @@ pub async fn visit(desk: &Desk<'_>, product: &Product, want_annual: bool) -> Vis
         }
     };
     wrote(desk, product, &annual, RANGE_ANNUAL);
+    if annual.status.halts() {
+        // Item 4: a refusal of the annual request stops the walk the way a refusal
+        // of the month one does. The month line stands, and the annual sweep stays
+        // due because nothing was captured for it.
+        return finish(
+            annual.status,
+            month.buckets,
+            None,
+            started,
+            annual.note.clone(),
+        );
+    }
     if annual.status == Status::Ok {
         return finish(Status::Ok, month.buckets, annual.buckets, started, None);
     }
@@ -786,7 +823,29 @@ mod tests {
         );
         assert_eq!(
             capture_status(Some(403), None),
-            (Status::Error, None, Some("http 403".to_string()))
+            (Status::Refused, None, Some("http 403".to_string()))
+        );
+        assert_eq!(
+            capture_status(Some(429), None),
+            (Status::Refused, None, Some("http 429".to_string()))
+        );
+        assert_eq!(
+            capture_status(Some(503), None),
+            (Status::Refused, None, Some("http 503".to_string()))
+        );
+        // Item 4: a refusal of the page's own request is what a refusal means
+        // everywhere else in the walk, and it stops the walk. Anything else is the
+        // site failing, which is a page the walk could not read.
+        assert!(refusal(Some(403)) && refusal(Some(429)) && refusal(Some(503)));
+        assert!(!refusal(Some(200)) && !refusal(Some(500)) && !refusal(None));
+        assert!(capture_status(Some(403), None).0.halts());
+        assert_eq!(
+            capture_status(Some(500), None),
+            (Status::Error, None, Some("http 500".to_string()))
+        );
+        assert_eq!(
+            capture_status(Some(404), Some(&json!({"result": []}))),
+            (Status::Error, None, Some("http 404".to_string()))
         );
         assert_eq!(
             capture_status(None, None),
