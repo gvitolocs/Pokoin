@@ -1,0 +1,39 @@
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import test from 'node:test';
+
+// Source pins for the buy page: it asks the settings question once per page
+// load while signed in, shows one sentence above the packages when PKN use is
+// paused, and leaves the pay button as it is.
+const buy = fs.readFileSync(new URL('./Buy.jsx', import.meta.url), 'utf8');
+
+test('the buy page reads the pause answer through the notice helper', () => {
+  assert.match(buy, /import \{ buyPauseNotice \} from '\.\.\/lib\/pkn-buy-notice\.js';/);
+  assert.match(buy, /import \{ pknPauseOf \} from '@market\/pkn-pause\.js';/);
+  assert.match(buy, /import \{ createPknCheckout, fetchSellerSettings \} from '@market\/api\.js';/);
+  assert.match(buy, /const \[pknPause, setPknPause\] = createSignal\(undefined\);/);
+});
+
+test('the buy page asks the pause at most once per page load and only when signed in', () => {
+  assert.match(buy, /if \(pknPause\(\) !== undefined \|\| !signedIn\(\)\) return undefined;/);
+  assert.match(buy, /\.then\(\(token\) => fetchSellerSettings\(token\)\)/);
+  assert.match(buy, /\.then\(\(data\) => \{ if \(!cancelled\) setPknPause\(pknPauseOf\(data\)\); \}\)/);
+});
+
+test('a pause question that failed leaves the buy page as it is', () => {
+  assert.match(buy, /\.catch\(\(\) => \{ if \(!cancelled\) setPknPause\(null\); \}\);/);
+});
+
+test('the buy page shows the note above the packages', () => {
+  assert.match(buy, /<Show when=\{buyPauseNotice\(pknPause\(\)\)\}>/);
+  assert.match(buy, /<p class="desk-ok">\{buyPauseNotice\(pknPause\(\)\)\}<\/p>/);
+  const noteAt = buy.indexOf('<Show when={buyPauseNotice(pknPause())}>');
+  const gridAt = buy.indexOf('<div class="pkg-grid">');
+  assert.ok(noteAt > 0);
+  assert.ok(gridAt > 0);
+  assert.ok(noteAt < gridAt);
+});
+
+test('the pay button stays as it is', () => {
+  assert.match(buy, /<button class="btn" type="button" disabled=\{busy\(\)\} onClick=\{pay\}>/);
+});
