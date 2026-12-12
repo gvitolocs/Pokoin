@@ -1,17 +1,21 @@
 import { createEffect, createMemo, createSignal, For, Match, onSettled, Show, Switch, untrack } from 'solid-js';
 import { useLocation, useSearchParams } from '@solidjs/router';
+import { createCheckoutQuote, refusalAsksAgain } from '../lib/checkout-quote.js';
 import { useGameNavigate } from '../lib/game-navigate.js';
+import { digitalOnly, quoteAfterCardPause } from '../lib/pkn-pause-flow.js';
 import {
   cancelEurOrder,
   createMarketplaceOrder,
   createOrderCheckoutSession,
   fetchAccountAddresses,
   fetchPknRefusingSellers,
+  fetchSellerSettings,
   formatPkn,
   formatPknNumber,
   quoteMarketplaceCheckout,
   saveAccountAddress,
 } from '@market/api.js';
+import { pknPauseOf, PKN_PURCHASES_PAUSED_MESSAGE } from '@market/pkn-pause.js';
 import { brandSrc } from '@market/brand-assets.js';
 import { game, publicGamePath } from '@market/game.js';
 import { ESCROW_LINE, NO_SHIP_GUARANTEE } from '@market/buyer-protection.js';
@@ -116,17 +120,53 @@ function CheckoutDesk() {
   // Saved addresses answered: until then neither the 8-field form (it
   // collapsed for every returning buyer) nor a quote for the fallback country.
   const [addressesLoaded, setAddressesLoaded] = createSignal(false);
-  const [quote, setQuote] = createSignal(null);
-  const [quoteError, setQuoteError] = createSignal('');
   // The services picked in the cart carry over (order-wide and per seller
   // parcel); checkout still lists every option.
   const [shippingService, setShippingService] = createSignal(untrack(() => cartShippingChoice().service || ''));
   const [parcelPicks, setParcelPicks] = createSignal(untrack(() => ({ ...(cartShippingChoice().parcels || {}) })));
   const [pknRefused, setPknRefused] = createSignal([]); // sellers who take card payments only
+  // PKN purchases pause: undefined = the question has not been answered yet,
+  // null = the question failed (behave as now; the API refuses anyway),
+  // object = the API's answer.
+  const [pknPause, setPknPause] = createSignal(undefined);
+  const purchasesPaused = () => pknPause()?.purchases === true;
 
-  const nft = () => nftOnly() && cartCanNftOnly();
+  // While purchases are paused the order is never digital-only, whatever the
+  // tick holds, so shipping, fees and totals follow a mailed order again.
+  const nft = () => digitalOnly({ nftOnly: nftOnly(), cartCanNftOnly: cartCanNftOnly(), purchasesPaused: purchasesPaused() });
   const buyerCountry = () => String(selectedAddressCountry(addresses(), addressId()) || draft().countryCode || 'DK').toUpperCase();
-  const sellerParcels = createMemo(() => checkoutSellerParcels(items(), quote()?.sellerOrigins || {}));
+  // The server quote, asked by lib/checkout-quote.js. Its sellers' countries
+  // feed sellerParcels below and its request is built from them, so the round
+  // starts here — before both — and the first request waits for the addresses.
+  const { quote, setQuote, quoteError, sellerOrigins, askAgain, refreshIfOld } = createCheckoutQuote({
+    paused: purchasesPaused,
+    body: () => {
+      // The addresses come first: this runs while the page is still being set
+      // up, and the memos further down are not built yet.
+      if (!addressesLoaded() || nft() || payMethod() !== 'stripe' || !items().length || missingListing() || !buyerCountry()) return null;
+      // The pause is the switch the quote is asked under: a refusal re-prices.
+      purchasesPaused();
+      // Ticking the balance box re-quotes: the server prices the discount.
+      return checkoutRequestBody({
+        items: items(),
+        addressId: addressId(),
+        toCountry: buyerCountry(),
+        services: shippingServices(),
+        insurance: insured(),
+        useBalance: cartUseBalance(),
+      });
+    },
+    ask: async (request) => quoteMarketplaceCheckout(request, await getBearer()),
+  });
+  // Back in the foreground: a quote older than five minutes is asked for again.
+  onSettled(() => {
+    const onVisible = () => {
+      if (document.visibilityState === 'visible') refreshIfOld();
+    };
+    document.addEventListener('visibilitychange', onVisible);
+    return () => document.removeEventListener('visibilitychange', onVisible);
+  });
+  const sellerParcels = createMemo(() => checkoutSellerParcels(items(), sellerOrigins()));
   const allowUntracked = () => untrackedAllowed(eurCentsFromPkn(subtotalPkn()));
   // One service per seller parcel; the quote and the Stripe session book exactly these.
   const parcelShipping = createMemo(() => checkoutParcelShipping({
@@ -205,7 +245,7 @@ function CheckoutDesk() {
   }
 
   createEffect(
-    () => preferFiat() && payMethod() === 'pkn',
+    () => (preferFiat() || purchasesPaused()) && payMethod() === 'pkn',
     (fallBack) => {
       if (fallBack) setPayMethod('stripe');
     },
@@ -282,43 +322,21 @@ function CheckoutDesk() {
     },
   );
 
-  // Server quote for a card payment (debounced); the server re-prices every line.
+  // One question per page load: are PKN purchases paused?
   createEffect(
     () => {
-      if (nft() || payMethod() !== 'stripe' || !items().length || missingListing() || !addressesLoaded() || !buyerCountry()) return null;
-      // Ticking the balance box re-quotes: the server prices the discount.
-      return checkoutRequestBody({
-        items: items(),
-        addressId: addressId(),
-        toCountry: buyerCountry(),
-        services: shippingServices(),
-        insurance: insured(),
-        useBalance: cartUseBalance(),
-      });
+      if (pknPause() !== undefined) return undefined;
+      return 'ask';
     },
-    (body) => {
-      if (!body) {
-        setQuote(null);
-        setQuoteError('');
-        return undefined;
-      }
+    (ask) => {
+      if (!ask) return undefined;
       let cancelled = false;
-      const timer = setTimeout(async () => {
-        try {
-          const token = await getBearer();
-          const data = await quoteMarketplaceCheckout(body, token);
-          if (cancelled) return;
-          setQuote(() => data);
-          setQuoteError('');
-        } catch (err) {
-          if (cancelled) return;
-          setQuote(null);
-          setQuoteError(err.message || 'Shipping is not available for this route.');
-        }
-      }, 200);
+      getBearer()
+        .then((token) => fetchSellerSettings(token))
+        .then((data) => { if (!cancelled) setPknPause(pknPauseOf(data)); })
+        .catch(() => { if (!cancelled) setPknPause(null); });
       return () => {
         cancelled = true;
-        clearTimeout(timer);
       };
     },
   );
@@ -395,6 +413,11 @@ function CheckoutDesk() {
         setConfirm(false);
         setPayMethod('stripe');
       }
+      if (err?.body?.code === 'pkn_paused') {
+        setPknPause((current) => ({ ...(current || {}), purchases: true }));
+        setConfirm(false);
+        setPayMethod('stripe');
+      }
     } finally {
       setBusy(false);
     }
@@ -428,7 +451,7 @@ function CheckoutDesk() {
           addressId: addressId(),
           services: shippingServices(),
           insurance: insured(),
-          useBalance: cartUseBalance(),
+          useBalance: cartUseBalance() && !purchasesPaused(),
         }),
       }, token);
       if (!data.checkoutUrl) {
@@ -443,7 +466,15 @@ function CheckoutDesk() {
         type: 'checkout_stripe',
         code: String(err?.body?.code || err?.code || 'checkout_failed'),
       });
-      setError(stripeSessionError(err));
+      const paused = err?.body?.code === 'pkn_paused';
+      if (paused) setPknPause((current) => ({ ...(current || {}), purchases: true }));
+      // Every 4xx but a 401 asks for one new quote; a paused refusal's discounted total
+      // goes with it, another refusal keeps the quote on the page until the new one lands.
+      if (refusalAsksAgain(err)) {
+        setQuote(quoteAfterCardPause({ paused, quote: quote() }));
+        askAgain();
+      }
+      setError(paused ? PKN_PURCHASES_PAUSED_MESSAGE : stripeSessionError(err));
       setBusy(false);
     }
   }
@@ -663,10 +694,15 @@ function CheckoutDesk() {
                 </>
               )}
             >
-              <label class="page-lede">
-                <input type="checkbox" checked={nft()} onChange={(event) => setNftOnly(event.target.checked)} />
-                {' '}Digital only. The cards go into your collection and nothing is mailed. Shipping is 0.
-              </label>
+              <Show
+                when={!purchasesPaused()}
+                fallback={<p class="page-lede">{PKN_PURCHASES_PAUSED_MESSAGE}</p>}
+              >
+                <label class="page-lede">
+                  <input type="checkbox" checked={nft()} onChange={(event) => setNftOnly(event.target.checked)} />
+                  {' '}Digital only. The cards go into your collection and nothing is mailed. Shipping is 0.
+                </label>
+              </Show>
             </Show>
             <Show when={!nft()}>
               <div class="checkout-pay" role="radiogroup" aria-label="Pay with">
@@ -677,23 +713,32 @@ function CheckoutDesk() {
                     <strong>Card (Stripe)</strong>
                   </span>
                 </label>
-                <label class={['checkout-pay-option', { 'is-on': payMethod() === 'pkn', 'is-disabled': preferFiat() }]}>
-                  <input
-                    type="radio"
-                    name="payMethod"
-                    checked={payMethod() === 'pkn'}
-                    disabled={preferFiat()}
-                    onChange={() => setPayMethod('pkn')}
-                  />
-                  <span>
-                    <strong>Site PKN</strong>
-                    <em>
-                      {pknBlocked()
-                        ? `${pknRefusedNames()} ${pknRefused().length === 1 ? 'accepts' : 'accept'} card payments only`
-                        : preferFiat() ? 'Not enough balance' : 'Pay from your Pokoin balance'}
-                    </em>
-                  </span>
-                </label>
+                <Show
+                  when={pknPause() !== undefined && !purchasesPaused()}
+                  fallback={(
+                    <Show when={purchasesPaused()}>
+                      <p class="page-lede">{PKN_PURCHASES_PAUSED_MESSAGE}</p>
+                    </Show>
+                  )}
+                >
+                  <label class={['checkout-pay-option', { 'is-on': payMethod() === 'pkn', 'is-disabled': preferFiat() }]}>
+                    <input
+                      type="radio"
+                      name="payMethod"
+                      checked={payMethod() === 'pkn'}
+                      disabled={preferFiat()}
+                      onChange={() => setPayMethod('pkn')}
+                    />
+                    <span>
+                      <strong>Site PKN</strong>
+                      <em>
+                        {pknBlocked()
+                          ? `${pknRefusedNames()} ${pknRefused().length === 1 ? 'accepts' : 'accept'} card payments only`
+                          : preferFiat() ? 'Not enough balance' : 'Pay from your Pokoin balance'}
+                      </em>
+                    </span>
+                  </label>
+                </Show>
               </div>
             </Show>
             <label class="sell-field">
@@ -773,7 +818,12 @@ function CheckoutDesk() {
                   </button>
                 </form>
               </Show>
-              <Show when={quoteError()}><Alert>{quoteError()}</Alert></Show>
+              <Show when={quoteError()}>
+                <Alert>{quoteError()}</Alert>
+                <button class="btn ghost" type="button" onClick={() => askAgain()}>
+                  Try again
+                </button>
+              </Show>
             </DeskPanel>
           </Show>
 
@@ -947,7 +997,7 @@ function CheckoutDesk() {
                         : moneyFromPkn(subtotalPkn())}
                     </dd>
                   </div>
-                  <Show when={voucher().pkn >= 1}>
+                  <Show when={!purchasesPaused() && voucher().pkn >= 1}>
                     <div>
                       <dt>
                         <label class="checkout-pkn-voucher">
@@ -962,7 +1012,7 @@ function CheckoutDesk() {
                       <dd>{voucher().pkn} PKN = {moneyFromEurCents(voucher().eurCents)}</dd>
                     </div>
                   </Show>
-                  <Show when={pknDiscountPkn() >= 1}>
+                  <Show when={!purchasesPaused() && pknDiscountPkn() >= 1}>
                     <div>
                       <dt>PKN balance discount</dt>
                       <dd>−{pknDiscountPkn()} PKN ({moneyFromEurCents(pknDiscountEurCents())})</dd>

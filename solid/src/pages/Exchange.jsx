@@ -1,5 +1,6 @@
-import { createSignal, For, onSettled, Show } from 'solid-js';
+import { createEffect, createSignal, For, onSettled, Show } from 'solid-js';
 import {
+  fetchSellerSettings,
   fetchSwapPools,
   fetchSwapQuote,
   fetchWpknQuote,
@@ -7,6 +8,7 @@ import {
   requestWpknExchange,
   requestWpknQuote,
 } from '@market/api.js';
+import { pknPauseOf, PKN_PAYOUTS_PAUSED_MESSAGE } from '@market/pkn-pause.js';
 import { authFrom } from '@market/punchouts.js';
 import { POKOIN_RPC, poolIdFor, sendSwapTransaction, swapPoolsOf } from '@market/wallet-tx.js';
 import { getBearer, signedIn } from '../stores/auth.js';
@@ -29,6 +31,30 @@ export default function Exchange() {
   const [fromPkn, setFromPkn] = createSignal(true);
   const [amountIn, setAmountIn] = createSignal('100');
   const [ammQuote, setAmmQuote] = createSignal(null);
+
+  // PKN payouts pause: undefined = not asked yet, null = the question failed
+  // (behave as now; the API refuses anyway), object = the API's answer.
+  const [pknPause, setPknPause] = createSignal(undefined);
+  const payoutsPaused = () => pknPause()?.payouts === true;
+
+  // One question per page load, once signed in: are PKN payouts paused?
+  createEffect(
+    () => {
+      if (pknPause() !== undefined || !signedIn()) return undefined;
+      return 'ask';
+    },
+    (ask) => {
+      if (!ask) return undefined;
+      let cancelled = false;
+      getBearer()
+        .then((token) => fetchSellerSettings(token))
+        .then((data) => { if (!cancelled) setPknPause(pknPauseOf(data)); })
+        .catch(() => { if (!cancelled) setPknPause(null); });
+      return () => {
+        cancelled = true;
+      };
+    },
+  );
 
   onSettled(() => {
     document.title = 'Exchange · Pokoin';
@@ -97,51 +123,58 @@ export default function Exchange() {
             Amount
             <input inputMode="numeric" value={wpknAmount()} onInput={(event) => setWpknAmount(event.target.value)} />
           </label>
-          <div class="wallet-tool-actions">
-            <button
-              class="btn ghost"
-              type="button"
-              onClick={() => run(async () => {
-                const data = await fetchWpknQuote({
-                  direction: wpknDirection(),
-                  amountIn: Math.round(Number(wpknAmount()) || 0),
-                });
-                setWpknQuote(() => data);
-              })}
-            >
-              Quote
-            </button>
-            <button
-              class="btn"
-              type="button"
-              disabled={busy()}
-              onClick={() => {
-                if (!signedIn()) {
-                  requireSignIn();
-                  return;
-                }
-                if (!walletAddress()) {
-                  run(connectWallet);
-                  return;
-                }
-                run(async () => {
-                  const token = await getBearer();
-                  const quoted = await requestWpknQuote({
-                    direction: wpknDirection(),
-                    amountIn: Math.round(Number(wpknAmount()) || 0),
-                  }, token);
-                  const quoteId = quoted.quoteId || quoted.id || wpknQuote()?.quoteId;
-                  if (!quoteId) {
-                    throw new Error('WPKN quote did not return an id.');
-                  }
-                  const result = await requestWpknExchange({ quoteId, direction: wpknDirection(), toAddress: walletAddress() }, token);
-                  setFlash(result.status || result.message || 'Exchange requested.');
-                });
-              }}
-            >
-              {signedIn() ? 'Request exchange' : 'Sign in to exchange'}
-            </button>
-          </div>
+          <Show
+            when={payoutsPaused()}
+            fallback={(
+              <div class="wallet-tool-actions">
+                <button
+                  class="btn ghost"
+                  type="button"
+                  onClick={() => run(async () => {
+                    const data = await fetchWpknQuote({
+                      direction: wpknDirection(),
+                      amountIn: Math.round(Number(wpknAmount()) || 0),
+                    });
+                    setWpknQuote(() => data);
+                  })}
+                >
+                  Quote
+                </button>
+                <button
+                  class="btn"
+                  type="button"
+                  disabled={busy()}
+                  onClick={() => {
+                    if (!signedIn()) {
+                      requireSignIn();
+                      return;
+                    }
+                    if (!walletAddress()) {
+                      run(connectWallet);
+                      return;
+                    }
+                    run(async () => {
+                      const token = await getBearer();
+                      const quoted = await requestWpknQuote({
+                        direction: wpknDirection(),
+                        amountIn: Math.round(Number(wpknAmount()) || 0),
+                      }, token);
+                      const quoteId = quoted.quoteId || quoted.id || wpknQuote()?.quoteId;
+                      if (!quoteId) {
+                        throw new Error('WPKN quote did not return an id.');
+                      }
+                      const result = await requestWpknExchange({ quoteId, direction: wpknDirection(), toAddress: walletAddress() }, token);
+                      setFlash(result.status || result.message || 'Exchange requested.');
+                    });
+                  }}
+                >
+                  {signedIn() ? 'Request exchange' : 'Sign in to exchange'}
+                </button>
+              </div>
+            )}
+          >
+            <p class="wallet-card-lede">{PKN_PAYOUTS_PAUSED_MESSAGE}</p>
+          </Show>
           <Show when={wpknQuote()}>
             {(quote) => (
               <p class="wallet-quote">

@@ -49,7 +49,7 @@ id = "checkout-quote"
 name = "Checkout quote with per-seller shipping cost"
 money = true
 entry = ["solid/src/pages/Checkout.jsx", "solid/src/pages/Cart.jsx", "market/src/api.js"]
-proof = ["pokoin-rust/crates/commerce/tests/firestore_flow.rs::the_checkout_quote_prices_the_balance_discount_from_the_server_balance", "pokoin-rust/crates/commerce/tests/firestore_flow.rs::the_checkout_quote_prices_each_seller_parcel_with_its_own_service", "pokoin-rust/crates/commerce/src/domain/shipping.rs::each_seller_parcel_is_priced_with_its_own_service"]
+proof = ["pokoin-rust/crates/commerce/tests/firestore_flow.rs::the_checkout_quote_prices_the_balance_discount_from_the_server_balance", "pokoin-rust/crates/commerce/tests/firestore_flow.rs::the_checkout_quote_prices_each_seller_parcel_with_its_own_service", "pokoin-rust/crates/commerce/src/domain/shipping.rs::each_seller_parcel_is_priced_with_its_own_service", "solid/src/lib/checkout-quote.test.js"]
 status = "proved"
 
 [[flow]]

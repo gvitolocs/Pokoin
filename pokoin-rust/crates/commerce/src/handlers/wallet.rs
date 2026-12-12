@@ -163,6 +163,12 @@ pub async fn top_up_account_balance(
     AuthedUser(claims): AuthedUser,
     Json(body): Json<Value>,
 ) -> Result<Response, ApiError> {
+    // PKN top-ups paused: refused before the wallet read, the chain call and
+    // the deposit claim, so a refused transaction id stays usable once the
+    // switch is open again.
+    if state.config().pkn_top_ups.is_paused() {
+        return Err(crate::config::pkn_top_ups_paused_error());
+    }
     let reconcile_recent = body.get("reconcileRecent").and_then(Value::as_bool) == Some(true);
     let amount = body
         .get("amountPkn")
@@ -511,6 +517,28 @@ async fn load_withdraw_request(
     firestore.get_document(&path).await
 }
 
+/// Whether this named intent already stands recorded: its own marker, or a
+/// record at its path. Both are reads, so a paused API can still answer a
+/// repeat of a request the account already made with the answer it gave first,
+/// and can still refuse another account's id as it always did — while a
+/// request of its own is refused before the lock, the marker, the record and
+/// the chain call.
+async fn withdraw_intent_known(
+    firestore: &FirestoreClient,
+    key: Option<&str>,
+    request_id: &str,
+) -> Result<bool, StoreError> {
+    let Some(key) = key else {
+        // An unnamed request keys nothing, so nothing of it can stand recorded.
+        return Ok(false);
+    };
+    if store::idempotency_result(firestore, key).await?.is_some() {
+        return Ok(true);
+    }
+    let recorded = load_withdraw_request(firestore, request_id).await?;
+    Ok(recorded.is_some())
+}
+
 /// Write an intent's record and say whether it landed. What a request stands
 /// as is only known once the record says it, so the write is repeated here
 /// rather than left to another call. `false` means every attempt failed.
@@ -593,6 +621,14 @@ pub async fn request_pkn_withdraw(
     let key = intent_id
         .as_ref()
         .map(|id| format!("withdraw:{}:{id}", claims.uid));
+    // PKN payouts paused: a request of its own is refused here, before the
+    // lock, the marker, the record and the chain call. An intent that already
+    // stands recorded is answered by the reads below, as it always was.
+    if state.config().pkn_payouts.is_paused()
+        && !withdraw_intent_known(firestore, key.as_deref(), &request_id).await?
+    {
+        return Err(crate::config::pkn_payouts_paused_error());
+    }
     let fingerprint = withdraw_body_fingerprint(&address, amount);
     let request_path = firestore.document_path(store::WITHDRAW_REQUESTS, &request_id)?;
     let mut record = json!({

@@ -426,7 +426,7 @@ export function BasketSummary(props) {
   const n = () => props.totals.selectedCount;
   const subtotal = () => props.totals.selectedSubtotalPkn;
   const balance = () => Math.max(0, Math.trunc(Number(props.availablePkn) || 0));
-  const discountOn = () => Boolean(props.useBalance && props.discount.pkn >= 1);
+  const discountOn = () => Boolean(props.useBalance && props.discount.pkn >= 1 && !props.discountPaused);
   const insuranceCents = () => Math.round((props.subtotalEurCents || 0) * 0.05);
   const estimatedTotalCents = () => (props.subtotalEurCents || 0)
     + Math.max(0, props.shipping.cents || 0)
@@ -552,7 +552,7 @@ export function BasketSummary(props) {
         </Show>
       </dl>
 
-      <Show when={props.signedIn}>
+      <Show when={props.signedIn && !props.discountPaused}>
         <label class={['bk-balance', { 'is-off': !(props.discount.pkn >= 1) }]}>
           <input
             type="checkbox"

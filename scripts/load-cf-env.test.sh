@@ -70,9 +70,11 @@ exit 0
 FAKE
 # gh: the site map job opens, checks, merges and reads back a pull request. The
 # real gh has no credentials in the gate test, so every call is answered here: the
-# pull request number is 1, its required check passes and its merge commit is a
-# plain 40-hex sha. Any call that asks to bypass the branch rules is refused, and
-# a subcommand this fake does not know exits non-zero so the job stops.
+# pull request number is 1, the four checks main requires are in the pass bucket,
+# and the merge sets main of the fixture origin to the pushed branch — the commit
+# read back as the merge commit is that branch's own. Any call that asks to bypass
+# the branch rules is refused, and a subcommand this fake does not know exits
+# non-zero so the job stops.
 cat > "$t/bin/gh" << FAKE
 #!/bin/sh
 echo "gh \$*" >> "$t/gh-calls"
@@ -81,11 +83,20 @@ case " \$* " in
 esac
 case "\$1 \$2" in
   "pr create") echo "https://github.com/gvitolocs/pokoin/pull/1" ;;
-  "pr checks") echo "required-check  pass  https://github.com/gvitolocs/pokoin/actions" ;;
-  "pr merge") echo "Merge performed successfully" ;;
+  # The rows gh answers after its own --jq: one name and bucket per line, and the
+  # four names the job waits for all in the pass bucket.
+  "pr checks") for c in rust-gate repo-gate secret-gate js-gate; do printf '%s\tpass\n' "\$c"; done ;;
+  # The merge is real in the fixture origin: main takes the branch the job pushed,
+  # so the commit read back below is the one main holds.
+  "pr merge")
+    ref="\$(git --git-dir="$t/map-origin.git" for-each-ref --format='%(refname)' 'refs/heads/site-map-refresh/' | head -1)"
+    [ -n "\$ref" ] || { echo "gh pr merge: the fixture origin holds no pushed branch" >&2; exit 1; }
+    sha="\$(git --git-dir="$t/map-origin.git" rev-parse "\$ref")"
+    git --git-dir="$t/map-origin.git" update-ref refs/heads/main "\$sha"
+    echo "Merge performed successfully" ;;
   "pr view")
     case " \$* " in
-      *" mergeCommit "*) echo "a1b2c3d4e5f60718293a4b5c6d7e8f9012345678" ;;
+      *" mergeCommit "*) git --git-dir="$t/map-origin.git" rev-parse --verify refs/heads/main ;;
       *) echo "gh \$*: not faked" >&2; exit 1 ;;
     esac ;;
   *) echo "gh \$*: not faked" >&2; exit 1 ;;
@@ -270,6 +281,17 @@ echo '{}' > "$t/seed-map/market/public/data/site-map.json"
 echo '{}' > "$t/seed-map/market/public/data/site-map-images.json"
 echo 'x' > "$t/seed-map/scripts/build-site-map.mjs"
 make_origin map
+# The log the publisher keeps, named by POKOIN_WEB_VERSIONS_LOG: the version the
+# fake wrangler reports as having traffic, and the commit it was built from. That
+# commit is the one before main, and main has taken a website change since, so the
+# job merges and publishes nothing over it.
+printf '%s\t%s\t%s\tpromoted\n' '2026-12-05T00:00:00Z' '7593dc2d-0e08-4723-8638-cdaec722a164' \
+  "$(gitq --git-dir="$t/map-origin.git" rev-parse refs/heads/main)" > "$t/map-versions.tsv"
+mkdir -p "$t/seed-map/solid/src"
+echo 'site' > "$t/seed-map/solid/src/app.jsx"
+gitq -C "$t/seed-map" add -A
+gitq -C "$t/seed-map" commit -q -m "a website change main also holds"
+gitq -C "$t/seed-map" push -q "$t/map-origin.git" main
 
 # run_in <clone-name> <home> <extra env...> -- <command...>: fresh clone, run under env -i, output in $t/out and $t/err
 run_in() {
@@ -315,7 +337,7 @@ for h in with without; do
   no_dummy_in "$t/err" "publish-news.sh ($h file)"
   ok "env -i publish-news.sh, file $h: wrangler saw $want"
 
-  run_in map "$t/home-$h" TMPDIR="$t/tmp" POKOIN_SITE_MAP_CHECKS_APPEAR_S=0 POKOIN_SITE_MAP_CHECKS_POLL_S=0 \
+  run_in map "$t/home-$h" TMPDIR="$t/tmp" POKOIN_WEB_VERSIONS_LOG="$t/map-versions.tsv" POKOIN_SITE_MAP_CHECKS_POLL_S=0 \
     -- bash scripts/refresh-site-map.sh
   [ "$rc" = 0 ] || fail "refresh-site-map.sh ($h file): exit $rc: $(cat "$t/err") $(cat "$t/out")"
   [ "$(first_token)" = "$want" ] || fail "refresh-site-map.sh ($h file): first wrangler call saw $(first_token), wanted $want"

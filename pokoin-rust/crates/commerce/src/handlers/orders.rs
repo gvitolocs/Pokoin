@@ -455,6 +455,12 @@ pub async fn marketplace_orders_post(
     if let Some(existing) = existing {
         return Ok(private_json(existing));
     }
+    // PKN purchases paused: refused before any stock, lock, order or balance
+    // move. A repeat of a known clientOrderId above already got its first
+    // answer, so only reading happened for it.
+    if state.config().pkn_purchases.is_paused() {
+        return Err(crate::config::pkn_purchases_paused_error());
+    }
     if buyer_balance.available_pkn < total_pkn + commission_pkn {
         return Err(StoreError::Insufficient.into());
     }
@@ -3251,6 +3257,11 @@ pub async fn create_order_checkout_session(
     AuthedUser(claims): AuthedUser,
     Json(body): Json<Value>,
 ) -> Result<Response, ApiError> {
+    // A card checkout that asks for the PKN balance as a discount is a PKN
+    // purchase: refused before any Stripe call, stock, lock or order write.
+    if state.config().pkn_purchases.is_paused() && money::wants_pkn_discount(&body) {
+        return Err(crate::config::pkn_purchases_paused_error());
+    }
     let stripe = state.stripe()?;
     let raw_items = body
         .get("items")
