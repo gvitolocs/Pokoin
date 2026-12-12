@@ -7,6 +7,7 @@ import io
 import os
 import sys
 import tempfile
+import traceback
 import types
 import unittest
 from pathlib import Path
@@ -877,6 +878,7 @@ class CtIdMainWiring(unittest.TestCase):
 
 WRITER_KEY = "MARKETPLACE_WRITER_DATABASE_URL"
 FAKE_URL = "postgresql://fakeuser:fakepass@fakehost:5432/fakedb"
+IDENTITY_MARKER = "pg_has_role"
 
 # The container psql path prints NULL as empty text; the writer path must
 # build the same groups from tuples whose NULLs are None.
@@ -944,13 +946,33 @@ class FakeCursor:
     def fetchall(self):
         return list(self.conn.rows)
 
+    def fetchone(self):
+        return self.conn.fetchone_row
+
 
 class FakeConn:
-    def __init__(self, rows=(), fail_on=(), error_text=""):
+    def __init__(
+        self,
+        rows=(),
+        fail_on=(),
+        error_text="",
+        error_instance=None,
+        identity_row=("pokoin_marketplace", False),
+        identity_error="",
+        rollback_raises=False,
+    ):
         self.rows = rows
         self.fail_on = set(fail_on)
         self.error_text = error_text
+        self.error_instance = error_instance
+        self.identity_row = identity_row
+        self.identity_error = identity_error
+        self.rollback_raises = rollback_raises
+        # calls holds the data statements only; executed holds every statement,
+        # the identity check included, so the identity never disturbs call counts.
         self.calls = []
+        self.executed = []
+        self.fetchone_row = None
         self.commits = 0
         self.rollbacks = 0
         self.closed = False
@@ -959,15 +981,28 @@ class FakeConn:
         return FakeCursor(self)
 
     def execute(self, sql, params=None):
+        self.executed.append((sql, params))
+        if IDENTITY_MARKER in sql:
+            if self.identity_error:
+                raise RuntimeError(self.identity_error)
+            self.fetchone_row = self.identity_row
+            return
         self.calls.append((sql, params))
+        if self.error_instance is not None:
+            raise self.error_instance
         if len(self.calls) in self.fail_on:
             raise RuntimeError(self.error_text or "fake statement failure")
+
+    def fetchone(self):
+        return self.fetchone_row
 
     def commit(self):
         self.commits += 1
 
     def rollback(self):
         self.rollbacks += 1
+        if self.rollback_raises:
+            raise RuntimeError("connection is gone")
 
     def close(self):
         self.closed = True
@@ -982,16 +1017,34 @@ class FakePsycopg(types.ModuleType):
         self.fail_on = ()
         self.statement_error = ""
         self.connect_error = ""
+        self.error_instance = None
+        self.identity_row = ("pokoin_marketplace", False)
+        self.identity_error = ""
+        self.rollback_raises = False
 
     def connect(self, url):
         self.urls.append(url)
         if self.connect_error:
             raise RuntimeError(self.connect_error)
         conn = FakeConn(
-            rows=self.rows, fail_on=self.fail_on, error_text=self.statement_error
+            rows=self.rows,
+            fail_on=self.fail_on,
+            error_text=self.statement_error,
+            error_instance=self.error_instance,
+            identity_row=self.identity_row,
+            identity_error=self.identity_error,
+            rollback_raises=self.rollback_raises,
         )
         self.conns.append(conn)
         return conn
+
+
+class FakeDiagError(Exception):
+    """Stand-in for a psycopg error carrying diag.message_primary."""
+
+    def __init__(self, primary):
+        super().__init__(primary)
+        self.diag = types.SimpleNamespace(message_primary=primary)
 
 
 class WriterUrl(unittest.TestCase):
@@ -1252,6 +1305,271 @@ class WriterUrl(unittest.TestCase):
         self.assertEqual(len(calls), 1)
         self.assertIn("marketplace_search_candidates", calls[0])
         self.assertEqual(groups, EXPECTED_GROUPS)
+
+    def assert_no_secrets_printed(self, caught, stdout_text, stderr_text):
+        exc = caught.exception
+        tb = "".join(
+            traceback.format_exception(type(exc), exc, exc.__traceback__)
+        )
+        for secret in (FAKE_URL, "fakeuser", "fakepass", "fakehost"):
+            self.assertNotIn(secret, stdout_text)
+            self.assertNotIn(secret, stderr_text)
+            self.assertNotIn(secret, tb)
+
+    def test_identity_answers_other_than_false_stop_before_any_read(self):
+        for identity_row, role in (
+            (("pokoin_marketplace", True), "pokoin_marketplace"),
+            (("postgres", None), "postgres"),
+            (None, None),
+        ):
+            with self.subTest(identity_row=identity_row):
+                fake = FakePsycopg()
+                fake.identity_row = identity_row
+                self.set_writer(FAKE_URL, fake)
+                stderr = io.StringIO()
+                with mock.patch.object(sys, "stderr", stderr):
+                    with self.assertRaises(SystemExit) as caught:
+                        MOD.load_groups()
+                self.assertEqual(caught.exception.code, 2)
+                text = stderr.getvalue()
+                self.assertIn("limited role", text)
+                if role:
+                    self.assertIn(role, text)
+                conn = fake.conns[0]
+                # Only the identity statement ran; no loader statement did.
+                self.assertEqual(len(conn.executed), 1)
+                self.assertIn(IDENTITY_MARKER, conn.executed[0][0])
+                self.assertEqual(conn.calls, [])
+                self.assertTrue(conn.closed)
+
+    def test_identity_error_stops_before_any_read_and_prints_no_secrets(self):
+        fake = FakePsycopg()
+        fake.identity_error = (
+            f"permission denied at fakehost for fakeuser:fakepass: {FAKE_URL}"
+        )
+        self.set_writer(FAKE_URL, fake)
+        stdout = io.StringIO()
+        stderr = io.StringIO()
+        with mock.patch.object(sys, "stdout", stdout), \
+                mock.patch.object(sys, "stderr", stderr):
+            with self.assertRaises(SystemExit) as caught:
+                MOD.load_groups()
+        self.assertEqual(caught.exception.code, 2)
+        text = stderr.getvalue()
+        self.assertIn("limited role", text)
+        self.assertIn("identity check failed", text)
+        self.assert_no_secrets_printed(caught, stdout.getvalue(), text)
+        conn = fake.conns[0]
+        self.assertEqual(len(conn.executed), 1)
+        self.assertEqual(conn.calls, [])
+
+    def test_identity_check_holds_with_apply_too(self):
+        fake = FakePsycopg()
+        fake.identity_row = ("pokoin_marketplace", True)
+        self.set_writer(FAKE_URL, fake)
+        stderr = io.StringIO()
+        with mock.patch.object(sys, "stderr", stderr):
+            with self.assertRaises(SystemExit) as caught:
+                MOD.apply_rows([("v1", "bleed", "catalog")], [(10, "window", "src", "v1")])
+        self.assertEqual(caught.exception.code, 2)
+        text = stderr.getvalue()
+        self.assertIn("limited role", text)
+        self.assertIn("pokoin_marketplace", text)
+        conn = fake.conns[0]
+        self.assertEqual(len(conn.executed), 1)
+        self.assertEqual(conn.calls, [])
+        self.assertEqual(conn.commits, 0)
+        self.assertTrue(conn.closed)
+
+    def test_identity_false_goes_on(self):
+        fake = FakePsycopg()
+        fake.rows = WRITER_ROWS
+        self.set_writer(FAKE_URL, fake)
+        groups = MOD.load_groups()
+        self.assertEqual(groups, EXPECTED_GROUPS)
+        conn = fake.conns[0]
+        self.assertEqual(len(conn.executed), 2)
+        self.assertIn(IDENTITY_MARKER, conn.executed[0][0])
+        self.assertEqual(len(conn.calls), 1)
+
+    def test_full_apply_run_records_no_child_process(self):
+        fake = FakePsycopg()
+        fake.rows = WRITER_ROWS
+        # main() assigns the module globals itself; restore them after the test.
+        self.set_writer(None, None)
+        recorded = []
+
+        class RecordingSubprocess:
+            def run(self, *args, **kwargs):
+                recorded.append(("run", args))
+
+            def Popen(self, *args, **kwargs):
+                recorded.append(("Popen", args))
+
+        def fake_classify(groups, *args, **kwargs):
+            return (
+                [("v1", "bleed", "catalog_unanimous")],
+                [(10, "window", "agree:no_chrome", "v1")],
+            )
+
+        stdout = io.StringIO()
+        stderr = io.StringIO()
+        cwd = os.getcwd()
+        with tempfile.TemporaryDirectory() as tmp:
+            os.chdir(tmp)
+            try:
+                with contextlib.ExitStack() as stack:
+                    stack.enter_context(
+                        mock.patch.dict(os.environ, self.env_with(FAKE_URL), clear=True)
+                    )
+                    stack.enter_context(mock.patch.dict(sys.modules, {"psycopg": fake}))
+                    stack.enter_context(
+                        mock.patch.object(
+                            sys, "argv", ["artwork-layout.py", "--writer-url", "--apply"]
+                        )
+                    )
+                    stack.enter_context(mock.patch.object(sys, "stdout", stdout))
+                    stack.enter_context(mock.patch.object(sys, "stderr", stderr))
+                    stack.enter_context(
+                        mock.patch.object(MOD, "subprocess", RecordingSubprocess())
+                    )
+                    stack.enter_context(
+                        mock.patch.object(MOD, "load_ocr_rows", lambda *a, **k: {})
+                    )
+                    stack.enter_context(
+                        mock.patch.object(MOD, "index_leftovers", lambda *a, **k: {})
+                    )
+                    stack.enter_context(
+                        mock.patch.object(MOD, "classify_groups", fake_classify)
+                    )
+                    code = MOD.main()
+            finally:
+                os.chdir(cwd)
+        self.assertEqual(code, 0)
+        self.assertEqual(recorded, [])
+        self.assertEqual(fake.urls, [FAKE_URL, FAKE_URL])
+        load_conn, apply_conn = fake.conns
+        self.assertEqual(load_conn.commits, 0)
+        self.assertEqual(apply_conn.commits, 1)
+        self.assertEqual(len(apply_conn.executed), 4)
+        self.assertEqual(len(apply_conn.calls), 3)
+        self.assertTrue(apply_conn.closed)
+        self.assertTrue(load_conn.closed)
+        printed = stdout.getvalue() + stderr.getvalue()
+        for secret in (FAKE_URL, "fakeuser", "fakepass", "fakehost"):
+            self.assertNotIn(secret, printed)
+
+    def test_statement_error_with_secrets_reaches_nothing(self):
+        secret_text = f"server at fakehost rejected fakeuser:fakepass for {FAKE_URL}"
+        for label, exc in (
+            ("RuntimeError", RuntimeError(secret_text)),
+            ("FakeDiagError", FakeDiagError(secret_text)),
+        ):
+            with self.subTest(label=label):
+                fake = FakePsycopg()
+                fake.error_instance = exc
+                self.set_writer(FAKE_URL, fake)
+                stdout = io.StringIO()
+                stderr = io.StringIO()
+                with mock.patch.object(sys, "stdout", stdout), \
+                        mock.patch.object(sys, "stderr", stderr):
+                    with self.assertRaises(SystemExit) as caught:
+                        MOD.apply_rows([("v1", "bleed", "catalog")], [])
+                self.assertEqual(caught.exception.code, 2)
+                text = stderr.getvalue()
+                self.assertIn(label, text)
+                self.assert_no_secrets_printed(caught, stdout.getvalue(), text)
+
+    def test_connect_error_with_secrets_reaches_nothing(self):
+        fake = FakePsycopg()
+        fake.connect_error = (
+            f"could not connect fakeuser:fakepass@fakehost: {FAKE_URL}"
+        )
+        self.set_writer(FAKE_URL, fake)
+        stdout = io.StringIO()
+        stderr = io.StringIO()
+        with mock.patch.object(sys, "stdout", stdout), \
+                mock.patch.object(sys, "stderr", stderr):
+            with self.assertRaises(SystemExit) as caught:
+                MOD.load_groups()
+        self.assertEqual(caught.exception.code, 2)
+        self.assertIn("RuntimeError", stderr.getvalue())
+        self.assert_no_secrets_printed(caught, stdout.getvalue(), stderr.getvalue())
+
+    def test_statement_error_prints_the_server_primary_message(self):
+        fake = FakePsycopg()
+        fake.error_instance = FakeDiagError(
+            "permission denied for table pokoin_version_sets"
+        )
+        self.set_writer(FAKE_URL, fake)
+        stderr = io.StringIO()
+        with mock.patch.object(sys, "stderr", stderr):
+            with self.assertRaises(SystemExit) as caught:
+                MOD.apply_rows([("v1", "bleed", "catalog")], [])
+        self.assertEqual(caught.exception.code, 2)
+        text = stderr.getvalue()
+        self.assertIn("FakeDiagError", text)
+        self.assertIn("permission denied for table pokoin_version_sets", text)
+
+    def test_null_version_becomes_empty_text_in_writer_groups(self):
+        container_text = "\t10\t20\tPikachu\t1/100\tCommon\t\tBase Set\n"
+
+        def fake_psql(sql):
+            return container_text
+
+        with mock.patch.object(MOD, "psql", fake_psql):
+            container_groups = MOD.load_groups()
+        fake = FakePsycopg()
+        fake.rows = ((None, 10, 20, "Pikachu", "1/100", "Common", None, "Base Set"),)
+        self.set_writer(FAKE_URL, fake)
+        writer_groups = MOD.load_groups()
+        self.assertEqual(container_groups, writer_groups)
+        self.assertIn("", writer_groups)
+        self.assertEqual(writer_groups[""][0]["version"], "")
+        self.assertEqual(container_groups[""][0]["version"], "")
+
+    def test_rollback_that_raises_still_ends_with_the_line_and_exit(self):
+        fake = FakePsycopg()
+        fake.fail_on = {1}
+        fake.statement_error = "statement one failed"
+        fake.rollback_raises = True
+        self.set_writer(FAKE_URL, fake)
+        stderr = io.StringIO()
+        with mock.patch.object(sys, "stderr", stderr):
+            with self.assertRaises(SystemExit) as caught:
+                MOD.apply_rows([("v1", "bleed", "catalog")], [])
+        self.assertEqual(caught.exception.code, 2)
+        text = stderr.getvalue()
+        lines = [line for line in text.splitlines() if line.strip()]
+        self.assertEqual(len(lines), 1)
+        self.assertIn("apply failed", text)
+        conn = fake.conns[0]
+        self.assertEqual(conn.rollbacks, 1)
+        self.assertEqual(conn.commits, 0)
+        self.assertTrue(conn.closed)
+
+    def test_read_failure_ends_with_the_line_and_exit(self):
+        fake = FakePsycopg()
+        fake.error_instance = RuntimeError(
+            f"select failed at fakehost for fakeuser:fakepass: {FAKE_URL}"
+        )
+        self.set_writer(FAKE_URL, fake)
+        stdout = io.StringIO()
+        stderr = io.StringIO()
+        with mock.patch.object(sys, "stdout", stdout), \
+                mock.patch.object(sys, "stderr", stderr):
+            with self.assertRaises(SystemExit) as caught:
+                MOD.load_groups()
+        self.assertEqual(caught.exception.code, 2)
+        text = stderr.getvalue()
+        lines = [line for line in text.splitlines() if line.strip()]
+        self.assertEqual(len(lines), 1)
+        self.assertIn("read failed", text)
+        self.assertIn("RuntimeError", text)
+        self.assert_no_secrets_printed(caught, stdout.getvalue(), text)
+        conn = fake.conns[0]
+        self.assertEqual(conn.rollbacks, 1)
+        self.assertTrue(conn.closed)
 
 
 if __name__ == "__main__":
