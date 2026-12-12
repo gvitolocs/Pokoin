@@ -64,11 +64,15 @@ const SELLER: &str = "seller-1";
 const OTHER_SELLER: &str = "seller-2";
 /// One request, as the seller's form names it.
 const KEY: &str = "rails-2026-12-12-01";
-/// No outbox to queue into, and a price summary that cannot finish.
+/// No outbox to queue into, and a price summary that cannot finish. The sequence counts
+/// the calls: a `nextval` keeps its value when the statement around it is rolled back, so
+/// the call this function raises on is counted all the same.
 const NO_OUTBOX_SQL: &str = "drop table if exists public.marketplace_outbox";
-const BROKEN_REFRESH_SQL: &str =
-    "create or replace function public.refresh_marketplace_blueprint_price_summary(text) \
-     returns void language plpgsql as $$ begin raise exception 'no price summary'; end $$";
+const BROKEN_REFRESH_SQL: &str = "create sequence if not exists public.test_price_refresh_calls; \
+     create or replace function public.refresh_marketplace_blueprint_price_summary(text) \
+     returns void language plpgsql as $$ begin \
+     perform nextval('public.test_price_refresh_calls'); \
+     raise exception 'no price summary'; end $$";
 /// A `before insert` trigger that waits 300 ms, so two requests of one key are both
 /// inside their insert at the same moment. One test's database, one test's trigger.
 const SLOW_INSERT_SQL: &str =
@@ -356,6 +360,17 @@ impl Env {
             .fetch_one(&self.pool)
             .await
             .expect("outbox")
+    }
+
+    /// How often the price summary function was called, whether or not it finished.
+    async fn price_refresh_calls(&self) -> i64 {
+        sqlx::query_scalar(
+            "select case when is_called then last_value else 0 end \
+             from public.test_price_refresh_calls",
+        )
+        .fetch_one(&self.pool)
+        .await
+        .expect("price refresh calls")
     }
 
     /// The import cleanup's own delete: it is the only code that removes a listing
@@ -830,9 +845,9 @@ async fn the_migration_leaves_only_the_rights_the_code_uses() {
     assert_eq!(granted["jobs_delete"], json!(true), "{granted}");
 }
 
-/// A replay writes nothing at all, so it has no price summary to refresh: the create
-/// fails on that refresh while the listing lands, and the same key sent again is
-/// answered with the stored listing. The refresh raising proves it is not called.
+/// The create calls the price summary refresh and a repeated send does not. The sequence
+/// the raising function draws on counts every call and keeps it through the statement that
+/// fails, so the first send leaves the counter above zero and the second leaves it there.
 #[tokio::test]
 async fn a_replay_never_refreshes_the_price_summary() {
     let Some(env) = setup("pokoin_listing_submission_refresh").await else {
@@ -843,6 +858,8 @@ async fn a_replay_never_refreshes_the_price_summary() {
     let (status, first) = env.create(SELLER, body.clone()).await;
     assert_ne!(status, StatusCode::OK, "{first}");
     assert_eq!(env.listings().await, 1, "the listing itself landed");
+    let created = env.price_refresh_calls().await;
+    assert!(created > 0, "the create reached the refresh: {created}");
     let id = env.only_listing().await;
     let (status, again) = env.create(SELLER, body).await;
     assert_eq!(status, StatusCode::OK, "{again}");
@@ -852,4 +869,5 @@ async fn a_replay_never_refreshes_the_price_summary() {
         "the stored listing is still the answer"
     );
     assert_eq!(env.listings().await, 1);
+    assert_eq!(env.price_refresh_calls().await, created, "a second call");
 }
