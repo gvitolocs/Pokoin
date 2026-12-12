@@ -136,72 +136,177 @@ network() {
   pi_cdn_bridge
 }
 
-# EnvironmentFile text on stdin → NUL-separated KEY=VALUE rows, as systemd parses it:
-# `#`/`;` comments, whitespace trimmed around unquoted values, "double" quotes with
-# backslash escapes, 'single' quotes literal, a trailing backslash continues the line.
+# The settings file text on stdin, read as systemd reads it: comments, unquoted text with escapes
+# and line joins, "double" and 'single' quotes, joined pieces, a quoted value over several lines.
+# A line that cannot be read for certain stops the command: nothing on stdout, one line on stderr
+# with the line's number, and exit status 3.
 envfile_rows() {
   python3 -c '
 import re, sys
-text = sys.stdin.read()
-out = []
-i, n = 0, len(text)
-while i < n:
-    while i < n and text[i] in " \t\r\n":
-        i += 1
-    if i >= n:
-        break
-    if text[i] in "#;":
-        while i < n and text[i] != "\n":
-            i += 1
-        continue
-    m = re.compile(r"(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=").match(text, i)
-    if not m:
-        while i < n and text[i] != "\n":
-            i += 1
-        continue
-    key, i = m.group(1), m.end()
-    while i < n and text[i] in " \t":
-        i += 1
-    value = []
-    while i < n and text[i] != "\n":
-        c = text[i]
-        if c == "\"":
-            i += 1
-            while i < n and text[i] != "\"":
-                if text[i] == "\\" and i + 1 < n:
-                    i += 1
-                    if text[i] != "\n":
-                        value.append(text[i])
-                else:
-                    value.append(text[i])
-                i += 1
-            i += 1
-        elif c == "\x27":
-            i += 1
-            while i < n and text[i] != "\x27":
-                value.append(text[i])
-                i += 1
-            i += 1
-        elif c == "\\" and i + 1 < n:
-            i += 1
-            if text[i] != "\n":
-                value.append(text[i])
-            i += 1
+
+SQ = "\x27"
+BS = "\\"
+DQ = "\""
+
+KEY = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
+
+
+def stop(number):
+    sys.stderr.write("envfile_rows: line %d cannot be read for certain\n" % number)
+    raise SystemExit(3)
+
+
+def stopped(error):
+    sys.stderr.write("envfile_rows: stopped (%s)\n" % type(error).__name__)
+    raise SystemExit(3)
+
+
+def count_ends(data, offset):
+    ends = 0
+    index = 0
+    while index < offset:
+        if data[index] in (13, 10):
+            ends += 1
+            index += 1
+            if index < offset and data[index] == 10:
+                index += 1
         else:
-            value.append(c)
-            i += 1
-    raw = "".join(value).rstrip(" \t\r")
-    out.append(f"{key}={raw}")
-sys.stdout.write("".join(row + "\0" for row in out))
+            index += 1
+    return ends
+
+
+data = sys.stdin.buffer.read()
+try:
+    text = data.decode("utf-8")
+except UnicodeDecodeError as error:
+    stop(count_ends(data, error.start) + 1)
+if b"\x00" in data:
+    stop(count_ends(data, data.index(b"\x00")) + 1)
+
+n = len(text)
+line = 1
+rows = []
+
+
+def next_line(index):
+    global line
+    if index >= n:
+        return index
+    if text[index] == "\r":
+        index += 1
+        if index < n and text[index] == "\n":
+            index += 1
+    else:
+        index += 1
+    line += 1
+    return index
+
+
+try:
+    index = 0
+    while index < n:
+        start = line
+        while index < n and text[index] in " \t":
+            index += 1
+        if index >= n:
+            break
+        if text[index] in "\r\n":
+            index = next_line(index)
+            continue
+        if text[index] in "#;":
+            while index < n and text[index] not in "\r\n":
+                index += 1
+            if text[index - 1] == BS:
+                stop(start)
+            index = next_line(index)
+            continue
+        end = index
+        while end < n and text[end] not in "\r\n":
+            end += 1
+        eq = text.find("=", index, end)
+        if eq < 0:
+            stop(start)
+        key = text[index:eq].rstrip(" \t")
+        if not KEY.fullmatch(key):
+            stop(start)
+        index = eq + 1
+        value = []
+        piece_start = True
+        while True:
+            while index < n and text[index] in " \t":
+                index += 1
+            if index >= n or text[index] in "\r\n":
+                break
+            if piece_start and text[index] in (DQ, SQ):
+                index += 1
+                closing = text[index - 1]
+                while True:
+                    if index >= n:
+                        stop(start)
+                    char = text[index]
+                    if char == closing:
+                        index += 1
+                        break
+                    if char in "\r\n":
+                        value.append(char)
+                        if char == "\r" and index + 1 < n and text[index + 1] == "\n":
+                            value.append("\n")
+                        index = next_line(index)
+                    elif closing == DQ and char == BS:
+                        if index + 1 >= n:
+                            stop(start)
+                        after = text[index + 1]
+                        if after in (DQ, BS, "`", "$"):
+                            value.append(after)
+                            index += 2
+                        elif after in "\r\n":
+                            index = next_line(index + 1)
+                        else:
+                            value.append(BS)
+                            value.append(after)
+                            index += 2
+                    else:
+                        value.append(char)
+                        index += 1
+                piece_start = True
+                continue
+            piece_start = False
+            keep = len(value)
+            while index < n and text[index] not in "\r\n":
+                char = text[index]
+                if char == BS:
+                    if index + 1 >= n:
+                        stop(start)
+                    after = text[index + 1]
+                    if after in "\r\n":
+                        index = next_line(index + 1)
+                    else:
+                        value.append(after)
+                        keep = len(value)
+                        index += 2
+                else:
+                    value.append(char)
+                    if char not in " \t":
+                        keep = len(value)
+                    index += 1
+            del value[keep:]
+            break
+        rows.append(key + "=" + "".join(value))
+except Exception as error:
+    stopped(error)
+
+sys.stdout.write("".join(row + "\0" for row in rows))
 '
 }
 
 # NUL-separated KEY=VALUE rows of the API environment, from $ENV_SOURCE. The Pi's
 # unit-level Environment= keys that pods use (only RUST_LOG today) only come with pi-proc;
-# the secret builder fills in the same default.
+# the secret builder fills in the same default. A settings file the reader stops on makes this
+# return non-zero, so no caller builds from half a file.
 env_rows() {
   case "$ENV_SOURCE" in
     pi-proc) ssh "$PI" "pid=\$(systemctl show -p MainPID --value $PI_UNIT); [ \"\$pid\" -gt 0 ] && cat /proc/\$pid/environ" ;;
+    # pipefail carries the reader's status through the pipeline, so a stop reaches the caller.
     pi-file) ssh "$PI" "cat $PI_ENV_FILE" | envfile_rows ;;
     # Inside `infisical-broker exec` (see sync_secret): the value is only in this process tree.
     infisical-child) printf '%s' "${POKOIN_API_ENV:?POKOIN_API_ENV not injected}" | envfile_rows ;;
@@ -275,6 +380,8 @@ apply_secret() {
   manifest="$(env_rows | python3 -c '
 import base64, json, sys
 env = [row.decode() for row in sys.stdin.buffer.read().split(b"\0") if row]
+if not env:
+    sys.exit("the settings file was not read")
 if not any(row.startswith("MARKETPLACE_DATABASE_URL=") for row in env):
     sys.exit("Pi Rust service environment not readable (is it running?)")
 skip = {
@@ -439,6 +546,9 @@ def rows(path):
     with open(path, "rb") as fh:
         return dict(r.decode().partition("=")[::2] for r in fh.read().split(b"\0") if r)
 a, b = rows(sys.argv[1]), rows(sys.argv[2])
+if not a or not b:
+    print("env-diff: not compared")
+    sys.exit(1)
 print("only in the process:", sorted(set(a) - set(b)))
 print("only in the file:   ", sorted(set(b) - set(a)))
 print("different values:   ", sorted(k for k in set(a) & set(b) if a[k] != b[k]))

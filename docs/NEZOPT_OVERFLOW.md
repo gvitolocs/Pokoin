@@ -151,7 +151,10 @@ again (`follow` in `nezopt-k3s.sh`). The timers stay as an hourly backstop
 1. **Secrets.** `pokoin-api-env` / `pokoin-jobs-env` are built from the API env, from `POKOIN_ENV_SOURCE`:
    - `pi-file` (default): the Pi's `/srv/pokoin/rust/pokoin-api.env`, parsed like systemd's `EnvironmentFile=`.
      `nezopt-k3s.sh env-diff` lists key names that differ from the running process: none on 2026-10-28,
-     and both sources give the same secret hash.
+     and both sources give the same secret hash. The file is read by systemd's rules: comments, unquoted text
+     with escapes and line joins, `"double"` and `'single'` quotes, joined pieces, and a quoted value over
+     several lines. A line that cannot be read for certain stops the command with the line's number, before
+     anything is applied.
    - `pi-proc`: the old `/proc/<MainPID>/environ` read.
    - `infisical`: `secret://pokoin-runtime/prod#POKOIN_API_ENV` (the whole env file as one value) through
      `infisical-broker exec`. The value only exists inside the child that applies the secret. Needs the owner (below).
