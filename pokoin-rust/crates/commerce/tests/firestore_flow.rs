@@ -5810,3 +5810,555 @@ async fn a_transfer_between_users_still_works_while_top_ups_are_paused() {
         "{body}"
     );
 }
+
+// ---------------------------------------------------------------------------
+// PKN payouts paused (PKN_PAYOUTS)
+// ---------------------------------------------------------------------------
+
+/// The quotes and requests a user holds from before the pause. A refusal leaves
+/// them exactly as they stand: the quote still `quoted`, the request still
+/// readable by its `status` action.
+const EXCHANGE_QUOTE_ID: &str = "8f5c3e70-4444-4dab-ae6c-4f7a8b9c0d12";
+const SALE_QUOTE_ID: &str = "9a6d4f81-5555-4ebc-bf7d-5a8b9c0d1e23";
+const EXCHANGE_REQUEST_ID: &str = "ab7e5a92-6666-4fcd-8a9e-6b9c0d1e2f34";
+const SALE_REQUEST_ID: &str = "bc8f6ba3-7777-40de-9bad-7c0d1e2f34";
+
+/// The PKN funding transaction a sale request would claim. A valid shape, so a
+/// refusal that let the request through would reach the chain, not a 400.
+fn sale_funding_hash() -> String {
+    format!("0x{}", "ef".repeat(32))
+}
+
+/// The wPKN exchange quote and the PKN sale quote of before the pause, both at
+/// `quoted` and both unexpired on the harness clock.
+async fn seed_payout_quotes(firestore: &FirestoreClient) {
+    firestore
+        .create_document(
+            store::WPKN_EXCHANGE_QUOTES,
+            EXCHANGE_QUOTE_ID,
+            &json!({
+                "uid": "buyer-1",
+                "direction": "pkn_to_wpkn",
+                "amountIn": 250,
+                "amountOut": 245,
+                "feeAmount": 5,
+                "status": "quoted",
+                "quoteExpiresAtMs": 4_000_000_000_000i64,
+                "createdAt": "2026-10-08T10:00:00.000Z",
+                "updatedAt": "2026-10-08T10:00:00.000Z",
+            }),
+        )
+        .await
+        .expect("wpkn_exchange_quotes");
+    firestore
+        .create_document(
+            store::CRYPTO_SALE_QUOTES,
+            SALE_QUOTE_ID,
+            &json!({
+                "uid": "buyer-1",
+                "fromAsset": "PKN",
+                "toAsset": "ETH",
+                "amountIn": 500,
+                "amountOut": 0.05,
+                "feeAmount": 5,
+                "status": "quoted",
+                "quoteExpiresAtMs": 4_000_000_000_000i64,
+                "createdAt": "2026-10-08T10:00:00.000Z",
+                "updatedAt": "2026-10-08T10:00:00.000Z",
+            }),
+        )
+        .await
+        .expect("crypto_pkn_sale_quotes");
+}
+
+/// One request of each payout route, standing where its `status` action reads.
+async fn seed_payout_requests(firestore: &FirestoreClient) {
+    firestore
+        .create_document(
+            store::WPKN_EXCHANGE_REQUESTS,
+            EXCHANGE_REQUEST_ID,
+            &json!({
+                "uid": "buyer-1",
+                "direction": "pkn_to_wpkn",
+                "amountIn": 250,
+                "amountOutQuoted": 245,
+                "fromAsset": "PKN",
+                "toAsset": "wPKN",
+                "toAddress": PAYOUT_ADDRESS,
+                "status": "pending_liquidity",
+                "settlementMode": "manual_pending",
+                "createdAt": "2026-10-08T10:00:00.000Z",
+                "updatedAt": "2026-10-08T10:00:00.000Z",
+            }),
+        )
+        .await
+        .expect("wpkn_exchange_requests");
+    firestore
+        .create_document(
+            store::CRYPTO_SALE_REQUESTS,
+            SALE_REQUEST_ID,
+            &json!({
+                "uid": "buyer-1",
+                "fromAsset": "PKN",
+                "toAsset": "ETH",
+                "amountIn": 500,
+                "amountOut": 0.05,
+                "status": "pending_liquidity",
+                "settlementMode": "manual_settlement",
+                "createdAt": "2026-10-08T10:00:00.000Z",
+                "updatedAt": "2026-10-08T10:00:00.000Z",
+            }),
+        )
+        .await
+        .expect("crypto_pkn_sale_requests");
+}
+
+/// One document back, so a test can say the refusal left it as it was.
+async fn payout_document(firestore: &FirestoreClient, collection: &str, id: &str) -> Value {
+    firestore
+        .get_document(
+            &firestore
+                .document_path(collection, id)
+                .expect("document path"),
+        )
+        .await
+        .expect("document read")
+        .expect("document written")
+}
+
+#[tokio::test]
+async fn a_paused_withdrawal_is_refused_before_anything_is_written() {
+    let (rpc_url, calls) = start_mock_rpc(PAYOUT_TX_HASH).await;
+    let key = format!("0x{}", "01".repeat(32));
+    let bank = pokoin_commerce::evm::address_from_private_key(&key).expect("derive bank address");
+    let (app, firestore, mock) = harness_with_store(move |config| {
+        config.pkn_payouts = PknSwitch::Paused;
+        config.pokoin_rpc_url = rpc_url;
+        config.pokoin_bank_private_key = Some(key);
+        config.pokoin_bank_address = bank;
+    })
+    .await;
+    store::apply(
+        &firestore,
+        &LedgerOp::mint("buyer-1", 1_000, "account_top_up"),
+    )
+    .await
+    .unwrap();
+    let before = store_snapshot(&mock);
+    // A named intent and an unnamed one are both refused, with the same answer.
+    for request_id in [Some(ONE_REQUEST), None] {
+        let (status, body) = call(
+            &app,
+            "POST",
+            WITHDRAW_ROUTE,
+            Some(withdraw_body(PAYOUT_ADDRESS, 250, request_id)),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+        assert_eq!(body["code"], json!("pkn_payouts_paused"), "{body}");
+        assert_eq!(
+            body["error"],
+            json!(
+                "Withdrawals and exchanges are paused for a short time. Your balance is unchanged."
+            ),
+            "{body}"
+        );
+    }
+    // Nothing written, nothing locked, nothing sent: the store is exactly the
+    // documents the mint left, no record and no marker was made, and the bank
+    // stand-in was never asked.
+    assert_eq!(store_snapshot(&mock), before);
+    assert!(calls.lock().unwrap().is_empty());
+    assert!(mock.keys_with_prefix("withdraw_requests/").is_empty());
+    assert_eq!(available_pkn(&firestore, "buyer-1").await, 1_000);
+    assert_eq!(
+        store::balance(&firestore, "buyer-1")
+            .await
+            .unwrap()
+            .locked_pkn,
+        0
+    );
+}
+
+#[tokio::test]
+async fn a_withdraw_request_id_of_the_same_account_is_answered_while_payouts_are_paused() {
+    let (rpc_url, calls) = start_mock_rpc(PAYOUT_TX_HASH).await;
+    let key = format!("0x{}", "01".repeat(32));
+    let bank = pokoin_commerce::evm::address_from_private_key(&key).expect("derive bank address");
+    let (paused_state, firestore, mock) = state_harness_with_store(move |config| {
+        config.pkn_payouts = PknSwitch::Paused;
+        config.pokoin_rpc_url = rpc_url;
+        config.pokoin_bank_private_key = Some(key);
+        config.pokoin_bank_address = bank;
+    })
+    .await;
+    store::apply(
+        &firestore,
+        &LedgerOp::mint("buyer-1", 1_000, "account_top_up"),
+    )
+    .await
+    .unwrap();
+    // The switch is open first: this request id is paid once, and the answer it
+    // got stands on its record.
+    let mut open_config = paused_state.config().clone();
+    open_config.pkn_payouts = PknSwitch::Open;
+    let open_app = pokoin_commerce::router(state_on(&firestore, open_config).await);
+    let body = withdraw_body(PAYOUT_ADDRESS, 250, Some(ONE_REQUEST));
+    let (status, first) = call(&open_app, "POST", WITHDRAW_ROUTE, Some(body.clone())).await;
+    assert_eq!(status, StatusCode::OK, "{first}");
+    assert_eq!(first["status"], json!("completed"), "{first}");
+    assert_eq!(first["payoutTxHash"], json!(PAYOUT_TX_HASH), "{first}");
+    assert_eq!(method_calls(&calls, "eth_sendRawTransaction"), 1);
+
+    // Payouts pause — a restart, on the same store. The same request id of the
+    // same account still gets its first answer: reading only, nothing paid
+    // again and nothing written.
+    let paused_app = pokoin_commerce::router(paused_state);
+    let before = store_snapshot(&mock);
+    let (status, replay) = call(&paused_app, "POST", WITHDRAW_ROUTE, Some(body)).await;
+    assert_eq!(status, StatusCode::OK, "{replay}");
+    assert_eq!(replay["requestId"], json!(ONE_REQUEST), "{replay}");
+    assert_eq!(replay["status"], json!("completed"), "{replay}");
+    assert_eq!(replay["payoutTxHash"], json!(PAYOUT_TX_HASH), "{replay}");
+    assert_eq!(store_snapshot(&mock), before);
+    assert_eq!(method_calls(&calls, "eth_sendRawTransaction"), 1);
+    assert_eq!(available_pkn(&firestore, "buyer-1").await, 750);
+    assert_eq!(mock.keys_with_prefix("withdraw_requests/").len(), 1);
+}
+
+#[tokio::test]
+async fn another_account_with_a_known_withdraw_id_is_refused_as_now_while_paused() {
+    let (rpc_url, calls) = start_mock_rpc(PAYOUT_TX_HASH).await;
+    let key = format!("0x{}", "01".repeat(32));
+    let bank = pokoin_commerce::evm::address_from_private_key(&key).expect("derive bank address");
+    let (paused_state, firestore, mock) = state_harness_with_store(move |config| {
+        config.pkn_payouts = PknSwitch::Paused;
+        config.pokoin_rpc_url = rpc_url;
+        config.pokoin_bank_private_key = Some(key);
+        config.pokoin_bank_address = bank;
+    })
+    .await;
+    store::apply(
+        &firestore,
+        &LedgerOp::mint("buyer-1", 1_000, "account_top_up"),
+    )
+    .await
+    .unwrap();
+    // The second account holds PKN of its own: an implementation that let this
+    // id through would move money, not merely report a refusal.
+    store::apply(
+        &firestore,
+        &LedgerOp::mint("carol-1", 1_000, "account_top_up"),
+    )
+    .await
+    .unwrap();
+    let mut open_config = paused_state.config().clone();
+    open_config.pkn_payouts = PknSwitch::Open;
+    let open_app = pokoin_commerce::router(state_on(&firestore, open_config).await);
+    let body = withdraw_body(PAYOUT_ADDRESS, 250, Some(ONE_REQUEST));
+    let (status, applied) = call(&open_app, "POST", WITHDRAW_ROUTE, Some(body.clone())).await;
+    assert_eq!(status, StatusCode::OK, "{applied}");
+
+    // Payouts pause. Another account sending that id is refused as it always
+    // was — the record belongs to the first request — and moves nothing.
+    let paused_app = pokoin_commerce::router(paused_state);
+    let (status, payload) = call_as(
+        &paused_app,
+        "uid:carol-1",
+        "POST",
+        WITHDRAW_ROUTE,
+        Some(body),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{payload}");
+    assert_eq!(payload["code"], json!("request_id_reused"), "{payload}");
+    assert_eq!(method_calls(&calls, "eth_sendRawTransaction"), 1);
+    assert_eq!(available_pkn(&firestore, "carol-1").await, 1_000);
+    assert_eq!(
+        store::balance(&firestore, "carol-1")
+            .await
+            .unwrap()
+            .locked_pkn,
+        0
+    );
+    assert_eq!(available_pkn(&firestore, "buyer-1").await, 750);
+    assert_eq!(mock.keys_with_prefix("withdraw_requests/").len(), 1);
+}
+
+#[tokio::test]
+async fn a_paused_wpkn_exchange_quote_and_request_are_refused() {
+    let (rpc_url, calls) = start_mock_rpc(PAYOUT_TX_HASH).await;
+    let (app, firestore, mock) = harness_with_store(move |config| {
+        config.pkn_payouts = PknSwitch::Paused;
+        config.pokoin_rpc_url = rpc_url;
+    })
+    .await;
+    store::apply(
+        &firestore,
+        &LedgerOp::mint("buyer-1", 1_000, "account_top_up"),
+    )
+    .await
+    .unwrap();
+    seed_payout_quotes(&firestore).await;
+    let before = store_snapshot(&mock);
+    // A quote in both directions and a request are payouts, and all three are
+    // refused before the quote document, the lock, the deposit claim and the
+    // chain call. The action stands in the query, as the API edge puts it there.
+    for (uri, payload) in [
+        (
+            "/api/wpkn-exchange/quote?action=quote",
+            json!({ "direction": "pkn_to_wpkn", "amountIn": 250 }),
+        ),
+        (
+            "/api/wpkn-exchange/quote?action=quote",
+            json!({ "direction": "wpkn_to_pkn", "amountIn": 250 }),
+        ),
+        (
+            "/api/wpkn-exchange/request?action=request",
+            json!({
+                "quoteId": EXCHANGE_QUOTE_ID,
+                "direction": "pkn_to_wpkn",
+                "toAddress": PAYOUT_ADDRESS,
+            }),
+        ),
+    ] {
+        let (status, body) = call(&app, "POST", uri, Some(payload)).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+        assert_eq!(body["code"], json!("pkn_payouts_paused"), "{body}");
+        assert_eq!(
+            body["error"],
+            json!(
+                "Withdrawals and exchanges are paused for a short time. Your balance is unchanged."
+            ),
+            "{body}"
+        );
+    }
+    assert_eq!(store_snapshot(&mock), before);
+    assert!(calls.lock().unwrap().is_empty());
+    // The quote of before the pause stands as it was: not used, not expired.
+    let quote = payout_document(&firestore, store::WPKN_EXCHANGE_QUOTES, EXCHANGE_QUOTE_ID).await;
+    assert_eq!(quote["status"], json!("quoted"), "{quote}");
+    assert_eq!(available_pkn(&firestore, "buyer-1").await, 1_000);
+    assert_eq!(
+        store::balance(&firestore, "buyer-1")
+            .await
+            .unwrap()
+            .locked_pkn,
+        0
+    );
+    assert!(mock.keys_with_prefix("wpkn_exchange_requests/").is_empty());
+    assert!(mock.keys_with_prefix("wpkn_exchange_deposits/").is_empty());
+}
+
+#[tokio::test]
+async fn a_paused_crypto_pkn_sale_quote_and_request_are_refused() {
+    let (rpc_url, calls) = start_mock_rpc(PAYOUT_TX_HASH).await;
+    let (app, firestore, mock) = harness_with_store(move |config| {
+        config.pkn_payouts = PknSwitch::Paused;
+        config.crypto_pkn_sell_enabled = true;
+        config.pokoin_rpc_url = rpc_url;
+    })
+    .await;
+    store::apply(
+        &firestore,
+        &LedgerOp::mint("buyer-1", 1_000, "account_top_up"),
+    )
+    .await
+    .unwrap();
+    seed_payout_quotes(&firestore).await;
+    let before = store_snapshot(&mock);
+    for (uri, payload) in [
+        (
+            "/api/crypto-pkn-sale/quote?action=quote",
+            json!({ "asset": "ETH", "amountIn": 500 }),
+        ),
+        (
+            "/api/crypto-pkn-sale/request?action=request",
+            json!({
+                "quoteId": SALE_QUOTE_ID,
+                "depositTxHash": sale_funding_hash(),
+                "payoutAddress": PAYOUT_ADDRESS,
+            }),
+        ),
+    ] {
+        let (status, body) = call(&app, "POST", uri, Some(payload)).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+        assert_eq!(body["code"], json!("pkn_payouts_paused"), "{body}");
+        assert_eq!(
+            body["error"],
+            json!(
+                "Withdrawals and exchanges are paused for a short time. Your balance is unchanged."
+            ),
+            "{body}"
+        );
+    }
+    assert_eq!(store_snapshot(&mock), before);
+    assert!(calls.lock().unwrap().is_empty());
+    // The sale quote stands as it was, and the funding transaction was never
+    // claimed: no request, no payout row, no deposit.
+    let quote = payout_document(&firestore, store::CRYPTO_SALE_QUOTES, SALE_QUOTE_ID).await;
+    assert_eq!(quote["status"], json!("quoted"), "{quote}");
+    assert!(mock
+        .keys_with_prefix("crypto_pkn_sale_requests/")
+        .is_empty());
+    assert!(mock.keys_with_prefix("crypto_pkn_sale_payouts/").is_empty());
+    assert!(mock.keys_with_prefix("native_pkn_deposits/").is_empty());
+    assert_eq!(available_pkn(&firestore, "buyer-1").await, 1_000);
+    assert_eq!(
+        store::balance(&firestore, "buyer-1")
+            .await
+            .unwrap()
+            .locked_pkn,
+        0
+    );
+}
+
+#[tokio::test]
+async fn the_status_reads_and_the_public_quote_still_work_while_payouts_are_paused() {
+    let (app, firestore, mock) = harness_with_store(|config| {
+        config.pkn_payouts = PknSwitch::Paused;
+        config.wpkn_usd_price_override = Some(1.0);
+    })
+    .await;
+    seed_payout_requests(&firestore).await;
+    let before = store_snapshot(&mock);
+    // Reading a request is not a payout: both `status` actions still answer it.
+    let (status, exchange) = call(
+        &app,
+        "GET",
+        &format!("/api/wpkn-exchange/status?action=status&requestId={EXCHANGE_REQUEST_ID}"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{exchange}");
+    assert_eq!(
+        exchange["request"]["status"],
+        json!("pending_liquidity"),
+        "{exchange}"
+    );
+    let (status, sale) = call(
+        &app,
+        "GET",
+        &format!("/api/crypto-pkn-sale/status?action=status&requestId={SALE_REQUEST_ID}"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{sale}");
+    assert_eq!(
+        sale["request"]["status"],
+        json!("pending_liquidity"),
+        "{sale}"
+    );
+    // Buying PKN with crypto is not a payout: its own status still reads.
+    let (status, purchase) = call(
+        &app,
+        "GET",
+        "/api/crypto-pkn-purchase/status?action=status",
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{purchase}");
+    assert_eq!(purchase["requests"], json!([]), "{purchase}");
+    // The public wPKN quote answers as it always did.
+    let (status, quote) = call(
+        &app,
+        "GET",
+        "/api/wpkn-pkn-quote?direction=pkn_to_wpkn&amountIn=250",
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{quote}");
+    assert_eq!(quote["direction"], json!("pkn_to_wpkn"), "{quote}");
+    // Reading wrote nothing.
+    assert_eq!(store_snapshot(&mock), before);
+}
+
+#[tokio::test]
+async fn only_payouts_paused_refuses_the_withdrawal_and_leaves_the_other_switches_alone() {
+    let (rpc_url, rpc_calls) = start_mock_top_up_rpc(top_up_transaction()).await;
+    let (app, firestore, mock) = harness_with_store(move |config| {
+        config.pkn_payouts = PknSwitch::Paused;
+        config.pokoin_rpc_url = rpc_url;
+        config.pokoin_bank_address = TOP_UP_TREASURY.into();
+    })
+    .await;
+    firestore
+        .create_document("usernames", "bob", &json!({ "uid": "bob-1" }))
+        .await
+        .expect("usernames");
+    firestore
+        .create_document(
+            "users",
+            "bob-1",
+            &json!({ "username": "bob", "email": "bob@wallet.pokoin.local" }),
+        )
+        .await
+        .expect("users");
+    firestore
+        .create_document(
+            "users",
+            "buyer-1",
+            &json!({
+                "username": "alice",
+                "email": "buyer@wallet.pokoin.local",
+                "shipFromCountry": "IT",
+            }),
+        )
+        .await
+        .expect("users/buyer-1");
+    store::apply(
+        &firestore,
+        &LedgerOp::mint("buyer-1", 1_000, "account_top_up"),
+    )
+    .await
+    .unwrap();
+    seed_top_up_wallet(&firestore).await;
+    let before = store_snapshot(&mock);
+    // The withdrawal is refused, word for word, and writes nothing.
+    let (status, body) = call(
+        &app,
+        "POST",
+        WITHDRAW_ROUTE,
+        Some(withdraw_body(PAYOUT_ADDRESS, 250, Some(ONE_REQUEST))),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["code"], json!("pkn_payouts_paused"), "{body}");
+    assert_eq!(
+        body["error"],
+        json!("Withdrawals and exchanges are paused for a short time. Your balance is unchanged."),
+        "{body}"
+    );
+    assert_eq!(store_snapshot(&mock), before);
+    assert!(rpc_calls.lock().unwrap().is_empty());
+    // A transfer between users is not a payout: it still moves the PKN.
+    let (status, body) = call(
+        &app,
+        "POST",
+        TRANSFER_ROUTE,
+        Some(transfer_body("bob", 250, Some(ANOTHER_REQUEST))),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(available_pkn(&firestore, "buyer-1").await, 750);
+    assert_eq!(available_pkn(&firestore, "bob-1").await, 250);
+    // A top-up is not a payout either: the funding transaction still credits.
+    let (status, body) = call(
+        &app,
+        "POST",
+        "/api/top-up-account-balance",
+        Some(json!({ "amountPkn": 500, "fundingTxHash": TOP_UP_HASH })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["credited"], json!(true), "{body}");
+    assert_eq!(available_pkn(&firestore, "buyer-1").await, 1_250);
+    // The settings answer says only payouts are paused.
+    let (status, body) = call(&app, "GET", "/api/marketplace-seller-settings", None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        body["pknPaused"],
+        json!({ "purchases": false, "payouts": true, "topUps": false }),
+        "{body}"
+    );
+}
