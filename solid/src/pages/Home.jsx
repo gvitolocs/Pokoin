@@ -553,7 +553,7 @@ export default function Home() {
         <div class="carousel-head">
           <h2>Marketplace</h2>
         </div>
-        <CardSelectGrid class="grid" cards={gridLoading() ? [] : gridCards()}>
+        <CardSelectGrid class="grid home-browse-grid" cards={gridLoading() ? [] : gridCards()}>
           <Show
             when={!gridLoading()}
             fallback={<Repeat count={englishBrowse() ? HOME_BROWSE_BLOCK : 12}>{() => <SkeletonTile />}</Repeat>}
