@@ -36,6 +36,125 @@ impl Clock for SystemClock {
     }
 }
 
+/// How many sellers `PORTFOLIO_GAMES_BACKFILL` may name. Past this the setting is refused
+/// whole, rather than run with the first twenty of a longer list.
+const GAMES_BACKFILL_MAX_UIDS: usize = 20;
+
+/// How long one seller named by `PORTFOLIO_GAMES_BACKFILL` may be.
+const GAMES_BACKFILL_MAX_UID_BYTES: usize = 128;
+
+/// Which sellers the history backfill adds the other games to a stored series for. Read
+/// once from `PORTFOLIO_GAMES_BACKFILL` when the state is built
+/// ([`DomainState::from_env`]), never again, so a long-lived process cannot change its mind
+/// mid-series.
+///
+/// The ids a list holds are the sellers of one deployment, and they go nowhere else: not
+/// into a log, not into an error, and not into `Debug` either, which says the form and how
+/// many ids there are. A setting with anything wrong in it is refused whole rather than
+/// narrowed to whatever happened to parse, because the difference between "on for these
+/// two" and "on for the one of these two I could read" is invisible from the outside.
+#[derive(Clone, PartialEq, Eq)]
+pub enum GamesBackfill {
+    /// Every seller.
+    On,
+    /// Exactly these sellers, and no others.
+    Only(Vec<String>),
+    /// Nobody: history is written the way it was before the backfill existed.
+    Off,
+}
+
+impl GamesBackfill {
+    /// The setting as the process was started with. Read once, when the state is built, and
+    /// never again: the backfill is one decision per deployment, not one per request.
+    fn from_process_env() -> Self {
+        Self::from_value(std::env::var("PORTFOLIO_GAMES_BACKFILL").ok().as_deref())
+    }
+
+    /// One environment value as a setting: what [`Self::parse`] answers, and for a refusal
+    /// the off switch with one line saying it was refused and why. The refused text is never
+    /// in that line, because the text is a list of user ids.
+    fn from_value(value: Option<&str>) -> Self {
+        match Self::parse(value) {
+            Ok(setting) => setting,
+            Err(reason) => {
+                tracing::warn!(
+                    reason,
+                    "PORTFOLIO_GAMES_BACKFILL was refused; the history backfill stays off"
+                );
+                Self::Off
+            }
+        }
+    }
+
+    /// The text of `PORTFOLIO_GAMES_BACKFILL` as a setting, read exactly: `on` for every
+    /// seller, `off` for nobody, `only:<uid>,<uid>` for the listed sellers alone. Anything
+    /// else is refused with why, which is what the one line of a refusal is made of — so a
+    /// word with a stray space or a newline in it is refused rather than read as the setting
+    /// it resembles, the same way a list of twenty-one sellers is. An absent or empty setting
+    /// is not a refusal, it is the default.
+    pub fn parse(value: Option<&str>) -> std::result::Result<Self, &'static str> {
+        let Some(value) = value else {
+            return Ok(Self::Off);
+        };
+        if value == "on" {
+            return Ok(Self::On);
+        }
+        // An operator who means off writes the word, and there is nothing to say about it.
+        if value.is_empty() || value == "off" {
+            return Ok(Self::Off);
+        }
+        let Some(list) = value.strip_prefix("only:") else {
+            return Err("neither on nor only:<uid>,<uid>");
+        };
+        let mut uids = Vec::new();
+        for entry in list.split(',') {
+            if !is_backfill_uid(entry) {
+                return Err("an entry is not a user id");
+            }
+            uids.push(entry.to_string());
+        }
+        if uids.len() > GAMES_BACKFILL_MAX_UIDS {
+            return Err("more user ids than the setting may list");
+        }
+        Ok(Self::Only(uids))
+    }
+
+    /// Whether this setting names this seller.
+    pub fn runs_for(&self, uid: &str) -> bool {
+        match self {
+            Self::On => true,
+            Self::Only(uids) => uids.iter().any(|listed| listed == uid),
+            Self::Off => false,
+        }
+    }
+}
+
+/// An entry `PORTFOLIO_GAMES_BACKFILL` may list: a Firebase user id is a run of 28
+/// alphanumerics, and nothing that needs quoting or escaping is one. The rule is kept
+/// generous on purpose — a deployment that keys its sellers differently still gets to
+/// name them — but a space, a comma or a quote in an entry means the setting was not
+/// written the way this reads it, and that is worth refusing over guessing.
+fn is_backfill_uid(entry: &str) -> bool {
+    !entry.is_empty()
+        && entry.len() <= GAMES_BACKFILL_MAX_UID_BYTES
+        && entry
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'-')
+}
+
+impl std::fmt::Debug for GamesBackfill {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::On => formatter.write_str("GamesBackfill::On"),
+            Self::Off => formatter.write_str("GamesBackfill::Off"),
+            Self::Only(uids) => formatter
+                .debug_struct("GamesBackfill::Only")
+                .field("uids", &uids.len())
+                .finish(),
+        }
+    }
+}
+
 /// Which database URL backs the Card Rails one-time codes: the writer URL
 /// when set, else the read URL for single-database deployments. Inputs may be
 /// raw env values; empty/whitespace counts as unset. `None` when neither is
@@ -122,6 +241,11 @@ pub struct DomainStateInner {
     /// whole process shares — what the service runs with. See
     /// [`ValuationBudget`].
     pub valuation_budget: Option<&'static ValuationBudget>,
+    /// Which sellers the history backfill adds other games to a stored series for. Built
+    /// from `PORTFOLIO_GAMES_BACKFILL` once, in [`DomainState::from_env`]; a state built any
+    /// other way is `Off`, which is how every series was written before the setting existed
+    /// and what a test that wants the backfill switches on.
+    pub games_backfill: GamesBackfill,
 }
 
 impl DomainState {
@@ -135,7 +259,12 @@ impl DomainState {
         let config = AccountsConfig::from_env();
         let transport: SharedTransport =
             Arc::new(ReqwestTransport::new(config.http_timeout));
-        Self::with_transport(config, transport)
+        // Read here and not in `with_transport`, which is the constructor tests reach for:
+        // the setting is one fact about the deployment, taken once, and a test decides it by
+        // handing a value to `with_games_backfill` instead of by moving the environment the
+        // suite runs in.
+        let games_backfill = GamesBackfill::from_process_env();
+        Self::with_transport(config, transport).with_games_backfill(games_backfill)
     }
 
     /// Test/DI constructor: supply the config and an explicit transport.
@@ -243,6 +372,7 @@ impl DomainState {
                 cardrails_store: None,
                 game_env: None,
                 valuation_budget: None,
+                games_backfill: GamesBackfill::Off,
             }),
         }
     }
@@ -343,6 +473,13 @@ impl DomainState {
     /// process shares.
     pub fn valuation_budget(&self) -> Option<&'static ValuationBudget> {
         self.inner.valuation_budget
+    }
+
+    /// Whether the history backfill adds a seller's other games to their stored series.
+    /// `false` is the whole of it: the recompute then neither raises a day nor keeps one
+    /// back, exactly as it did before the setting existed.
+    pub fn games_backfill_enabled(&self, uid: &str) -> bool {
+        self.inner.games_backfill.runs_for(uid)
     }
 
     pub fn service_account(&self) -> Option<&Arc<ServiceAccount>> {
@@ -446,6 +583,16 @@ impl DomainState {
     pub fn with_game_env(mut self, env: Vec<(String, String)>) -> Self {
         let inner = Arc::get_mut(&mut self.inner).expect("unique state");
         inner.game_env = Some(Arc::new(env));
+        self
+    }
+
+    /// Decide this state's history backfill: which sellers, if any, have the other games
+    /// added to their stored series. Without it a state is off, so a test that wants the
+    /// repair says so here rather than by moving the environment the whole suite shares —
+    /// and a test that wants the ordinary write gets the ordinary write.
+    pub fn with_games_backfill(mut self, games_backfill: GamesBackfill) -> Self {
+        let inner = Arc::get_mut(&mut self.inner).expect("unique state");
+        inner.games_backfill = games_backfill;
         self
     }
 
@@ -592,5 +739,122 @@ mod tests {
             writer_ssl_mode(None, Some("1"), "postgres://writer/db?sslmode=disable"),
             PgSslMode::Disable
         ));
+    }
+
+    /// The ids of these tests are made up: no seller of any deployment is named here.
+    #[test]
+    fn the_backfill_setting_is_on_for_everyone_or_for_the_sellers_it_names() {
+        let every = GamesBackfill::parse(Some("on")).expect("`on` is the setting");
+        assert_eq!(every, GamesBackfill::On);
+        assert_eq!(
+            GamesBackfill::parse(Some("off")),
+            Ok(GamesBackfill::Off),
+            "`off` is a setting, not a text that has to be refused to leave the backfill off"
+        );
+        for uid in ["seller-one", "seller-two", ""] {
+            assert!(
+                every.runs_for(uid),
+                "`on` names no one, so it names everyone"
+            );
+        }
+        let one = GamesBackfill::parse(Some("only:seller-one")).expect("one id is a list");
+        assert!(one.runs_for("seller-one"));
+        assert!(
+            !one.runs_for("seller-two"),
+            "the seller left off the list is off"
+        );
+        let two = GamesBackfill::parse(Some("only:seller-one,seller-two")).expect("two ids");
+        assert_eq!(
+            two,
+            GamesBackfill::Only(vec!["seller-one".to_string(), "seller-two".to_string()]),
+            "a list keeps the ids it was given, in the order it was given them"
+        );
+        assert!(two.runs_for("seller-one") && two.runs_for("seller-two"));
+        assert!(!two.runs_for("seller-three"), "and a third seller is off");
+    }
+
+    #[test]
+    fn anything_other_than_the_backfill_setting_leaves_the_backfill_off() {
+        let names = (1..=GAMES_BACKFILL_MAX_UIDS)
+            .map(|index| format!("seller-{index}"))
+            .collect::<Vec<_>>();
+        let too_long = format!("only:{}", "s".repeat(GAMES_BACKFILL_MAX_UID_BYTES + 1));
+        let too_many = format!("only:{},seller-over", names.join(","));
+        for case in [
+            None,
+            Some(""),
+            Some("   "),
+            Some("1"),
+            Some("true"),
+            Some("ON"),
+            Some("On"),
+            Some("off"),
+            Some("only:"),
+            Some("only:seller-one,"),
+            Some("only:,seller-one"),
+            Some("only: seller-one"),
+            Some("only:seller-one seller-two"),
+            Some("only:seller.one"),
+            Some("seller-one"),
+            Some("on,seller-one"),
+            Some(too_long.as_str()),
+            Some(too_many.as_str()),
+        ] {
+            assert_eq!(
+                GamesBackfill::from_value(case),
+                GamesBackfill::Off,
+                "the setting {case:?} is not the setting"
+            );
+        }
+        assert_eq!(
+            GamesBackfill::parse(Some(format!("only:{}", names.join(",")).as_str())),
+            Ok(GamesBackfill::Only(names)),
+            "the most ids the setting may list, it does list"
+        );
+    }
+
+    #[test]
+    fn a_refused_backfill_setting_repeats_no_id_it_was_given() {
+        let listed = GamesBackfill::Only(vec!["seller-one".to_string(), "seller-two".to_string()]);
+        let printed = format!("{listed:?}");
+        assert!(printed.contains("Only"), "the form is printed: {printed}");
+        assert!(
+            printed.contains('2'),
+            "and how many ids it holds: {printed}"
+        );
+        for uid in ["seller-one", "seller-two"] {
+            assert!(
+                !printed.contains(uid),
+                "the ids themselves are not: {printed}"
+            );
+        }
+        assert_eq!(format!("{:?}", GamesBackfill::On), "GamesBackfill::On");
+        assert_eq!(format!("{:?}", GamesBackfill::Off), "GamesBackfill::Off");
+        // The one line a refusal logs is a fixed message plus the reason it was refused, so a
+        // reason out of the set of fixed messages is the whole of what could leak. A setting
+        // is read exactly: `on` with a space or a newline on it is a text that is neither
+        // setting, and it is refused like any other.
+        for refused in [
+            " on",
+            "on ",
+            "on\n",
+            "   ",
+            "only:seller-one, seller-two",
+            "only:seller-one;seller-two",
+            "only:seller-one,,seller-two",
+            "seller-one",
+            "only:",
+        ] {
+            let reason = GamesBackfill::parse(Some(refused)).expect_err("none is the setting");
+            assert!(
+                matches!(
+                    reason,
+                    "neither on nor only:<uid>,<uid>"
+                        | "an entry is not a user id"
+                        | "more user ids than the setting may list"
+                ),
+                "{refused:?} was refused with a reason of its own: {reason:?}"
+            );
+        }
     }
 }

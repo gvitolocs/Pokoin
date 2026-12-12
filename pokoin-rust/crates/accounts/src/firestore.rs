@@ -1084,6 +1084,68 @@ impl Query {
             format!("{base}/{parent}:runQuery")
         }
     }
+
+    /// The same parent scope, on the aggregation call a count is made on.
+    fn count_url(&self, base: &str) -> String {
+        let (parent, _) = self.parent_and_collection();
+        if parent.is_empty() {
+            format!("{base}:runAggregationQuery")
+        } else {
+            format!("{base}/{parent}:runAggregationQuery")
+        }
+    }
+}
+
+/// The `runAggregationQuery` body of a count over `query`'s own scope: the structured query
+/// `runQuery` sends, with one `count` aggregation beside it named by the alias the answer
+/// reports the value under.
+fn count_payload(query: &Query) -> Json {
+    json!({
+        "structuredAggregationQuery": {
+            "structuredQuery": query.to_structured_query(),
+            "aggregations": [{ "alias": "total", "count": {} }],
+        }
+    })
+}
+
+/// The count of a `runAggregationQuery` answer, and `None` where the answer carries no
+/// count. Over REST the body is an array of messages, as for `runQuery`, and a single
+/// message is read the same way; a message without `result` is progress only, so the first
+/// one that carries the value is the one read. The count is an int64, which Firestore
+/// publishes as a string and an answer may carry as a number, and anything else is `None`
+/// rather than a nought that would read as an empty collection.
+fn count_from(answer: &Json) -> Option<i64> {
+    let messages: &[Json] = match answer {
+        Json::Array(rows) => rows.as_slice(),
+        single => std::slice::from_ref(single),
+    };
+    let total = total_from(messages)?;
+    match total {
+        Json::String(text) => text.parse().ok(),
+        Json::Number(number) => number.as_i64(),
+        _ => None,
+    }
+}
+
+/// The `integerValue` of the first message that carries one, from messages of the shape
+/// `{"result": {"aggregateFields": {"total": {"integerValue": …}}}, "readTime": …}`.
+fn total_from(messages: &[Json]) -> Option<&Json> {
+    for message in messages {
+        let Some(result) = message.get("result") else {
+            continue;
+        };
+        let Some(fields) = result.get("aggregateFields") else {
+            continue;
+        };
+        let Some(total) = fields.get("total") else {
+            continue;
+        };
+        let Some(value) = total.get("integerValue") else {
+            continue;
+        };
+        return Some(value);
+    }
+    None
 }
 
 // ---------------------------------------------------------------------------
@@ -1276,6 +1338,24 @@ impl Firestore {
         let rows: Vec<RunQueryResult> = serde_json::from_slice(&response.body)
             .map_err(|error| ApiError::internal(error.to_string()))?;
         Ok(rows.into_iter().filter_map(|row| row.document).collect())
+    }
+
+    /// How many documents `query` matches, answered by one `runAggregationQuery` and
+    /// with no document read: the count of a collection a walk is about to walk.
+    pub async fn count(&self, query: &Query) -> Result<i64> {
+        let url = query.count_url(&self.inner.base);
+        let request = HttpRequest::new("POST", url)
+            .json(&count_payload(query))
+            .map_err(|error| ApiError::internal(error.to_string()))?;
+        let response = self.authorized_send(request).await?;
+        if !response.is_success() {
+            return Err(Self::error_from(&response).into());
+        }
+        let answer: Json = serde_json::from_slice(&response.body)
+            .map_err(|error| ApiError::internal(error.to_string()))?;
+        count_from(&answer).ok_or_else(|| {
+            ApiError::internal("the Firestore count answer carried no count value".to_string())
+        })
     }
 
     /// Begin a read-write transaction, run `body`, then commit. `ABORTED`
@@ -1935,6 +2015,56 @@ mod tests {
             Query::collection("users/u1/sessions").run_query_url(base),
             format!("{base}/users/u1:runQuery")
         );
+    }
+
+    #[test]
+    fn the_count_query_is_one_aggregation_over_the_querys_own_scope() {
+        let query = Query::collection("users").where_eq("active", true);
+        let payload = count_payload(&query);
+        assert_eq!(
+            payload["structuredAggregationQuery"]["structuredQuery"],
+            query.to_structured_query()
+        );
+        assert_eq!(
+            payload["structuredAggregationQuery"]["aggregations"],
+            json!([{ "alias": "total", "count": {} }])
+        );
+        // A count is made on the same parent scope `runQuery` would target.
+        let base = "https://fs.test/v1/projects/p/databases/(default)/documents";
+        assert_eq!(
+            Query::collection("users").count_url(base),
+            format!("{base}:runAggregationQuery")
+        );
+        assert_eq!(
+            Query::collection("users/u1/sessions").count_url(base),
+            format!("{base}/users/u1:runAggregationQuery")
+        );
+    }
+
+    /// One message of a `runAggregationQuery` answer, with its count under the alias the
+    /// request named it by.
+    fn total_message(total: Json) -> Json {
+        json!({ "result": { "aggregateFields": { "total": { "integerValue": total } } } })
+    }
+
+    #[test]
+    fn a_count_answer_is_read_whatever_shape_its_int64_arrives_in() {
+        // Over REST the body is an array of messages, as for `runQuery`, and a message
+        // without `result` is progress only: the first one carrying the value is read.
+        let progress = json!({ "readTime": "2026-12-12T00:00:00.000Z" });
+        let as_text = json!([progress, total_message(json!("42"))]);
+        assert_eq!(count_from(&as_text), Some(42));
+        let as_number = json!([total_message(json!(42))]);
+        assert_eq!(count_from(&as_number), Some(42));
+        // A single message is read the same way as an array holding it.
+        let single = total_message(json!("7"));
+        assert_eq!(count_from(&single), Some(7));
+        // An answer carrying no count is not a collection of nought.
+        assert_eq!(count_from(&json!({})), None);
+        assert_eq!(count_from(&json!([])), None);
+        assert_eq!(count_from(&json!([progress])), None);
+        assert_eq!(count_from(&total_message(json!({}))), None);
+        assert_eq!(count_from(&total_message(json!(true))), None);
     }
 
     #[test]

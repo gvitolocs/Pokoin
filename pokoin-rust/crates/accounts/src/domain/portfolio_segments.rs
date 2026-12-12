@@ -502,6 +502,24 @@ pub fn segment_holdings(rows: &[Json]) -> BTreeMap<String, Vec<Holding>> {
         .collect()
 }
 
+/// The holdings of every game but `game`, kept apart per game and read off the
+/// `game:<id>` segments — the only place the game of a holding survives the grouping.
+/// A caller that prices each of those games on its own needs the split, not one flat
+/// list: which game a value came from is what says whether a stored day already prices
+/// that game or prices it at nought.
+pub fn other_game_holdings(
+    segment_holdings: &BTreeMap<String, Vec<Holding>>,
+    game: &str,
+) -> BTreeMap<String, Vec<Holding>> {
+    segment_holdings
+        .iter()
+        .filter_map(|(key, holdings)| {
+            let segment_game = key.strip_prefix(GAME_PREFIX)?;
+            (segment_game != game).then(|| (segment_game.to_string(), holdings.clone()))
+        })
+        .collect()
+}
+
 /// A slug read back as a name, for a set key whose stored label is gone.
 fn slug_label(slug: &str) -> String {
     slug.split('-')
@@ -1055,6 +1073,41 @@ mod tests {
             assert!(holding.qty > 0);
         }
         assert!(!groups.contains_key("all:sealed"));
+    }
+
+    #[test]
+    fn other_game_holdings_keeps_each_game_apart_and_leaves_the_rest_out() {
+        let rift = {
+            let mut row = single("100", "rib1");
+            row["game"] = json!("riftbound");
+            row
+        };
+        let sea = {
+            let mut row = single("200", "op1");
+            row["game"] = json!("one_piece");
+            row
+        };
+        let groups = segment_holdings(&[single("300", "base1"), rift, sea]);
+        let other = other_game_holdings(&groups, POKEMON);
+        // One entry per game, in game-id order: the era, set, sealed and graded cuts
+        // repeat these same rows along another axis and are not a game, and Pokémon's
+        // own rows are the side the caller already prices. A flat list of the two games
+        // would do for a day that owes both, and cannot answer for one that owes only
+        // the game it stored at nought.
+        assert_eq!(
+            other.keys().cloned().collect::<Vec<_>>(),
+            vec!["one_piece".to_string(), "riftbound".to_string()]
+        );
+        assert_eq!(other["riftbound"].len(), 1);
+        assert_eq!(other["one_piece"].len(), 1);
+        // Asked from the other side, the same table answers with the other two games.
+        assert_eq!(
+            other_game_holdings(&groups, "riftbound")
+                .keys()
+                .cloned()
+                .collect::<Vec<_>>(),
+            vec!["one_piece".to_string(), POKEMON.to_string()]
+        );
     }
 
     #[test]
