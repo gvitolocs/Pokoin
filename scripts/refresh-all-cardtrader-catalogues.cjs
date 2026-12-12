@@ -3,6 +3,7 @@
 const fs=require('node:fs'), path=require('node:path'), cp=require('node:child_process'), readline=require('node:readline');
 const sibling='/home/nez/Projects/Startup/Pokoin/cardvault/pokemon_card_vault';
 const importer=require(sibling+'/scripts/cardtrader-multigame-import.js');
+const {drift,gameExports,coverage,readRawRows}=require('./catalogue-import-check.cjs');
 const {Pool}=require(sibling+'/node_modules/pg');
 const apply=process.argv.includes('--apply');
 const root=process.env.POKOIN_CATALOG_RUN_ROOT||'/home/nez/data/pokoin-catalog-refresh/'+new Date().toISOString().slice(0,10);
@@ -63,6 +64,26 @@ async function project(pool,target,categories){
  // Every game: a set without a count row has no set page and is missing from the set index.
  await pool.query('select refresh_marketplace_set_catalog_counts()');
 }
+// The exports this run already fetched for this game, from its own cache: the check
+// makes no CardTrader request of its own. The cache is shared by the whole run, so
+// gameExports keeps only the expansions of the game being reported.
+async function cachedExports(ids){
+ const entries=[];
+ for(const [key,promise] of cache){
+  if(!key.startsWith('/blueprints/export'))continue;
+  entries.push([key,await promise]);
+ }
+ return gameExports(entries,ids);
+}
+// Read-only and never fatal: a failed check leaves the import result and the exit code alone.
+async function importCheck(pool,schema,table,dry){
+ try{
+  const progress=dry.expansionProgress||[];
+  const names=Object.fromEntries(progress.map(p=>[String(p.expansion_id),p.expansion_name]));
+  return {drift:drift(await cachedExports(progress.map(p=>p.expansion_id)),await readRawRows(pool,schema,table),names),
+   coverage:await coverage(pool,{schema,table})};
+ }catch(e){return {error:e.message};}
+}
 async function main(){
  const admin=poolFor('pokoin_marketplace'), games=await api.get('/games'), categories=await api.get('/categories');
  const dbs=(await admin.query("select datname from pg_database where datname like 'pokoin_%' order by (datname='pokoin_marketplace') desc,datname")).rows;
@@ -113,7 +134,8 @@ async function main(){
     if(result.counts.failedExpansions)throw Error('Import errors '+result.counts.failedExpansions);
     await project(pool,target,categories.filter(c=>Number(c.game_id)===gameId));
    }
-   const entry={database:db,gameId,name:game.name,counts:result.counts,finishedAt:new Date().toISOString()};
+   const entry={database:db,gameId,name:game.name,counts:result.counts,finishedAt:new Date().toISOString(),
+    check:await importCheck(pool,schema,table,dry)};
    report.games.push(entry);
    console.log(new Date().toISOString(),'DONE',db,JSON.stringify(result.counts));
   }catch(e){report.errors.push({database:db,error:e.message});console.error(new Date().toISOString(),'FAIL',db,e.message);}
