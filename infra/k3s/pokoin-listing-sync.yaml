@@ -53,13 +53,15 @@ spec:
           value: 10.42.0.0/16
         - name: POKOIN_LISTING_SYNC_WORKER
           value: '1'
-        # The rule for these three is in infra/k3s/pokoin-overflow.yaml.
+        # The rule for these four is in infra/k3s/pokoin-overflow.yaml.
         - name: PKN_PURCHASES
           value: paused
         - name: PKN_PAYOUTS
           value: paused
         - name: PKN_TOP_UPS
           value: paused
+        - name: PKN_CARD_SALES
+          value: open
         - name: POKOIN_RUST_RELEASE
           value: nez-k3s-listing-sync
         - name: POKOIN_CDN_ROOT

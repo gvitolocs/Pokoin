@@ -252,15 +252,15 @@ test('the new Deployment lists the api Deployment env names in the same order', 
   assert.deepEqual(envNames(listingSyncDeployment()), expected);
 });
 
-test('both Deployments set the three PKN settings under env', () => {
-  for (const name of ['PKN_PURCHASES', 'PKN_PAYOUTS', 'PKN_TOP_UPS']) {
+test('both Deployments set the four PKN settings under env', () => {
+  for (const name of ['PKN_PURCHASES', 'PKN_PAYOUTS', 'PKN_TOP_UPS', 'PKN_CARD_SALES']) {
     assert.notEqual(envValue(apiDeployment(), name), '', `the api Deployment sets ${name}`);
     assert.notEqual(envValue(listingSyncDeployment(), name), '', `the listing sync Deployment sets ${name}`);
   }
 });
 
-test('both Deployments carry the same value for each of the three PKN settings', () => {
-  for (const name of ['PKN_PURCHASES', 'PKN_PAYOUTS', 'PKN_TOP_UPS']) {
+test('both Deployments carry the same value for each of the four PKN settings', () => {
+  for (const name of ['PKN_PURCHASES', 'PKN_PAYOUTS', 'PKN_TOP_UPS', 'PKN_CARD_SALES']) {
     assert.equal(envValue(listingSyncDeployment(), name), envValue(apiDeployment(), name), name);
   }
 });

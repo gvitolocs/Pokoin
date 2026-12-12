@@ -200,13 +200,15 @@ spec:
         - name: POKOIN_LISTING_SYNC_WORKER
           value: '0'
         # Part of the manifest: a value here wins over the same name in the secret, and the
-        # three change only on purpose, in this file and infra/k3s/pokoin-listing-sync.yaml.
+        # four change only on purpose, in this file and infra/k3s/pokoin-listing-sync.yaml.
         - name: PKN_PURCHASES
           value: paused
         - name: PKN_PAYOUTS
           value: paused
         - name: PKN_TOP_UPS
           value: paused
+        - name: PKN_CARD_SALES
+          value: open
         - name: POKOIN_RUST_RELEASE
           value: nez-k3s
         # cdn.pokoin.com second origin (Cloudflare LB with the Pi): the

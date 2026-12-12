@@ -3,7 +3,7 @@ import test from 'node:test';
 import { readFileSync } from 'node:fs';
 
 const SCRIPT = readFileSync(new URL('./nezopt-k3s.sh', import.meta.url), 'utf8');
-const NAMES = ['PKN_PURCHASES', 'PKN_PAYOUTS', 'PKN_TOP_UPS'];
+const NAMES = ['PKN_PURCHASES', 'PKN_PAYOUTS', 'PKN_TOP_UPS', 'PKN_CARD_SALES'];
 
 function skipSet() {
   const start = SCRIPT.indexOf('skip = {');
@@ -17,7 +17,7 @@ function noticeLines() {
   return SCRIPT.split('\n').filter((line) => line.includes('print(f"'));
 }
 
-test('the skip set holds the three PKN settings', () => {
+test('the skip set holds the four PKN settings', () => {
   const set = skipSet();
   for (const name of NAMES) {
     assert.ok(set.includes(`"${name}"`), `the skip set holds ${name}`);
