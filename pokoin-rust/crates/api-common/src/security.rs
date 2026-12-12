@@ -38,8 +38,15 @@ const MAX_ALLOW_HEADERS: usize = 32;
 /// `allowedOrigins(env)`.
 pub fn allowed_origins() -> Vec<String> {
     let mut set: Vec<String> = BASE_ORIGINS.iter().map(|s| (*s).to_owned()).collect();
-    set.extend(SATELLITE_HOSTS.iter().map(|h| format!("https://{h}.pokoin.com")));
-    for raw in std::env::var("POKOIN_CORS_EXTRA_ORIGINS").unwrap_or_default().split(',') {
+    set.extend(
+        SATELLITE_HOSTS
+            .iter()
+            .map(|h| format!("https://{h}.pokoin.com")),
+    );
+    for raw in std::env::var("POKOIN_CORS_EXTRA_ORIGINS")
+        .unwrap_or_default()
+        .split(',')
+    {
         let entry = raw.trim();
         if entry.is_empty() {
             continue;
@@ -50,8 +57,15 @@ pub fn allowed_origins() -> Vec<String> {
             }
         }
     }
-    if matches!(std::env::var("NODE_ENV").as_deref(), Ok("development") | Ok("test")) {
-        for dev in ["http://localhost:5173", "http://localhost:4173", "http://127.0.0.1:5173"] {
+    if matches!(
+        std::env::var("NODE_ENV").as_deref(),
+        Ok("development") | Ok("test")
+    ) {
+        for dev in [
+            "http://localhost:5173",
+            "http://localhost:4173",
+            "http://127.0.0.1:5173",
+        ] {
             set.push(dev.to_owned());
         }
     }
