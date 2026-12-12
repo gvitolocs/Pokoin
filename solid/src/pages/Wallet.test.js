@@ -155,3 +155,42 @@ test('a refusal after the PKN were sent shows the transaction id to keep', () =>
     /<Show when=\{sentTopUpHash\(\)\}>\n {10}<p class="wallet-error">\{TOP_UP_SENT_MESSAGE\}<\/p>\n {10}<CopyRow label="Transaction id" value=\{sentTopUpHash\(\)\} \/>\n {8}<\/Show>/,
   );
 });
+
+// The payouts pause reads the same answer as the top-ups: one question per page
+// load, and the message in the withdraw form's place.
+function withdrawSheet() {
+  const from = src.indexOf('function WithdrawSheet(props) {');
+  const to = src.indexOf('function TopUpSheet(props) {');
+  assert.ok(from >= 0 && to > from, 'the withdraw sheet is not in the page');
+  return src.slice(from, to);
+}
+
+test('the withdraw sheet shows the pause message instead of the form', () => {
+  assert.match(src, /import \{ PKN_PAYOUTS_PAUSED_MESSAGE \} from '@market\/pkn-pause\.js';/);
+  assert.match(src, /const payoutsPaused = \(\) => pknPause\(\)\?\.payouts === true;/);
+  assert.match(src, /payoutsPaused=\{payoutsPaused\(\)\}/);
+  const sheet = withdrawSheet();
+  assert.match(sheet, /<Show\s+when=\{props\.payoutsPaused\}\s+fallback=\{\(/);
+  // The form stands inside the fallback, so paused hides it and the message
+  // stands in its place — once, and not beside the form.
+  const fallback = sheet.indexOf('fallback={(');
+  const form = sheet.indexOf('props.onWithdraw(to, String(value));');
+  const message = sheet.indexOf('<p class="wallet-sheet-note">{PKN_PAYOUTS_PAUSED_MESSAGE}</p>');
+  assert.ok(fallback > 0, 'the sheet has no fallback');
+  assert.ok(form > fallback, 'the withdraw handler is not inside the fallback');
+  assert.ok(message > form, 'the message does not stand in the form place');
+  assert.equal((sheet.match(/\{PKN_PAYOUTS_PAUSED_MESSAGE\}/g) || []).length, 1);
+});
+
+test('one answer rules the withdraw sheet, and an unanswered one leaves it as it is', () => {
+  // The same question the top-up sheet reads: undefined is a question still
+  // open, null a question that failed, and only the API's own `payouts: true`
+  // hides the form — a missing field is not a pause.
+  assert.match(src, /const \[pknPause, setPknPause\] = createSignal\(undefined\);/);
+  assert.match(src, /if \(pknPause\(\) !== undefined \|\| !signedIn\(\)\) return undefined;/);
+  assert.match(src, /if \(!ask\) return undefined;/);
+  assert.match(src, /\.catch\(\(\) => \{ if \(!cancelled\) setPknPause\(null\); \}\);/);
+  assert.match(src, /const topUpsPaused = \(\) => pknPause\(\)\?\.topUps === true;/);
+  assert.equal((src.match(/payoutsPaused=\{payoutsPaused\(\)\}/g) || []).length, 1);
+  assert.equal((src.match(/topUpsPaused=\{topUpsPaused\(\)\}/g) || []).length, 1);
+});
