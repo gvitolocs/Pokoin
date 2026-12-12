@@ -1,8 +1,8 @@
 import { isSetDeskCard } from './search-filters.js';
 
-/** Home Marketplace grid: random English (western) printings, 14 at a time. */
+/** Home Marketplace grid: random English (western) printings, 12 at a time. */
 
-export const HOME_BROWSE_BLOCK = 14;
+export const HOME_BROWSE_BLOCK = 12;
 export const HOME_BROWSE_PAGE = 48;
 
 export function isEnglishExpansion(row = {}) {
