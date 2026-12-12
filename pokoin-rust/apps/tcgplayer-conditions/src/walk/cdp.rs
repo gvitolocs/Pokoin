@@ -127,9 +127,13 @@ pub fn ensure_loopback(url: &str) -> anyhow::Result<()> {
 
 /// The one HTTP client the walk uses: no redirects, so a debug endpoint cannot
 /// send it somewhere else. `--yield-url` is checked with it too.
+/// Item 12: and no proxy — a machine with `http_proxy` set would otherwise send the
+/// DevTools endpoint, and the yield URL, out through that proxy on the way to a
+/// loopback port that never leaves the box.
 pub fn http_client() -> anyhow::Result<reqwest::Client> {
     Ok(reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
+        .no_proxy()
         .build()?)
 }
 
@@ -326,18 +330,27 @@ impl Cdp {
             })
             .map_err(|_| anyhow::anyhow!("browser connection closed"))?;
         let deadline = tokio::time::Instant::now() + load;
-        if stop.load(Ordering::Relaxed) {
-            return Err(anyhow::anyhow!(
-                "stopped while waiting for the page to load"
-            ));
-        }
-        match tokio::time::timeout_at(deadline, &mut reply_rx).await {
-            Ok(Ok(result)) => result.map_err(|error| anyhow::anyhow!(error)),
-            Ok(Err(_)) => Err(anyhow::anyhow!("browser connection closed")),
-            Err(_) => Err(anyhow::anyhow!(
-                "the page did not load in {} s",
-                load.as_secs()
-            )),
+        // Item 10: the stop flag is looked at on every poll of the wait, not once
+        // before it. A walk that was told to stop leaves a page that is still
+        // loading within a poll, not when the load timeout happens to expire.
+        loop {
+            if stop.load(Ordering::Relaxed) {
+                return Err(anyhow::anyhow!(
+                    "stopped while waiting for the page to load"
+                ));
+            }
+            let now = tokio::time::Instant::now();
+            if now >= deadline {
+                return Err(anyhow::anyhow!(
+                    "the page did not load in {} s",
+                    load.as_secs()
+                ));
+            }
+            match tokio::time::timeout_at(now + POLL, &mut reply_rx).await {
+                Ok(Ok(result)) => return result.map_err(|error| anyhow::anyhow!(error)),
+                Ok(Err(_)) => return Err(anyhow::anyhow!("browser connection closed")),
+                Err(_) => {}
+            }
         }
     }
 
