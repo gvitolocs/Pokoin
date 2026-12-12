@@ -148,6 +148,38 @@ export function soldFilterShowsAll(options) {
   return Array.isArray(options) && options.length > 1;
 }
 
+/** What the hover box keeps between its edge and the guide line, in the panel's px. */
+export const SOLD_GRAPH_TIP_GAP = 9;
+
+/**
+ * Where the hover box stands for a guide at `x`, and how wide it is.
+ *
+ * The box is as wide as its content — `tipWidth`, what the browser laid out — so the
+ * space left of or right of the guide never sets it and a row never breaks: it opens
+ * to the left of a guide over the panel's right half (the `is-end` side it has always
+ * used) and to the right of it otherwise, `gap` away from the line.
+ *
+ * The plot box — `pad.l` to `width - pad.r`, the axis labels' inner edges — is the
+ * bound it is clamped to. When the content is wider than the space on its side the
+ * box moves to that edge and rides over the guide instead of being squeezed or cut
+ * off, and at the right edge its own right edge stays left of the axis labels it used
+ * to sit on. A `tipWidth` that has not been measured yet is read as the widest box the
+ * plot can hold, which is where this placement already saturates.
+ */
+export function soldGraphTipBox({ x, width, tipWidth = 0, pad, gap = SOLD_GRAPH_TIP_GAP } = {}) {
+  if (!Number.isFinite(x) || !Number.isFinite(width) || !pad) {
+    return null;
+  }
+  const from = Number(pad.l) || 0;
+  const to = width - (Number(pad.r) || 0);
+  const span = Math.max(0, to - from);
+  const content = Number(tipWidth);
+  const box = Math.min(content > 0 ? content : span, span);
+  const side = x > width / 2 ? 'is-end' : 'is-start';
+  const want = side === 'is-end' ? x - gap - box : x + gap;
+  return { side, width: box, left: Math.min(Math.max(want, from), Math.max(from, to - box)) };
+}
+
 export function soldGraphTipMods(x, y, width, pad) {
   const mods = [];
   if (y < pad.t + 28) {

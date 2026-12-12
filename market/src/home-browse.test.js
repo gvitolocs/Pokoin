@@ -36,7 +36,7 @@ test('home browse keeps western expansions and drops JP/CN/product', () => {
   assert.deepEqual(rows.map((row) => row.slug), ['151']);
 });
 
-test('home browse serves 14-card blocks then more from the next English set', async () => {
+test('home browse serves 12-card blocks then more from the next English set', async () => {
   const expansions = [
     { slug: 'a', name: 'A', nationality: 'western' },
     { slug: 'b', name: 'B', nationality: 'western' },
@@ -49,13 +49,13 @@ test('home browse serves 14-card blocks then more from the next English set', as
   const first = await fillEnglishBrowse(state, { fetchExpansionPage, random: keepOrder });
   assert.equal(first.cards.length, HOME_BROWSE_BLOCK);
   assert.equal(first.hasMore, true);
-  assert.deepEqual(first.cards.map((card) => card.id), cardsFor('a', 14).map((card) => card.id));
+  assert.deepEqual(first.cards.map((card) => card.id), cardsFor('a', 12).map((card) => card.id));
 
   const second = await fillEnglishBrowse(state, { fetchExpansionPage, random: keepOrder });
   assert.equal(second.cards.length, HOME_BROWSE_BLOCK);
   assert.deepEqual(
     second.cards.map((card) => card.id),
-    [...cardsFor('a', 6, 15), ...cardsFor('b', 8)].map((card) => card.id),
+    [...cardsFor('a', 8, 13), ...cardsFor('b', 4)].map((card) => card.id),
   );
   assert.equal(second.hasMore, true);
 });

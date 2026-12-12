@@ -20,6 +20,7 @@ import {
   soldGraphRowPrice,
   soldGraphScale,
   soldGraphSpansYears,
+  soldGraphTipBox,
   soldGraphTipMods,
   soldGraphY,
   soldConditionLabel,
@@ -32,6 +33,7 @@ import {
   soldUnitCount,
   formatSoldSampleCount,
   SOLD_GRAPH_PAD,
+  SOLD_GRAPH_TIP_GAP,
   SOLD_GRAPH_TIP_ROWS,
   SOLD_SERIES_PALETTES,
   soldSeriesColor,
@@ -78,6 +80,64 @@ test('last-day tip anchors inside the chart instead of overflowing right', () =>
   assert.deepEqual(soldGraphTipMods(310, 20, 320, pad), ['is-below', 'is-end']);
   assert.deepEqual(soldGraphTipMods(10, 80, 320, pad), ['is-start']);
   assert.deepEqual(soldGraphTipMods(160, 80, 320, pad), []);
+});
+
+test('the hover box keeps its content width at the guide and its place inside the plot', () => {
+  const pad = SOLD_GRAPH_PAD;
+  const phone = { width: 375, pad };
+  const desk = { width: 1200, pad };
+  // The panel's own axis padding is the bound: 44 px of left labels, 40 px of right,
+  // and the rows box keeps SOLD_GRAPH_TIP_GAP clear of the guide it opens from.
+  assert.deepEqual(soldGraphTipBox({ ...phone, x: 44, tipWidth: 160 }), {
+    side: 'is-start', width: 160, left: 44 + SOLD_GRAPH_TIP_GAP,
+  });
+  // Mid-graph on a phone the guide is over the panel's half already, so the box opens
+  // to the left of it and the plot's left edge is where it stands: 160 px of content,
+  // the guide riding under it, never a narrower box.
+  assert.deepEqual(soldGraphTipBox({ ...phone, x: 190, tipWidth: 160 }), { side: 'is-end', width: 160, left: 44 });
+  // The right edge of the plot, the place the box used to collapse: 166 + 160 ends at
+  // 326, so the right axis labels — they start at 340 — stay readable.
+  assert.deepEqual(soldGraphTipBox({ ...phone, x: 335, tipWidth: 160 }), { side: 'is-end', width: 160, left: 166 });
+  // Wider than half the panel, at the right edge: the old shrink-to-fit gave this one
+  // ~210 px and broke every row in two.
+  assert.deepEqual(soldGraphTipBox({ ...phone, x: 335, tipWidth: 260 }), { side: 'is-end', width: 260, left: 66 });
+  // Wider than the plot itself is the one case that is narrowed, to the plot box, so
+  // the label column is what ellipsizes and the box still never leaves the panel.
+  assert.deepEqual(soldGraphTipBox({ ...phone, x: 335, tipWidth: 400 }), { side: 'is-end', width: 291, left: 44 });
+  // Not laid out yet: it is placed as the widest box the plot holds, where this
+  // saturates anyway, so the first paint is inside the panel too.
+  assert.deepEqual(soldGraphTipBox({ ...phone, x: 300, tipWidth: 0 }), { side: 'is-end', width: 291, left: 44 });
+  // A 1200 px panel has room for the same box beside the guide on either side.
+  assert.deepEqual(soldGraphTipBox({ ...desk, x: 44, tipWidth: 320 }), {
+    side: 'is-start', width: 320, left: 44 + SOLD_GRAPH_TIP_GAP,
+  });
+  assert.deepEqual(soldGraphTipBox({ ...desk, x: 601, tipWidth: 320 }), { side: 'is-end', width: 320, left: 272 });
+  assert.deepEqual(soldGraphTipBox({ ...desk, x: 1160, tipWidth: 700 }), { side: 'is-end', width: 700, left: 451 });
+  // On its start side a box that does not fit the space left of the right axis is
+  // pushed back to it, over the guide, rather than cut off by it.
+  assert.deepEqual(soldGraphTipBox({ ...phone, x: 100, tipWidth: 280 }), { side: 'is-start', width: 280, left: 55 });
+  // Exactly at half the panel is still the start side, as tipSide has always decided.
+  assert.equal(soldGraphTipBox({ ...desk, x: 600, tipWidth: 120 }).side, 'is-start');
+  assert.equal(soldGraphTipBox({ ...desk, x: 600, tipWidth: 120, gap: 0 }).left, 600);
+
+  for (const { width } of [phone, desk]) {
+    const from = pad.l;
+    const to = width - pad.r;
+    const span = to - from;
+    for (const x of [from, (from + to) / 2, to]) {
+      for (const tipWidth of [120, span * 0.8, span, span * 2]) {
+        const box = soldGraphTipBox({ x, width, tipWidth, pad });
+        assert.equal(box.side, x > width / 2 ? 'is-end' : 'is-start', `side of ${x} in ${width}`);
+        // Its width is its content up to what the plot can hold: never the space
+        // between the guide and an edge, and never wider than what it has to show.
+        assert.equal(box.width, Math.min(tipWidth, span), `width of ${tipWidth} in ${width}`);
+        assert.ok(box.left >= from && box.left + box.width <= to, `${box.left}+${box.width} inside ${from}..${to}`);
+      }
+    }
+  }
+
+  assert.equal(soldGraphTipBox({ x: null, width: 375, tipWidth: 100, pad }), null);
+  assert.equal(soldGraphTipBox(), null);
 });
 
 test('sold y-axis is five 1–2–2.5–5 steps sized to the data, never under tens', () => {

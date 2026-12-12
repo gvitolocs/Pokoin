@@ -1,8 +1,6 @@
 import { createEffect, createSignal, onCleanup, untrack } from 'solid-js';
 import { useSearchParams } from '@solidjs/router';
 import {
-  HOUSE_OFFER_PKN,
-  MAX_BUY_ORDER_QUANTITY,
   cancelBuyOrder,
   fetchBuyBook,
   fetchMyBuyOrders,
@@ -20,25 +18,21 @@ import { whenIdle } from './idle.js';
  * row (or a board item, which names its order `id` and its copies `remaining`):
  * a book row is an aggregate whose `quantity` sums several orders, so the copies
  * limit is `best_remaining` of the specific best order, never that total.
- * Pokoin's starting offer (`house`) names no order: it takes the facets the
- * caller shows, and every card may be sold into it.
+ * A row that names no order is no target: nothing may be sold into an offer that
+ * does not exist, and Pokoin's starting offer is gone (PH-C072).
  */
-export function sellTarget(row, facets = {}) {
+export function sellTarget(row) {
   if (!row) return null;
-  const house = Boolean(row.house);
   const orderId = String(row.best_order_id || row.id || '');
-  if (!house && !orderId) return null;
+  if (!orderId) return null;
   return {
-    house,
-    orderId: house ? '' : orderId,
-    remaining: house
-      ? MAX_BUY_ORDER_QUANTITY
-      : Math.max(1, Number(row.best_remaining ?? row.remaining) || 1),
-    pricePkn: house ? HOUSE_OFFER_PKN : Number(row.best_price_pkn ?? row.price_pkn) || 0,
-    condition: (house ? facets.condition : row.condition) || 'NM',
-    language: String((house ? facets.language : row.language) || 'EN').toUpperCase(),
-    reverse: Boolean(house ? facets.reverse : row.reverse),
-    firstEdition: Boolean(house ? facets.firstEdition : (row.first_edition ?? row.firstEdition)),
+    orderId,
+    remaining: Math.max(1, Number(row.best_remaining ?? row.remaining) || 1),
+    pricePkn: Number(row.best_price_pkn ?? row.price_pkn) || 0,
+    condition: row.condition || 'NM',
+    language: String(row.language || 'EN').toUpperCase(),
+    reverse: Boolean(row.reverse),
+    firstEdition: Boolean(row.first_edition ?? row.firstEdition),
   };
 }
 
@@ -52,8 +46,8 @@ function storedBook(cardId, preview) {
  * Best Deal book rows read the same signal, so the panel never asks twice.
  *
  * `book` is what to draw and is never nothing: a card nobody has offered for and
- * a card whose book this device has not seen both draw Pokoin's own starting
- * offer, which comes from `HOUSE_OFFER_PKN` and so needs no answer to say. The
+ * a card whose book this device has not seen both draw an empty book, which is
+ * all the desk may claim before an answer — no price and no Sell (PH-C072). The
  * book is asked for at idle with a short cap, like everything else behind the
  * first paint, and it no longer waits for the listings to land: nothing about a
  * buyer's offer depends on them. `known` is the separate question — has this

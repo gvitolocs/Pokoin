@@ -95,8 +95,8 @@ import {
 import { movedCardLocation, ownerGameChoice } from '@market/card-response.js';
 import { cartItemFromOffer } from '@market/cart-rows.js';
 import { bundleReference, preloadDragImage, writeListingDrag } from '@market/chat-listing.js';
-import { buyOfferSellable, dealBookRows } from '@market/deal-book.js';
-import { offerPriceLabel, selectionBid, sellableBid, withHouseOffer } from '@market/buy-orders.js';
+import { dealBookRows } from '@market/deal-book.js';
+import { offerPriceLabel, selectionBid, sellIntoProblem, sellableBid } from '@market/buy-orders.js';
 import { resolveDealLanguage, writeDealLanguage } from '@market/deal-pref.js';
 import { game, gameHref, publicGamePath } from '@market/game.js';
 import { cardDocumentTitle, displayName, printingIdentity } from '@market/identity.js';
@@ -1250,40 +1250,35 @@ function CardDesk(props) {
   }
 
   /** A Buy offers row is a request for a facet: pick it. A language this printing cannot be listed in stays out. */
-  // The sell strip's Sell now: the best open offer for the facet the chips
-  // picked when it is not the visitor's own, and Pokoin's starting offer when
-  // no buyer has posted one — including when this device has not seen the book
-  // yet, because an unseen book is an empty one. So there is always something to
-  // sell into, in the first frame and not after `marketplace-buy-orders` answers.
-  const sellNowRow = () => {
-    const row = selectionBid(buy.book(), { condition: shownCond(), language: shownLang() });
-    if (!row) return withHouseOffer(null);
-    return buyOfferSellable(row, buy.mine()) ? row : null;
-  };
+  // The sell strip's Sell now sells into an offer of a buyer for the facet the
+  // chips picked (PH-C072). A card nobody offered has no such row: nothing could
+  // be filled and nobody would pay, so the strip sells when a buyer's own offer
+  // stands, and says why it cannot otherwise.
+  const sellNowBid = () => selectionBid(buy.book(), { condition: shownCond(), language: shownLang() });
+  // A book that has not answered is no offer, and also no claim that nobody
+  // offered: until it does the strip keeps Sell now disabled and says nothing.
+  const sellNowPending = () => !buy.known() && !buy.error();
+  // A read that failed says so rather than that nobody offered, like the cell beside it.
+  const sellNowProblem = () => (sellNowPending() ? '' : buy.error() || sellIntoProblem(sellNowBid(), buy.mine()));
+  const sellNowRow = () => (sellNowProblem() ? null : sellNowBid());
   const sellNowNote = () => {
     const row = sellNowRow();
     if (!row) return '';
-    const price = offerPriceLabel(row.best_price_pkn, buyerCurrency(pinnedCurrency()) || 'PKN');
-    return row.house
-      ? `Pokoin buys ${shownCond()} · ${shownLang()} for ${price}`
-      : `Best offer for ${shownCond()} · ${shownLang()} is ${price}`;
+    return `Best offer for ${shownCond()} · ${shownLang()} is ${offerPriceLabel(row.best_price_pkn, buyerCurrency(pinnedCurrency()) || 'PKN')}`;
   };
   /**
-   * What the sell strip's Sell now sells into: this facet's best offer, or
-   * Pokoin's starting one with the chips as they stand. The book names nobody,
-   * so the dialog is told only what the desk knows: the card and this facet.
+   * What the sell strip's Sell now sells into: this facet's best offer of a
+   * buyer, null when there is none to sell into. The row owns its facets, so the
+   * dialog is told the offer and nothing the chips may still be moving.
    */
-  const sellNowTarget = () => sellTarget(sellNowRow(), {
-    condition: shownCond(),
-    language: shownLang(),
-    reverse: dealReverse(),
-  });
+  const sellNowTarget = () => sellTarget(sellNowRow());
   // PH-C051 D9: a quote-tile "Bid" press deep-links here with `?sell=1` plus the
   // best buy offer's OWN facet (`&condition=`/`&language=`) so Quick Sell opens
   // against THAT offer, not whatever facet the desk happens to show. Wait until
-  // the book has answered (`known`), then fire once. With no buyer offer for the
-  // carried facet it still opens against Pokoin's starting offer, so the sell
-  // prompt always shows (including signed out).
+  // the book has answered (`known`), then fire once. PH-C072: with no buyer offer
+  // for the carried facet nothing opens at all — a Sell that is disabled on the
+  // desk is disabled through this link too, because a Sell needs an offer of a
+  // buyer.
   let sellDeepLinkFired = false;
   createEffect(
     () => [String(searchParams.sell), buy.known()],
@@ -1301,7 +1296,7 @@ function CardDesk(props) {
             language: lang || shownLang(),
             reverse: dealReverse(),
           };
-          return sellTarget(sellableBid(buy.book(), buy.mine(), facets) || { house: true }, facets)
+          return sellTarget(sellableBid(buy.book(), buy.mine(), facets))
             || untrack(sellNowTarget);
         }
         return untrack(sellNowTarget);
@@ -1336,7 +1331,7 @@ function CardDesk(props) {
    * The facets Quick Sell lets the seller change: the desk's own condition and
    * language chips, and Reverse / 1st Ed. where this printing has them. Each pick
    * resolves to that exact printing's best buyer offer (never the visitor's own),
-   * else Pokoin's starting offer.
+   * or to nothing when no buyer wants that printing (PH-C072).
    */
   const sellChoices = () => ({
     conditions: DEAL_CONDS,
@@ -1350,10 +1345,7 @@ function CardDesk(props) {
     reverseLabel: game().id === 'pokemon' ? 'Reverse' : 'Foil',
     firstEdition: Boolean(salesView().chips?.firstEdition),
   });
-  const resolveSell = (facets) => sellTarget(
-    sellableBid(buy.book(), buy.mine(), facets) || { house: true },
-    facets,
-  );
+  const resolveSell = (facets) => sellTarget(sellableBid(buy.book(), buy.mine(), facets));
   /** The desk's own card, as Quick Sell paints it. */
   const sellCard = () => {
     const row = card();
@@ -1887,6 +1879,8 @@ function CardDesk(props) {
                   onCancelEdit={() => setEditingOffer(null)}
                   onListed={onListed}
                   sellNowNote={sellNowNote()}
+                  sellNowProblem={sellNowProblem()}
+                  sellNowPending={sellNowPending()}
                   onSellNow={sellNowTarget() ? () => buy.pickSell(sellNowTarget()) : undefined}
                 />
               </div>

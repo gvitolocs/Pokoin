@@ -2,7 +2,7 @@ import { createSignal, For, Show } from 'solid-js';
 import { buyOfferSellable, buyOfferTotal, dealBookCount, deskOfferRows, seeAllOffers } from '@market/deal-book.js';
 import { conditionChipSrc, conditionLabel } from '@market/listing-meta.js';
 import { flagSrc } from '@market/locale.js';
-import { errorMessage, HOUSE_OFFER_PKN, offerPriceLabel } from '@market/buy-orders.js';
+import { errorMessage, offerPriceLabel } from '@market/buy-orders.js';
 import { sellTarget } from '../../lib/buy-book.js';
 import { buyerCurrency } from '../../stores/buyer.js';
 import AppLink from '../AppLink.jsx';
@@ -16,9 +16,10 @@ import BuySellIcon from '../buysell/BuySellIcon.jsx';
  *
  * A row's condition chip moves the desk to that facet; its Sell button hands the
  * row's own offer — order id, price, remaining copies and facets — to Quick Sell.
- * With no orders the cell still says so and offers Pokoin's starting offer, so
- * the desk never shows a blank box. Selling never opens the Define offer popup,
- * which is the buyer's side of the trade.
+ * With no orders the cell counts zero and says there are none, and offers the
+ * Make offer popup; it never shows Pokoin's starting offer as though a buyer had
+ * (PH-C072). Selling never opens the Define offer popup, which is the buyer's
+ * side of the trade.
  *
  * The count is the card's, not the facet's — every offer behind the cap, in
  * every grade and language — because `See all N offers` leaves the desk for the
@@ -86,12 +87,10 @@ export default function BuyOffers(props) {
                 when={failed()}
                 fallback={(
                   <>
-                    {/* Never an empty cell: with no buyer's offer, Pokoin's starting offer is the one to sell into. */}
-                    {`Pokoin buys it for ${offerPriceLabel(HOUSE_OFFER_PKN, buyerCurrency(props.pinned) || 'PKN')}.`}{' '}
-                    <button type="button" class="linkish" onClick={() => props.buy.pickSell(sellTarget({ house: true }, { condition: props.condition, language: props.language }))}>
-                      Sell
-                    </button>
-                    {' · '}
+                    {/* Nobody has offered this card, and the cell says only that. Pokoin's
+                        starting offer is not a buyer, so it is neither named nor priced nor
+                        sellable here, and nothing on the desk claims the card is bought (PH-C072). */}
+                    No buy offers yet.{' '}
                     <button type="button" class="linkish" onClick={() => props.buy.askOffer()}>
                       Make offer
                     </button>

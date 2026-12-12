@@ -193,28 +193,6 @@ export function sellIntoBuyOrder(id, quantity, token, buyerMessage = '') {
   }));
 }
 
-/**
- * Seller sells into Pokoin's starting offer: lists their card at 1 PKN and
- * tells Pokoin. `sale` names the card and the facets, since there is no order.
- */
-export function sellToHouse(sale, token) {
-  return getJson(`${BASE}/house/sell`, authed(token, {
-    method: 'POST',
-    body: JSON.stringify(withBuyerMessage({
-      card_id: String(sale.cardId || ''),
-      condition: sale.condition,
-      language: sale.language,
-      reverse: Boolean(sale.reverse),
-      first_edition: Boolean(sale.firstEdition),
-      quantity: Number(sale.quantity) || 1,
-      card_name: sale.card?.name || '',
-      card_image_url: sale.card?.imageUrl || '',
-      set_name: sale.card?.set || '',
-      collector_number: sale.card?.number || '',
-    }, sale.buyerMessage)),
-  }));
-}
-
 /** `codes` the form may offer: upper-case, unique and accepted by the API. */
 export function offerLanguages(codes) {
   const seen = new Set();
@@ -276,7 +254,7 @@ export function selectionBid(book, { condition, language } = {}) {
  * The book row a seller would sell into for one exact facet set: same
  * condition, language, Reverse and 1st Ed., the highest price first, and never
  * the visitor's own order (`mine` holds their order ids). null when no buyer
- * wants that printing; the caller then offers Pokoin's starting price.
+ * wants that printing, and nothing can be sold into no offer (PH-C072).
  */
 export function sellableBid(book, mine = [], { condition, language, reverse = false, firstEdition = false } = {}) {
   const lang = String(language || '').toUpperCase();
@@ -414,33 +392,25 @@ export function offerPrefill(bid) {
 }
 
 /**
- * Every card starts with an offer: Pokoin's own 1 PKN. It is the floor the bar
- * shows (in the visitor's currency) when no buyer has posted one, so the bar
- * never says "no offers" and Beat offer always has a price to beat.
+ * Why the desk cannot sell into `bid`, or '' when it can: Sell needs an offer of
+ * a buyer that is not the visitor's own. A card nobody offered has no row at all,
+ * so there is nothing to fill and nobody to pay, and the desk never claims
+ * Pokoin buys the card (PH-C072). `mine` holds the visitor's ids.
  */
-export const HOUSE_OFFER_PKN = 1;
-
-/**
- * `bid` when a buyer's offer exists for the selection, else the house offer.
- * The house row names no order (`best_order_id`), so nothing can be sold into it.
- */
-export function withHouseOffer(bid) {
-  const price = Number(bid?.best_price_pkn);
-  if (bid && Number.isFinite(price) && price > 0) return bid;
-  return { best_price_pkn: HOUSE_OFFER_PKN, quantity: 0, orders: 0, house: true };
+export function sellIntoProblem(bid, mine = []) {
+  return bid?.best_order_id && !mine.includes(bid.best_order_id) ? '' : 'No buy offer to sell into yet.';
 }
 
 /**
  * What the card-page offer bar says for one selection (`bid` is selectionBid()):
  * `button` is the right segment, `title` the hover/aria text on the price part.
+ * The only offer there is a buyer's: with none the bar names no amount, its
+ * button is Make offer and the form opens on an empty price (PH-C072).
  */
 export function offerBarModel(bid) {
   const price = Number(bid?.best_price_pkn);
   if (!bid || !Number.isFinite(price) || price <= 0) {
     return { hasOffer: false, button: 'Make offer', title: 'No offers yet' };
-  }
-  if (bid.house) {
-    return { hasOffer: true, house: true, button: 'Beat offer', title: `Pokoin's starting offer: ${HOUSE_OFFER_PKN} PKN` };
   }
   const wanted = Number(bid.quantity) || 0;
   const buyers = Number(bid.orders) || 0;
