@@ -6,11 +6,17 @@ import { googleAuthPopupFailed, isAuthFramed, topLevelLoginUrl } from '@market/a
 import {
   authErrorMessage,
   classifyVerifyError,
+  EMAIL_UNAVAILABLE_CODE,
+  EMAIL_UNAVAILABLE_MESSAGE,
+  emailUnavailableError,
+  isEmailUnavailable,
   isNativeVerifiedReturn,
   isPendingLoginError,
   RESEND_COOLDOWN_MS,
   resendCooldownRemainingMs,
+  showsEmailUnavailable,
   signupTokenFromSearch,
+  verificationEmailNotSent,
 } from '@market/email-signup.js';
 import {
   firebaseAuth,
@@ -29,15 +35,20 @@ import { loadAuth } from '../stores/auth.js';
 /** The journey names the error code the message was already chosen from; the
  * sentence itself is for the visitor and the journal, not for the event. */
 function trackAuthError(where, err, fallback) {
+  // A refused mail keeps its reason in the API body, not on the error.
+  if (isEmailUnavailable(err)) err = { code: EMAIL_UNAVAILABLE_CODE };
   trackJourney('error_shown', { type: where, code: String(err?.code || fallback) });
 }
 
-function requestVerificationEmail(payload) {
-  return getJson('/api/register-email', {
+async function requestVerificationEmail(payload) {
+  const answer = await getJson('/api/register-email', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(payload),
   });
+  // A 2xx that says no mail was sent is a failure, not "check your email".
+  if (verificationEmailNotSent(answer)) throw emailUnavailableError();
+  return answer;
 }
 
 function verifySignupTokenRequest(token) {
@@ -88,6 +99,20 @@ export default function Auth() {
   const [pendingEmail, setPendingEmail] = createSignal('');
   const [resendReadyAt, setResendReadyAt] = createSignal(0);
   const [now, setNow] = createSignal(Date.now());
+  // Inside a minute the server answers 429 and does not say whether the last
+  // mail went out, so this tab keeps the last answer it saw.
+  let mailUnavailable = false;
+
+  async function askVerificationEmail(payload) {
+    try {
+      const answer = await requestVerificationEmail(payload);
+      mailUnavailable = false;
+      return answer;
+    } catch (err) {
+      if (isEmailUnavailable(err)) mailUnavailable = true;
+      throw err;
+    }
+  }
 
   // Keep the shared auth store in step (header avatar, session hint).
   loadAuth().catch(() => {});
@@ -188,7 +213,7 @@ export default function Auth() {
         trackJourney('signup_started', { type: 'email' });
         // The Pokoin account stays pending until the emailed link is opened;
         // no Firebase identity exists until the backend verifies the token.
-        await requestVerificationEmail({
+        await askVerificationEmail({
           email: address,
           password: password(),
           username: username().trim(),
@@ -207,10 +232,13 @@ export default function Auth() {
           let probed = null;
           let probeError = null;
           try {
-            probed = await requestVerificationEmail({ resend: true, email: address });
+            probed = await askVerificationEmail({ resend: true, email: address });
           } catch (probe) {
             probeError = probe;
           }
+          // The mail never went out — or this tab remembers that it did not:
+          // say that, not "Email or password is not right."
+          if (showsEmailUnavailable(probeError, mailUnavailable)) throw probeError;
           // A 429 still proves a pending verification exists for this email.
           if (probed || probeError?.status === 429) {
             enterPendingState(address);
@@ -227,7 +255,9 @@ export default function Auth() {
       leave(safeFrom);
     } catch (err) {
       trackAuthError(signup ? 'signup' : 'signin', err, 'auth_failed');
-      setError(authErrorMessage(err, signup ? 'Registration failed.' : 'Sign in failed.'));
+      setError(showsEmailUnavailable(err, mailUnavailable)
+        ? EMAIL_UNAVAILABLE_MESSAGE
+        : authErrorMessage(err, signup ? 'Registration failed.' : 'Sign in failed.'));
     } finally {
       setBusy(false);
     }
@@ -237,14 +267,19 @@ export default function Auth() {
     setBusy(true);
     setError('');
     try {
-      await requestVerificationEmail({ resend: true, email: pendingEmail() });
+      await askVerificationEmail({ resend: true, email: pendingEmail() });
       setResendReadyAt(Date.now());
     } catch (err) {
-      if (err?.status === 429) {
+      const unavailable = showsEmailUnavailable(err, mailUnavailable);
+      // A 429 inside the minute proves nothing about the last mail, so it
+      // restarts nothing either.
+      if (err?.status === 429 && !unavailable) {
         const retryAfterSec = Number(err.body?.retryAfterSec) || 60;
         setResendReadyAt(Date.now() - RESEND_COOLDOWN_MS + retryAfterSec * 1000);
       }
-      setError(authErrorMessage(err, 'Could not resend the verification email.'));
+      setError(unavailable
+        ? EMAIL_UNAVAILABLE_MESSAGE
+        : authErrorMessage(err, 'Could not resend the verification email.'));
     } finally {
       setBusy(false);
     }

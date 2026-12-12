@@ -31,6 +31,8 @@ jobs:
         run: bash scripts/deploy-gate-callers.test.sh
       - name: Cloudflare credential loader tests
         run: bash scripts/load-cf-env.test.sh
+      - name: site map job tests
+        run: bash scripts/refresh-site-map.test.sh
       - name: gitleaks for the pre-push hook tests
         # scripts/pre-push-hook.test.sh runs the hook's secret scan with real gitleaks and exits 2 without it: a scan
         # that silently skipped itself is never a pass. The same pinned 8.30.1 as .github/workflows/secrets-ci.yml.

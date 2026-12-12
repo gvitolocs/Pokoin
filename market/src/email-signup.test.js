@@ -3,11 +3,16 @@ import test from 'node:test';
 import {
   authErrorMessage,
   classifyVerifyError,
+  EMAIL_UNAVAILABLE_MESSAGE,
+  emailUnavailableError,
+  isEmailUnavailable,
   isNativeVerifiedReturn,
   isPendingLoginError,
   RESEND_COOLDOWN_MS,
   resendCooldownRemainingMs,
+  showsEmailUnavailable,
   signupTokenFromSearch,
+  verificationEmailNotSent,
 } from './email-signup.js';
 
 test('signupTokenFromSearch reads the verification link token', () => {
@@ -79,4 +84,54 @@ test('authErrorMessage hides raw Firebase text behind words a person can act on'
   assert.equal(authErrorMessage({ message: 'Firebase: Error (auth/some-new-code).' }, 'Sign in failed.'), 'Sign in failed.');
   assert.equal(authErrorMessage({ message: 'Verify your email first.' }), 'Verify your email first.');
   assert.equal(authErrorMessage(null, 'Registration failed.'), 'Registration failed.');
+});
+
+test('only a skipped confirmation mail counts as not sent', () => {
+  assert.equal(verificationEmailNotSent({ verificationEmail: { ok: false, skipped: true } }), true);
+  assert.equal(verificationEmailNotSent({ verificationEmail: { ok: false } }), false);
+  assert.equal(verificationEmailNotSent({ verificationEmail: { ok: true } }), false);
+  assert.equal(verificationEmailNotSent({ ok: true }), false);
+  assert.equal(verificationEmailNotSent(null), false);
+  assert.equal(verificationEmailNotSent(undefined), false);
+});
+
+test('a mail that went out brings the check-your-email screen back', () => {
+  assert.equal(verificationEmailNotSent({ verificationEmail: { ok: true, id: 'x' } }), false);
+});
+
+test('a mail that could not be sent is the same whether the page or the API said so', () => {
+  assert.equal(isEmailUnavailable(emailUnavailableError()), true);
+  assert.equal(isEmailUnavailable({ status: 503, body: { code: 'email_unavailable' } }), true);
+  assert.equal(isEmailUnavailable({ status: 503, body: {} }), false);
+  assert.equal(isEmailUnavailable(undefined), false);
+});
+
+test('a 429 inside the minute is read against what this tab remembers', () => {
+  assert.equal(showsEmailUnavailable(emailUnavailableError(), true), true);
+  assert.equal(showsEmailUnavailable(emailUnavailableError(), false), true);
+  assert.equal(showsEmailUnavailable({ status: 503, body: { code: 'email_unavailable' } }, false), true);
+  assert.equal(showsEmailUnavailable({ status: 429, body: { retryAfterSec: 30 } }, true), true);
+  assert.equal(showsEmailUnavailable({ status: 429, body: { retryAfterSec: 30 } }, false), false);
+  assert.equal(showsEmailUnavailable({ status: 429, body: {} }, undefined), false);
+});
+
+test('another refusal is not about the mail, remembered or not', () => {
+  for (const mailUnavailable of [true, false]) {
+    assert.equal(showsEmailUnavailable({ status: 409, body: { code: 'email_already_pending' } }, mailUnavailable), false);
+    assert.equal(showsEmailUnavailable({ status: 500, body: {} }, mailUnavailable), false);
+    assert.equal(showsEmailUnavailable(new Error('The network request failed.'), mailUnavailable), false);
+    assert.equal(showsEmailUnavailable(undefined, mailUnavailable), false);
+  }
+});
+
+test('the visitor hears one sentence when a confirmation mail could not be sent', () => {
+  assert.equal(authErrorMessage(emailUnavailableError(), 'Registration failed.'), EMAIL_UNAVAILABLE_MESSAGE);
+  assert.equal(
+    authErrorMessage({ status: 503, body: { code: 'email_unavailable' }, message: 'the relay refused us' }, 'Sign in failed.'),
+    EMAIL_UNAVAILABLE_MESSAGE,
+  );
+});
+
+test('that sentence offers the way in that still works', () => {
+  assert.match(EMAIL_UNAVAILABLE_MESSAGE, /Google/);
 });
