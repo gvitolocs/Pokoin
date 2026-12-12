@@ -19,7 +19,7 @@
 use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 
-use chrono::{DateTime, NaiveDateTime, Timelike, Utc};
+use chrono::{DateTime, NaiveDate, NaiveDateTime, Timelike, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
@@ -28,6 +28,9 @@ pub type Time = DateTime<Utc>;
 
 /// The one-second resolution the state files and the raw lines are written at.
 const FORMAT: &str = "%Y-%m-%dT%H:%M:%SZ";
+
+/// The UTC calendar day, as `guard.json` stores it and as the raw files are named.
+const DAY: &str = "%Y-%m-%d";
 
 /// A page answered with history.
 pub const STATUS_OK: &str = "ok";
@@ -139,7 +142,7 @@ pub fn shift(at: Time, seconds: i64) -> Time {
 
 /// The UTC calendar day a timestamp belongs to.
 pub fn utc_day(at: Time) -> String {
-    at.format("%Y-%m-%d").to_string()
+    at.format(DAY).to_string()
 }
 
 /// Item 2: JSON Lines, `{"productId":662185,"cardId":"713832","reason":"listed","rank":1}`.
@@ -194,9 +197,24 @@ fn product_id_of(value: &Value) -> Option<i64> {
 impl Guard {
     /// Move to the day of `at`: the counter counts pages, and a page that went
     /// out yesterday is not today's spend (item 5). True when the day changed.
+    ///
+    /// Item 13: the day only moves forward. A stored day that is a real date and
+    /// later than `at`'s stands with its count, so a clock that steps back — an
+    /// ntp correction, a vm resumed with a stale one — cannot hand the walk a
+    /// second day of pages. A stored day that is empty or not a date is none, and
+    /// today's is adopted whatever its order.
     pub fn roll_day(&mut self, at: Time) -> bool {
         let day = utc_day(at);
         if self.day == day {
+            return false;
+        }
+        let stored = NaiveDate::parse_from_str(&self.day, DAY).ok();
+        let given = NaiveDate::parse_from_str(&day, DAY).ok();
+        let stands = match (stored, given) {
+            (Some(stored), Some(given)) => stored > given,
+            _ => false,
+        };
+        if stands {
             return false;
         }
         self.day = day;
@@ -830,6 +848,47 @@ mod tests {
         assert!(guard.roll_day(at("2026-12-07T00:00:00Z")));
         assert!(guard.halted());
         assert_eq!(guard.halt_since.as_deref(), Some("2026-12-06T00:01:00Z"));
+    }
+
+    #[test]
+    fn a_clock_that_steps_back_does_not_start_the_day_again() {
+        // Item 13: a day that rolled forward stands, and its count with it, so an
+        // ntp correction cannot hand the walk a fresh allowance and a second day of
+        // pages on top of the one it already spent.
+        let mut guard = Guard {
+            day: "2026-12-07".to_string(),
+            used: 12,
+            ..Guard::default()
+        };
+        assert!(!guard.roll_day(at("2026-12-05T10:00:00Z")));
+        assert!(!guard.roll_day(at("2026-12-06T23:59:59Z")));
+        assert_eq!(guard.day, "2026-12-07");
+        assert_eq!(guard.used, 12);
+        assert!(guard.cap_used_up(12));
+        // Forward still rolls, and the same day is still no change at all.
+        assert!(!guard.roll_day(at("2026-12-07T23:00:00Z")));
+        assert!(guard.roll_day(at("2026-12-08T00:00:00Z")));
+        assert_eq!(guard.day, "2026-12-08");
+        assert_eq!(guard.used, 0);
+    }
+
+    #[test]
+    fn a_day_that_is_not_a_day_is_adopted_whatever_the_order() {
+        // A stored day that names no date is no day to keep, and the clock is taken
+        // as it reads: this is also the first roll after a fresh guard.json.
+        for stored in ["", "0", "yesterday", "2026-13-45", "2026/12/08"] {
+            let mut guard = Guard {
+                day: stored.to_string(),
+                used: 9,
+                ..Guard::default()
+            };
+            assert!(
+                guard.roll_day(at("2026-12-08T12:00:00Z")),
+                "{stored:?} was kept as a day"
+            );
+            assert_eq!(guard.day, "2026-12-08");
+            assert_eq!(guard.used, 0);
+        }
     }
 
     #[test]
