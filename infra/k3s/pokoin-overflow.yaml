@@ -195,7 +195,8 @@ spec:
           value: 127.0.0.1:18082
         - name: POKOIN_TRUSTED_PROXY_CIDRS
           value: 10.42.0.0/16
-        # The outbox worker runs on the Pi only.
+        # Never switch this on here: this deployment runs 2 to 4 pods, and each would send listing
+        # changes to CardTrader. The listing sync runs in exactly one place (infra/k3s/pokoin-listing-sync.yaml).
         - name: POKOIN_LISTING_SYNC_WORKER
           value: '0'
         - name: POKOIN_RUST_RELEASE
