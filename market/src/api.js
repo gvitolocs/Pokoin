@@ -77,6 +77,7 @@ import {
   isTunnelHtml,
 } from './working-page.js';
 import { isGatewayStatus, retriesRequest, withGatewayRetry } from './api-retry.js';
+import { settlesSubmissionKey } from './listing-submission.js';
 
 export { readRecentCardIds, rememberCardId, peekRecentTile, homepageDerivativeUrl, preferFullImage, rasterSiblings, fetchCardTiles, attachRecentsToHome, isPublicRailsVector, publicIdFromScanHit };
 
@@ -1054,14 +1055,36 @@ export function fetchListings(cardId, { limit = 40, fresh = false, maxAgeMs = 0,
   return pending;
 }
 
-export function createListing(body, token) {
+/**
+ * One listing send. `submission` is the caller's submission-key holder
+ * (`listing-submission.js`): its key goes into the body, and the holder is settled
+ * only by an answer that spends it, so a send whose answer never arrived is
+ * repeated under the same key and makes one listing. No key is sent without a
+ * holder, nor by one that cannot make a key: an empty `submissionKey` never goes
+ * out. The failure keeps `code` and `listingId` beside the `status` and
+ * `body` every API error carries, so a caller reads them without reaching into
+ * the body.
+ */
+export function createListing(body, token, submission) {
+  const submissionKey = submission?.key() || '';
+  const payload = submissionKey ? { ...body, submissionKey } : body;
   return getJson('/api/marketplace-listings', {
     method: 'POST',
     headers: {
       'Content-Type': 'application/json',
       Authorization: `Bearer ${token}`,
     },
-    body: JSON.stringify(body),
+    body: JSON.stringify(payload),
+  }).then((data) => {
+    submission?.settle();
+    return data;
+  }, (err) => {
+    err.code = err?.body?.code || '';
+    err.listingId = err?.body?.listingId ?? '';
+    // Only the two 409s that name the listing this key made settle it; a lost
+    // answer, a 5xx and every other 4xx leave the key on the next send.
+    if (submission && settlesSubmissionKey(err)) submission.settle();
+    throw err;
   });
 }
 

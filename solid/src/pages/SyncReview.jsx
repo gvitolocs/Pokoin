@@ -12,6 +12,7 @@ import {
 } from '@market/api.js';
 import { GAMES } from '@market/game.js';
 import { inventoryListingHref } from '@market/inventory-listings.js';
+import { createSubmissionKey, listingAlreadySent } from '@market/listing-submission.js';
 import { formatSellerPrice } from '@market/seller-currency.js';
 import { Alert, DeskPanel, EmptyDesk } from '../components/Desk.jsx';
 import { COLLECTION_BATCH_SIZE, nextCollectionBatch } from '../components/inventory/collection-batch.js';
@@ -85,6 +86,16 @@ function SyncReviewDesk() {
   const [busyKey, setBusyKey] = createSignal('');
   const [locations, setLocations] = createSignal({});
   const [dismissedPt, setDismissedPt] = createSignal(new Set());
+  // One submission key per row being listed: two rows of one card are two
+  // listings, and a row sent again keeps its key until the server settles it.
+  const submissions = new Map();
+  function submissionFor(key) {
+    const held = submissions.get(key);
+    if (held) return held;
+    const holder = createSubmissionKey();
+    submissions.set(key, holder);
+    return holder;
+  }
 
   createEffect(
     () => (signedIn() ? uid() : ''),
@@ -237,7 +248,7 @@ function SyncReviewDesk() {
         collectorNumber: card.collectorNumber || card.number || row.collectorNumber || '',
         marketplaceGame: row.game || 'pokemon',
         targets: { pokoin: true, cardtrader: false },
-      }, token);
+      }, token, submissionFor(key));
       const listing = created?.listing || created;
       if (listing?.id) {
         setListings((prev) => [listing, ...prev]);
@@ -245,7 +256,9 @@ function SyncReviewDesk() {
       setDismissedPt((prev) => new Set(prev).add(index));
       setMessage(`Listed ${row.name || cardId} on Pokoin${locationValue ? ` at ${locationValue}` : ''}.`);
     } catch (err) {
-      setError(err.message || 'Could not list that Power Tools card.');
+      // A send whose listing already exists is named by its own line, and that line
+      // says where the listing is: this review shows no link to it.
+      setError(listingAlreadySent(err)?.boardLine || err.message || 'Could not list that Power Tools card.');
     } finally {
       setBusyKey('');
     }

@@ -42,6 +42,7 @@ import {
   pricingSavePlan,
   rowEditorReset,
 } from '@market/listing-row-edit.js';
+import { createSubmissionKey, listingAlreadySent, listingEditHref } from '@market/listing-submission.js';
 import { localizeStrategyName } from '@market/pricer.js';
 import { saveListingPhotos, uploadChatPhoto } from '@market/chat-client.js';
 import { game as currentGame } from '@market/game.js';
@@ -66,6 +67,7 @@ import InventoryTargets from './InventoryTargets.jsx';
 import ListingLangPick, { dismissWhileOpen } from './ListingLangPick.jsx';
 import ShipFromCountryGate from './ShipFromCountryGate.jsx';
 import BoxNameAsk from '../BoxNameAsk.jsx';
+import AppLink from '../AppLink.jsx';
 import QtyStepper from '../QtyStepper.jsx';
 import StrategyEditor, { createStrategyEditor } from '../pricer/StrategyEditor.jsx';
 
@@ -161,6 +163,10 @@ export default function ListingForm(props) {
   let currencyManual = false;
   let boxTouched = false;
   let listingStarted = false;
+  // One submission key per listing this form sends: every press of the same
+  // listing carries it, so a send whose answer never arrived is not a second
+  // copy. Moving to another card or listing replaces the holder.
+  let submission = createSubmissionKey();
   let formEl;
   let errorEl;
   const [currency, setCurrency] = createSignal(untrack(sellerCurrency));
@@ -190,7 +196,15 @@ export default function ListingForm(props) {
   const [grade, setGrade] = createSignal(blank.grade);
   const [cert, setCert] = createSignal(blank.cert);
   const [saving, setSaving] = createSignal(false);
-  const [error, setError] = createSignal('');
+  const [error, setErrorLine] = createSignal('');
+  // The listing an earlier send of this one already made, while its line is shown.
+  const [sentListingId, setSentListingId] = createSignal('');
+  /** The error line carries text, never a node: a link is JSX, and JSX made after an
+   * await has no component owner to render it in. Showing a line spends the link. */
+  function setError(text) {
+    setSentListingId('');
+    setErrorLine(text);
+  }
   const [done, setDone] = createSignal('');
   const [jump, setJump] = createSignal(null);
   // Seller settings are shared app-wide (stores/buyer.js); a save in the gate overrides.
@@ -489,6 +503,9 @@ export default function ListingForm(props) {
     priceTyped = fresh.priceTyped;
     boxTouched = fresh.boxTouched;
     listingStarted = false;
+    // Another card or another listing is another send, with a key of its own.
+    submission = createSubmissionKey();
+    setSentListingId('');
     setOwnLocation(fresh.ownLocation);
     setStockBoxes(fresh.stockBoxes);
     setStockReady(fresh.stockReady);
@@ -884,7 +901,7 @@ export default function ListingForm(props) {
           cardImageUrl: row.heroImageUrl || row.imageUrl || '',
           setName: props.identity.set,
           collectorNumber: props.identity.number,
-        }), token);
+        }), token, submission);
       track(Action.sell, row);
       if (!editing) {
         trackJourney('listing_published', {
@@ -951,6 +968,17 @@ export default function ListingForm(props) {
       if (pendingId) props.onListed?.({ remove: true, id: pendingId });
       if (err.status === 401) {
         navigate(authFrom(props.fromPath));
+        return;
+      }
+      // The key this send carried was already spent on a listing: an earlier send
+      // of it went through and its answer never arrived. Nothing is changed for
+      // the seller — the line names the listing and the link below it opens the
+      // way to its price. The next press carries a new key, so a second copy can
+      // be listed.
+      const listed = editing ? null : listingAlreadySent(err);
+      if (listed) {
+        setError(listed.line);
+        setSentListingId(listed.listingId);
         return;
       }
       setError(
@@ -1104,6 +1132,11 @@ export default function ListingForm(props) {
         <Show when={error()}>
           <p class="sell-msg error" role={drawer() ? 'alert' : undefined} tabindex={drawer() ? '-1' : undefined} ref={(el) => { errorEl = el; }}>
             {error()}
+          </p>
+        </Show>
+        <Show when={sentListingId()}>
+          <p class="sell-msg">
+            <AppLink to={listingEditHref(sentListingId())}>Open the listing</AppLink>
           </p>
         </Show>
         <Show when={done()}><p class="sell-msg ok">{done()}</p></Show>

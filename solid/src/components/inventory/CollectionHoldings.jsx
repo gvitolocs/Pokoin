@@ -9,6 +9,7 @@ import {
   requestNftShipping,
 } from '@market/api.js';
 import { collectionRowMatches, isNftHolding, partitionHoldings, splitOwnedDesk, suggestedHoldingAsk } from '@market/collection-holdings.js';
+import { createSubmissionKey, listingAlreadySent } from '@market/listing-submission.js';
 import { formatSellerPrice, pknFromPriceInput, priceInputFromPkn } from '@market/seller-currency.js';
 import { game } from '@market/game.js';
 import { inventoryBooks } from '@market/inventory-book.js';
@@ -232,6 +233,17 @@ export default function CollectionHoldings(props) {
   const [asks, setAsks] = createSignal({});
   const [suggestedAsks, setSuggestedAsks] = createSignal({});
   const editedAsks = new Set();
+  // One submission key per row being listed: rows of one card are separate
+  // listings, and a row sent again keeps the key until the server settles it.
+  const submissions = new Map();
+  function submissionFor(holdingId) {
+    const id = String(holdingId || '');
+    const held = submissions.get(id);
+    if (held) return held;
+    const holder = createSubmissionKey();
+    submissions.set(id, holder);
+    return holder;
+  }
   const [heldLimit, setHeldLimit] = createSignal(COLLECTION_BATCH_SIZE);
   const [listedLimit, setListedLimit] = createSignal(COLLECTION_BATCH_SIZE);
   const [nftLimit, setNftLimit] = createSignal(COLLECTION_BATCH_SIZE);
@@ -429,7 +441,7 @@ export default function CollectionHoldings(props) {
       cardImageUrl: holding.cardImageUrl || '',
       setName: holding.setName || '',
       collectorNumber: holding.collectorNumber || '',
-    }, token);
+    }, token, submissionFor(holding.id));
     const listing = saved?.listing || saved;
     if (listing?.id) {
       setListings((current) => [...current, { ...listing, sourceListingId: holding.id }]);
@@ -489,7 +501,9 @@ export default function CollectionHoldings(props) {
       await work();
     } catch (err) {
       console.error('collection move failed', err);
-      setError(err?.message || "Couldn't move that card. Try again.");
+      // A send whose listing already exists is named by its own line, and that line
+      // says where the listing is: this board shows no link to it.
+      setError(listingAlreadySent(err)?.boardLine || err?.message || "Couldn't move that card. Try again.");
     } finally {
       setBusy(false);
     }

@@ -63,6 +63,19 @@ test('the board stays reachable so another row switches the drawer', () => {
   assert.doesNotMatch(drawer, /event\.target === event\.currentTarget/, 'the dim is not a close button');
 });
 
+test('a listing the seller is sent to opens its row editor on the board', () => {
+  // The sell forms end up here when the key they sent had already made a listing:
+  // `/mypokoin?listing=<id>` is the way to that listing's price, and the board opens
+  // the same drawer its own Edit button uses. Nothing is edited by the visit.
+  const page = fs.readFileSync(new URL('../../pages/Inventory.jsx', import.meta.url), 'utf8');
+  assert.match(page, /const \[searchParams\] = useSearchParams\(\);/);
+  assert.match(page, /openListingId=\{searchParams\.listing \|\| ''\}/);
+  assert.match(board, /let openedListing = '';/);
+  // The book can be the one from before that listing, so the row is waited for, and
+  // the request is taken once: closing the drawer does not reopen it.
+  assert.match(board, /createEffect\(\(\) => \[String\(props\.openListingId \|\| ''\), props\.rows \|\| \[\]\], \(\[id, list\]\) => \{\n\s*if \(!id \|\| openedListing === id\) return;\n\s*const row = list\.find\(\(entry\) => rowId\(entry\) === id\);\n\s*if \(!row\) return;\n\s*openedListing = id;\n\s*openEditRow\(row\);\n\s*\}\);/);
+});
+
 test('one form: the drawer variant shares price, quotes, graded and photos markup', () => {
   // The fields exist once; both layouts call the same builders.
   for (const name of ['priceField', 'quotesRow', 'gradedRow', 'photosRow', 'messages']) {

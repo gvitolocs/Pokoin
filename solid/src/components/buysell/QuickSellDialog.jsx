@@ -14,6 +14,7 @@ import {
 } from '@market/buy-orders.js';
 import { conditionChipSrc } from '@market/listing-meta.js';
 import { LISTING_MAX_COPIES, listingAskProblem, listingCreateBody } from '@market/listing-row-edit.js';
+import { createSubmissionKey, listingAlreadySent, listingEditHref } from '@market/listing-submission.js';
 import { flagSrc } from '@market/locale.js';
 import { formatPkn } from '@market/pkn.js';
 import { authFrom } from '@market/punchouts.js';
@@ -59,7 +60,15 @@ export default function QuickSellDialog(props) {
   const [qty, setQty] = createSignal(1);
   const [note, setNote] = createSignal('');
   const [busy, setBusy] = createSignal(false);
-  const [error, setError] = createSignal('');
+  const [error, setErrorLine] = createSignal('');
+  // The listing an earlier press of this dialog already made, while its line shows.
+  const [sentListingId, setSentListingId] = createSignal('');
+  /** The error line carries text, never a node: a link is JSX, and JSX made after an
+   * await has no component owner to render it in. Showing a line spends the link. */
+  function setError(text) {
+    setSentListingId('');
+    setErrorLine(text);
+  }
   const [done, setDone] = createSignal(false);
   const [titleId] = createSignal(`quick-sell-title-${(titleSeq += 1)}`);
 
@@ -151,7 +160,15 @@ export default function QuickSellDialog(props) {
     setQty(Math.min(remaining(), Math.max(1, copies() + delta)));
   }
 
-  /** Above the offer this is a normal listing: same path and body as the sell form's. */
+  /** Above the offer this is a normal listing: same path and body as the sell form's.
+   * One holder per opened dialog: every send of this listing carries its key, so a
+   * press whose answer never arrived is the same listing, not a second one. */
+  let submission = createSubmissionKey();
+  createEffect(() => props.cardId, () => {
+    submission = createSubmissionKey();
+    setSentListingId('');
+  });
+
   function listOwnPrice(token) {
     return createListing(listingCreateBody({
       cardId: props.cardId,
@@ -167,7 +184,7 @@ export default function QuickSellDialog(props) {
       cardImageUrl: props.card?.imageUrl || '',
       setName: props.card?.set || '',
       collectorNumber: props.card?.number || '',
-    }), token);
+    }), token, submission);
   }
 
   async function submit() {
@@ -209,6 +226,16 @@ export default function QuickSellDialog(props) {
     } catch (err) {
       if (err.status === 401) {
         toSignIn();
+        return;
+      }
+      // The key was already spent on a listing: an earlier press of this one went
+      // through and its answer never arrived. Nothing is changed for the seller;
+      // the line names the listing its price belongs on and the link below it
+      // opens it. Pressing again is a new key, so a second copy can be listed.
+      const listed = ownPrice() ? listingAlreadySent(err) : null;
+      if (listed) {
+        setError(listed.line);
+        setSentListingId(listed.listingId);
         return;
       }
       setError(errorMessage(err));
@@ -417,6 +444,11 @@ export default function QuickSellDialog(props) {
                 : "This creates a listing at the buyer's offered price. They are not charged automatically; you are paid only if they buy it."}
           </p>
           <Show when={askProblem() || error()}><p class="sell-msg error">{askProblem() || error()}</p></Show>
+          <Show when={sentListingId() && !askProblem()}>
+            <p class="qs-help">
+              <AppLink to={listingEditHref(sentListingId())}>Open the listing</AppLink>
+            </p>
+          </Show>
           <div class="sell-now-actions">
             <button type="button" class="btn" disabled={blocked()} onClick={submit}>{busy() ? 'Listing…' : `List at ${askLabel()}`}</button>
             <button type="button" class="btn ghost" disabled={busy()} onClick={close}>Cancel</button>

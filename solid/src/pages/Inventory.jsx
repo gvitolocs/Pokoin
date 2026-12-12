@@ -109,6 +109,7 @@ function tabOf(pathname) {
 
 function InventoryDesk(props) {
   const location = useLocation();
+  const [searchParams] = useSearchParams();
   const tab = createMemo(() => tabOf(location.pathname), {
     equals: (a, b) => a.importTab === b.importTab && a.settingsTab === b.settingsTab && a.pricerTab === b.pricerTab
       && a.collectionTab === b.collectionTab && a.locationName === b.locationName,
@@ -453,6 +454,7 @@ function InventoryDesk(props) {
         <Match when={onListings() && !locationName() && rows()?.length}>
           <InventoryBoard
             rows={rows()}
+            openListingId={searchParams.listing || ''}
             formatPrice={formatPrice}
             priceCurrency={sellerCurrency()}
             showSummary={false}
