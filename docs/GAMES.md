@@ -261,7 +261,7 @@ stall that leaves the CPU idle does not trip it. Hung USB tasks panic after
 
 **Uptime mail (nezopt, not the Pi):** `scripts/pokoin-uptime-mail.sh` curls
 `https://api.pokoin.com/healthz` every 2 minutes and emails
-`vitologiuseppe17@gmail.com` on the down edge after two consecutive failed
+the owner's alert address (`POKOIN_UPTIME_MAIL_TO`) on the down edge after two consecutive failed
 samples, every 30 minutes while still down, and once when it returns. Install: `scripts/install-pokoin-uptime-mail.sh`.
 The Pi watchdog cannot send this if the box itself is unreachable.
 

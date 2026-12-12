@@ -136,7 +136,7 @@ Deploy note: the seller sync ships in the Rust release
 | URL | What |
 | --- | --- |
 | `GET /api/__contract` | Web/Flutter identity, images, page BFFs, route families |
-| `GET /healthz` | Pipeline: Postgres and Redis are required; Pi CDN is degraded. **503** if Postgres or Redis is down. Not a liveness ping (that is `/livez`). Page BFFs never return `ECONNREFUSED` / `127.0.0.1:5432`; they return **503** `{error:"We are working on a solution."}`. SPA swaps to `WorkingOnIt`. Uptime mail from **nezopt** (`scripts/pokoin-uptime-mail.sh`) goes to `vitologiuseppe17@gmail.com` on down / recovery after **two consecutive** 2-minute samples (so a single CDN `/health` timeout does not spam Gmail). |
+| `GET /healthz` | Pipeline: Postgres and Redis are required; Pi CDN is degraded. **503** if Postgres or Redis is down. Not a liveness ping (that is `/livez`). Page BFFs never return `ECONNREFUSED` / `127.0.0.1:5432`; they return **503** `{error:"We are working on a solution."}`. SPA swaps to `WorkingOnIt`. Uptime mail from **nezopt** (`scripts/pokoin-uptime-mail.sh`) goes to the owner's alert address (`POKOIN_UPTIME_MAIL_TO`) on down / recovery after **two consecutive** 2-minute samples (so a single CDN `/health` timeout does not spam Gmail). |
 | `GET /api/__routes` | Every hosted handler + `family` |
 | `GET /api/__routes?group=1` | Same list grouped |
 | `GET /api/__routes?family=page-bff` | One family |

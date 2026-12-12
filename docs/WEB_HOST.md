@@ -151,7 +151,7 @@ Host checks for those names left in code (`game.js`, the recents API,
 
 | Project | Preview URL | Version |
 | --- | --- | --- |
-| `pokoin-web` (Cloudflare Workers Static Assets) | `https://pokoin-web.vitologiuseppe17.workers.dev` | `519de49c-0797-46d1-b3a7-9ec67083e6db` |
+| `pokoin-web` (Cloudflare Workers Static Assets) | `https://pokoin-web.<account>.workers.dev` | `519de49c-0797-46d1-b3a7-9ec67083e6db` |
 
 **Repo files:**
 - `wrangler.pokoin-web.jsonc`
@@ -207,7 +207,7 @@ The Cloudflare account is over the 100,000 Worker-script daily cap until **2026-
 
 ## Rollback Procedure (If Preview Cutover Is Attempted and Fails)
 
-The Vercel project `web` (team `giuseppevitolo17s-projects`) and its environment variables were **not deleted**.
+The Vercel project `web` and its environment variables were **not deleted**.
 
 1. Remove any `pokoin-web` custom-domain routes if they were added.
 2. Set `pokoin.com` and `www.pokoin.com` CNAMEs back to `00dae56389d2f4d1.vercel-dns-017.com`.
