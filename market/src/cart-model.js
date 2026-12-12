@@ -1,11 +1,12 @@
 // Pure cart rules behind the Amazon-layout /cart: which rows check out,
-// seller parcels, live-listing reconcile, the Saved-for-later moves and
-// Buy-it-again. Shipping previews live in cart-shipping.js. No React —
-// node:test covers them.
+// seller parcels, live-listing reconcile, the Saved-for-later moves,
+// Buy-it-again and how the browser basket meets the account basket. Shipping
+// previews live in cart-shipping.js. No React — node:test covers them.
 
 import { pknBalanceVoucher } from './checkout-fees.js';
 import { isSoldOrder } from './order-status.js';
 import { conditionTone, listingLanguageCode } from './listing-meta.js';
+import { CART_MAX, SAVED_MAX } from './cart-rows.js';
 import { cartTotals, isSelected, rowQty, rowTotalPkn } from './cart-totals.js';
 
 export { cartTotals, isSelected, rowQty, rowTotalPkn };
@@ -274,43 +275,251 @@ function unionRows(local = [], remote = [], max = 400) {
   return out;
 }
 
+/** Ids of a basket list; a remembered basket holds its Saved lines as plain ids. */
+function rowIds(rows) {
+  return (Array.isArray(rows) ? rows : [])
+    .map((row) => (typeof row === 'string' ? row : String(row?.id || '')))
+    .filter(Boolean);
+}
+
+/** A line's quantity as the browser basket holds it: missing counts as one. */
+function lineQty(row) {
+  const qty = Number(row?.qty);
+  return Number.isFinite(qty) && qty >= 1 ? Math.trunc(qty) : 1;
+}
+
+/**
+ * The basket as it was at the last sync: every line's id, quantity and tick,
+ * the ids in Saved for later and the gift flag. Small enough for the sync
+ * record, and everything the join needs to see what the buyer changed here.
+ */
+export function cartSnapshot({ items = [], saved = [], gift = false } = {}) {
+  return {
+    items: (Array.isArray(items) ? items : []).filter((row) => row?.id)
+      .map((row) => ({ id: String(row.id), qty: lineQty(row), selected: isSelected(row) })),
+    saved: [...new Set(rowIds(saved))],
+    gift: Boolean(gift),
+  };
+}
+
+/** The remembered basket in a sync record, or null when the record has none. */
+function rememberedBasket(meta) {
+  const held = meta?.synced;
+  if (!held || typeof held !== 'object' || !Array.isArray(held.items) || !Array.isArray(held.saved)) return null;
+  return {
+    items: held.items.filter((row) => row && row.id)
+      .map((row) => ({ id: String(row.id), qty: lineQty(row), selected: row.selected !== false })),
+    saved: [...new Set(rowIds(held.saved))],
+    gift: Boolean(held.gift),
+  };
+}
+
+/**
+ * True when two baskets differ in lines, quantities, ticks, saved ids or the
+ * gift flag — the fields sync cares about. Price, stock, picture and every
+ * other field of a row are not a difference, and neither is their order.
+ * Either side may be a full basket or a remembered one.
+ */
+export function cartStatesDiffer(left, right) {
+  const lines = (rows) => (Array.isArray(rows) ? rows : [])
+    .filter((row) => row?.id)
+    .map((row) => `${row.id}=${lineQty(row)}${isSelected(row) ? '' : '!'}`)
+    .sort()
+    .join(',');
+  const saved = (rows) => [...new Set(rowIds(rows))].sort().join(',');
+  const a = left || {};
+  const b = right || {};
+  return lines(a.items) !== lines(b.items)
+    || saved(a.saved) !== saved(b.saved)
+    || Boolean(a.gift) !== Boolean(b.gift);
+}
+
+/** The buyer's own edit on one line: only its quantity or its tick counts. */
+function changedHere(row, was) {
+  return lineQty(row) !== lineQty(was) || isSelected(row) !== isSelected(was);
+}
+
+/**
+ * The browser's basket meets the account's, and only what the buyer changed in
+ * the browser since `remembered` is applied to the account's copy: an add or a
+ * changed line takes this browser's copy, a removal or a move between the two
+ * lists is followed, an untouched line keeps the account's copy and goes when
+ * the account dropped it. The browser's lines come first in their order, then
+ * the account's other lines, inside CART_MAX and SAVED_MAX; a line is in one
+ * list only. `sent` names the ids a save of this browser is carrying (or was
+ * carrying when its answer was lost): a line the account still has that the
+ * browser no longer has is a removal made here once it was sent too.
+ */
+export function joinCartStates(local, remote, remembered, sent = []) {
+  const was = rememberedBasket({ synced: remembered }) || cartSnapshot({});
+  const wasItems = new Map(was.items.map((row) => [row.id, row]));
+  const wasSaved = new Set(was.saved);
+  const gone = new Set([...wasItems.keys(), ...wasSaved, ...rowIds(sent)]);
+  const hereItems = (Array.isArray(local?.items) ? local.items : []).filter((row) => row?.id);
+  const hereSaved = (Array.isArray(local?.saved) ? local.saved : []).filter((row) => row?.id);
+  const thereItems = (Array.isArray(remote?.items) ? remote.items : []).filter((row) => row?.id);
+  const thereSaved = (Array.isArray(remote?.saved) ? remote.saved : []).filter((row) => row?.id);
+  const accountItem = new Map(thereItems.map((row) => [String(row.id), row]));
+  const accountSaved = new Map(thereSaved.map((row) => [String(row.id), row]));
+
+  const items = [];
+  const saved = [];
+  const inItems = new Set();
+  const inSaved = new Set();
+  const putItem = (row) => {
+    const id = String(row.id);
+    if (inItems.has(id)) return;
+    inItems.add(id);
+    items.push(row);
+  };
+  const putSaved = (row) => {
+    const id = String(row.id);
+    if (inSaved.has(id) || inItems.has(id)) return;
+    inSaved.add(id);
+    saved.push(row);
+  };
+  for (const row of hereItems) {
+    const id = String(row.id);
+    if (inItems.has(id)) continue;
+    // The live check unticks a sold-out copy by itself: when the account let
+    // that line go, its absence is the account's answer, not the buyer's edit.
+    if ((wasItems.has(id) || wasSaved.has(id)) && row.unavailable && !accountItem.has(id) && !accountSaved.has(id)) continue;
+    const wasItem = wasItems.get(id);
+    if (!wasItem) {
+      // Added here since the last sync, or moved out of Saved: this copy counts.
+      putItem(row);
+      continue;
+    }
+    if (changedHere(row, wasItem)) {
+      putItem(row);
+      continue;
+    }
+    // Untouched here: the account's copy counts, in the list the account holds.
+    if (accountItem.has(id)) putItem(accountItem.get(id));
+    else if (accountSaved.has(id)) putSaved(accountSaved.get(id));
+  }
+
+  for (const row of hereSaved) {
+    const id = String(row.id);
+    if (inItems.has(id) || inSaved.has(id)) continue;
+    if (!wasSaved.has(id)) {
+      // Added to Saved here, or moved out of the basket: this list only.
+      putSaved(row);
+      continue;
+    }
+    // Only the id is remembered for a saved line, so an untouched one follows
+    // the account's copy wherever the account put it.
+    if (accountSaved.has(id)) putSaved(accountSaved.get(id));
+    else if (accountItem.has(id)) putItem(accountItem.get(id));
+  }
+
+  // The account's other lines: one the browser never had came from another
+  // device, and a remembered line the browser no longer holds was removed here.
+  for (const row of thereItems) {
+    const id = String(row.id);
+    if (inItems.has(id) || inSaved.has(id)) continue;
+    if (gone.has(id)) continue;
+    putItem(row);
+  }
+  for (const row of thereSaved) {
+    const id = String(row.id);
+    if (inItems.has(id) || inSaved.has(id)) continue;
+    if (gone.has(id)) continue;
+    putSaved(row);
+  }
+
+  return {
+    items: items.slice(0, CART_MAX),
+    saved: saved.slice(0, SAVED_MAX).filter((row) => !inItems.has(String(row.id))),
+    gift: Boolean(local?.gift) !== was.gift ? Boolean(local?.gift) : Boolean(remote?.gift),
+  };
+}
+
+/**
+ * Another account used this browser: start from this account's basket and carry
+ * over only the lines this browser added since, each in the list the browser has
+ * it in. A line that was already here — in the remembered basket, in `sent`, or
+ * held back by `held` from the account that just signed out — never comes along,
+ * not even with another quantity or tick. The gift flag follows only when it was
+ * remembered as off and is on now.
+ */
+export function carryNewRows(local, remote, remembered, held = [], sent = []) {
+  const was = rememberedBasket({ synced: remembered }) || cartSnapshot({});
+  const known = new Set([...was.items.map((row) => row.id), ...was.saved, ...rowIds(held), ...rowIds(sent)]);
+  const hereItems = (Array.isArray(local?.items) ? local.items : []).filter((row) => row?.id && !known.has(String(row.id)));
+  const hereIds = new Set(hereItems.map((row) => String(row.id)));
+  const hereSaved = (Array.isArray(local?.saved) ? local.saved : [])
+    .filter((row) => row?.id && !known.has(String(row.id)) && !hereIds.has(String(row.id)));
+  const carrySaved = new Set(hereSaved.map((row) => String(row.id)));
+  const items = unionRows(hereItems, (Array.isArray(remote?.items) ? remote.items : []).filter((row) => row?.id && !carrySaved.has(String(row.id))), CART_MAX);
+  const inItems = new Set(items.map((row) => String(row.id)));
+  const saved = unionRows(hereSaved, (Array.isArray(remote?.saved) ? remote.saved : [])
+    .filter((row) => row?.id && !inItems.has(String(row.id))), SAVED_MAX);
+  return {
+    items,
+    saved: saved.filter((row) => !inItems.has(String(row.id))),
+    gift: !was.gift && Boolean(local?.gift) ? true : Boolean(remote?.gift),
+  };
+}
+
 /**
  * What the browser cart becomes when it meets the account cart on sign-in or
- * page load. `meta` is this browser's sync record { uid, rev, dirty }.
+ * page load. `meta` is this browser's sync record { uid, rev, dirty, synced,
+ * own }, where `synced` is the basket the account held at `rev` (absent on a
+ * record written before it existed) and `own` the ids this browser held back
+ * when its last account signed out.
  *
- * - Same account, nothing unsynced here: the account copy wins (another
- *   device may have changed it) unless it is older than what this browser
- *   last saved (replica lag) — then keep local and do nothing.
- * - Guest cart (never synced) or unsynced edits: union, the browser's copy of
- *   a shared line wins, browser lines first; the result must be saved.
- * - A different account last synced here: take this account's cart as is,
- *   never merge one person's cart into another's.
+ * - Same account, remembered basket: only what the buyer changed in the browser
+ *   since then is applied to the account's cart, so an edit made on another
+ *   device survives and a removal made here sticks.
+ * - Account cart older than what this browser last saved (replica lag): it is
+ *   not used; the browser keeps its cart and saves it when it differs from the
+ *   remembered one.
+ * - A record without a remembered basket: both carts are joined once, this
+ *   browser's copy first, and the remembered basket exists from then on.
+ * - A different account last synced here: this account's cart, plus only the
+ *   lines this browser added since.
  *
- * Returns { state, save } — `save` means PUT the state back.
+ * Returns { state, save } — `save` means PUT the state back. `paid` are the row
+ * ids this page load took out at checkout: only the first join of a record that
+ * remembers nothing drops them from the account's side, so a copy added later
+ * stays on the page.
  */
-export function mergeCartStates(local, remote, meta = {}, uid = '') {
+export function mergeCartStates(local, remote, meta = {}, uid = '', paid = []) {
   const remoteState = { items: remote?.items || [], saved: remote?.saved || [], gift: Boolean(remote?.gift) };
   const localState = { items: local?.items || [], saved: local?.saved || [], gift: Boolean(local?.gift) };
   const remoteRev = Number(remote?.rev) || 0;
   const knownRev = Number(meta?.rev) || 0;
+  const remembered = rememberedBasket(meta);
+  const sent = rowIds(meta?.sent);
   if (meta?.uid && meta.uid !== uid) {
-    return { state: remoteState, save: false };
+    if (!remembered) return { state: remoteState, save: false };
+    const state = carryNewRows(localState, remoteState, remembered, meta.own, sent);
+    return { state, save: cartStatesDiffer(state, remoteState) };
   }
-  if (meta?.uid === uid && !meta?.dirty) {
-    if (remoteRev < knownRev) return { state: localState, save: false };
-    return { state: remoteState, save: false };
+  if (remembered) {
+    if (remoteRev < knownRev) return { state: localState, save: cartStatesDiffer(localState, remembered) };
+    const state = joinCartStates(localState, remoteState, remembered, sent);
+    return { state, save: cartStatesDiffer(state, remoteState) };
   }
-  const empty = !localState.items.length && !localState.saved.length && !localState.gift;
-  if (empty) return { state: remoteState, save: false };
-  return {
-    state: {
-      items: unionRows(localState.items, remoteState.items, 400),
-      saved: unionRows(localState.saved, remoteState.saved, 200)
-        .filter((row) => !localState.items.some((item) => item.id === row.id)),
+  if (remoteRev >= knownRev) {
+    // Checkout took the paid lines out of this page's basket while the account may
+    // still hold them: they leave the account's side of the join, and a copy the
+    // buyer put back here is a line of its own.
+    const paidIds = new Set(rowIds(paid));
+    const items = unionRows(localState.items,
+      remoteState.items.filter((row) => !paidIds.has(String(row.id))), CART_MAX);
+    const inItems = new Set(items.map((row) => String(row.id)));
+    const state = {
+      items,
+      saved: unionRows(localState.saved,
+        remoteState.saved.filter((row) => !paidIds.has(String(row.id))), SAVED_MAX)
+        .filter((row) => !inItems.has(String(row.id))),
       gift: localState.gift || remoteState.gift,
-    },
-    save: true,
-  };
+    };
+    return { state, save: cartStatesDiffer(state, remoteState) };
+  }
+  return { state: localState, save: Boolean(meta?.dirty) };
 }
 
 /** Comparable fingerprint of a cart state, to tell real edits from sync echoes. */
