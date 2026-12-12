@@ -303,7 +303,10 @@ fn rarity_lists(db: &Db) -> Vec<Vec<String>> {
 async fn source_row(db: &mut Db, card: &Card, apply: bool) -> Result<Source, Stop> {
     let source = db.source();
     let read = sql::source_read(&source, apply);
-    let found = sqlx::query(&read).bind(card.id).fetch_optional(&mut db.conn).await;
+    let found = sqlx::query(&read)
+        .bind(card.id)
+        .fetch_optional(&mut db.conn)
+        .await;
     let row = match found {
         Ok(row) => row,
         Err(error) => return Err(stop(db, "cannot read the source row", error)),
@@ -327,7 +330,10 @@ async fn source_row(db: &mut Db, card: &Card, apply: bool) -> Result<Source, Sto
 async fn candidate_row(db: &mut Db, card: &Card, apply: bool) -> Result<Nine, Stop> {
     let candidates = db.candidates();
     let read = sql::candidate_read(&candidates, apply);
-    let found = sqlx::query(&read).bind(card.id).fetch_optional(&mut db.conn).await;
+    let found = sqlx::query(&read)
+        .bind(card.id)
+        .fetch_optional(&mut db.conn)
+        .await;
     let row = match found {
         Ok(row) => row,
         Err(error) => return Err(stop(db, "cannot read the candidate row", error)),
@@ -346,7 +352,10 @@ async fn candidate_row(db: &mut Db, card: &Card, apply: bool) -> Result<Nine, St
 async fn address_row(db: &mut Db, card: &Card) -> Result<String, Stop> {
     let card_urls = db.card_urls();
     let read = sql::address_read(&card_urls);
-    let found = sqlx::query(&read).bind(card.id).fetch_optional(&mut db.conn).await;
+    let found = sqlx::query(&read)
+        .bind(card.id)
+        .fetch_optional(&mut db.conn)
+        .await;
     let row = match found {
         Ok(row) => row,
         Err(error) => return Err(stop(db, "cannot read the address row", error)),
@@ -463,7 +472,11 @@ async fn write_source(db: &mut Db, card: &Card, change: &Change) -> Result<(), S
     let query = match (change.name.as_deref(), change.set_id) {
         (Some(name), Some(id)) => {
             let found = donor_id(change)?;
-            sqlx::query(&write).bind(card.id).bind(name).bind(id).bind(found)
+            sqlx::query(&write)
+                .bind(card.id)
+                .bind(name)
+                .bind(id)
+                .bind(found)
         }
         (Some(name), None) => sqlx::query(&write).bind(card.id).bind(name),
         (None, Some(id)) => {

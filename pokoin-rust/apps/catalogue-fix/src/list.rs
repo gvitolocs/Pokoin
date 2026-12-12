@@ -114,7 +114,9 @@ pub fn parse_text(text: &str) -> Result<Vec<Line>, String> {
     let mut rows = text.lines();
     let header = rows.next().unwrap_or_default();
     if header != HEADER {
-        return Err(format!("line 1: the header is not `{HEADER}`, tab separated"));
+        return Err(format!(
+            "line 1: the header is not `{HEADER}`, tab separated"
+        ));
     }
     let mut lines: Vec<Line> = Vec::new();
     let mut seen: BTreeMap<(i64, &'static str), usize> = BTreeMap::new();
@@ -156,7 +158,9 @@ fn parse_line(number: usize, row: &str) -> Result<Line, String> {
     let columns: Vec<&str> = row.split('\t').collect();
     let count = columns.len();
     if count != COLUMNS {
-        return Err(format!("line {number}: {count} columns, the list has {COLUMNS}"));
+        return Err(format!(
+            "line {number}: {count} columns, the list has {COLUMNS}"
+        ));
     }
     let id = columns[0];
     let field = columns[1];
@@ -177,13 +181,19 @@ fn parse_line(number: usize, row: &str) -> Result<Line, String> {
 
 fn parse_field(number: usize, value: &str, ours: &str, theirs: &str) -> Result<Field, String> {
     if value == FIELD_NUMBER {
-        return Err(format!("line {number}: the field `number` is not corrected here"));
+        return Err(format!(
+            "line {number}: the field `number` is not corrected here"
+        ));
     }
     if value != FIELD_NAME && value != FIELD_SET {
-        return Err(format!("line {number}: the field `{value}` is not name or set"));
+        return Err(format!(
+            "line {number}: the field `{value}` is not name or set"
+        ));
     }
     if theirs.is_empty() {
-        return Err(format!("line {number}: the field {value} has an empty `theirs`"));
+        return Err(format!(
+            "line {number}: the field {value} has an empty `theirs`"
+        ));
     }
     if value == FIELD_NAME {
         return Ok(Field::Name {

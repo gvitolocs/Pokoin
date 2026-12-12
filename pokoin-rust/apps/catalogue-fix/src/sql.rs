@@ -262,8 +262,14 @@ mod tests {
     #[test]
     fn the_group_counts_cover_the_old_and_the_new_slug() {
         let sql = groups_write(CARD_URLS);
-        assert!(sql.contains("where canonical_slug = any($1::text[])"), "{sql}");
+        assert!(
+            sql.contains("where canonical_slug = any($1::text[])"),
+            "{sql}"
+        );
         assert!(sql.contains("is_unique = (g.cards = 1)"), "{sql}");
-        assert!(sql.contains("duplicate_group_size = g.cards::integer"), "{sql}");
+        assert!(
+            sql.contains("duplicate_group_size = g.cards::integer"),
+            "{sql}"
+        );
     }
 }

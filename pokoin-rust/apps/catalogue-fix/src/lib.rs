@@ -29,7 +29,7 @@ pub mod undo;
 use args::Command;
 use db::Db;
 use list::{cards, parse_file};
-use report::{self, Row};
+use report::Row;
 use undo::Undo;
 
 /// Run one parsed command. The number is the process exit status: 0 when nothing was

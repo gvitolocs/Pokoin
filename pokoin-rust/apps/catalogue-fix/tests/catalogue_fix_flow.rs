@@ -347,12 +347,14 @@ impl Fixture {
             Some(row) => row,
             None => return Err(format!("no row for: {sql}")),
         };
-        let value = row.try_get::<String, _>(0).or_else(|_| {
-            row.try_get::<i64, _>(0).map(|number| number.to_string())
-        });
+        let value = row
+            .try_get::<String, _>(0)
+            .or_else(|_| row.try_get::<i64, _>(0).map(|number| number.to_string()));
         match value {
             Ok(text) => Ok(text),
-            Err(_) => Err(format!("the first column of {sql} is neither text nor a number")),
+            Err(_) => Err(format!(
+                "the first column of {sql} is neither text nor a number"
+            )),
         }
     }
 
@@ -387,7 +389,9 @@ impl Fixture {
             .map_err(|error| format!("fixture read failed: {error}\n---\n{sql}"))?;
         let mut lines: Vec<String> = Vec::new();
         for row in &found {
-            let text = row.try_get::<String, _>(0).expect("the rendered row is text");
+            let text = row
+                .try_get::<String, _>(0)
+                .expect("the rendered row is text");
             lines.push(text);
         }
         Ok(lines)
@@ -485,7 +489,10 @@ impl Drop for Fixture {
 /// The teardown on a thread of its own: `Drop` cannot await, and the runtime that built
 /// the fixture has stopped polling it.
 fn teardown_thread(base: &str) -> Result<(), String> {
-    let Ok(runtime) = tokio::runtime::Builder::new_current_thread().enable_all().build() else {
+    let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+    else {
         return Err("the teardown could not build a runtime".to_string());
     };
     runtime.block_on(drop_database(base))
@@ -510,19 +517,28 @@ fn tool(url: &str, list: &str, undo: Option<&str>) -> (i32, String) {
 /// One column of one card's source row, as text.
 async fn source_text(fixture: &mut Fixture, card: i64, column: &str) -> String {
     let sql = format!("select {column} from {SOURCE} where id = {card}");
-    fixture.one(&sql).await.expect("the source row holds that column")
+    fixture
+        .one(&sql)
+        .await
+        .expect("the source row holds that column")
 }
 
 /// One column of one card's derived row, as text.
 async fn candidate_text(fixture: &mut Fixture, card: i64, column: &str) -> String {
     let sql = format!("select {column} from {CANDIDATES} where ct_id = {card}");
-    fixture.one(&sql).await.expect("the derived row holds that column")
+    fixture
+        .one(&sql)
+        .await
+        .expect("the derived row holds that column")
 }
 
 /// One column of one card's address row, as text.
 async fn url_text(fixture: &mut Fixture, card: i64, column: &str) -> String {
     let sql = format!("select {column} from {CARD_URLS} where ct_id = {card}");
-    fixture.one(&sql).await.expect("the address row holds that column")
+    fixture
+        .one(&sql)
+        .await
+        .expect("the address row holds that column")
 }
 
 #[tokio::test]
@@ -536,20 +552,38 @@ async fn the_reviewed_corrections_are_applied_and_can_be_taken_back() {
     let body = format!("{}\n", LIST_LINES.join("\n"));
     std::fs::write(&list, body).expect("the reviewed list is written");
     let undo = fixture.path("undo.tsv");
-    let before = fixture.snapshot(None).await.expect("the state before the run");
-    let neighbour = fixture.snapshot(Some(14)).await.expect("the neighbour rows");
+    let before = fixture
+        .snapshot(None)
+        .await
+        .expect("the state before the run");
+    let neighbour = fixture
+        .snapshot(Some(14))
+        .await
+        .expect("the neighbour rows");
 
     // A dry run writes nothing: the whole run is one read-only transaction.
     let (dry, said) = tool(&fixture.url, &list, None);
     assert_eq!(dry, 2, "three cards are refused: {said}");
     assert!(said.contains("would change"), "{said}");
-    assert!(said.contains("refused: changed since the list was made"), "{said}");
+    assert!(
+        said.contains("refused: changed since the list was made"),
+        "{said}"
+    );
     assert!(said.contains("refused: edited by hand"), "{said}");
-    assert!(said.contains("refused: we hold no card of that set yet"), "{said}");
+    assert!(
+        said.contains("refused: we hold no card of that set yet"),
+        "{said}"
+    );
     // A card whose set line already matches is a name-only correction.
     assert!(said.contains("21 name Kilo Old -> Kilo New"), "{said}");
-    assert!(said.contains("42 Empty Set -> 42 Empty Set would change"), "{said}");
-    let after_dry = fixture.snapshot(None).await.expect("the state after the dry run");
+    assert!(
+        said.contains("42 Empty Set -> 42 Empty Set would change"),
+        "{said}"
+    );
+    let after_dry = fixture
+        .snapshot(None)
+        .await
+        .expect("the state after the dry run");
     assert_eq!(after_dry, before, "a dry run writes nothing");
 
     // The same list with `--apply`. The undo file is on disk before the first write.
@@ -557,42 +591,87 @@ async fn the_reviewed_corrections_are_applied_and_can_be_taken_back() {
     assert_eq!(code, 2, "three cards are refused: {said}");
     assert!(std::fs::metadata(&undo).is_ok(), "the undo file exists");
     let undone = std::fs::read_to_string(&undo).expect("the undo file reads");
-    assert!(undone.starts_with(HEADER), "the undo file carries the header: {undone}");
+    assert!(
+        undone.starts_with(HEADER),
+        "the undo file carries the header: {undone}"
+    );
 
     // A name: the source row, `blueprint.name` and the nine columns, and nothing else.
     assert_eq!(source_text(&mut fixture, 11, "name").await, "Alpha New");
-    assert_eq!(source_text(&mut fixture, 11, "blueprint ->> 'name'").await, "Alpha New");
-    assert_eq!(source_text(&mut fixture, 11, "expansion_id::text").await, "7");
+    assert_eq!(
+        source_text(&mut fixture, 11, "blueprint ->> 'name'").await,
+        "Alpha New"
+    );
+    assert_eq!(
+        source_text(&mut fixture, 11, "expansion_id::text").await,
+        "7"
+    );
     let stored = source_text(&mut fixture, 11, "imported_at::text").await;
-    assert!(stored.starts_with("2026-01-01"), "imported_at did not move: {stored}");
+    assert!(
+        stored.starts_with("2026-01-01"),
+        "imported_at did not move: {stored}"
+    );
     assert_eq!(candidate_text(&mut fixture, 11, "name").await, "Alpha New");
-    assert_eq!(candidate_text(&mut fixture, 11, "set_name").await, "Base Set");
+    assert_eq!(
+        candidate_text(&mut fixture, 11, "set_name").await,
+        "Base Set"
+    );
     let search = candidate_text(&mut fixture, 11, "search_text").await;
     assert!(search.starts_with("alpha new"), "{search}");
 
     // A set: the new `expansion` is copied whole from another source row of this database.
-    assert_eq!(source_text(&mut fixture, 12, "expansion_id::text").await, "9");
-    assert_eq!(source_text(&mut fixture, 12, "expansion ->> 'name'").await, "Base Set Two");
-    assert_eq!(source_text(&mut fixture, 12, "blueprint ->> 'expansion_id'").await, "9");
+    assert_eq!(
+        source_text(&mut fixture, 12, "expansion_id::text").await,
+        "9"
+    );
+    assert_eq!(
+        source_text(&mut fixture, 12, "expansion ->> 'name'").await,
+        "Base Set Two"
+    );
+    assert_eq!(
+        source_text(&mut fixture, 12, "blueprint ->> 'expansion_id'").await,
+        "9"
+    );
     assert_eq!(source_text(&mut fixture, 12, "name").await, "Bravo Old");
-    assert_eq!(candidate_text(&mut fixture, 12, "set_name").await, "Base Set Two");
-    assert_eq!(candidate_text(&mut fixture, 12, "expansion_name").await, "basesettwo");
+    assert_eq!(
+        candidate_text(&mut fixture, 12, "set_name").await,
+        "Base Set Two"
+    );
+    assert_eq!(
+        candidate_text(&mut fixture, 12, "expansion_name").await,
+        "basesettwo"
+    );
 
     // Both on one card: one statement touched the source row once.
     assert_eq!(source_text(&mut fixture, 13, "name").await, "Charlie New");
-    assert_eq!(source_text(&mut fixture, 13, "expansion_id::text").await, "9");
-    assert_eq!(candidate_text(&mut fixture, 13, "set_name").await, "Base Set Two");
+    assert_eq!(
+        source_text(&mut fixture, 13, "expansion_id::text").await,
+        "9"
+    );
+    assert_eq!(
+        candidate_text(&mut fixture, 13, "set_name").await,
+        "Base Set Two"
+    );
     assert_eq!(url_text(&mut fixture, 13, "set_name").await, "Base Set Two");
 
     // A card the list no longer describes, and a text edited by hand: neither is written.
     assert_eq!(source_text(&mut fixture, 15, "name").await, "Echo Changed");
-    assert_eq!(candidate_text(&mut fixture, 16, "search_text").await, "edited by hand");
-    assert_eq!(source_text(&mut fixture, 18, "expansion_id::text").await, "7");
+    assert_eq!(
+        candidate_text(&mut fixture, 16, "search_text").await,
+        "edited by hand"
+    );
+    assert_eq!(
+        source_text(&mut fixture, 18, "expansion_id::text").await,
+        "7"
+    );
 
     // The older rarity list: the run accepted it and wrote the new text with it.
     let older = candidate_text(&mut fixture, 17, "search_text").await;
     assert!(older.contains("golf new"), "{older}");
-    assert!(older.contains("rr sr"), "the older list was not used: {older}");
+    assert!(
+        older.contains("rr sr"),
+        "the older list was not used: {older}"
+    );
 
     // Two cards that end up with the same address text, and the counts of both groups.
     // `is_unique` is read as `::text`, where Postgres writes `t` and `f`.
@@ -601,19 +680,40 @@ async fn the_reviewed_corrections_are_applied_and_can_be_taken_back() {
     assert_eq!(slug, "card-twin-shared-7-95-base-set");
     for card in [19_i64, 20_i64] {
         assert_eq!(url_text(&mut fixture, card, "is_unique::text").await, "f");
-        assert_eq!(url_text(&mut fixture, card, "duplicate_group_size::text").await, "2");
+        assert_eq!(
+            url_text(&mut fixture, card, "duplicate_group_size::text").await,
+            "2"
+        );
     }
 
     // A card whose set line already matches: only its name changes.
     assert_eq!(source_text(&mut fixture, 21, "name").await, "Kilo New");
-    assert_eq!(source_text(&mut fixture, 21, "blueprint ->> 'name'").await, "Kilo New");
-    assert_eq!(source_text(&mut fixture, 21, "expansion_id::text").await, "42");
-    assert_eq!(candidate_text(&mut fixture, 21, "set_name").await, "Empty Set");
+    assert_eq!(
+        source_text(&mut fixture, 21, "blueprint ->> 'name'").await,
+        "Kilo New"
+    );
+    assert_eq!(
+        source_text(&mut fixture, 21, "expansion_id::text").await,
+        "42"
+    );
+    assert_eq!(
+        candidate_text(&mut fixture, 21, "set_name").await,
+        "Empty Set"
+    );
 
     // A card the list does not name stays byte for byte the same, in all three rows.
-    assert_eq!(fixture.snapshot(Some(14)).await.expect("the neighbour rows"), neighbour);
+    assert_eq!(
+        fixture
+            .snapshot(Some(14))
+            .await
+            .expect("the neighbour rows"),
+        neighbour
+    );
     assert_eq!(url_text(&mut fixture, 14, "is_unique::text").await, "t");
-    assert_eq!(url_text(&mut fixture, 14, "duplicate_group_size::text").await, "1");
+    assert_eq!(
+        url_text(&mut fixture, 14, "duplicate_group_size::text").await,
+        "1"
+    );
 
     // The refresh after the last card counted the cards that joined the new set.
     let sql = "select catalog_card_count from public.marketplace_set_card_counts";
@@ -627,9 +727,18 @@ async fn the_reviewed_corrections_are_applied_and_can_be_taken_back() {
     let second = fixture.path("undo-back.tsv");
     let (back, said) = tool(&fixture.url, &undo, Some(&second));
     assert_eq!(back, 0, "the undo run corrects every card: {said}");
-    let after_undo = fixture.snapshot(None).await.expect("the state after the undo run");
+    let after_undo = fixture
+        .snapshot(None)
+        .await
+        .expect("the state after the undo run");
     assert_eq!(after_undo, before, "the undo run took everything back");
-    assert_eq!(fixture.snapshot(Some(14)).await.expect("the neighbour rows"), neighbour);
+    assert_eq!(
+        fixture
+            .snapshot(Some(14))
+            .await
+            .expect("the neighbour rows"),
+        neighbour
+    );
 
     fixture.finish().await;
 }

@@ -108,9 +108,15 @@ mod tests {
 
     #[test]
     fn the_two_rarity_lists_are_the_ones_in_use() {
-        assert_eq!(SATELLITE_RARITY_KEYS, ["onepiece_rarity", "riftbound_rarity"]);
+        assert_eq!(
+            SATELLITE_RARITY_KEYS,
+            ["onepiece_rarity", "riftbound_rarity"]
+        );
         let one_piece = game_rarity_keys("marketplace_one_piece");
-        assert_eq!(one_piece, vec!["one_piece_rarity", "rarity", "pokemon_rarity"]);
+        assert_eq!(
+            one_piece,
+            vec!["one_piece_rarity", "rarity", "pokemon_rarity"]
+        );
         let magic = game_rarity_keys("marketplace_magic");
         assert_eq!(magic, vec!["magic_rarity", "rarity", "pokemon_rarity"]);
         let bare = game_rarity_keys("magic");

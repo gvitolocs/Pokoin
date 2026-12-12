@@ -55,7 +55,9 @@ fn database_shape(value: &str) -> bool {
 
 fn database(value: &str) -> Result<String, String> {
     if !database_shape(value) {
-        return Err(format!("--database must match {DATABASE_SHAPE}, not {value}"));
+        return Err(format!(
+            "--database must match {DATABASE_SHAPE}, not {value}"
+        ));
     }
     if value == POKEMON_DATABASE {
         return Err("Pokémon corrections are not supported".to_string());
@@ -155,7 +157,10 @@ mod tests {
     fn a_dry_run_needs_a_database_and_a_list() {
         let command = parse(game()).expect("the command parses");
         assert_eq!(command.database, "pokoin_one_piece");
-        assert_eq!(command.list, PathBuf::from("pokoin_one_piece-differences.tsv"));
+        assert_eq!(
+            command.list,
+            PathBuf::from("pokoin_one_piece-differences.tsv")
+        );
         assert_eq!(command.undo, None);
         assert!(!command.apply);
         assert!(parse(Vec::new()).is_err(), "no flags at all");

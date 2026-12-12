@@ -240,7 +240,9 @@ async fn find_schema(conn: &mut PgConnection, url: &str) -> Result<String, Strin
     }
     let schema = found[0].clone();
     if !schema_shape(&schema) {
-        return Err(format!("the schema `{schema}` does not match {SCHEMA_SHAPE}"));
+        return Err(format!(
+            "the schema `{schema}` does not match {SCHEMA_SHAPE}"
+        ));
     }
     Ok(schema)
 }
