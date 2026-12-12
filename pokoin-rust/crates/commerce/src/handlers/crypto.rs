@@ -79,6 +79,12 @@ pub async fn crypto_pkn_purchase(
 ) -> Result<Response, ApiError> {
     let parsed = super::parse_json_body(&body)?;
     let action = action_of(&query, &parsed);
+    // PKN top-ups paused: buying PKN with crypto is a top-up from a wallet, so
+    // its quote and request are refused before the quote document, the deposit
+    // claim and the chain call. `status` only reads, so it stands.
+    if matches!(action.as_str(), "quote" | "request") && state.config().pkn_top_ups.is_paused() {
+        return Err(crate::config::pkn_crypto_purchase_paused_error());
+    }
     match action.as_str() {
         "quote" => crypto_purchase_quote(&state, &claims, &parsed).await,
         "request" => crypto_purchase_request(&state, &claims, &parsed).await,

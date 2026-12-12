@@ -18,13 +18,15 @@ missing/empty runs as now, `paused` refuses, and any other value counts as
 mark-used or chain call, and a repeat of a known `clientOrderId` /
 `requestId` still gets its first answer. `GET
 /api/marketplace-seller-settings` answers `pknPaused: { purchases, payouts,
-topUps }` on every form (a missing field means false, older API).
+topUps }` on every form (a missing field means false, older API). The field is
+display-only: `POST /api/marketplace-seller-settings` ignores it and never
+stores it, and each refused route reads the switch itself.
 
 | Setting | While `paused` |
 | --- | --- |
 | `PKN_PURCHASES` | PKN orders (`POST /api/marketplace-orders`) and card checkouts that ask the PKN balance as a discount are refused **409** `pkn_paused`; `POST /api/marketplace-checkout-quote` answers with no voucher and no discount. Card payment without the discount works. |
 | `PKN_PAYOUTS` | `POST /api/request-pkn-withdraw` and the `quote` and `request` of `/api/wpkn-exchange/{action}` and `/api/crypto-pkn-sale/{action}`, both directions, are refused **409** `pkn_payouts_paused` before the balance lock, the marker, the record or the chain call; the balance is unchanged. The `status` action of each, the balance and activity reads and `GET /api/wpkn-pkn-quote` still work. |
-| `PKN_TOP_UPS` | `POST /api/top-up-account-balance` is refused **409** `pkn_top_ups_paused` in both forms (with a transaction id, and `reconcileRecent`), before the wallet read, any chain call or the deposit claim. A refused transaction id works normally once the switch is open again. |
+| `PKN_TOP_UPS` | `POST /api/top-up-account-balance` is refused **409** `pkn_top_ups_paused` in both forms (with a transaction id, and `reconcileRecent`), before the wallet read, any chain call or the deposit claim. Buying PKN with crypto is a top-up from a wallet, so the `quote` and `request` of `/api/crypto-pkn-purchase/{action}` are refused by the same switch and code, with a text of their own; its `status` action still works. A refused transaction id works normally once the switch is open again. |
 
 ## Clients vs shared backend
 

@@ -319,13 +319,17 @@ impl Default for CommerceConfig {
 }
 
 /// The refusal messages, word for word; `market/src/pkn-pause.js` shows the
-/// same three, and the parity test below compares them.
+/// same four, and the parity test below compares them.
 pub const PKN_PURCHASES_PAUSED_MESSAGE: &str =
-    "PKN payment is paused for a short time; card payment works";
+    "PKN payment is paused at the moment; card payment works.";
 pub const PKN_PAYOUTS_PAUSED_MESSAGE: &str =
-    "Withdrawals and exchanges are paused for a short time. Your balance is unchanged.";
+    "Withdrawals and exchanges are paused at the moment. Your balance is unchanged.";
 pub const PKN_TOP_UPS_PAUSED_MESSAGE: &str =
-    "PKN top-ups are paused for a short time. Please don't send PKN now. If you already sent some, keep the transaction id. Your balance is unchanged.";
+    "Top-ups from a wallet are paused at the moment. Please don't send PKN now. If you already sent some, keep the transaction id. Your balance is unchanged.";
+/// Buying PKN with crypto is a top-up from a wallet: the same switch refuses
+/// it, with a text of its own.
+pub const PKN_CRYPTO_PURCHASE_PAUSED_MESSAGE: &str =
+    "Buying PKN with crypto is paused at the moment. Please don't send anything now. If you already did, keep the transaction id. Your balance is unchanged.";
 
 pub fn pkn_purchases_paused_error() -> ApiError {
     ApiError::conflict(PKN_PURCHASES_PAUSED_MESSAGE).with_code("pkn_paused")
@@ -337,6 +341,11 @@ pub fn pkn_payouts_paused_error() -> ApiError {
 
 pub fn pkn_top_ups_paused_error() -> ApiError {
     ApiError::conflict(PKN_TOP_UPS_PAUSED_MESSAGE).with_code("pkn_top_ups_paused")
+}
+
+/// The crypto purchase refusal: the `PKN_TOP_UPS` switch, its own text.
+pub fn pkn_crypto_purchase_paused_error() -> ApiError {
+    ApiError::conflict(PKN_CRYPTO_PURCHASE_PAUSED_MESSAGE).with_code("pkn_top_ups_paused")
 }
 
 /// The one startup line: `pkn_purchases=… pkn_payouts=… pkn_top_ups=…`.
@@ -400,6 +409,7 @@ mod tests {
             PKN_PURCHASES_PAUSED_MESSAGE,
             PKN_PAYOUTS_PAUSED_MESSAGE,
             PKN_TOP_UPS_PAUSED_MESSAGE,
+            PKN_CRYPTO_PURCHASE_PAUSED_MESSAGE,
         ] {
             assert_eq!(spa.matches(message).count(), 1, "{message}");
         }

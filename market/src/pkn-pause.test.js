@@ -2,24 +2,30 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 
 import {
+  PKN_CRYPTO_PURCHASE_PAUSED_MESSAGE,
   PKN_PAYOUTS_PAUSED_MESSAGE,
   PKN_PURCHASES_PAUSED_MESSAGE,
   PKN_TOP_UPS_PAUSED_MESSAGE,
   pknPauseOf,
 } from './pkn-pause.js';
 
-test('the three pause messages are word for word', () => {
+test('the pause messages are word for word', () => {
   assert.equal(
     PKN_PURCHASES_PAUSED_MESSAGE,
-    'PKN payment is paused for a short time; card payment works',
+    'PKN payment is paused at the moment; card payment works.',
   );
   assert.equal(
     PKN_PAYOUTS_PAUSED_MESSAGE,
-    'Withdrawals and exchanges are paused for a short time. Your balance is unchanged.',
+    'Withdrawals and exchanges are paused at the moment. Your balance is unchanged.',
   );
   assert.equal(
     PKN_TOP_UPS_PAUSED_MESSAGE,
-    "PKN top-ups are paused for a short time. Please don't send PKN now. If you already sent some, keep the transaction id. Your balance is unchanged.",
+    "Top-ups from a wallet are paused at the moment. Please don't send PKN now. If you already sent some, keep the transaction id. Your balance is unchanged.",
+  );
+  // Buying PKN with crypto is refused by the top-up switch, with its own text.
+  assert.equal(
+    PKN_CRYPTO_PURCHASE_PAUSED_MESSAGE,
+    "Buying PKN with crypto is paused at the moment. Please don't send anything now. If you already did, keep the transaction id. Your balance is unchanged.",
   );
 });
 
