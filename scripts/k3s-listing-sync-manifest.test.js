@@ -93,6 +93,18 @@ function envNames(document) {
   return names;
 }
 
+function envValue(document, name) {
+  const lines = withoutComments(document).split('\n');
+  const pattern = new RegExp(`^\\s*-\\s+name:\\s*${name}\\s*$`);
+  const start = lines.findIndex((line) => pattern.test(line));
+  assert.ok(start >= 0, `the env list holds ${name}`);
+  const entry = lines[start + 1].match(/^\s+value:\s*(.+?)\s*$/);
+  assert.ok(entry, `${name} holds a value line`);
+  const value = entry[1];
+  if (/^'.*'$/.test(value) || /^".*"$/.test(value)) return value.slice(1, -1);
+  return value;
+}
+
 function values(document, key) {
   const pattern = new RegExp(`^\\s*-?\\s*${key}:\\s*(\\S+)\\s*$`, 'gm');
   return [...withoutComments(document).matchAll(pattern)].map((match) => match[1]);
@@ -181,6 +193,19 @@ test('the new Deployment lists the api Deployment env names in the same order', 
   const expected = envNames(apiDeployment());
   assert.ok(expected.length > 0);
   assert.deepEqual(envNames(listingSyncDeployment()), expected);
+});
+
+test('both Deployments set the three PKN settings under env', () => {
+  for (const name of ['PKN_PURCHASES', 'PKN_PAYOUTS', 'PKN_TOP_UPS']) {
+    assert.notEqual(envValue(apiDeployment(), name), '', `the api Deployment sets ${name}`);
+    assert.notEqual(envValue(listingSyncDeployment(), name), '', `the listing sync Deployment sets ${name}`);
+  }
+});
+
+test('both Deployments carry the same value for each of the three PKN settings', () => {
+  for (const name of ['PKN_PURCHASES', 'PKN_PAYOUTS', 'PKN_TOP_UPS']) {
+    assert.equal(envValue(listingSyncDeployment(), name), envValue(apiDeployment(), name), name);
+  }
 });
 
 test('the network policy selects the listing sync pods and lists both policy types', () => {
