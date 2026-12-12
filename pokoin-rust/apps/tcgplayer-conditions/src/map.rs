@@ -12,12 +12,12 @@
 //! a card that owns two products yields two lines.
 //!
 //! A line this command cannot use is counted, never fatal: one broken line must
-//! not cost the walk the eleven hundred it got right. The two things it refuses
-//! are a file with nothing loadable in it — the shape of a watchlist job that
-//! failed upstream — and a watchlist that was read with not one product among its
-//! cards, which is the shape of the links table answering nothing. Either one ends
-//! with an empty map, and an empty map written over the last good one is a day the
-//! walk silently does not run.
+//! not cost the walk the eleven hundred it got right. What it refuses is a file with
+//! nothing loadable in it — the shape of a watchlist job that failed upstream — and a
+//! watchlist that came out mapped too thin: not one of its cards with a product, the
+//! shape of the links table answering nothing, or fewer than half of them, the shape of
+//! a links table that went quiet partway. Either one leaves the last good map where it
+//! is and fails, rather than hand the walk a day that covers part of the watchlist.
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -177,17 +177,24 @@ fn linked(rows: Vec<(i64, i64)>) -> HashMap<i64, Vec<i64>> {
     links
 }
 
-/// Why a run writes nothing, and nothing when it has a map to write: cards were read
-/// and not one of them came out with a product. The map is the walk's entire day, so
-/// an empty one is not worth the file it would replace — the last good run's list
-/// stays on disk and the unit fails, which is what sends the mail. A watchlist that
-/// named no card at all is refused before this point, and never reaches it.
-fn refusal(read: usize, written: usize) -> Option<&'static str> {
-    if read > 0 && written == 0 {
-        Some("no card of the watchlist has an active product link")
-    } else {
-        None
+/// Why a run writes nothing, and nothing when it has a map to write: the cards read
+/// came out mapped too thin — none of them, or fewer than half of them. `mapped` counts
+/// cards and not lines, because a card that owns two products owns two lines and a
+/// comparison of lines with cards would be a comparison of two different things. The map
+/// is the walk's entire day, so a thin one is not worth the file it would replace: the
+/// last good run's list stays on disk and the unit fails, which is what sends the mail. A
+/// watchlist that named no card at all is refused before this point, and never reaches it.
+fn refusal(read: usize, mapped: usize) -> Option<&'static str> {
+    if read == 0 {
+        return None;
     }
+    if mapped == 0 {
+        return Some("no card of the watchlist has an active product link");
+    }
+    if mapped.saturating_mul(2) < read {
+        return Some("fewer than half of the watchlist cards have an active product link");
+    }
+    None
 }
 
 async fn run(args: &Args) -> anyhow::Result<Summary> {
@@ -226,13 +233,17 @@ async fn run(args: &Args) -> anyhow::Result<Summary> {
         })
         .collect::<Vec<_>>();
     let (lines, without) = mapping(&watchlist.cards, &linked(rows));
-    // A map of nothing at all is the one thing the walk must not be handed: the
-    // list of the last good run is the better file to leave where it is, and the
-    // failing exit is what sends the mail.
-    if let Some(reason) = refusal(watchlist.cards.len(), lines.len()) {
+    let read = watchlist.cards.len();
+    // `lines` counts (card, product) pairs and one card can own two of them, so the
+    // refusal is handed cards against cards. A map thinner than half the watchlist is not
+    // the walk's day: the list of the last good run is the better file to leave where it
+    // is, and the failing exit is what sends the mail.
+    let mapped = read - without;
+    if let Some(reason) = refusal(read, mapped) {
         return Err(anyhow!(
-            "{reason}: {} cards read, {} left as it is",
-            watchlist.cards.len(),
+            "{reason}: {} cards read, {} of them with a product, {} left as it is",
+            read,
+            mapped,
             args.out.display(),
         ));
     }
@@ -241,7 +252,7 @@ async fn run(args: &Args) -> anyhow::Result<Summary> {
     let body = format!("{}\n", lines.join("\n"));
     write_atomic(&args.out, body).await?;
     Ok(Summary {
-        read: watchlist.cards.len(),
+        read,
         written: lines.len(),
         without,
         skipped: watchlist.skipped,
@@ -481,23 +492,20 @@ mod tests {
         assert_eq!(without, 3, "no card found a product");
     }
 
-    /// The decision of a run, told without a database: cards read and no product
-    /// written is the one count that may not replace `--out`. Every other one writes,
-    /// the empty watchlist included — a file that named no card is refused on the file
-    /// itself, before the links table is asked anything.
+    /// The decision of a run, told without a database: cards read, and of those the cards
+    /// that came out with a product. Thinner than half the watchlist may not replace
+    /// `--out`; exactly half may. Every other count writes, the empty watchlist included —
+    /// a file that named no card is refused on the file itself, before the links table is
+    /// asked anything.
     #[test]
-    fn an_empty_map_is_refused_and_every_other_count_writes() {
-        assert_eq!(
-            refusal(340, 0),
-            Some("no card of the watchlist has an active product link"),
-            "cards in, nothing out: the walk would be handed an empty day",
-        );
-        for (read, written) in [(0, 0), (1, 1), (1, 4), (340, 1), (340, 1200)] {
-            assert_eq!(
-                refusal(read, written),
-                None,
-                "{read} read, {written} written"
-            );
+    fn a_map_thinner_than_half_the_watchlist_is_refused() {
+        let empty = "no card of the watchlist has an active product link";
+        let thin = "fewer than half of the watchlist cards have an active product link";
+        for (read, mapped, why) in [(340, 0, empty), (340, 1, thin), (340, 169, thin)] {
+            assert_eq!(refusal(read, mapped), Some(why), "{mapped} of {read}");
+        }
+        for (read, mapped) in [(0, 0), (1, 1), (3, 2), (340, 170), (340, 340)] {
+            assert_eq!(refusal(read, mapped), None, "{mapped} of {read}");
         }
     }
 
