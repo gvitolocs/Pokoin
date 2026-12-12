@@ -74,6 +74,30 @@ pub fn ct_language_to_pokoin(raw: &str) -> &'static str {
     }
 }
 
+/// CardTrader blueprints of Riftbound printings that exist only in Korean
+/// (the Korean Fan Festa promos and the "Korean Exclusive" Ahri). Their
+/// blueprints carry no `riftbound_language` property, so a seller's product
+/// has no language and `ct_language_to_pokoin("")` would store EN. Same three
+/// printings as the desk table `market/src/exclusive-print-language.js`
+/// (public card id = 2 x blueprint id: 806602, 808824, 817408).
+const KOREAN_EXCLUSIVE_RIFTBOUND_BLUEPRINTS: [&str; 3] = ["403301", "404412", "408704"];
+
+/// The only printed language of this CardTrader blueprint, when it is one of
+/// the Korean-exclusive Riftbound promos and the product names no language.
+/// An explicit CardTrader language is never overridden.
+pub fn exclusive_print_language_for_blank(
+    blueprint_id: &str,
+    language_raw: &str,
+) -> Option<&'static str> {
+    if !language_raw.trim().is_empty() {
+        return None;
+    }
+    if KOREAN_EXCLUSIVE_RIFTBOUND_BLUEPRINTS.contains(&blueprint_id.trim()) {
+        return Some("KO");
+    }
+    None
+}
+
 pub fn empty_summary() -> Value {
     json!({
         "inventory": 0,
@@ -261,7 +285,8 @@ pub fn normalize_product(product: &Value) -> NormalizedProduct {
         .or_else(|| game_property("_language"))
         .and_then(Value::as_str)
         .unwrap_or_default();
-    let language = ct_language_to_pokoin(language_raw);
+    let language = exclusive_print_language_for_blank(&blueprint_id, language_raw)
+        .unwrap_or_else(|| ct_language_to_pokoin(language_raw));
     let boolean = |value: &Value| matches!(value, Value::Bool(true)) || value.as_str() == Some("true");
     let reverse = props.get("pokemon_reverse").map(truthy).unwrap_or(false)
         || props.get("mtg_foil").map(truthy).unwrap_or(false)
@@ -1178,6 +1203,31 @@ mod tests {
         assert_eq!(ct_language_to_pokoin("jp"), "JP");
         assert_eq!(ct_language_to_pokoin("zh-tw"), "ZHT");
         assert_eq!(ct_language_to_pokoin(""), "EN");
+    }
+
+    #[test]
+    fn korean_exclusive_promos_blank_language_imports_as_ko() {
+        // Yasuo 076b, Jinx, Ahri 303a: no language property on CardTrader.
+        for bp in ["403301", "404412", "408704"] {
+            assert_eq!(exclusive_print_language_for_blank(bp, ""), Some("KO"));
+            assert_eq!(exclusive_print_language_for_blank(bp, "  "), Some("KO"));
+            // An explicit CardTrader language wins.
+            assert_eq!(exclusive_print_language_for_blank(bp, "en"), None);
+        }
+        // Any other blueprint keeps the EN default for a blank language.
+        assert_eq!(exclusive_print_language_for_blank("403300", ""), None);
+        let blank = normalize_product(
+            &json!({"id": 458540554, "blueprint_id": 403301, "properties_hash": {"condition": "Near Mint"}}),
+        );
+        assert_eq!(blank.language, "KO");
+        let explicit = normalize_product(
+            &json!({"id": 1, "blueprint_id": 403301, "properties_hash": {"riftbound_language": "en"}}),
+        );
+        assert_eq!(explicit.language, "EN");
+        let other = normalize_product(
+            &json!({"id": 2, "blueprint_id": 400000, "properties_hash": {"condition": "Near Mint"}}),
+        );
+        assert_eq!(other.language, "EN");
     }
 
     #[test]
