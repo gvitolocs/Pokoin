@@ -3,6 +3,7 @@ import { useLocation } from '@solidjs/router';
 import { useGameNavigate } from '../lib/game-navigate.js';
 import {
   ensureUsername,
+  fetchSellerSettings,
   formatPknNumber,
   requestPknWithdraw,
   topUpAccountBalance,
@@ -10,6 +11,7 @@ import {
 } from '@market/api.js';
 import { fetchFirestoreDocument } from '@market/firestore-rest.js';
 import { createMoneyRequest, newClientToken } from '@market/money-requests.js';
+import { pknPauseOf, PKN_TOP_UPS_PAUSED_MESSAGE } from '@market/pkn-pause.js';
 import { authFrom } from '@market/punchouts.js';
 import { encodeQr, qrPath } from '@market/qr.js';
 import { counterpartiesFromActivity, mergeUsernameSuggestions } from '@market/recipient-suggest.js';
@@ -698,47 +700,56 @@ function TopUpSheet(props) {
   const mismatch = () => props.address && props.linkedAddress && props.address.toLowerCase() !== props.linkedAddress;
   return (
     <Sheet title="Top up account balance" onClose={props.onClose}>
-      <p class="wallet-sheet-lede">
-        Move whole PKN from your connected wallet into your site account balance.
-      </p>
-      <Switch
+      <Show
+        when={props.topUpsPaused}
         fallback={(
           <>
-            <label class="sell-field">
-              Amount — chain {formatPknNumber(props.chainBalance, { maximumFractionDigits: 4 })} PKN
-              <input ref={focusOnMount} inputMode="numeric" value={amount()} onInput={(event) => setAmount(event.target.value)} placeholder="0" />
-            </label>
-            <Presets balance={props.chainBalance} onPick={setAmount} />
-            <button
-              class="wallet-sheet-cta"
-              type="button"
-              disabled={props.busy}
-              onClick={() => {
-                const value = Math.round(Number(amount()) || 0);
-                if (value <= 0 || value > Number(props.chainBalance)) {
-                  return;
-                }
-                props.onClose();
-                props.onTopUp(String(value));
-              }}
+            <p class="wallet-sheet-lede">
+              Move whole PKN from your connected wallet into your site account balance.
+            </p>
+            <Switch
+              fallback={(
+                <>
+                  <label class="sell-field">
+                    Amount — chain {formatPknNumber(props.chainBalance, { maximumFractionDigits: 4 })} PKN
+                    <input ref={focusOnMount} inputMode="numeric" value={amount()} onInput={(event) => setAmount(event.target.value)} placeholder="0" />
+                  </label>
+                  <Presets balance={props.chainBalance} onPick={setAmount} />
+                  <button
+                    class="wallet-sheet-cta"
+                    type="button"
+                    disabled={props.busy}
+                    onClick={() => {
+                      const value = Math.round(Number(amount()) || 0);
+                      if (value <= 0 || value > Number(props.chainBalance)) {
+                        return;
+                      }
+                      props.onClose();
+                      props.onTopUp(String(value));
+                    }}
+                  >
+                    Top up
+                  </button>
+                </>
+              )}
             >
-              Top up
-            </button>
+              <Match when={!props.address}>
+                <button class="wallet-sheet-cta" type="button" onClick={() => { props.onClose(); props.onConnect(); }}>Connect wallet</button>
+              </Match>
+              <Match when={!props.signedIn}>
+                <button class="wallet-sheet-cta" type="button" onClick={() => props.onRequireSignIn()}>Sign in to top up</button>
+              </Match>
+              <Match when={mismatch()}>
+                <p class="wallet-sheet-note">
+                  Switch your wallet to the linked address ({shortChainAddress(props.linkedAddress)}) before topping up.
+                </p>
+              </Match>
+            </Switch>
           </>
         )}
       >
-        <Match when={!props.address}>
-          <button class="wallet-sheet-cta" type="button" onClick={() => { props.onClose(); props.onConnect(); }}>Connect wallet</button>
-        </Match>
-        <Match when={!props.signedIn}>
-          <button class="wallet-sheet-cta" type="button" onClick={() => props.onRequireSignIn()}>Sign in to top up</button>
-        </Match>
-        <Match when={mismatch()}>
-          <p class="wallet-sheet-note">
-            Switch your wallet to the linked address ({shortChainAddress(props.linkedAddress)}) before topping up.
-          </p>
-        </Match>
-      </Switch>
+        <p class="wallet-sheet-note">{PKN_TOP_UPS_PAUSED_MESSAGE}</p>
+      </Show>
     </Sheet>
   );
 }
@@ -750,6 +761,14 @@ const ACTIONS = [
   { key: 'topup', icon: 'topup', label: 'Top up', sheet: 'topup' },
   { key: 'swap', icon: 'swap', label: 'Exchange', to: '/exchange' },
 ];
+
+// The two sentences the top-up gate owns: a question that never got its
+// answer sends nothing, and a refusal after the PKN were sent keeps the
+// transaction id the buyer has to hold on to.
+const TOP_UP_UNCHECKED_MESSAGE =
+  "Couldn't check whether top-ups are open. Nothing was sent. Please try again.";
+const TOP_UP_SENT_MESSAGE =
+  'Your PKN were sent. Keep this transaction id so they can be credited later:';
 
 /** /wallet: site balance + PokoinPoS, activity and the money sheets. */
 export default function Wallet() {
@@ -771,6 +790,41 @@ export default function Wallet() {
   // The id of the intent being sent: a Send that never got its answer is sent
   // again under the same id, so the server applies that intent once.
   const requestIds = createRequestIds();
+  // PKN top-ups pause: undefined = the question has not been answered yet,
+  // null = the question failed (behave as now; the API refuses anyway),
+  // object = the API's answer. The send path asks again right before the
+  // wallet opens, so a flip is caught at the moment it happens.
+  const [pknPause, setPknPause] = createSignal(undefined);
+  const [sentTopUpHash, setSentTopUpHash] = createSignal('');
+  const topUpsPaused = () => pknPause()?.topUps === true;
+
+  // One question per page load, once signed in: are PKN top-ups paused?
+  createEffect(() => {
+    if (pknPause() !== undefined || !signedIn()) return undefined;
+    let cancelled = false;
+    getBearer()
+      .then((token) => fetchSellerSettings(token))
+      .then((data) => {
+        if (!cancelled) setPknPause(pknPauseOf(data));
+      })
+      .catch(() => { if (!cancelled) setPknPause(null); });
+    return () => {
+      cancelled = true;
+    };
+  });
+
+  // The question the send path asks right before the wallet opens: true only
+  // when the API has just answered that top-ups are open, false when it says
+  // paused, null when the question failed. Nothing is sent unless true.
+  async function topUpsOpen() {
+    try {
+      const token = await getBearer();
+      const data = await fetchSellerSettings(token);
+      return !pknPauseOf(data).topUps;
+    } catch (_) {
+      return null;
+    }
+  }
 
   onSettled(() => {
     document.title = 'Wallet · Pokoin';
@@ -884,6 +938,10 @@ export default function Wallet() {
         </Show>
         <Show when={flash()}><p class="wallet-flash">{flash()}</p></Show>
         <Show when={error()}><p class="wallet-error">{error()}</p></Show>
+        <Show when={sentTopUpHash()}>
+          <p class="wallet-error">{TOP_UP_SENT_MESSAGE}</p>
+          <CopyRow label="Transaction id" value={sentTopUpHash()} />
+        </Show>
       </section>
 
       <nav class="wallet-actions" aria-label="Wallet actions">
@@ -1081,13 +1139,32 @@ export default function Wallet() {
             address={address()}
             linkedAddress={linkedAddress()}
             chainBalance={balance()}
+            topUpsPaused={topUpsPaused()}
             onConnect={() => run(connectWallet)}
             onRequireSignIn={requireSignIn}
             onTopUp={(amount) => run(async () => {
+              // The page asks the API right before the wallet opens: PKN are
+              // sent only when this answer says top-ups are open. A question
+              // that never got its answer sends nothing either.
+              setSentTopUpHash('');
+              const open = await topUpsOpen();
+              if (open === null) throw new Error(TOP_UP_UNCHECKED_MESSAGE);
+              if (!open) throw new Error(PKN_TOP_UPS_PAUSED_MESSAGE);
               const hash = await sendPkn({ from: untrack(address), to: TREASURY_ADDRESS, amount });
-              const token = await getBearer();
-              await topUpAccountBalance({ amountPkn: Math.round(Number(amount)), fundingTxHash: hash }, token);
-            }, { okMessage: 'Account balance topped up.' })}
+              try {
+                const token = await getBearer();
+                await topUpAccountBalance({ amountPkn: Math.round(Number(amount)), fundingTxHash: hash }, token);
+              } catch (err) {
+                // The API refused after the PKN were sent: the transaction id
+                // stays the buyer's to keep, so they can be credited later.
+                if (err?.body?.code === 'pkn_top_ups_paused') {
+                  setSentTopUpHash(hash);
+                  return;
+                }
+                throw err;
+              }
+              setFlash('Account balance topped up.');
+            })}
           />
         </Match>
       </Switch>

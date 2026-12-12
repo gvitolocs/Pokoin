@@ -163,6 +163,12 @@ pub async fn top_up_account_balance(
     AuthedUser(claims): AuthedUser,
     Json(body): Json<Value>,
 ) -> Result<Response, ApiError> {
+    // PKN top-ups paused: refused before the wallet read, the chain call and
+    // the deposit claim, so a refused transaction id stays usable once the
+    // switch is open again.
+    if state.config().pkn_top_ups.is_paused() {
+        return Err(crate::config::pkn_top_ups_paused_error());
+    }
     let reconcile_recent = body.get("reconcileRecent").and_then(Value::as_bool) == Some(true);
     let amount = body
         .get("amountPkn")
