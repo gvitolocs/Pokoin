@@ -311,6 +311,7 @@ pub fn healthz_running(body: &Value) -> bool {
 }
 
 /// What the page reported about one range button.
+#[derive(Clone, Debug)]
 pub struct Probe {
     pub title: String,
     /// The Market Price History heading is on the page.
@@ -383,9 +384,33 @@ fn probe_of(value: &Value) -> Probe {
     }
 }
 
+/// Item 3: what the walk makes of the page once the button wait is over, from what
+/// the page itself reported. `None` means there is a button to press.
+///
+/// The two ways a page has no pressable button are different answers: a section
+/// that never appeared is the page TCGplayer shows a person, and it stops the walk
+/// the way a check page does; a section whose button cannot be reached is a page
+/// the walk failed to read.
+fn probe_verdict(probe: &Probe, document: Option<u16>) -> Option<(Status, String)> {
+    if let Some(status) = classify(&probe.title, document) {
+        return Some((status, format!("the page says {}", probe.title)));
+    }
+    if !probe.heading {
+        return Some((Status::CheckPage, format!("no {SECTION} section")));
+    }
+    if !probe.found {
+        return Some((Status::Error, probe.reason.clone()));
+    }
+    None
+}
+
 /// Ask the page for one of its range buttons until it answers, the section is
 /// there and the button can be reached, the wait is over, or the page turns out
 /// to be a check page.
+///
+/// Item 3: when the wait runs out the last probe is handed back rather than turned
+/// into an error, because `probe_verdict` is what says which of the two answers it
+/// was. Only a failed evaluate, and a stop, are errors of the walk's own.
 async fn find_button(desk: &Desk<'_>, label: &str, timeout: Duration) -> anyhow::Result<Probe> {
     let script = button_script(SECTION, label);
     let deadline = tokio::time::Instant::now() + timeout;
@@ -393,20 +418,25 @@ async fn find_button(desk: &Desk<'_>, label: &str, timeout: Duration) -> anyhow:
         if desk.stop.load(Ordering::Relaxed) {
             return Err(anyhow::anyhow!("stopped before pressing {label}"));
         }
-        let failure = match desk.cdp.evaluate(&script).await {
-            Ok(value) => {
-                let probe = probe_of(&value);
-                if classify(&probe.title, None).is_some()
-                    || (probe.heading && (probe.found || label != MONTH_LABEL))
-                {
-                    return Ok(probe);
+        let probe = match desk.cdp.evaluate(&script).await {
+            Ok(value) => probe_of(&value),
+            Err(error) => {
+                if tokio::time::Instant::now() >= deadline {
+                    return Err(error);
                 }
-                anyhow::anyhow!("the page has no {SECTION} section")
+                tokio::time::sleep(Duration::from_millis(500)).await;
+                continue;
             }
-            Err(error) => error,
         };
-        if tokio::time::Instant::now() >= deadline {
-            return Err(failure);
+        // A title that needs a person is answered at once, and so is a section the
+        // walk can press: there is nothing to gain from looking again. The wait
+        // running out is the third way out, and the caller reads the answer off the
+        // probe rather than guessing it from an error.
+        if classify(&probe.title, None).is_some()
+            || (probe.heading && (probe.found || label != MONTH_LABEL))
+            || tokio::time::Instant::now() >= deadline
+        {
+            return Ok(probe);
         }
         tokio::time::sleep(Duration::from_millis(500)).await;
     }
@@ -529,35 +559,10 @@ pub async fn visit(desk: &Desk<'_>, product: &Product, want_annual: bool) -> Vis
             )
         }
     };
-    if let Some(status) = classify(&month_probe.title, document) {
-        return closed(
-            desk,
-            product,
-            started,
-            status,
-            document,
-            format!("the page says {}", month_probe.title),
-        );
-    }
-    if !month_probe.heading {
-        return closed(
-            desk,
-            product,
-            started,
-            Status::CheckPage,
-            document,
-            format!("no {SECTION} section"),
-        );
-    }
-    if !month_probe.found {
-        return closed(
-            desk,
-            product,
-            started,
-            Status::Error,
-            document,
-            month_probe.reason.clone(),
-        );
+    if let Some((status, note)) = probe_verdict(&month_probe, document) {
+        // Item 3: a section that never appeared stops the walk here, and does not
+        // cost the walk the four pages that used to follow an error.
+        return closed(desk, product, started, status, document, note);
     }
     let month = match press(desk, product, &month_probe, RANGE_MONTH).await {
         Ok(capture) => capture,
@@ -586,12 +591,21 @@ pub async fn visit(desk: &Desk<'_>, product: &Product, want_annual: bool) -> Vis
         return finish(Status::Ok, month.buckets, None, started, None);
     }
     let annual_probe = match find_button(desk, ANNUAL_LABEL, desk.limits.capture).await {
-        Ok(probe) if probe.found => probe,
-        Ok(probe) => return annual_missed(desk, product, started, month.buckets, probe.reason),
+        Ok(probe) => probe,
         Err(error) => {
             return annual_missed(desk, product, started, month.buckets, error.to_string())
         }
     };
+    // Item 3: a section that is gone by now is the same wall the walk stops on, and
+    // the month capture stands. A button that cannot be reached only costs the
+    // annual sweep, which stays due for the next cycle.
+    if let Some((status, note)) = probe_verdict(&annual_probe, document) {
+        return if status.halts() {
+            finish(status, month.buckets, None, started, Some(note))
+        } else {
+            annual_missed(desk, product, started, month.buckets, note)
+        };
+    }
     let annual = match press(desk, product, &annual_probe, RANGE_ANNUAL).await {
         Ok(capture) => capture,
         Err(error) => {
@@ -905,16 +919,75 @@ mod tests {
         assert!(!script.contains("__LABEL__"));
     }
 
+    fn probe(title: &str, heading: bool, found: bool, reason: &str) -> Probe {
+        Probe {
+            title: title.to_string(),
+            heading,
+            found,
+            x: 10.0,
+            y: 20.0,
+            reason: reason.to_string(),
+        }
+    }
+
     #[test]
     fn a_probe_is_read_from_what_the_page_returned() {
-        let probe = probe_of(
+        let found = probe_of(
             &json!({"title": "Charizard", "heading": true, "found": true, "x": 12.5, "y": 300.0, "reason": ""}),
         );
-        assert!(probe.heading && probe.found);
-        assert_eq!((probe.x, probe.y), (12.5, 300.0));
+        assert!(found.heading && found.found);
+        assert_eq!((found.x, found.y), (12.5, 300.0));
         let missing = probe_of(&json!({"title": "Just a moment..."}));
         assert!(!missing.heading && !missing.found);
         assert!(classify(&missing.title, None).is_some());
+    }
+
+    #[test]
+    fn a_page_without_the_section_is_a_check_page_and_not_a_failed_read() {
+        // Item 3: the two ways a page has no pressable button are two answers, and
+        // only one of them stops the walk.
+        assert_eq!(
+            probe_verdict(&probe("Charizard", true, true, ""), Some(200)),
+            None
+        );
+        assert_eq!(
+            probe_verdict(&probe("Charizard", false, false, "no section"), Some(200)),
+            Some((
+                Status::CheckPage,
+                "no Market Price History section".to_string()
+            ))
+        );
+        assert_eq!(
+            probe_verdict(&probe("Charizard", true, false, "no button"), Some(200)),
+            Some((Status::Error, "no button".to_string()))
+        );
+        // A title or a document code that means a person is needed outranks both,
+        // and a refusal of the document outranks the section being there.
+        assert_eq!(
+            probe_verdict(&probe("Just a moment...", true, true, ""), None),
+            Some((
+                Status::CheckPage,
+                "the page says Just a moment...".to_string()
+            ))
+        );
+        assert_eq!(
+            probe_verdict(&probe("Charizard", true, true, ""), Some(403)),
+            Some((Status::Refused, "the page says Charizard".to_string()))
+        );
+        assert_eq!(
+            probe_verdict(&probe("Page Not Found", false, false, "no section"), None),
+            Some((Status::NotFound, "the page says Page Not Found".to_string()))
+        );
+        // A check page stops the walk, a page the walk could not read does not.
+        let wall = probe_verdict(&probe("Charizard", false, false, "no section"), None)
+            .expect("a page without the section is answered");
+        assert!(wall.0.halts());
+        assert!(
+            !probe_verdict(&probe("Charizard", true, false, "covered"), None)
+                .expect("an unreachable button is answered")
+                .0
+                .halts()
+        );
     }
 
     #[test]
