@@ -1,5 +1,6 @@
 import { createEffect, createMemo, createSignal, For, Match, onSettled, Show, Switch, untrack } from 'solid-js';
 import { useLocation, useSearchParams } from '@solidjs/router';
+import { createCheckoutQuote, refusalAsksAgain } from '../lib/checkout-quote.js';
 import { useGameNavigate } from '../lib/game-navigate.js';
 import { digitalOnly, quoteAfterCardPause } from '../lib/pkn-pause-flow.js';
 import {
@@ -119,8 +120,6 @@ function CheckoutDesk() {
   // Saved addresses answered: until then neither the 8-field form (it
   // collapsed for every returning buyer) nor a quote for the fallback country.
   const [addressesLoaded, setAddressesLoaded] = createSignal(false);
-  const [quote, setQuote] = createSignal(null);
-  const [quoteError, setQuoteError] = createSignal('');
   // The services picked in the cart carry over (order-wide and per seller
   // parcel); checkout still lists every option.
   const [shippingService, setShippingService] = createSignal(untrack(() => cartShippingChoice().service || ''));
@@ -136,7 +135,38 @@ function CheckoutDesk() {
   // tick holds, so shipping, fees and totals follow a mailed order again.
   const nft = () => digitalOnly({ nftOnly: nftOnly(), cartCanNftOnly: cartCanNftOnly(), purchasesPaused: purchasesPaused() });
   const buyerCountry = () => String(selectedAddressCountry(addresses(), addressId()) || draft().countryCode || 'DK').toUpperCase();
-  const sellerParcels = createMemo(() => checkoutSellerParcels(items(), quote()?.sellerOrigins || {}));
+  // The server quote, asked by lib/checkout-quote.js. Its sellers' countries
+  // feed sellerParcels below and its request is built from them, so the round
+  // starts here — before both — and the first request waits for the addresses.
+  const { quote, setQuote, quoteError, sellerOrigins, askAgain, refreshIfOld } = createCheckoutQuote({
+    paused: purchasesPaused,
+    body: () => {
+      // The addresses come first: this runs while the page is still being set
+      // up, and the memos further down are not built yet.
+      if (!addressesLoaded() || nft() || payMethod() !== 'stripe' || !items().length || missingListing() || !buyerCountry()) return null;
+      // The pause is the switch the quote is asked under: a refusal re-prices.
+      purchasesPaused();
+      // Ticking the balance box re-quotes: the server prices the discount.
+      return checkoutRequestBody({
+        items: items(),
+        addressId: addressId(),
+        toCountry: buyerCountry(),
+        services: shippingServices(),
+        insurance: insured(),
+        useBalance: cartUseBalance(),
+      });
+    },
+    ask: async (request) => quoteMarketplaceCheckout(request, await getBearer()),
+  });
+  // Back in the foreground: a quote older than five minutes is asked for again.
+  onSettled(() => {
+    const onVisible = () => {
+      if (document.visibilityState === 'visible') refreshIfOld();
+    };
+    document.addEventListener('visibilitychange', onVisible);
+    return () => document.removeEventListener('visibilitychange', onVisible);
+  });
+  const sellerParcels = createMemo(() => checkoutSellerParcels(items(), sellerOrigins()));
   const allowUntracked = () => untrackedAllowed(eurCentsFromPkn(subtotalPkn()));
   // One service per seller parcel; the quote and the Stripe session book exactly these.
   const parcelShipping = createMemo(() => checkoutParcelShipping({
@@ -311,48 +341,6 @@ function CheckoutDesk() {
     },
   );
 
-  // Server quote for a card payment (debounced); the server re-prices every line.
-  createEffect(
-    () => {
-      if (nft() || payMethod() !== 'stripe' || !items().length || missingListing() || !addressesLoaded() || !buyerCountry()) return null;
-      purchasesPaused();
-      // Ticking the balance box re-quotes: the server prices the discount.
-      return checkoutRequestBody({
-        items: items(),
-        addressId: addressId(),
-        toCountry: buyerCountry(),
-        services: shippingServices(),
-        insurance: insured(),
-        useBalance: cartUseBalance(),
-      });
-    },
-    (body) => {
-      if (!body) {
-        setQuote(null);
-        setQuoteError('');
-        return undefined;
-      }
-      let cancelled = false;
-      const timer = setTimeout(async () => {
-        try {
-          const token = await getBearer();
-          const data = await quoteMarketplaceCheckout(body, token);
-          if (cancelled) return;
-          setQuote(() => data);
-          setQuoteError('');
-        } catch (err) {
-          if (cancelled) return;
-          setQuote(null);
-          setQuoteError(err.message || 'Shipping is not available for this route.');
-        }
-      }, 200);
-      return () => {
-        cancelled = true;
-        clearTimeout(timer);
-      };
-    },
-  );
-
   async function saveAddress(event) {
     event.preventDefault();
     setBusy(true);
@@ -479,11 +467,12 @@ function CheckoutDesk() {
         code: String(err?.body?.code || err?.code || 'checkout_failed'),
       });
       const paused = err?.body?.code === 'pkn_paused';
-      if (paused) {
-        setPknPause((current) => ({ ...(current || {}), purchases: true }));
-        // The old total carried the PKN discount: the buyer cannot pay on it,
-        // and the pause re-quotes, so the new total arrives on its own.
+      if (paused) setPknPause((current) => ({ ...(current || {}), purchases: true }));
+      // Every 4xx but a 401 asks for one new quote; a paused refusal's discounted total
+      // goes with it, another refusal keeps the quote on the page until the new one lands.
+      if (refusalAsksAgain(err)) {
         setQuote(quoteAfterCardPause({ paused, quote: quote() }));
+        askAgain();
       }
       setError(paused ? PKN_PURCHASES_PAUSED_MESSAGE : stripeSessionError(err));
       setBusy(false);
@@ -829,7 +818,12 @@ function CheckoutDesk() {
                   </button>
                 </form>
               </Show>
-              <Show when={quoteError()}><Alert>{quoteError()}</Alert></Show>
+              <Show when={quoteError()}>
+                <Alert>{quoteError()}</Alert>
+                <button class="btn ghost" type="button" onClick={() => askAgain()}>
+                  Try again
+                </button>
+              </Show>
             </DeskPanel>
           </Show>
 
