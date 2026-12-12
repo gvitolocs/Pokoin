@@ -680,4 +680,62 @@ mod tests {
             &unknown
         ));
     }
+
+    /// A handle whose session is a channel nothing reads: the browser answers
+    /// nothing, which is exactly the state a wait has to escape from.
+    fn inert_handle() -> (Cdp, mpsc::UnboundedReceiver<Command>) {
+        let (tx, rx) = mpsc::unbounded_channel();
+        (
+            Cdp {
+                tx,
+                alive: Arc::new(AtomicBool::new(true)),
+            },
+            rx,
+        )
+    }
+
+    #[tokio::test]
+    async fn a_stop_ends_the_load_wait_on_the_next_poll() {
+        // Item 10: the flag used to be read once, before a wait that could then sit
+        // out the whole load allowance on a page that never finishes. A stop costs a
+        // poll, not forty-five seconds, and no test of a pure function can say so.
+        let (cdp, _answered_nothing) = inert_handle();
+        let stop = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&stop);
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            flag.store(true, Ordering::Relaxed);
+        });
+        let started = std::time::Instant::now();
+        let error = cdp
+            .wait_for_load(Duration::from_secs(30), &stop, &LoadTarget::default())
+            .await
+            .unwrap_err();
+        let took = started.elapsed();
+        assert!(error.to_string().contains("stopped while waiting"));
+        assert!(
+            took < Duration::from_secs(2),
+            "the stop cost {took:?} of a thirty second load allowance"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_page_that_never_loads_is_lost_only_when_the_allowance_is_up() {
+        // The other half: polling for the stop must not cut the wait short, or a
+        // slow page would be called lost before it was given its time.
+        let (cdp, _answered_nothing) = inert_handle();
+        let stop = AtomicBool::new(false);
+        let started = std::time::Instant::now();
+        let error = cdp
+            .wait_for_load(Duration::from_millis(400), &stop, &LoadTarget::default())
+            .await
+            .unwrap_err();
+        let took = started.elapsed();
+        assert!(error.to_string().contains("did not load"));
+        assert!(
+            took >= Duration::from_millis(400),
+            "{took:?} is short of the allowance"
+        );
+        assert!(took < Duration::from_secs(2), "{took:?} outlasted it");
+    }
 }
