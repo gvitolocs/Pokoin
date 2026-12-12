@@ -1329,17 +1329,6 @@ export function disconnectPowerTools(token) {
   });
 }
 
-export function askPoko(bearer, message, sessionId) {
-  return getJson('/api/pokoin-assistant', {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      Authorization: `Bearer ${bearer}`,
-    },
-    body: JSON.stringify({ message: String(message || '').slice(0, 2000), sessionId: String(sessionId || '') }),
-  });
-}
-
 export function pokoConnectAction(bearer, body) {
   // Status, a fresh link code and unlink are all safe to send twice.
   return getJson('/api/poko-connect', {

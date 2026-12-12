@@ -131,7 +131,6 @@ pub const EXTERNAL_ROUTES: &[&str] = &[
     "GET /api/social-autopost/hot-card",
     "POST /api/social-autopost/hot-card",
     "POST /api/social-post-agent",
-    "POST /api/pokoin-assistant",
 ];
 
 /// The accounts router.
@@ -327,11 +326,11 @@ mod tests {
 
     #[test]
     fn every_assigned_route_is_accounted_for() {
-        // 48 account methods are mounted; nine more belong to external
+        // 48 account methods are mounted; eight more belong to external
         // photos, media, social and assistant handlers.
         assert_eq!(PORTED_ROUTES.len(), 48);
         assert_eq!(UNPORTED_ROUTES.len(), 0);
-        assert_eq!(EXTERNAL_ROUTES.len(), 9);
+        assert_eq!(EXTERNAL_ROUTES.len(), 8);
     }
 
     #[test]

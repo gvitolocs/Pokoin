@@ -1,5 +1,4 @@
-//! Assistant route crate: `/api/pokoin-assistant` (POST) and
-//! `/api/trainingai-card-classify` (POST/OPTIONS).
+//! Assistant route crate: `/api/trainingai-card-classify` (POST/OPTIONS).
 
 pub mod classify;
 pub mod context;
@@ -17,10 +16,6 @@ use pokoin_api_common::RouteState;
 pub fn routes() -> Router<RouteState> {
     use axum::extract::DefaultBodyLimit;
     Router::new()
-        .route(
-            "/api/pokoin-assistant",
-            axum::routing::any(handler::pokoin_assistant),
-        )
         .route(
             "/api/trainingai-card-classify",
             axum::routing::any(classify::trainingai_card_classify),
@@ -85,58 +80,15 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn assistant_answers_post_and_405s_others() {
-        let (status, body, _) = call(
+    async fn pokoin_assistant_is_not_a_route() {
+        let (status, _, _) = call(
             "POST",
             "/api/pokoin-assistant",
             "{}",
             Some("application/json"),
         )
         .await;
-        // Empty body: `message.length < 2` -> the Node 400.
-        assert_eq!(status, StatusCode::BAD_REQUEST);
-        assert_eq!(body, r#"{"error":"Write a message for Pokontact."}"#);
-        let (status, body, headers) = call("GET", "/api/pokoin-assistant", "", None).await;
-        assert_eq!(status, StatusCode::METHOD_NOT_ALLOWED);
-        assert_eq!(headers.get("allow").expect("allow header"), "POST");
-        assert_eq!(body, r#"{"error":"Method not allowed."}"#);
-        let (status, _, _) = call("PUT", "/api/pokoin-assistant", "", None).await;
-        assert_eq!(status, StatusCode::METHOD_NOT_ALLOWED);
-    }
-
-    #[tokio::test]
-    async fn assistant_rate_limit_returns_429_after_twenty() {
-        let ip = format!("10.9.9.{}", std::process::id());
-        let mut last = (StatusCode::OK, String::new());
-        for index in 0..25 {
-            let request = Request::builder()
-                .method("POST")
-                .uri("/api/pokoin-assistant")
-                .header("content-type", "application/json")
-                .header("x-forwarded-for", ip.as_str());
-            let response = app()
-                .oneshot(
-                    request
-                        .body(Body::from(r#"{"message":"hi"}"#))
-                        .expect("request"),
-                )
-                .await
-                .expect("response");
-            let status = response.status();
-            let bytes = axum::body::to_bytes(response.into_body(), 1 << 20)
-                .await
-                .expect("body");
-            last = (status, String::from_utf8_lossy(&bytes).into_owned());
-            if index < 20 {
-                assert_ne!(
-                    status,
-                    StatusCode::TOO_MANY_REQUESTS,
-                    "request {index} limited early"
-                );
-            }
-        }
-        assert_eq!(last.0, StatusCode::TOO_MANY_REQUESTS);
-        assert_eq!(last.1, r#"{"error":"Too many Pokontact messages."}"#);
+        assert_eq!(status, StatusCode::NOT_FOUND);
     }
 
     #[tokio::test]
