@@ -14118,3 +14118,9 @@ button.sold-graph-key.is-source:hover { color: var(--text); }
   -webkit-mask-image: linear-gradient(to right, #000 calc(100% - 16px), transparent);
   mask-image: linear-gradient(to right, #000 calc(100% - 16px), transparent);
 }
+
+/* PH-C084: the Marketplace block wraps into full rows; 12 cards always fill them. */
+.home-browse-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+@media (min-width: 721px) { .home-browse-grid { grid-template-columns: repeat(3, minmax(0, 1fr)); } }
+@media (min-width: 800px) { .home-browse-grid { grid-template-columns: repeat(4, minmax(0, 1fr)); } }
+@media (min-width: 1200px) { .home-browse-grid { grid-template-columns: repeat(6, minmax(0, 1fr)); } }
