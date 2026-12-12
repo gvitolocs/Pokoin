@@ -27,7 +27,7 @@
 //! answer that is not `on`; then every game of `INGEST_GAMES` that the environment resolves a
 //! url for is opened the same way, one after the other and closed again, and an answer that is
 //! not `on` refuses the run too. A game database that cannot be opened does not refuse: it has
-//! no session to write through, and the rule counts the days it owes as held back.
+//! no session to read through, and the rule counts the days it owes as held back.
 //!
 //! Nothing it prints names a seller: no uid, no document path, no card, no amount, no date.
 //! A document's name is cut down to the seller's id to read their card book and goes no
@@ -674,17 +674,17 @@ fn marketplace_url() -> Option<String> {
 }
 
 /// One database's answer to the read-only question: the setting is there, the setting is not
-/// there, or the database did not answer at all.
+/// there, or the database could not be reached at all.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Answer {
     ReadOnly,
     NotReadOnly,
-    NoAnswer,
+    Unreachable,
 }
 
 /// The decision over the probe's answers, and nothing else: the marketplace session must be
 /// read-only, and so must every game session that could be opened. A game database that cannot
-/// be opened does not refuse the run — it has no session to write through, and the rule counts
+/// be opened does not refuse the run — it has no session to read through, and the rule counts
 /// the days it owes as held back.
 fn sessions_are_read_only(marketplace: Answer, games: &[Answer]) -> bool {
     marketplace == Answer::ReadOnly && !games.contains(&Answer::NotReadOnly)
@@ -708,7 +708,7 @@ fn game_urls(state: &DomainState) -> Vec<String> {
 /// stays a pure function; the error text of a url that carries a password is never let through.
 async fn session_answer(url: &str) -> Answer {
     let Ok(pool) = pokoin_db::satellite_pool(url) else {
-        return Answer::NoAnswer;
+        return Answer::Unreachable;
     };
     let answered = sqlx::query_scalar::<_, String>("show default_transaction_read_only")
         .fetch_one(&pool)
@@ -717,7 +717,7 @@ async fn session_answer(url: &str) -> Answer {
     match answered {
         Ok(value) if value.trim() == "on" => Answer::ReadOnly,
         Ok(_) => Answer::NotReadOnly,
-        Err(_) => Answer::NoAnswer,
+        Err(_) => Answer::Unreachable,
     }
 }
 
@@ -776,7 +776,7 @@ pub(super) async fn run(options: &Options) -> Result<()> {
     }
 }
 
-/// The job itself, in the order it refuses: the options, then the two environment values,
+/// The job itself, in the order it refuses: the options, then the three environment values,
 /// then the connections, then the walk.
 async fn start(options: &Options) -> Result<()> {
     let limit = limit_of(options)?;
@@ -1209,7 +1209,7 @@ mod tests {
     /// be opened is not a refusal — the rule holds the days it owes back.
     #[test]
     fn the_decision_over_the_probes_answers_is_the_one_the_run_follows() {
-        use Answer::{NoAnswer, NotReadOnly, ReadOnly};
+        use Answer::{NotReadOnly, ReadOnly, Unreachable};
         assert!(
             sessions_are_read_only(ReadOnly, &[]),
             "the marketplace alone"
@@ -1219,7 +1219,7 @@ mod tests {
             "and every game read-only beside it"
         );
         assert!(
-            sessions_are_read_only(ReadOnly, &[ReadOnly, NoAnswer]),
+            sessions_are_read_only(ReadOnly, &[ReadOnly, Unreachable]),
             "a game database that cannot be opened is not a refusal"
         );
         assert!(
@@ -1227,11 +1227,11 @@ mod tests {
             "the marketplace itself"
         );
         assert!(
-            !sessions_are_read_only(NoAnswer, &[]),
+            !sessions_are_read_only(Unreachable, &[]),
             "a marketplace that did not answer"
         );
         assert!(
-            !sessions_are_read_only(NotReadOnly, &[NoAnswer]),
+            !sessions_are_read_only(NotReadOnly, &[Unreachable]),
             "a marketplace that answered nothing refuses whatever the games say"
         );
         assert!(
@@ -1239,7 +1239,7 @@ mod tests {
             "one game that is not read-only refuses the run"
         );
         assert!(
-            !sessions_are_read_only(ReadOnly, &[NoAnswer, NotReadOnly]),
+            !sessions_are_read_only(ReadOnly, &[Unreachable, NotReadOnly]),
             "and it refuses whichever order that answer comes in"
         );
     }

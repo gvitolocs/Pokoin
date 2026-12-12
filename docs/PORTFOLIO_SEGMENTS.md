@@ -245,21 +245,19 @@ stores, while a missing line is no invitation to add every game there is.
 **Once, on the frozen map, before the series is built.**
 `add_other_games_to_frozen_days` runs in `compute_history_series`, which `recompute_series` and
 the job both call, between `frozen_card_days` and `build_daily_series_with_segments`, over those
-candidates only, **game by game**: a
-day gains `value_holdings_on(that game's holdings, book, day)` for each game it is owed —
-each value added to `cardsValuePkn` with the same rounding the series uses, each quantity
-added to `cardsPriced`. It is per game and not one flat list because the verdict names
-exactly the games each day is owed — every one of them when the day's total cannot explain
-its valued lines, the nought ones alone otherwise — and a day's own total still cannot say
-which games to add by itself: that is how a degraded read's nought became permanent.
-`cardsHeld` and `cardsMove` stay exactly as stored: the holdings query has no game filter, so
-the day already counted those rows as held while pricing none of them, and a card that has
-since sold was still held on a day it is being valued for. `totalPkn` is derived from the
-raised value as always. A day nothing was added to is left byte-for-byte as it was
-stored. A day whose stored `cardsHeld` did not count the other games can come out with
-a priced count above it: the written row carries the sum, and the *next* read trims that
-count back at `cardsHeld` the way `compact_day` always trims it — the count is what gets
-capped, the value is not.
+candidates only, **game by game**: a day gains `value_holdings_on(that game's holdings, book,
+day)` for each game it is owed — each value added to `cardsValuePkn` with the same rounding the
+series uses, each quantity added to `cardsPriced`. It is per game and not one flat list because
+the verdict names exactly the games each day is owed — every one of them when the day's total
+cannot explain its valued lines, the nought ones alone otherwise — and a day's own total still
+cannot say which games to add by itself: that is how a degraded read's nought became permanent.
+`cardsHeld` and `cardsMove` stay exactly as stored: the holdings query has no game filter, so the
+day already counted those rows as held while pricing none of them, and a card that has since sold
+was still held on a day it is being valued for. `totalPkn` is derived from the raised value as
+always. A day nothing was added to is left byte-for-byte as it was stored. A day whose stored
+`cardsHeld` did not count the other games can come out with a priced count above it: the written
+row carries the sum, and the *next* read trims that count back at `cardsHeld` the way
+`compact_day` always trims it — the count is what gets capped, the value is not.
 
 **A recompute that cannot finish the backfill leaves the evidence alone**
 (`Backfill::keep`, `keep_stored_days`, `stored_segments_revision`). Two histories
