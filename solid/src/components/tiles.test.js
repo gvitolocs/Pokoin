@@ -215,12 +215,13 @@ test('PH-C051: a single-card grid tile becomes a stock quote (ask / bid / trend)
   assert.match(tile, /aria-label=\{trendName\(\)\.label\}/);
   assert.match(tile, /title=\{trendName\(\)\.title\}/);
   assert.doesNotMatch(tile, /over the last week/);
-  // The facet the chip measured is painted after the figure, not only in the
-  // tooltip: a pooled figure must never read as a near-mint one.
+  // PH-C083: the chip paints the figure and stops there — what it measured is
+  // carried by the accessible name and the title, never as a word on the tile.
   assert.match(
     tile,
-    /<span class="quote-trend-value">\{`\$\{Math\.abs\(trend\(\)\.pct\)\}%`\}<\/span>\s*<span class="quote-trend-facet">\{trend\(\)\.label\}<\/span>/,
+    /<span class="quote-trend-value">\{`\$\{Math\.abs\(trend\(\)\.pct\)\}%`\}<\/span>\s*<\/span>/,
   );
+  assert.doesNotMatch(tile, /quote-trend-facet/, 'the facet label is not rendered on the tile');
 
   // The bar is a ROW OF CONTROLS at the bottom inset, never a full-width strip.
   assert.match(css, /\.tile-quote \.quote-bar \{[^}]*position: absolute;[^}]*bottom: 0/);
