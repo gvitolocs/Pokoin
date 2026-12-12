@@ -282,33 +282,46 @@ pub async fn main(args: Vec<String>) -> ExitCode {
 /// Item 14: what the walk knows, from the files alone, as json on stdout. The
 /// browser is not touched: this is a question about state, not about TCGplayer.
 fn status(config: &Config) -> ExitCode {
-    let at = Utc::now();
-    let (list, changed) = match state::read_list(&config.list) {
-        Ok(read) => read,
-        Err(error) => {
-            eprintln!("walk: the list file: {error}");
-            return ExitCode::from(EXIT_ARGS);
-        }
-    };
-    let (queue, _) = state::load_queue(&config.state_dir.join("queue.json"));
-    let (mut guard, _) = state::load_guard(&config.state_dir.join("guard.json"));
-    guard.roll_day(at);
-    let raw = state::newest_raw(&config.raw_dir);
-    let value = state::status_json(
-        &list.products,
-        &queue,
-        &guard,
-        config.daily_cap,
-        config.cycle_days,
-        at,
-        changed,
-        raw.as_ref().map(|(name, lines)| (name.as_str(), *lines)),
-    );
+    let (value, reason) = status_answer(config, Utc::now());
+    if let Some(reason) = reason {
+        eprintln!("walk: {reason}");
+    }
     println!(
         "{}",
         serde_json::to_string(&value).unwrap_or_else(|_| "{}".to_string())
     );
     ExitCode::SUCCESS
+}
+
+/// What `--status` prints, and what it has to say about it on stderr. A file that
+/// cannot be read is a note, never a refusal to answer: the four files are one
+/// picture, and the half that is readable is the half a person is asking about.
+fn status_answer(config: &Config, at: Time) -> (Value, Option<String>) {
+    let (list, changed, reason) = match state::read_list(&config.list) {
+        Ok((list, changed)) => (list, changed, None),
+        Err(error) => (
+            state::List::default(),
+            at,
+            Some(format!("the list file: {error}")),
+        ),
+    };
+    let (queue, _) = state::load_queue(&config.state_dir.join("queue.json"));
+    let (mut guard, _) = state::load_guard(&config.state_dir.join("guard.json"));
+    guard.roll_day(at);
+    let raw = state::newest_raw(&config.raw_dir);
+    (
+        state::status_json(
+            &list.products,
+            &queue,
+            &guard,
+            config.daily_cap,
+            config.cycle_days,
+            at,
+            changed,
+            raw.as_ref().map(|(name, lines)| (name.as_str(), *lines)),
+        ),
+        reason,
+    )
 }
 
 /// Whether the browser is someone else's at the moment, and why.
@@ -842,6 +855,7 @@ async fn terminated() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
 
     fn nothing(_: &str) -> Option<String> {
         None
@@ -1246,6 +1260,81 @@ mod tests {
         )
         .expect("the collector wrote its file again");
         assert!(matches!(busy(&config, &mut share, &stop).await, Busy::Free));
+    }
+
+    #[test]
+    fn a_status_report_survives_a_list_it_cannot_read() {
+        // Item 15: the watchlist is one of four files the report is built from, and
+        // losing one of them is said rather than answered with a failure to print:
+        // the guard, the queue and the raw day are what a person is asking about.
+        let dir = scratch("status");
+        let _cleanup = Scratch(dir.clone());
+        let state_dir = dir.join("state");
+        let raw_dir = dir.join("raw");
+        std::fs::create_dir_all(&state_dir).expect("a state directory");
+        std::fs::create_dir_all(&raw_dir).expect("a raw directory");
+        state::save_guard(
+            &state_dir.join("guard.json"),
+            &state::Guard {
+                day: "2026-12-08".to_string(),
+                used: 7,
+                halt_since: Some("2026-12-08T09:00:00Z".to_string()),
+                halt_kind: Some(state::STATUS_CHECK_PAGE.to_string()),
+                ..state::Guard::default()
+            },
+        )
+        .expect("a guard file");
+        std::fs::write(
+            raw_dir.join("2026-12-08.jsonl"),
+            "{\"productId\":1}\n{\"productId\":2}\n",
+        )
+        .expect("a raw day");
+        let at = state::parse_time("2026-12-08T10:00:00Z").expect("a test clock");
+        let missing = dir.join("no-such-list.jsonl");
+        let config = status_config(&missing, &state_dir, &raw_dir);
+        let (value, reason) = status_answer(&config, at);
+        assert_eq!(value["products"], json!(0));
+        assert_eq!(value["due"], json!(0));
+        assert_eq!(value["nextProduct"], Value::Null);
+        assert_eq!(value["usedToday"], json!(7));
+        assert_eq!(value["day"], json!("2026-12-08"));
+        assert_eq!(value["halt"]["kind"], json!(state::STATUS_CHECK_PAGE));
+        assert_eq!(value["rawFile"], json!("2026-12-08.jsonl"));
+        assert_eq!(value["rawLines"], json!(2));
+        let reason = reason.expect("an unreadable list is said out loud");
+        assert!(reason.contains("the list file"), "{reason}");
+        assert!(reason.contains("no-such-list.jsonl"), "{reason}");
+        // It is the same report, key for key, with a list that can be read.
+        let listed = dir.join("list.jsonl");
+        std::fs::write(&listed, "{\"productId\":1,\"reason\":\"listed\"}\n").expect("a list");
+        let (answered, reason) = status_answer(&status_config(&listed, &state_dir, &raw_dir), at);
+        assert!(reason.is_none(), "{reason:?}");
+        assert_eq!(answered["products"], json!(1));
+        let unreadable = value.as_object().expect("an object");
+        let kept: Vec<&String> = answered
+            .as_object()
+            .expect("an object")
+            .keys()
+            .filter(|key| !unreadable.contains_key(key.as_str()))
+            .collect();
+        assert!(kept.is_empty(), "the unreadable list lost {kept:?}");
+        assert_eq!(status(&config), ExitCode::SUCCESS);
+    }
+
+    fn status_config(list: &Path, state_dir: &Path, raw_dir: &Path) -> Config {
+        Config::parse(
+            words(&[
+                "--status",
+                "--list",
+                &list.to_string_lossy(),
+                "--state-dir",
+                &state_dir.to_string_lossy(),
+                "--raw-dir",
+                &raw_dir.to_string_lossy(),
+            ]),
+            &nothing,
+        )
+        .expect("a status report needs no browser and no flag beyond these")
     }
 
     /// A scratch directory of its own, so tests running side by side cannot see
