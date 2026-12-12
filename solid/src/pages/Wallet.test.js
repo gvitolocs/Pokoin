@@ -76,3 +76,82 @@ test('a request id is spent only once its request answered', () => {
     );
   }
 });
+
+// The top-up press handler's own body: the slice ends at the element's end,
+// so another sheet's code cannot cover a missing guard here.
+function topUpHandler() {
+  const opener = 'onTopUp={';
+  const opened = src.indexOf(opener);
+  assert.ok(opened >= 0, `${opener} is not in the page`);
+  const after = src.slice(opened + opener.length);
+  const elementEnd = after.indexOf('/>');
+  return after.slice(0, elementEnd > 0 ? elementEnd : after.length);
+}
+
+test('the top-up sheet shows the pause message instead of the form', () => {
+  assert.match(src, /\n  fetchSellerSettings,\n/);
+  assert.match(
+    src,
+    /import \{ pknPauseOf, PKN_TOP_UPS_PAUSED_MESSAGE \} from '@market\/pkn-pause\.js';/,
+  );
+  assert.match(src, /const \[pknPause, setPknPause\] = createSignal\(undefined\);/);
+  assert.match(src, /const topUpsPaused = \(\) => pknPause\(\)\?\.topUps === true;/);
+  // One question per page load, once signed in; a failed question behaves as
+  // if open — the API refuses the send anyway.
+  assert.match(src, /if \(pknPause\(\) !== undefined \|\| !signedIn\(\)\) return undefined;/);
+  assert.match(src, /\.catch\(\(\) => \{ if \(!cancelled\) setPknPause\(null\); \}\);/);
+  // The sheet shows the message in the form's place, and nowhere else.
+  assert.match(src, /topUpsPaused=\{topUpsPaused\(\)\}/);
+  assert.match(src, /<Show\s+when=\{props\.topUpsPaused\}\s+fallback=/);
+  assert.match(src, /<p class="wallet-sheet-note">\{PKN_TOP_UPS_PAUSED_MESSAGE\}<\/p>/);
+  assert.equal((src.match(/\{PKN_TOP_UPS_PAUSED_MESSAGE\}/g) || []).length, 1);
+});
+
+test('the page asks the API right before sendPkn and sends only when open', () => {
+  const handler = topUpHandler();
+  const asked = handler.indexOf('await topUpsOpen()');
+  const sent = handler.indexOf('await sendPkn(');
+  assert.ok(asked >= 0, 'the handler does not ask the API');
+  assert.ok(sent >= 0, 'the handler does not send PKN');
+  assert.ok(asked < sent, 'the wallet opens before the answer');
+  // Paused and no answer both stop before the wallet: neither calls sendPkn.
+  const pausedStop = handler.indexOf('if (!open) throw new Error(PKN_TOP_UPS_PAUSED_MESSAGE);');
+  const uncheckedStop = handler.indexOf(
+    'if (open === null) throw new Error(TOP_UP_UNCHECKED_MESSAGE);',
+  );
+  assert.ok(pausedStop >= 0 && pausedStop < sent, 'a paused answer still opens the wallet');
+  assert.ok(uncheckedStop >= 0 && uncheckedStop < sent, 'no answer still opens the wallet');
+  // The question answers null when it fails and true only for an open answer.
+  assert.match(
+    src,
+    /async function topUpsOpen\(\) \{[\s\S]*?return !pknPauseOf\(data\)\.topUps;[\s\S]*?catch \(_\) \{\s*return null;\s*\}/,
+  );
+});
+
+test('a top-up that could not be checked sends nothing and says so', () => {
+  assert.equal(
+    src.match(/const TOP_UP_UNCHECKED_MESSAGE =\n {2}"([^"]+)";/)?.[1],
+    "Couldn't check whether top-ups are open. Nothing was sent. Please try again.",
+  );
+  assert.match(
+    topUpHandler(),
+    /if \(open === null\) throw new Error\(TOP_UP_UNCHECKED_MESSAGE\);/,
+  );
+});
+
+test('a refusal after the PKN were sent shows the transaction id to keep', () => {
+  assert.equal(
+    src.match(/const TOP_UP_SENT_MESSAGE =\n {2}'([^']+)';/)?.[1],
+    'Your PKN were sent. Keep this transaction id so they can be credited later:',
+  );
+  const handler = topUpHandler();
+  assert.match(handler, /if \(err\?\.body\?\.code === 'pkn_top_ups_paused'\) \{/);
+  assert.match(handler, /setSentTopUpHash\(hash\);/);
+  assert.match(src, /const \[sentTopUpHash, setSentTopUpHash\] = createSignal\(''\);/);
+  // The sentence stands once, with the id and its copy button.
+  assert.equal((src.match(/\{TOP_UP_SENT_MESSAGE\}/g) || []).length, 1);
+  assert.match(
+    src,
+    /<Show when=\{sentTopUpHash\(\)\}>\n {10}<p class="wallet-error">\{TOP_UP_SENT_MESSAGE\}<\/p>\n {10}<CopyRow label="Transaction id" value=\{sentTopUpHash\(\)\} \/>\n {8}<\/Show>/,
+  );
+});

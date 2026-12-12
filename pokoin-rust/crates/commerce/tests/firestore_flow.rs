@@ -5537,3 +5537,276 @@ async fn the_seller_settings_answer_carries_the_pause_switches() {
         assert_eq!(body["pknPaused"], expected, "{body}");
     }
 }
+
+// ---------------------------------------------------------------------------
+// PKN top-ups paused (PKN_TOP_UPS)
+// ---------------------------------------------------------------------------
+
+/// The linked wallet that funds a top-up, the treasury wallet it funds, and
+/// the funding transaction id a refused top-up leaves untouched.
+const TOP_UP_LINKED: &str = "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+const TOP_UP_TREASURY: &str = "0xbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+const TOP_UP_HASH: &str = "0xcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd";
+
+/// The Pokoin chain stand-in for top-ups: `eth_getTransactionByHash` and
+/// `eth_getTransactionReceipt` answer with the funding transaction `tx` and a
+/// successful receipt, and every method call is recorded so a refusal can
+/// prove no chain call was made.
+async fn start_mock_top_up_rpc(tx: Value) -> (String, Arc<Mutex<Vec<String>>>) {
+    #[derive(Clone)]
+    struct MockTopUpRpc {
+        calls: Arc<Mutex<Vec<String>>>,
+        tx: Value,
+    }
+
+    async fn mock_top_up_rpc(
+        State(rpc): State<MockTopUpRpc>,
+        Json(request): Json<Value>,
+    ) -> Json<Value> {
+        let method = request
+            .get("method")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string();
+        rpc.calls.lock().unwrap().push(method.clone());
+        let answered = match method.as_str() {
+            "eth_getTransactionByHash" => Some(rpc.tx.clone()),
+            "eth_getTransactionReceipt" => Some(json!({
+                "status": "0x1",
+                "blockNumber": "0x10",
+                "logs": [],
+            })),
+            _ => None,
+        };
+        let Some(result) = answered else {
+            return Json(json!({
+                "jsonrpc": "2.0",
+                "id": request.get("id").cloned().unwrap_or(json!(1)),
+                "error": { "code": -32601, "message": method },
+            }));
+        };
+        Json(json!({
+            "jsonrpc": "2.0",
+            "id": request.get("id").cloned().unwrap_or(json!(1)),
+            "result": result,
+        }))
+    }
+
+    let rpc = MockTopUpRpc {
+        calls: Arc::new(Mutex::new(Vec::new())),
+        tx,
+    };
+    let calls = rpc.calls.clone();
+    let app = Router::new()
+        .route("/", post(mock_top_up_rpc))
+        .with_state(rpc);
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let address = listener.local_addr().expect("addr");
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    (format!("http://{address}"), calls)
+}
+
+/// The funding transaction the chain stand-in answers with: 500 PKN from the
+/// linked wallet to the treasury wallet.
+fn top_up_transaction() -> Value {
+    let value = format!("0x{:x}", 500u128 * 10u128.pow(18));
+    json!({
+        "from": TOP_UP_LINKED,
+        "to": TOP_UP_TREASURY,
+        "value": value,
+        "chainId": "0x38",
+    })
+}
+
+/// The same mock Firestore under a second API state with a chosen config: a
+/// flip of a switch is a restart, not a new build, so the store the first
+/// state left untouched is still there for the second.
+async fn state_on(firestore: &FirestoreClient, config: CommerceConfig) -> DomainState {
+    let pool = sqlx::postgres::PgPoolOptions::new()
+        .acquire_timeout(std::time::Duration::from_millis(200))
+        .connect_lazy("postgres://127.0.0.1:1/none")
+        .expect("lazy pool");
+    DomainState::with_pools(
+        config,
+        pool.clone(),
+        pool,
+        None,
+        Arc::new(AnyToken),
+        Some(firestore.clone()),
+    )
+    .with_clock(Arc::new(FixedClock(1_700_000_000_000)))
+}
+
+/// The linked wallet of the harness user, so a top-up that is not refused
+/// reaches the chain instead of the wallet check.
+async fn seed_top_up_wallet(firestore: &FirestoreClient) {
+    firestore
+        .create_document(
+            "wallet_addresses",
+            TOP_UP_LINKED,
+            &json!({ "uid": "buyer-1" }),
+        )
+        .await
+        .expect("wallet_addresses");
+}
+
+#[tokio::test]
+async fn a_paused_pkn_top_up_is_refused_before_anything_is_written() {
+    let (rpc_url, rpc_calls) = start_mock_top_up_rpc(top_up_transaction()).await;
+    let (state, firestore, mock) = state_harness_with_store(|config| {
+        config.pkn_top_ups = PknSwitch::Paused;
+        config.pokoin_rpc_url = rpc_url;
+        config.pokoin_bank_address = TOP_UP_TREASURY.into();
+    })
+    .await;
+    seed_top_up_wallet(&firestore).await;
+    let before = store_snapshot(&mock);
+    let app = pokoin_commerce::router(state);
+    // Both forms: the transaction id and the reconcile of recent transfers.
+    for payload in [
+        json!({ "amountPkn": 500, "fundingTxHash": TOP_UP_HASH }),
+        json!({ "reconcileRecent": true, "amountPkn": 500 }),
+    ] {
+        let (status, body) = call(&app, "POST", "/api/top-up-account-balance", Some(payload)).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+        assert_eq!(body["code"], json!("pkn_top_ups_paused"), "{body}");
+        assert_eq!(
+            body["error"],
+            json!("PKN top-ups are paused for a short time. Please don't send PKN now. If you already sent some, keep the transaction id. Your balance is unchanged."),
+            "{body}"
+        );
+    }
+    // Nothing written and no chain call: no deposit claim, no mint, no balance
+    // move, and the stand-in chain was never asked.
+    assert_eq!(store_snapshot(&mock), before);
+    assert!(rpc_calls.lock().unwrap().is_empty());
+    let balance = store::balance(&firestore, "buyer-1").await.unwrap();
+    assert_eq!(balance.available_pkn, 0);
+    assert_eq!(balance.locked_pkn, 0);
+}
+
+#[tokio::test]
+async fn a_refused_top_up_transaction_id_credits_once_when_the_switch_opens_again() {
+    let (rpc_url, rpc_calls) = start_mock_top_up_rpc(top_up_transaction()).await;
+    let (paused_state, firestore, _mock) = state_harness_with_store(|config| {
+        config.pkn_top_ups = PknSwitch::Paused;
+        config.pokoin_rpc_url = rpc_url.clone();
+        config.pokoin_bank_address = TOP_UP_TREASURY.into();
+    })
+    .await;
+    seed_top_up_wallet(&firestore).await;
+    let mut config = paused_state.config().clone();
+    config.pkn_top_ups = PknSwitch::Open;
+    let open_state = state_on(&firestore, config).await;
+    let paused_app = pokoin_commerce::router(paused_state);
+    let open_app = pokoin_commerce::router(open_state);
+    let payload = json!({ "amountPkn": 500, "fundingTxHash": TOP_UP_HASH });
+    // Refused while paused, and the refusal reached no chain call.
+    let (status, body) = call(
+        &paused_app,
+        "POST",
+        "/api/top-up-account-balance",
+        Some(payload.clone()),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["code"], json!("pkn_top_ups_paused"), "{body}");
+    assert!(rpc_calls.lock().unwrap().is_empty());
+    // The refused transaction id is used normally once the switch is open:
+    // credited once, from the same store the refusal left untouched.
+    let (status, body) = call(
+        &open_app,
+        "POST",
+        "/api/top-up-account-balance",
+        Some(payload.clone()),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["credited"], json!(true), "{body}");
+    assert_eq!(body["amountPkn"], json!(500), "{body}");
+    assert_eq!(body["txHash"], json!(TOP_UP_HASH), "{body}");
+    assert_eq!(available_pkn(&firestore, "buyer-1").await, 500);
+    // Once: the same id again credits nothing.
+    let (status, body) = call(
+        &open_app,
+        "POST",
+        "/api/top-up-account-balance",
+        Some(payload),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["credited"], json!(false), "{body}");
+    assert_eq!(available_pkn(&firestore, "buyer-1").await, 500);
+    let deposit = firestore
+        .get_document(
+            &firestore
+                .document_path(store::NATIVE_DEPOSITS, TOP_UP_HASH)
+                .unwrap(),
+        )
+        .await
+        .unwrap()
+        .expect("deposit");
+    assert_eq!(deposit["status"], json!("credited"));
+    assert_eq!(deposit["amountPkn"], json!(500));
+    // The chain stand-in was asked only by the open states: two verifications
+    // for the two accepted calls.
+    assert_eq!(method_calls(&rpc_calls, "eth_getTransactionByHash"), 2);
+}
+
+#[tokio::test]
+async fn a_transfer_between_users_still_works_while_top_ups_are_paused() {
+    let (app, firestore, _mock) = harness_with_store(|config| {
+        config.pkn_top_ups = PknSwitch::Paused;
+    })
+    .await;
+    firestore
+        .create_document("usernames", "bob", &json!({ "uid": "bob-1" }))
+        .await
+        .expect("usernames");
+    firestore
+        .create_document(
+            "users",
+            "bob-1",
+            &json!({ "username": "bob", "email": "bob@wallet.pokoin.local" }),
+        )
+        .await
+        .expect("users");
+    firestore
+        .create_document(
+            "users",
+            "buyer-1",
+            &json!({
+                "username": "alice",
+                "email": "buyer@wallet.pokoin.local",
+                "shipFromCountry": "IT",
+            }),
+        )
+        .await
+        .expect("users/buyer-1");
+    store::apply(
+        &firestore,
+        &LedgerOp::mint("buyer-1", 1_000, "account_top_up"),
+    )
+    .await
+    .unwrap();
+    let (status, body) = call(
+        &app,
+        "POST",
+        TRANSFER_ROUTE,
+        Some(transfer_body("bob", 250, Some(ONE_REQUEST))),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(available_pkn(&firestore, "buyer-1").await, 750);
+    assert_eq!(available_pkn(&firestore, "bob-1").await, 250);
+    // The settings answer says only top-ups are paused.
+    let (status, body) = call(&app, "GET", "/api/marketplace-seller-settings", None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        body["pknPaused"],
+        json!({ "purchases": false, "payouts": false, "topUps": true }),
+        "{body}"
+    );
+}
