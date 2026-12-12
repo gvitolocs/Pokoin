@@ -145,8 +145,10 @@ test('a refusal after the PKN were sent shows the transaction id to keep', () =>
     'Your PKN were sent. Keep this transaction id so they can be credited later:',
   );
   const handler = topUpHandler();
-  assert.match(handler, /if \(err\?\.body\?\.code === 'pkn_top_ups_paused'\) \{/);
-  assert.match(handler, /setSentTopUpHash\(hash\);/);
+  // The refusal goes through the flow helper: the pause message stands beside
+  // the id, and the id is written only from a newer one.
+  assert.match(handler, /const message = topUpRefusalMessage\(err\);/);
+  assert.match(handler, /setSentTopUpHash\(topUpIdShown\(\{ shown: sentTopUpHash\(\), sent: hash \}\)\);/);
   assert.match(src, /const \[sentTopUpHash, setSentTopUpHash\] = createSignal\(''\);/);
   // The sentence stands once, with the id and its copy button.
   assert.equal((src.match(/\{TOP_UP_SENT_MESSAGE\}/g) || []).length, 1);

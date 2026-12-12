@@ -1,6 +1,7 @@
 import { createEffect, createMemo, createSignal, For, Match, onSettled, Show, Switch, untrack } from 'solid-js';
 import { useLocation } from '@solidjs/router';
 import { useGameNavigate } from '../lib/game-navigate.js';
+import { topUpIdShown, topUpRefusalMessage } from '../lib/pkn-pause-flow.js';
 import {
   ensureUsername,
   fetchSellerSettings,
@@ -1165,7 +1166,6 @@ export default function Wallet() {
               // The page asks the API right before the wallet opens: PKN are
               // sent only when this answer says top-ups are open. A question
               // that never got its answer sends nothing either.
-              setSentTopUpHash('');
               const open = await topUpsOpen();
               if (open === null) throw new Error(TOP_UP_UNCHECKED_MESSAGE);
               if (!open) throw new Error(PKN_TOP_UPS_PAUSED_MESSAGE);
@@ -1175,10 +1175,13 @@ export default function Wallet() {
                 await topUpAccountBalance({ amountPkn: Math.round(Number(amount)), fundingTxHash: hash }, token);
               } catch (err) {
                 // The API refused after the PKN were sent: the transaction id
-                // stays the buyer's to keep, so they can be credited later.
-                if (err?.body?.code === 'pkn_top_ups_paused') {
-                  setSentTopUpHash(hash);
-                  return;
+                // stays the buyer's to keep, so they can be credited later. The
+                // refusal is thrown, so `run` puts the pause message on the page
+                // beside the id rather than dropping the id to show it.
+                const message = topUpRefusalMessage(err);
+                if (message) {
+                  setSentTopUpHash(topUpIdShown({ shown: sentTopUpHash(), sent: hash }));
+                  throw new Error(message);
                 }
                 throw err;
               }

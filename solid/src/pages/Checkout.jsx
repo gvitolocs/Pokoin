@@ -1,6 +1,7 @@
 import { createEffect, createMemo, createSignal, For, Match, onSettled, Show, Switch, untrack } from 'solid-js';
 import { useLocation, useSearchParams } from '@solidjs/router';
 import { useGameNavigate } from '../lib/game-navigate.js';
+import { digitalOnly, quoteAfterCardPause } from '../lib/pkn-pause-flow.js';
 import {
   cancelEurOrder,
   createMarketplaceOrder,
@@ -131,7 +132,9 @@ function CheckoutDesk() {
   const [pknPause, setPknPause] = createSignal(undefined);
   const purchasesPaused = () => pknPause()?.purchases === true;
 
-  const nft = () => nftOnly() && cartCanNftOnly();
+  // While purchases are paused the order is never digital-only, whatever the
+  // tick holds, so shipping, fees and totals follow a mailed order again.
+  const nft = () => digitalOnly({ nftOnly: nftOnly(), cartCanNftOnly: cartCanNftOnly(), purchasesPaused: purchasesPaused() });
   const buyerCountry = () => String(selectedAddressCountry(addresses(), addressId()) || draft().countryCode || 'DK').toUpperCase();
   const sellerParcels = createMemo(() => checkoutSellerParcels(items(), quote()?.sellerOrigins || {}));
   const allowUntracked = () => untrackedAllowed(eurCentsFromPkn(subtotalPkn()));
@@ -478,6 +481,9 @@ function CheckoutDesk() {
       const paused = err?.body?.code === 'pkn_paused';
       if (paused) {
         setPknPause((current) => ({ ...(current || {}), purchases: true }));
+        // The old total carried the PKN discount: the buyer cannot pay on it,
+        // and the pause re-quotes, so the new total arrives on its own.
+        setQuote(quoteAfterCardPause({ paused, quote: quote() }));
       }
       setError(paused ? PKN_PURCHASES_PAUSED_MESSAGE : stripeSessionError(err));
       setBusy(false);
