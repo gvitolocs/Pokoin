@@ -26,7 +26,7 @@ test('a pause question that failed leaves the buy page as it is', () => {
 
 test('the buy page shows the note above the packages', () => {
   assert.match(buy, /<Show when=\{buyPauseNotice\(pknPause\(\)\)\}>/);
-  assert.match(buy, /<p class="desk-ok">\{buyPauseNotice\(pknPause\(\)\)\}<\/p>/);
+  assert.match(buy, /<p class="ct-token-hint is-warn">\{buyPauseNotice\(pknPause\(\)\)\}<\/p>/);
   const noteAt = buy.indexOf('<Show when={buyPauseNotice(pknPause())}>');
   const gridAt = buy.indexOf('<div class="pkg-grid">');
   assert.ok(noteAt > 0);

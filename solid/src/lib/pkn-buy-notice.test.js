@@ -5,11 +5,11 @@ import { buyPauseNotice } from './pkn-buy-notice.js';
 
 // The three sentences of the notice and the empty string, word for word.
 const bothPaused =
-  "At the moment PKN can't be used to pay for orders or be withdrawn. You can still buy PKN; it stays on your balance.";
+  "At the moment PKN can't be used to pay for orders or be withdrawn. You can still buy PKN by card; it stays on your balance.";
 const purchasesPaused =
-  "At the moment PKN can't be used to pay for orders. You can still buy PKN; it stays on your balance.";
+  "At the moment PKN can't be used to pay for orders. You can still buy PKN by card; it stays on your balance.";
 const payoutsPaused =
-  "At the moment PKN can't be withdrawn. You can still buy PKN; it stays on your balance.";
+  "At the moment PKN can't be withdrawn. You can still buy PKN by card; it stays on your balance.";
 
 test('paying with PKN and withdrawing PKN both paused is one sentence', () => {
   assert.equal(buyPauseNotice({ purchases: true, payouts: true, topUps: false }), bothPaused);

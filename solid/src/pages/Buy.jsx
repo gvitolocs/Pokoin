@@ -142,7 +142,7 @@ export default function Buy() {
         )}
       >
         <Show when={buyPauseNotice(pknPause())}>
-          <p class="desk-ok">{buyPauseNotice(pknPause())}</p>
+          <p class="ct-token-hint is-warn">{buyPauseNotice(pknPause())}</p>
         </Show>
         <div class="pkg-grid">
           <For each={PKN_PACKAGES}>
