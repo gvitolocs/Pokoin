@@ -1,4 +1,4 @@
-// The three PKN pause switches (AU-C020). The messages stand word for word as
+// The four PKN pause switches (AU-C020). The messages stand word for word as
 // the API's refusal messages; the parity test in pokoin-rust counts them here.
 
 export const PKN_PURCHASES_PAUSED_MESSAGE =
@@ -15,6 +15,10 @@ export const PKN_TOP_UPS_PAUSED_MESSAGE =
 export const PKN_CRYPTO_PURCHASE_PAUSED_MESSAGE =
   "Buying PKN with crypto is paused at the moment. Please don't send anything now. If you already did, keep the transaction id. Your balance is unchanged.";
 
+// Buying PKN by card is its own switch: the three above say nothing about it.
+export const PKN_CARD_SALES_PAUSED_MESSAGE =
+  "Buying PKN is paused at the moment. Your balance is unchanged. If you've just paid, your PKN will still be added.";
+
 // GET /api/marketplace-seller-settings carries pknPaused; a missing field
 // means an older API where nothing is paused.
 export function pknPauseOf(data) {
@@ -23,5 +27,6 @@ export function pknPauseOf(data) {
     purchases: paused?.purchases === true,
     payouts: paused?.payouts === true,
     topUps: paused?.topUps === true,
+    cardSales: paused?.cardSales === true,
   };
 }

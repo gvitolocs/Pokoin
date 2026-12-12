@@ -35,9 +35,10 @@ fn env_bool(name: &str, fallback: bool) -> bool {
     }
 }
 
-/// One of the three PKN switches (`PKN_PURCHASES`, `PKN_PAYOUTS`,
-/// `PKN_TOP_UPS`), read when the API starts: a change needs a restart, not a
-/// new build. `open` (or missing) lets the flows run; `paused` refuses them.
+/// One of the four PKN switches (`PKN_PURCHASES`, `PKN_PAYOUTS`,
+/// `PKN_TOP_UPS`, `PKN_CARD_SALES`), read when the API starts: a change needs
+/// a restart, not a new build. `open` (or missing) lets the flows run;
+/// `paused` refuses them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PknSwitch {
     Open,
@@ -100,6 +101,7 @@ pub struct CommerceConfig {
     pub pkn_purchases: PknSwitch,
     pub pkn_payouts: PknSwitch,
     pub pkn_top_ups: PknSwitch,
+    pub pkn_card_sales: PknSwitch,
     // --- native PKN chain --------------------------------------------------
     pub pokoin_rpc_url: String,
     pub pokoin_bank_address: String,
@@ -177,6 +179,7 @@ impl CommerceConfig {
             pkn_purchases: pkn_switch("PKN_PURCHASES"),
             pkn_payouts: pkn_switch("PKN_PAYOUTS"),
             pkn_top_ups: pkn_switch("PKN_TOP_UPS"),
+            pkn_card_sales: pkn_switch("PKN_CARD_SALES"),
             pokoin_rpc_url: env_first(&["POKOIN_RPC_URL"])
                 .unwrap_or_else(|| "https://rpc.pokoin.com/rpc".into()),
             pokoin_bank_address: env_first(&["POKOIN_BANK_ADDRESS"])
@@ -319,7 +322,7 @@ impl Default for CommerceConfig {
 }
 
 /// The refusal messages, word for word; `market/src/pkn-pause.js` shows the
-/// same four, and the parity test below compares them.
+/// same five, and the parity test below compares them.
 pub const PKN_PURCHASES_PAUSED_MESSAGE: &str =
     "PKN payment is paused at the moment; card payment works.";
 pub const PKN_PAYOUTS_PAUSED_MESSAGE: &str =
@@ -330,6 +333,9 @@ pub const PKN_TOP_UPS_PAUSED_MESSAGE: &str =
 /// it, with a text of its own.
 pub const PKN_CRYPTO_PURCHASE_PAUSED_MESSAGE: &str =
     "Buying PKN with crypto is paused at the moment. Please don't send anything now. If you already did, keep the transaction id. Your balance is unchanged.";
+/// Buying PKN by card has its own switch and a text of its own.
+pub const PKN_CARD_SALES_PAUSED_MESSAGE: &str =
+    "Buying PKN is paused at the moment. Your balance is unchanged. If you've just paid, your PKN will still be added.";
 
 pub fn pkn_purchases_paused_error() -> ApiError {
     ApiError::conflict(PKN_PURCHASES_PAUSED_MESSAGE).with_code("pkn_paused")
@@ -348,13 +354,21 @@ pub fn pkn_crypto_purchase_paused_error() -> ApiError {
     ApiError::conflict(PKN_CRYPTO_PURCHASE_PAUSED_MESSAGE).with_code("pkn_top_ups_paused")
 }
 
-/// The one startup line: `pkn_purchases=… pkn_payouts=… pkn_top_ups=…`.
+/// The card purchase refusal: the `PKN_CARD_SALES` switch.
+pub fn pkn_card_sales_paused_error() -> ApiError {
+    ApiError::conflict(PKN_CARD_SALES_PAUSED_MESSAGE).with_code("pkn_card_sales_paused")
+}
+
+/// The one startup line:
+/// `pkn_purchases=… pkn_payouts=… pkn_top_ups=… pkn_card_sales=…`. The first
+/// three keep their place and order: other tooling reads that prefix.
 pub fn log_pkn_switches(config: &CommerceConfig) {
     tracing::info!(
-        "pkn_purchases={} pkn_payouts={} pkn_top_ups={}",
+        "pkn_purchases={} pkn_payouts={} pkn_top_ups={} pkn_card_sales={}",
         config.pkn_purchases.label(),
         config.pkn_payouts.label(),
         config.pkn_top_ups.label(),
+        config.pkn_card_sales.label(),
     );
 }
 
@@ -370,7 +384,12 @@ mod tests {
 
     #[test]
     fn the_pkn_switches_parse_trimmed_case_insensitively_and_count_typos_as_paused() {
-        for name in ["PKN_PURCHASES", "PKN_PAYOUTS", "PKN_TOP_UPS"] {
+        for name in [
+            "PKN_PURCHASES",
+            "PKN_PAYOUTS",
+            "PKN_TOP_UPS",
+            "PKN_CARD_SALES",
+        ] {
             assert!(
                 !pkn_switch_from(name, None).is_paused(),
                 "{name} missing is open"
@@ -410,6 +429,7 @@ mod tests {
             PKN_PAYOUTS_PAUSED_MESSAGE,
             PKN_TOP_UPS_PAUSED_MESSAGE,
             PKN_CRYPTO_PURCHASE_PAUSED_MESSAGE,
+            PKN_CARD_SALES_PAUSED_MESSAGE,
         ] {
             assert_eq!(spa.matches(message).count(), 1, "{message}");
         }

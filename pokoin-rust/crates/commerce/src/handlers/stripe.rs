@@ -151,6 +151,12 @@ pub async fn create_pkn_checkout_session(
         return Ok(private_json(payload));
     }
 
+    // A new card purchase of PKN only: the return above is a payment already
+    // made, and the refusal comes before any package read or Stripe call.
+    if state.config().pkn_card_sales.is_paused() {
+        return Err(crate::config::pkn_card_sales_paused_error());
+    }
+
     let reference = state
         .config()
         .pkn_checkout_reference_price()

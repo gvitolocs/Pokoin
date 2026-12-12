@@ -1281,12 +1281,13 @@ pub async fn marketplace_seller_settings_get(
     Query(query): Query<HashMap<String, String>>,
 ) -> Result<Response, ApiError> {
     let firestore = state.firestore()?;
-    // The three PKN pause switches ride along with every answer form, so the
+    // The four PKN pause switches ride along with every answer form, so the
     // website can hide what is paused; a missing field means false (older API).
     let pkn_paused = json!({
         "purchases": state.config().pkn_purchases.is_paused(),
         "payouts": state.config().pkn_payouts.is_paused(),
         "topUps": state.config().pkn_top_ups.is_paused(),
+        "cardSales": state.config().pkn_card_sales.is_paused(),
     });
     if let Some(sellers) = query.get("sellers") {
         let mut refusing = Vec::new();

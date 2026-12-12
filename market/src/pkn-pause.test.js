@@ -30,7 +30,7 @@ test('the pause messages are word for word', () => {
 });
 
 test('pknPauseOf reads the answer and a missing field means false', () => {
-  const open = { purchases: false, payouts: false, topUps: false };
+  const open = { purchases: false, payouts: false, topUps: false, cardSales: false };
   for (const data of [undefined, null, {}, { pknPaused: null }, { pknPaused: {} }]) {
     assert.deepEqual(pknPauseOf(data), open);
   }
@@ -38,12 +38,20 @@ test('pknPauseOf reads the answer and a missing field means false', () => {
     purchases: true,
     payouts: false,
     topUps: false,
+    cardSales: false,
   });
   assert.deepEqual(pknPauseOf({ pknPaused: { payouts: true, topUps: true } }), {
     purchases: false,
     payouts: true,
     topUps: true,
+    cardSales: false,
   });
   // Only `true` pauses: an older API answer or a stray value never does.
   assert.deepEqual(pknPauseOf({ pknPaused: { purchases: 'yes', payouts: 1, topUps: null } }), open);
+  assert.deepEqual(pknPauseOf({ pknPaused: { cardSales: true } }), {
+    purchases: false,
+    payouts: false,
+    topUps: false,
+    cardSales: true,
+  });
 });
