@@ -224,6 +224,11 @@ mod tests {
         let dt = DateTime::parse_from_rfc3339("2026-10-08T22:09:31.097123+00:00").unwrap().with_timezone(&Utc);
         assert_eq!(iso(dt), "2026-10-08T22:09:31.097Z");
     }
+}
+
+#[cfg(test)]
+mod pg_db_tests {
+    use super::*;
 
     /// Real Postgres decoding (sqlx checks the column type, so a fake row would
     /// prove nothing). Skipped without a database:
