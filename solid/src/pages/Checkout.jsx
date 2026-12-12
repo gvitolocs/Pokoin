@@ -1,17 +1,20 @@
 import { createEffect, createMemo, createSignal, For, Match, onSettled, Show, Switch, untrack } from 'solid-js';
 import { useLocation, useSearchParams } from '@solidjs/router';
 import { useGameNavigate } from '../lib/game-navigate.js';
+import { digitalOnly, quoteAfterCardPause } from '../lib/pkn-pause-flow.js';
 import {
   cancelEurOrder,
   createMarketplaceOrder,
   createOrderCheckoutSession,
   fetchAccountAddresses,
   fetchPknRefusingSellers,
+  fetchSellerSettings,
   formatPkn,
   formatPknNumber,
   quoteMarketplaceCheckout,
   saveAccountAddress,
 } from '@market/api.js';
+import { pknPauseOf, PKN_PURCHASES_PAUSED_MESSAGE } from '@market/pkn-pause.js';
 import { brandSrc } from '@market/brand-assets.js';
 import { game, publicGamePath } from '@market/game.js';
 import { ESCROW_LINE, NO_SHIP_GUARANTEE } from '@market/buyer-protection.js';
@@ -123,8 +126,15 @@ function CheckoutDesk() {
   const [shippingService, setShippingService] = createSignal(untrack(() => cartShippingChoice().service || ''));
   const [parcelPicks, setParcelPicks] = createSignal(untrack(() => ({ ...(cartShippingChoice().parcels || {}) })));
   const [pknRefused, setPknRefused] = createSignal([]); // sellers who take card payments only
+  // PKN purchases pause: undefined = the question has not been answered yet,
+  // null = the question failed (behave as now; the API refuses anyway),
+  // object = the API's answer.
+  const [pknPause, setPknPause] = createSignal(undefined);
+  const purchasesPaused = () => pknPause()?.purchases === true;
 
-  const nft = () => nftOnly() && cartCanNftOnly();
+  // While purchases are paused the order is never digital-only, whatever the
+  // tick holds, so shipping, fees and totals follow a mailed order again.
+  const nft = () => digitalOnly({ nftOnly: nftOnly(), cartCanNftOnly: cartCanNftOnly(), purchasesPaused: purchasesPaused() });
   const buyerCountry = () => String(selectedAddressCountry(addresses(), addressId()) || draft().countryCode || 'DK').toUpperCase();
   const sellerParcels = createMemo(() => checkoutSellerParcels(items(), quote()?.sellerOrigins || {}));
   const allowUntracked = () => untrackedAllowed(eurCentsFromPkn(subtotalPkn()));
@@ -205,7 +215,7 @@ function CheckoutDesk() {
   }
 
   createEffect(
-    () => preferFiat() && payMethod() === 'pkn',
+    () => (preferFiat() || purchasesPaused()) && payMethod() === 'pkn',
     (fallBack) => {
       if (fallBack) setPayMethod('stripe');
     },
@@ -282,10 +292,30 @@ function CheckoutDesk() {
     },
   );
 
+  // One question per page load: are PKN purchases paused?
+  createEffect(
+    () => {
+      if (pknPause() !== undefined) return undefined;
+      return 'ask';
+    },
+    (ask) => {
+      if (!ask) return undefined;
+      let cancelled = false;
+      getBearer()
+        .then((token) => fetchSellerSettings(token))
+        .then((data) => { if (!cancelled) setPknPause(pknPauseOf(data)); })
+        .catch(() => { if (!cancelled) setPknPause(null); });
+      return () => {
+        cancelled = true;
+      };
+    },
+  );
+
   // Server quote for a card payment (debounced); the server re-prices every line.
   createEffect(
     () => {
       if (nft() || payMethod() !== 'stripe' || !items().length || missingListing() || !addressesLoaded() || !buyerCountry()) return null;
+      purchasesPaused();
       // Ticking the balance box re-quotes: the server prices the discount.
       return checkoutRequestBody({
         items: items(),
@@ -395,6 +425,11 @@ function CheckoutDesk() {
         setConfirm(false);
         setPayMethod('stripe');
       }
+      if (err?.body?.code === 'pkn_paused') {
+        setPknPause((current) => ({ ...(current || {}), purchases: true }));
+        setConfirm(false);
+        setPayMethod('stripe');
+      }
     } finally {
       setBusy(false);
     }
@@ -428,7 +463,7 @@ function CheckoutDesk() {
           addressId: addressId(),
           services: shippingServices(),
           insurance: insured(),
-          useBalance: cartUseBalance(),
+          useBalance: cartUseBalance() && !purchasesPaused(),
         }),
       }, token);
       if (!data.checkoutUrl) {
@@ -443,7 +478,14 @@ function CheckoutDesk() {
         type: 'checkout_stripe',
         code: String(err?.body?.code || err?.code || 'checkout_failed'),
       });
-      setError(stripeSessionError(err));
+      const paused = err?.body?.code === 'pkn_paused';
+      if (paused) {
+        setPknPause((current) => ({ ...(current || {}), purchases: true }));
+        // The old total carried the PKN discount: the buyer cannot pay on it,
+        // and the pause re-quotes, so the new total arrives on its own.
+        setQuote(quoteAfterCardPause({ paused, quote: quote() }));
+      }
+      setError(paused ? PKN_PURCHASES_PAUSED_MESSAGE : stripeSessionError(err));
       setBusy(false);
     }
   }
@@ -663,10 +705,15 @@ function CheckoutDesk() {
                 </>
               )}
             >
-              <label class="page-lede">
-                <input type="checkbox" checked={nft()} onChange={(event) => setNftOnly(event.target.checked)} />
-                {' '}Digital only. The cards go into your collection and nothing is mailed. Shipping is 0.
-              </label>
+              <Show
+                when={!purchasesPaused()}
+                fallback={<p class="page-lede">{PKN_PURCHASES_PAUSED_MESSAGE}</p>}
+              >
+                <label class="page-lede">
+                  <input type="checkbox" checked={nft()} onChange={(event) => setNftOnly(event.target.checked)} />
+                  {' '}Digital only. The cards go into your collection and nothing is mailed. Shipping is 0.
+                </label>
+              </Show>
             </Show>
             <Show when={!nft()}>
               <div class="checkout-pay" role="radiogroup" aria-label="Pay with">
@@ -677,23 +724,32 @@ function CheckoutDesk() {
                     <strong>Card (Stripe)</strong>
                   </span>
                 </label>
-                <label class={['checkout-pay-option', { 'is-on': payMethod() === 'pkn', 'is-disabled': preferFiat() }]}>
-                  <input
-                    type="radio"
-                    name="payMethod"
-                    checked={payMethod() === 'pkn'}
-                    disabled={preferFiat()}
-                    onChange={() => setPayMethod('pkn')}
-                  />
-                  <span>
-                    <strong>Site PKN</strong>
-                    <em>
-                      {pknBlocked()
-                        ? `${pknRefusedNames()} ${pknRefused().length === 1 ? 'accepts' : 'accept'} card payments only`
-                        : preferFiat() ? 'Not enough balance' : 'Pay from your Pokoin balance'}
-                    </em>
-                  </span>
-                </label>
+                <Show
+                  when={pknPause() !== undefined && !purchasesPaused()}
+                  fallback={(
+                    <Show when={purchasesPaused()}>
+                      <p class="page-lede">{PKN_PURCHASES_PAUSED_MESSAGE}</p>
+                    </Show>
+                  )}
+                >
+                  <label class={['checkout-pay-option', { 'is-on': payMethod() === 'pkn', 'is-disabled': preferFiat() }]}>
+                    <input
+                      type="radio"
+                      name="payMethod"
+                      checked={payMethod() === 'pkn'}
+                      disabled={preferFiat()}
+                      onChange={() => setPayMethod('pkn')}
+                    />
+                    <span>
+                      <strong>Site PKN</strong>
+                      <em>
+                        {pknBlocked()
+                          ? `${pknRefusedNames()} ${pknRefused().length === 1 ? 'accepts' : 'accept'} card payments only`
+                          : preferFiat() ? 'Not enough balance' : 'Pay from your Pokoin balance'}
+                      </em>
+                    </span>
+                  </label>
+                </Show>
               </div>
             </Show>
             <label class="sell-field">
@@ -947,7 +1003,7 @@ function CheckoutDesk() {
                         : moneyFromPkn(subtotalPkn())}
                     </dd>
                   </div>
-                  <Show when={voucher().pkn >= 1}>
+                  <Show when={!purchasesPaused() && voucher().pkn >= 1}>
                     <div>
                       <dt>
                         <label class="checkout-pkn-voucher">
@@ -962,7 +1018,7 @@ function CheckoutDesk() {
                       <dd>{voucher().pkn} PKN = {moneyFromEurCents(voucher().eurCents)}</dd>
                     </div>
                   </Show>
-                  <Show when={pknDiscountPkn() >= 1}>
+                  <Show when={!purchasesPaused() && pknDiscountPkn() >= 1}>
                     <div>
                       <dt>PKN balance discount</dt>
                       <dd>−{pknDiscountPkn()} PKN ({moneyFromEurCents(pknDiscountEurCents())})</dd>
