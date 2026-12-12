@@ -48,6 +48,12 @@ steps below are for getting it earlier, or for what the night does not do
 artwork-layout passes of section 8, which no stage runs yet). Whether a given
 night's run completed is **UNKNOWN** from the repository: read the run root.
 
+After each game's import the same nightly compares our cards with CardTrader's
+export and measures the new sets, read-only, and the nightly message says what it
+found (section 9, "Reading the nightly import check"). It is in the repository
+since change SP-C020, and it runs only once the nightly's own checkout
+(`~/pokoin-deploy/cardtrader-daily`) has been moved to a commit that contains it.
+
 Nothing of the search stage is left: it fed Meilisearch, retired 2026-10-03
 (`run-all-cardtrader-daily.sh` comment). Production Pokémon search is Redis
 Search (`job search-delta`, every 2 min, `deploy/systemd/pokoin-rust-job-search-delta.timer`).
@@ -624,6 +630,73 @@ version groups are right. `all OK` is therefore **necessary, not sufficient**;
 the closing `UNVERIFIED` line stays. Do not edit the output to make a set look
 ready.
 
+### Price figures on the tiles
+
+A tile can show two price figures. The **week figure** compares the last 7 days
+with the 7 before. The **month figure** compares the last 30 days with the 30
+before. Each one shows on its own when it qualifies. This is the rule of change
+PH-C069. On 2026-12-12 it was **not built yet**: the live tiles still use a
+30-day rule that counts days with a sale, at least 2 in each window.
+
+The import must deliver, for a card, its row in `marketplace_search_candidates`
+with `item_kind = 'single'`, `product_type = 'card'`, and `ct_id` set to the
+CardTrader blueprint id. Nothing else comes from the import.
+
+What only time delivers: rows in `cardtrader_sold_daily` for that blueprint,
+condition NM, the card's own language (JP for a Japanese expansion, ZH for a
+Chinese one, EN otherwise), not graded, not reverse, not first edition, price
+above zero, in both windows. The sum of `sample_count` must be at least 3 in each
+window. That 3 is a working value; the owner has not confirmed it.
+
+Language is recorded only for Pokémon expansions. In One Piece, Yu-Gi-Oh!,
+Digimon, Vanguard and Gundam the expansion tables hold no language (checked
+2026-12-12), so every card there counts as EN. The other games were not checked.
+
+So a new set with no figures is normal, not a failed import. The earliest possible
+week figure is 7 days after a card's third sample. The earliest month figure is
+30 days after it. There must also be 3 samples in the most recent window.
+
+Dated example, Delta Reign (measured 2026-12-12): single cards imported
+2026-11-12, sales in volume from the week of 2026-11-09. With sales data through
+2026-12-08, 18 of the 144 single cards qualify for a week figure (4 of the 20
+cards of the New cards rail), and 0 for a month figure. Cards whose third sample
+is at least 30 days old, so the earlier month window can be full: 4 on 2026-12-13,
+53 by 2026-12-31, 77 by 2027-01-07. Sales data was thin on 2026-12-02, 12-07 and
+12-08, so the counts may be low.
+
+"No offers" on a tile is a different thing: the tile counts listings of Pokoin
+sellers only. A card with many CardTrader listings can still say "No offers". It
+says nothing about the import.
+
+**Reading the nightly import check.** After each game's import the nightly
+compares our cards with CardTrader's export and measures the new sets, read-only,
+and the nightly message says what it found. It runs only once the nightly's own
+checkout (`~/pokoin-deploy/cardtrader-daily`) has been moved to a commit that
+contains it. The message adds these lines (wording from `import_check_lines`):
+
+- `Changed at CardTrader since we imported: N sets, N names, N numbers.` — how
+  many blueprints we hold differ from CardTrader's export in set, name or
+  collector number. When the name and the number changed together it also adds
+  `; N may now be a different card (ids)`; that one needs a person.
+- `New set NAME (database): N cards, N without a picture, N with a near-mint sale,
+  N with a week figure, N with a month figure.` — one line per new set, up to six.
+  A card without a picture waits for CardTrader: the site lists only cards that
+  have one. The week/month counts are the tile figures above. With no sales it
+  ends `. No sale history yet.`; when no card has a month figure yet it ends
+  `. First month figure possible DATE.`
+- `Sales data looks incomplete on DAYS: the figures above may be too low.` — the
+  sold rows for those days are thin, so the counts may understate the figures.
+- `Import check failed for: databases.` — the check errored for those games; it
+  changed nothing.
+
+What the nightly does NOT do: it adds cards, and it never updates one it already
+holds. A name, set, number or picture that CardTrader corrects later stays old
+until someone applies it. No command for that exists yet (Manual / unsupported).
+
+A card lands in the game whose set CardTrader files it under. Example, 2026-12-12:
+the Pokémon card Shinx (114215) is filed under the Magic set Arena League Promos,
+so it sits in the Magic database.
+
 ## 10. Recorded runs (2026-11-13, nezopt, 22:16 UTC)
 
 Unedited outputs from the day this document was written. They are evidence of
@@ -725,4 +798,7 @@ Reading them:
   proxy, and why `cdn.pokoin.com` answered 502 for about two minutes on 2026-11-13.
 - Satellite and Cardmarket-only language/nationality: no wired process.
 - Cutting a Play! Pokémon mark from an official scan: no script, no recorded method.
+- The nightly import check (section 9) is read-only: it reports what CardTrader
+  corrected but never applies it. No command updates a card we already hold, and
+  PH-C069's week/month tile figures were not built yet on 2026-12-12.
 - No durations are recorded for any manual step above.

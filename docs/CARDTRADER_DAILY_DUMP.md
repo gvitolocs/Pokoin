@@ -289,3 +289,9 @@ read: the summary names the `expected` games in none of `games`, `errors` or
 `skipped` as "Catalogue games not reached", and such a run is never `complete`.
 An older file with no `expected` says "Catalogue run did not finish" instead when
 the catalogue stage failed and left no `finishedAt`.
+
+Each game entry in `games` also carries a `check` object: `drift` (what CardTrader
+corrected since we imported it) and `coverage` (the new sets and their tile
+figures), or `error` when the check failed. These add the import-check lines to
+the message (NEW_SET_IMPORT.md, section 9). A failed check never changes the run's
+status or exit code.
