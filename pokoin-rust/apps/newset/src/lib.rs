@@ -88,6 +88,7 @@ pub async fn run(command: &Command) -> Result<i32, String> {
             device,
             limit,
             apply,
+            skip_layout,
         } => {
             let options = nightly::Options {
                 run_root: run_root.clone(),
@@ -96,6 +97,7 @@ pub async fn run(command: &Command) -> Result<i32, String> {
                 device: device.clone(),
                 limit: *limit,
                 apply: *apply,
+                skip_layout: *skip_layout,
             };
             nightly::run(&options).await
         }

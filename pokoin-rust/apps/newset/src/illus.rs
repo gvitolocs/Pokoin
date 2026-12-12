@@ -21,8 +21,12 @@ fn illus_re() -> &'static Regex {
     RE.get_or_init(|| {
         // concat!, not a trailing `\`: inside a raw string the backslash is
         // part of the pattern, and both regexes silently matched nothing.
+        // The separator is a run of dots, commas and whitespace, in any order:
+        // OCR reads the dot after `Illus` as a comma, so `Illus, akagi`,
+        // `Illus,akagi`, `Illus., akagi` and `Illus , akagi` all give `akagi`,
+        // and the comma never reaches the capture.
         Regex::new(concat!(
-            r"(?i)\b(?:illu|mllus|illus|ithus|ilus|ilius|wus|fles|llus)(?:\.\s*|\s+)",
+            r"(?i)\b(?:illu|mllus|illus|ithus|ilus|ilius|wus|fles|llus)(?:[\s.,]+)",
             r"([A-Za-z0-9\u{C0}-\u{24F}][A-Za-z0-9\u{C0}-\u{24F} .,'/&-]{0,80})",
         ))
         .expect("illus regex compiles")
@@ -302,6 +306,46 @@ mod tests {
         assert!(extracted("attack 30\nIllus: Kouki Saitou\nweakness").is_empty());
         assert!(extracted("attack 30\nIIlus. Kouki Saitou\nweakness").is_empty());
         assert!(extracted("Illus. 'O'Brien Smith").is_empty());
+    }
+
+    #[test]
+    fn a_comma_after_the_spelling_is_read_like_the_dot() {
+        assert_eq!(extracted("Illus, akagi"), names(&["akagi"]));
+        assert_eq!(extracted("Illus,akagi"), names(&["akagi"]));
+        assert_eq!(extracted("Illus., akagi"), names(&["akagi"]));
+        assert_eq!(extracted("Illus , akagi"), names(&["akagi"]));
+        // The same after another spelling, and in lower case.
+        assert_eq!(extracted("ithus, Hitoshi Arita"), names(&["Hitoshi Arita"]));
+        assert_eq!(extracted("fles, akagi"), names(&["akagi"]));
+        assert_eq!(extracted("illus, akagi"), names(&["akagi"]));
+        assert_eq!(extracted("illus.,akagi"), names(&["akagi"]));
+    }
+
+    #[test]
+    fn a_comma_credit_inside_a_sentence_is_read() {
+        assert_eq!(
+            extracted("You must combine 2 different Legendary have no Illus, akagi"),
+            names(&["akagi"])
+        );
+        assert_eq!(
+            extracted("put it next to Illus, danciao the Active Spot, and dis"),
+            names(&["danciao the Active Spot", "dis"])
+        );
+    }
+
+    #[test]
+    fn the_comma_after_the_spelling_does_not_end_the_credit() {
+        assert_eq!(
+            extracted("Illus, Kouki Saitou, Naoki Saito"),
+            names(&["Kouki Saitou", "Naoki Saito"])
+        );
+    }
+
+    #[test]
+    fn words_that_only_start_like_a_spelling_stay_no_credit() {
+        assert!(extracted("illusion, the").is_empty());
+        assert!(extracted("illustration, and").is_empty());
+        assert!(extracted("illustrator").is_empty());
     }
 
     #[test]

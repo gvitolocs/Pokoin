@@ -15,7 +15,7 @@ pub const USAGE: &str = concat!(
      [--set NAME]... [--limit N] [--apply]\n",
     "       pokoin-newset report [--set NAME]... [--since YYYY-MM-DD] [--json]\n",
     "       pokoin-newset nightly --run-root DIR [--repo DIR] [--python PATH] \
-     [--device cpu|gpu] [--limit N] [--apply]\n",
+     [--device cpu|gpu] [--limit N] [--skip-layout] [--apply]\n",
     "\n",
     "worklist ocr  writes the nine-column CSV scripts/western-gpu-ocr.py --csv\n",
     "              reads. --mode full is western/american/french singles never\n",
@@ -42,6 +42,7 @@ pub const USAGE: &str = concat!(
     "              exits non-zero stops the steps after it in its\n",
     "              own chain — the layout list never waits on an OCR run — and the\n",
     "              run ends non-zero naming it. Writes nothing without --apply.\n",
+    "              --skip-layout starts no layout script; its list is still made.\n",
     "\n",
     "--limit N cuts the printed work list after ordering (0 is no cut).\n",
     "The database URL comes from the environment (MARKETPLACE_WRITER_DATABASE_URL,\n",
@@ -103,6 +104,8 @@ pub enum Command {
         device: String,
         limit: Option<i64>,
         apply: bool,
+        /// Leave the layout classifier out of the run, whatever its list holds.
+        skip_layout: bool,
     },
 }
 
@@ -301,6 +304,7 @@ pub fn parse(argv: Vec<String>) -> Result<Command, String> {
             let (mut run_root, mut repo, mut python) =
                 (None, PathBuf::from("."), PathBuf::from("python3"));
             let (mut device, mut limit, mut apply) = ("cpu".to_string(), None, false);
+            let mut skip_layout = false;
             while let Some(word) = words.next() {
                 match word.as_str() {
                     // `pokoin-newset nightly --help` is how the nightly stage's own
@@ -312,6 +316,7 @@ pub fn parse(argv: Vec<String>) -> Result<Command, String> {
                     "--device" => device = parse_device(needed(word, words.next())?)?,
                     "--limit" => limit = parse_limit(word, needed(word, words.next())?)?,
                     "--apply" => apply = true,
+                    "--skip-layout" => skip_layout = true,
                     other => return Err(format!("unknown flag for nightly: {other}")),
                 }
             }
@@ -323,6 +328,7 @@ pub fn parse(argv: Vec<String>) -> Result<Command, String> {
                 device,
                 limit,
                 apply,
+                skip_layout,
             })
         }
         other => Err(format!(
@@ -524,6 +530,7 @@ mod tests {
                 device,
                 limit,
                 apply,
+                skip_layout,
             } => {
                 assert_eq!(run_root, PathBuf::from("/run/nightly"));
                 assert_eq!(repo, PathBuf::from("."), "the current directory");
@@ -531,6 +538,7 @@ mod tests {
                 assert_eq!(device, "cpu", "a nightly must not want the GPU");
                 assert_eq!(limit, None);
                 assert!(!apply);
+                assert!(!skip_layout, "the layout script runs unless told otherwise");
             }
             other => panic!("{other:?}"),
         }
@@ -569,6 +577,7 @@ mod tests {
                 ref device,
                 limit,
                 apply,
+                skip_layout,
             } => {
                 assert_eq!(run_root, &PathBuf::from("/run/2026-12-05/newset"));
                 assert_eq!(repo, &PathBuf::from("/srv/pokoin-web"));
@@ -576,6 +585,7 @@ mod tests {
                 assert_eq!(device, "gpu");
                 assert_eq!(limit, Some(400));
                 assert!(apply);
+                assert!(!skip_layout);
                 assert!(parsed.writes());
             }
             other => panic!("{other:?}"),
@@ -590,6 +600,38 @@ mod tests {
                 .summary_key(),
             "nightly"
         );
+    }
+
+    #[test]
+    fn the_skip_layout_switch_is_off_unless_it_is_given() {
+        // The layout script is the one step of the night that does not log in as the
+        // writer role yet, so the switch is how a night runs without starting it.
+        let mut argv = words(&["nightly", "--run-root", "/run/nightly"]);
+        match parse(argv.clone()).unwrap() {
+            Command::Nightly { skip_layout, .. } => assert!(!skip_layout),
+            other => panic!("{other:?}"),
+        }
+        argv.push("--skip-layout".to_string());
+        argv.extend(words(&["--limit", "300", "--apply"]));
+        match parse(argv).unwrap() {
+            Command::Nightly {
+                limit,
+                apply,
+                skip_layout,
+                ..
+            } => {
+                assert_eq!(limit, Some(300));
+                assert!(apply);
+                assert!(skip_layout);
+            }
+            other => panic!("{other:?}"),
+        }
+        // It takes no value: a word after it is an unknown flag, not its value.
+        let stray = words(&["nightly", "--run-root", "/x", "--skip-layout", "on"]);
+        let error = parse(stray).unwrap_err();
+        assert!(error.contains("unknown flag for nightly"), "{error}");
+        // The usage line of the nightly names it, so the stage's own --help says so.
+        assert!(USAGE.contains("[--skip-layout]"), "{}", USAGE);
     }
 
     #[test]

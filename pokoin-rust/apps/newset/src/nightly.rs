@@ -44,7 +44,7 @@ pub const CHAIN_OCR: &str = "ocr";
 pub const CHAIN_LAYOUT: &str = "layout";
 
 /// What the run was told, already parsed. Every path and argument below is derived
-/// from these six values and nothing else, which is what makes [`plan`] pure.
+/// from these seven values and nothing else, which is what makes [`plan`] pure.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Options {
     /// Where every file this run writes goes: lists, jsonl, logs.
@@ -58,6 +58,9 @@ pub struct Options {
     pub device: String,
     pub limit: Option<i64>,
     pub apply: bool,
+    /// Leave `artwork-layout.py` out of the run whatever its list holds. The list is
+    /// still made and counted: it only reads, and its count is what the summary says.
+    pub skip_layout: bool,
 }
 
 impl Options {
@@ -281,10 +284,18 @@ pub fn layout_step(options: &Options) -> Step {
     }
 }
 
+/// Whether the layout classifier runs at all: the switch leaves it out whatever
+/// the list holds, and an empty list leaves it out too. One place for both halves
+/// of the run, so [`plan`] and [`execute`] cannot come to different answers.
+pub fn layout_runs(options: &Options, layout_cards: usize) -> bool {
+    !options.skip_layout && layout_cards > 0
+}
+
 /// The steps a run would take, given what its two work lists turned out to hold.
 /// An empty OCR list drops the OCR run, the import and the names — there is
 /// nothing to read — and keeps the layout chain, which answers another question
-/// and is worth running on its own. An empty layout list drops the classifier.
+/// and is worth running on its own. An empty layout list drops the classifier, and
+/// so does `--skip-layout`.
 pub fn plan(
     options: &Options,
     ocr_cards: usize,
@@ -298,7 +309,7 @@ pub fn plan(
         steps.extend(artists_steps(options, sets));
     }
     steps.push(worklist_layout_step(options));
-    if layout_cards > 0 {
+    if layout_runs(options, layout_cards) {
         steps.push(layout_step(options));
     }
     steps
@@ -330,14 +341,30 @@ pub struct Summary {
     pub artists_accepted: Option<usize>,
     pub artists_noted: Option<usize>,
     pub layout_cards: Option<usize>,
+    /// Whether the run was told to leave the layout classifier out: `layout=skipped`
+    /// against `layout=on`, so a morning reading the line knows which of the two an
+    /// empty `layout.log` belongs to.
+    pub skip_layout: bool,
+    /// The cut the night was sized at, `limit=-` when there was none.
+    pub limit: Option<i64>,
     pub apply: bool,
     /// The step label of the first step that exited non-zero, as `surviving` and the
     /// stderr lines name it. `None` prints `failed=-`: a night with nothing to name.
     pub failed: Option<String>,
 }
 
-fn count(value: Option<usize>) -> String {
+fn count<T: std::fmt::Display>(value: Option<T>) -> String {
     value.map_or_else(|| "-".to_string(), |n| n.to_string())
+}
+
+/// The `layout=` key of the summary: `skipped` when the switch left the classifier out,
+/// and `on` for every night that did not — an empty list is no skip.
+fn layout_state(skip_layout: bool) -> &'static str {
+    if skip_layout {
+        "skipped"
+    } else {
+        "on"
+    }
 }
 
 /// A step as the report and the summary name it: the step's own label. The per-set
@@ -354,13 +381,15 @@ pub fn step_label(name: &str, subject: Option<&str>) -> String {
 pub fn summary_line(summary: &Summary) -> String {
     format!(
         "newset nightly: ocr_cards={} ocr_rows={} imported={} artists_accepted={} \
-         artists_noted={} layout_cards={} apply={} failed={}",
+         artists_noted={} layout_cards={} layout={} limit={} apply={} failed={}",
         count(summary.ocr_cards),
         count(summary.ocr_rows),
         count(summary.imported),
         count(summary.artists_accepted),
         count(summary.artists_noted),
         count(summary.layout_cards),
+        layout_state(summary.skip_layout),
+        count(summary.limit),
         summary.apply,
         summary.failed.as_deref().unwrap_or("-"),
     )
@@ -524,12 +553,14 @@ fn read_log(path: &Path) -> String {
     std::fs::read_to_string(path).unwrap_or_default()
 }
 
-/// The connection every step reads. `--apply` asks the writer's own rules first, so
-/// a nightly pointed at a database it may not write stops before its first read
-/// rather than after its first child.
+/// The connection every step reads. `--apply` asks the writer's own rules first — the
+/// session must be a limited role, and the database must be the one this tool may
+/// write — so a nightly pointed at a database it may not write stops before its first
+/// read rather than after its first child.
 async fn open_db(apply: bool) -> Result<Db, String> {
     let mut db = Db::open().await?;
     if apply {
+        db.require_limited_role().await?;
         db.require_writable().await?;
     }
     Ok(db)
@@ -665,6 +696,30 @@ fn ocr_texts(options: &Options) -> HashMap<i64, artists::OcrText> {
     texts
 }
 
+/// The text of the layout log when the switch left the classifier out: the cards the
+/// list was waiting on, and the script that was never started.
+fn layout_skipped_line(options: &Options, cards: usize) -> String {
+    format!(
+        "newset {STEP_LAYOUT}: left out by --skip-layout, {cards} card(s) wait on {}",
+        string(&options.layout_file())
+    )
+}
+
+/// The layout half of the night, once its list has been counted: start the classifier
+/// when [`layout_runs`] allows it, or file the one line that says the switch left it
+/// out and how many cards wait on the list. `None` is a half that ran, or a half that
+/// had nothing to do; the `Some` is the child's error, to be filed under its own name.
+fn layout_stage(options: &Options, cards: usize) -> Option<String> {
+    if !layout_runs(options, cards) {
+        if options.skip_layout && cards > 0 {
+            let note = layout_skipped_line(options, cards);
+            let _ = append_log(&options.log(STEP_LAYOUT), &note);
+        }
+        return None;
+    }
+    run_child(&layout_step(options), options).err()
+}
+
 /// Tonight's logs, emptied: a step that does not run tonight must not leave yesterday's
 /// report in the run root, where the morning reads it as this night's.
 const LOGS: [&str; 6] = [
@@ -697,6 +752,8 @@ pub async fn run(options: &Options) -> Result<i32, String> {
     prepare(options)?;
     let mut summary = Summary {
         apply: options.apply,
+        skip_layout: options.skip_layout,
+        limit: options.limit,
         ..Summary::default()
     };
     let failures = execute(options, &mut summary).await;
@@ -816,10 +873,8 @@ async fn execute(options: &Options, summary: &mut Summary) -> Vec<String> {
     match step_worklist_layout(options, &mut db).await {
         Ok(cards) => {
             summary.layout_cards = Some(cards);
-            if cards > 0 {
-                if let Err(error) = run_child(&layout_step(options), options) {
-                    died(summary, &mut failures, STEP_LAYOUT, error);
-                }
+            if let Some(error) = layout_stage(options, cards) {
+                died(summary, &mut failures, STEP_LAYOUT, error);
             }
         }
         Err(error) => died(summary, &mut failures, STEP_WORKLIST_LAYOUT, error),
@@ -839,6 +894,7 @@ mod tests {
             device: "cpu".to_string(),
             limit: None,
             apply,
+            skip_layout: false,
         }
     }
 
@@ -1000,6 +1056,38 @@ mod tests {
     }
 
     #[test]
+    fn the_switch_leaves_the_layout_step_out_of_the_plan() {
+        let mut opts = options(true);
+        opts.skip_layout = true;
+        let steps = plan(&opts, 4, &["X".to_string()], 9);
+        // The list is still made and counted, and only the classifier over it is left
+        // out: `worklist-layout` reads, `layout` is the script that writes.
+        assert_eq!(
+            names(&steps),
+            vec![
+                STEP_WORKLIST_OCR,
+                STEP_OCR,
+                STEP_IMPORT,
+                "artists:X",
+                STEP_WORKLIST_LAYOUT,
+            ]
+        );
+        assert_eq!(
+            step_for(&steps, STEP_WORKLIST_LAYOUT).args,
+            ["--out", "/run/nightly/worklist-layout.txt"]
+        );
+        // The one decision both halves of the run read.
+        assert!(!layout_runs(&opts, 9), "the switch leaves it out");
+        assert!(!layout_runs(&opts, 0));
+        assert!(layout_runs(&options(true), 9), "no switch, a list to read");
+        assert!(!layout_runs(&options(true), 0));
+        // Without the switch the plan is the plan it always was.
+        let without = plan(&options(true), 4, &["X".to_string()], 9);
+        assert_eq!(names(&without).len(), 6);
+        assert!(without.iter().any(|step| step.name == STEP_LAYOUT));
+    }
+
+    #[test]
     fn the_names_are_called_once_per_set_on_the_list() {
         let sets = distinct_sets(&[
             candidate("Sun & Moon", 10),
@@ -1096,7 +1184,8 @@ mod tests {
         assert_eq!(
             summary_line(&summary),
             "newset nightly: ocr_cards=120 ocr_rows=118 imported=110 \
-             artists_accepted=64 artists_noted=54 layout_cards=9 apply=true failed=-"
+             artists_accepted=64 artists_noted=54 layout_cards=9 layout=on limit=- \
+             apply=true failed=-"
         );
         summary.apply = false;
         summary.imported = None;
@@ -1104,14 +1193,24 @@ mod tests {
         assert_eq!(
             summary_line(&summary),
             "newset nightly: ocr_cards=120 ocr_rows=118 imported=- \
-             artists_accepted=64 artists_noted=- layout_cards=9 apply=false failed=-"
+             artists_accepted=64 artists_noted=- layout_cards=9 layout=on limit=- \
+             apply=false failed=-"
+        );
+        // The two keys the switch and the night's cut add, directly before `apply=`.
+        summary.skip_layout = true;
+        summary.limit = Some(300);
+        assert_eq!(
+            summary_line(&summary),
+            "newset nightly: ocr_cards=120 ocr_rows=118 imported=- \
+             artists_accepted=64 artists_noted=- layout_cards=9 layout=skipped \
+             limit=300 apply=false failed=-"
         );
         // A run that got nowhere prints the seven counts and `-` for every one of them,
         // plus a failure the night never had.
         assert_eq!(
             summary_line(&Summary::default()),
             "newset nightly: ocr_cards=- ocr_rows=- imported=- artists_accepted=- \
-             artists_noted=- layout_cards=- apply=false failed=-"
+             artists_noted=- layout_cards=- layout=on limit=- apply=false failed=-"
         );
     }
 
@@ -1199,6 +1298,8 @@ mod tests {
             artists_accepted: Some(64),
             artists_noted: Some(54),
             layout_cards: Some(9),
+            skip_layout: false,
+            limit: None,
             apply: true,
             failed: None,
         }
@@ -1223,7 +1324,8 @@ mod tests {
         assert_eq!(
             summary_line(&summary),
             "newset nightly: ocr_cards=120 ocr_rows=118 imported=110 \
-             artists_accepted=- artists_noted=- layout_cards=9 apply=true failed=artists:X"
+             artists_accepted=- artists_noted=- layout_cards=9 layout=on limit=- \
+             apply=true failed=artists:X"
         );
         // The other chain is a different question: the layout keeps its number, and the
         // names keep theirs whether this set ran before or after the one that died.
@@ -1298,7 +1400,7 @@ mod tests {
         assert_eq!(
             summary_line(&empty),
             "newset nightly: ocr_cards=120 ocr_rows=- imported=- artists_accepted=- \
-             artists_noted=- layout_cards=9 apply=true failed=-"
+             artists_noted=- layout_cards=9 layout=on limit=- apply=true failed=-"
         );
     }
 
@@ -1400,6 +1502,7 @@ mod tests {
             device: "cpu".to_string(),
             limit: None,
             apply: false,
+            skip_layout: false,
         };
         prepare(&opts).unwrap();
         assert!(opts.tmp().is_dir(), "prepare must make the tmp folder");
@@ -1417,6 +1520,60 @@ mod tests {
             env.contains(&format!("TMPDIR={}\n", string(&opts.tmp()))),
             "the child was not told the run root's tmp folder: {env}"
         );
+    }
+
+    #[test]
+    fn the_layout_half_starts_no_child_under_the_switch() {
+        // The layout script of a night that reaches it: a program that leaves a marker
+        // behind in the directory it was started in. A marker is a start, and its
+        // absence under the switch is the proof that nothing was started.
+        let dir = Scratch::new("skip-layout");
+        let marker = dir.path.join("started");
+        std::fs::create_dir_all(dir.path.join("scripts")).unwrap();
+        std::fs::write(
+            dir.path.join("scripts/artwork-layout.py"),
+            r#"open("started", "w").close()"#,
+        )
+        .unwrap();
+        let mut opts = Options {
+            run_root: dir.path.join("nightly"),
+            repo: dir.path.clone(),
+            python: PathBuf::from("python3"),
+            device: "cpu".to_string(),
+            limit: None,
+            apply: false,
+            skip_layout: false,
+        };
+        prepare(&opts).unwrap();
+        // Without the switch the child runs and writes the marker, so the check below
+        // is not a test that could only ever pass.
+        let outcome = layout_stage(&opts, 9);
+        assert!(
+            outcome.is_none(),
+            "the night without the switch: {outcome:?}"
+        );
+        assert!(marker.exists(), "the layout script was never started");
+        assert!(
+            read_log(&opts.log(STEP_LAYOUT)).starts_with("$ python3 "),
+            "{}",
+            read_log(&opts.log(STEP_LAYOUT))
+        );
+        // With the switch, the same half of the night starts nothing at all and files
+        // the one line that says so: the cards waiting and the list they wait on.
+        opts.skip_layout = true;
+        std::fs::remove_file(&marker).unwrap();
+        let outcome = layout_stage(&opts, 9);
+        assert!(outcome.is_none(), "the night with the switch: {outcome:?}");
+        assert!(!marker.exists(), "the layout script ran anyway");
+        let log = read_log(&opts.log(STEP_LAYOUT));
+        assert!(log.contains("left out by --skip-layout"), "{log}");
+        assert!(log.contains("9 card(s) wait on"), "{log}");
+        assert!(log.contains("/worklist-layout.txt"), "{log}");
+        // An empty list leaves the step out whatever the switch says, and there is no
+        // card to name, so the log gains nothing.
+        assert!(layout_stage(&opts, 0).is_none());
+        let after = read_log(&opts.log(STEP_LAYOUT));
+        assert_eq!(after.matches("left out").count(), 1);
     }
 
     #[test]
