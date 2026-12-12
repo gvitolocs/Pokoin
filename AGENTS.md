@@ -55,6 +55,10 @@ checkout. It is **not** a development workspace:
   hook, and the deploy entry points run `scripts/require-ci-green.sh` again, so
   an unchecked commit is still unshippable
   ([docs/CI.md](docs/CI.md), "Pushing to main").
+- Some changes are published on their release day. Until then every commit of
+  such a change carries a `Release: hold` line in its message and stays on a
+  local branch: not pushed, not even as a draft. Only the lead takes the line
+  out, and only to ship the change (`scripts/check-release-hold.sh`).
 
 While operating inside a Paseo workspace:
 
