@@ -23,7 +23,7 @@ pokoin-web-origin.mjs       GET /              = landing
 **Target preview (Cloudflare Workers Static Assets, not yet live):**
 ```
 pokoin-web/                 scripts/build-web.sh          pokoin-web (Workers Static Assets)
-index.html + home/  ──►     dist-web/                    preview: pokoin-web.vitologiuseppe17.workers.dev
+index.html + home/  ──►     dist-web/                    preview: the Worker's workers.dev address
 market/             ──►     dist-web/market/
 dist-web/_redirects         GET /              = landing (index.html copy)
                             GET /marketplace*   = Solid SPA (/market/app.html)
@@ -85,7 +85,7 @@ Vercel project `web` and its environment variables were not deleted. Rollback: r
 
 | Flag / file | Why |
 | --- | --- |
-| `env -u VERCEL_TOKEN` | A stale `VERCEL_TOKEN` in the environment fails CLI login. CLI session `giuseppevitolo17` works. |
+| `env -u VERCEL_TOKEN` | A stale `VERCEL_TOKEN` in the environment fails CLI login. The signed-in CLI session works. |
 | `scripts/build-web.sh` | Writes `dist-web/` (landing with `/home/` paths + the Solid build as `market/`). |
 | `dist-web/_redirects` | App routes rewrite to `/market/app.html`; hashed `/market/assets` are immutable. |
 | `run_worker_first` | Only `/api/*`, `/card-images/*`, `/__/auth/*`, `/__/firebase/*`, `/chain/*`, `/cardscan/identify` run the Worker. |
@@ -271,7 +271,7 @@ to (this bit the artwork hover board on 16 Sep 2026). Do not use
 `vercel project add test.pokoin.com` — that creates an empty project named
 after the domain instead of attaching it to `web`.
 
-Vercel project name: `web`. Inspect example: `https://vercel.com/giuseppevitolo17s-projects/web`.
+Vercel project name: `web`. Inspect example: `https://vercel.com/<team>/web`.
 
 ---
 
@@ -289,7 +289,7 @@ Vercel project name: `web`. Inspect example: `https://vercel.com/giuseppevitolo1
 
 **Audit PDF** (28 May 2026): `/audit/PokoinPOS_Official_Security_Audit_2026-05-28.pdf`
 
-- Independent technical report for the PokoinPoS Go node and public RPC. Target was `/Users/giuseppe/pokoinpos`. Network chainId `26062026` / `0x18dacca`.
+- Independent technical report for the PokoinPoS Go node and public RPC. Target was a local checkout of `pokoinpos`. Network chainId `26062026` / `0x18dacca`.
 - PASS: `go test`, `go vet`, `go test -race`, `govulncheck` (0 reachable), `gosec` (0 issues, 22 files), secret-pattern scan, live `/health` `/ready`, `eth_chainId`.
 - Mythril is N/A (EVM bytecode tool; node is Go). Finding F-01 informational. F-02: permissioned PoS with `finalityDepth` 1, to be documented for integrators.
 - Scope **does not** assert economic, validator-governance, or third-party infra guarantees beyond the listed live checks.

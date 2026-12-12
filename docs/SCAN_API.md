@@ -1,8 +1,7 @@
 # Pi recognition API boundary
 
 Recognition source and deployment now belong to **pokoin-scanner** at
-`/home/nez/Projects/pokoin-scanner`; Mac mount:
-`/Users/giuseppe/mnt/nezopt/Projects/pokoin-scanner`.
+`/home/nez/Projects/pokoin-scanner`.
 
 The public base URL stays **https://api.pokoin.com/api/scan**.
 
