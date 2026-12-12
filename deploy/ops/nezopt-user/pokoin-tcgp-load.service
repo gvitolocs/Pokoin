@@ -1,0 +1,30 @@
+[Unit]
+Description=Daily TCGplayer condition load — the walk's raw day files → tcgprices.tcg_condition_daily (docs/PRICE_DUMPS.md)
+After=network-online.target
+OnFailure=pokoin-notify@%n.service
+
+[Service]
+Type=oneshot
+# The loader's own database login (TCGPRICES_DATABASE_URL, the tcgprices database
+# holding tcg_condition_daily) comes from this env file, and nothing secret is in
+# this unit.
+EnvironmentFile=-%h/.config/pokoin/tcgplayer-conditions.env
+# The walk leaves one file per day, raw/<UTC date>.jsonl, and appends a line to it
+# for every page it kept.
+# The seven days up to and including today are loaded, oldest first. Today's file is still
+# growing and the walk may still be writing it after midnight, and the walk is started by
+# hand, so a day walked just before the machine slept for two days would otherwise never
+# be loaded. Loading a day twice is a check, not a rewrite — the load keeps the newest
+# observation of a bucket, so an older file rolls nothing back and going over the seven
+# again is safe. Unlike the Cardmarket load, a day whose file is not there is skipped and
+# is not a failure: the walk only writes a day it ran on, and a quiet day is a walk that
+# was not running and not a feed that broke (docs/PRICE_DUMPS.md, "Gaps"). One line on
+# stderr says so when none of the seven has a file at all. A day whose load fails does not
+# stop the days after it, and the unit fails at the end anyway, so the mail still goes out.
+# The dates are GNU date's own ISO form, so no percent sign is written here for systemd's
+# specifiers to eat.
+# The walk's two paths, made here too, so the day this unit reads is there to read.
+ExecStartPre=/usr/bin/mkdir -p %h/data/tcgplayer-conditions/raw %h/data/tcgplayer-conditions/state
+ExecStart=/usr/bin/bash -c 'r=%h/data/tcgplayer-conditions/raw; x=%h/services/pokoin-cardtrader/current/pokoin-tcgplayer-conditions; found=0; bad=0; for d in 6 5 4 3 2 1 0; do day=$$(date -u -d "$$d days ago" --iso-8601=date); if [[ -f "$$r/$$day.jsonl" ]]; then found=$$((found+1)); "$$x" load --file "$$r/$$day.jsonl" --apply || bad=$$((bad+1)); fi; done; if [[ $$found -eq 0 ]]; then echo "pokoin-tcgp-load: no day file under $$r for the last seven days, nothing walked, skipped" >&2; fi; if [[ $$bad -ne 0 ]]; then echo "pokoin-tcgp-load: $$bad of the last seven day files failed to load" >&2; exit 1; fi'
+Nice=10
+TimeoutStartSec=10min

@@ -1,0 +1,14 @@
+[Unit]
+Description=Daily TCGplayer condition load
+# Runs after pokoin-tcgp-map.timer (03:00), which rewrites the list the walk reads.
+# The walk is not waited for — it runs on and appends as it goes — so this loads the
+# two day files it has left behind it by now.
+
+[Timer]
+OnCalendar=*-*-* 03:40:00 UTC
+RandomizedDelaySec=10min
+Persistent=true
+Unit=pokoin-tcgp-load.service
+
+[Install]
+WantedBy=timers.target

@@ -11,6 +11,7 @@ members = [
   "apps/cardtrader-sold",
   "apps/ct-ask-unpad",
   "apps/tcgplayer-match",
+  "apps/tcgplayer-conditions",
   "apps/cardmarket-catalog",
   "apps/newset",
   "apps/tcgplayer-sync-box",

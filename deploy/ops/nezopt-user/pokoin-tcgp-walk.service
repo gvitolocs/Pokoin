@@ -1,0 +1,36 @@
+[Unit]
+Description=TCGplayer market price per condition — the product-page walk in the owner's Chrome (docs/PRICE_DUMPS.md)
+# Started by the owner only, and not enabled: the walk reads its pages out of the
+# owner's own lane Chrome, which he starts himself with its loopback debug port.
+# Nothing is collected while this unit is down, and no timer starts it.
+After=network-online.target
+OnFailure=pokoin-notify@%n.service
+
+[Service]
+Type=simple
+# The same env file map and load read. The walk opens no database and sends no
+# request of its own: it opens TCGplayer product pages in a tab of its own inside
+# that Chrome and keeps the price-history answer the page itself asks for, so all
+# its paths are on the command line below.
+EnvironmentFile=-%h/.config/pokoin/tcgplayer-conditions.env
+# The walk writes raw/ and state/ itself, so it makes them before its first page.
+ExecStartPre=/usr/bin/mkdir -p %h/data/tcgplayer-conditions/raw %h/data/tcgplayer-conditions/state
+ExecStart=%h/services/pokoin-cardtrader/current/pokoin-tcgplayer-conditions walk --list %h/data/tcgplayer-conditions/list.jsonl --cdp http://127.0.0.1:19230 --state-dir %h/data/tcgplayer-conditions/state --raw-dir %h/data/tcgplayer-conditions/raw --cm-active-file %h/pokoin-deploy/cm-price-engine/data/queue/collector-active.json --yield-url http://127.0.0.1:9225
+# The pace is the binary's own promise and no flag here loosens it: one page in
+# flight, 30 s apart, at most 300 a day — and it waits for the Cardmarket
+# collector and for a running scan before it opens any of them.
+Restart=on-failure
+RestartSec=300
+# 2 a wrong command line, 3 a check page or a refusal that lasted longer than the
+# halt ceiling, 4 no browser answering on the debug port. None of them is fixed by
+# starting the walk again, so it stays down and the OnFailure mail is the answer.
+RestartPreventExitStatus=2 3 4
+CPUQuota=50%
+Nice=10
+# SIGTERM is what the walk listens for: it saves queue.json and guard.json, closes
+# its tab and leaves, so a stop is not a kill.
+KillSignal=SIGTERM
+TimeoutStopSec=60
+
+[Install]
+WantedBy=default.target

@@ -1,0 +1,20 @@
+[Unit]
+Description=Daily TCGplayer condition map — the Cardmarket watchlist → the product pages to open (docs/PRICE_DUMPS.md)
+After=network-online.target
+# The export this unit reads is what pokoin-cm-watchlist.service writes: mapped
+# before that run, the walk would be handed the day before's cards.
+After=pokoin-cm-watchlist.service
+OnFailure=pokoin-notify@%n.service
+
+[Service]
+Type=oneshot
+# The map's own database login (TCGPRICES_DATABASE_URL, the tcgprices database
+# holding pokoin_product_links) comes from this env file, and nothing secret is
+# in this unit.
+EnvironmentFile=-%h/.config/pokoin/tcgplayer-conditions.env
+# The directory of --out and the two the walk and the load write into: all three
+# units make them, since any one of them may be the first a machine ever runs.
+ExecStartPre=/usr/bin/mkdir -p %h/data/tcgplayer-conditions/raw %h/data/tcgplayer-conditions/state
+ExecStart=%h/services/pokoin-cardtrader/current/pokoin-tcgplayer-conditions map --cm-watchlist %h/pokoin-deploy/cardmarket/watchlist/watchlist.jsonl --out %h/data/tcgplayer-conditions/list.jsonl
+Nice=10
+TimeoutStartSec=10min
