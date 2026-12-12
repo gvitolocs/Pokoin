@@ -258,6 +258,55 @@ pub fn document_matcher(target: &LoadTarget) -> Matcher {
     Arc::new(move |event: &Value| is_page_document(event, &target))
 }
 
+/// Item 6: the events that say a request the page made is over, one way or the
+/// other, and only for the request the walk is reading. An ad's own request
+/// finished under a different id and says nothing about this one.
+pub fn settle_matcher(request_id: &str) -> Matcher {
+    let request_id = request_id.to_string();
+    Arc::new(move |event: &Value| {
+        is_settle_event(event) && event["params"]["requestId"].as_str() == Some(request_id.as_str())
+    })
+}
+
+/// Item 6: is this the page saying a request of its own ended?
+pub fn is_settle_event(event: &Value) -> bool {
+    matches!(
+        event["method"].as_str(),
+        Some("Network.loadingFinished") | Some("Network.loadingFailed")
+    )
+}
+
+/// Item 6: what the page said about its request after the response head. The
+/// response arrives before the body is readable, so asking for it straight away
+/// can fail on a page that answered perfectly well.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Settled {
+    /// The body is there to read.
+    Finished,
+    /// The request died, and the page said how.
+    Failed(String),
+    /// The wait ended with the page having said nothing.
+    Silent,
+}
+
+/// Item 6: the answer out of what the page reported, oldest first because that is
+/// the order the page said them in.
+pub fn settled(events: &[Value]) -> Settled {
+    for event in events {
+        match event["method"].as_str() {
+            Some("Network.loadingFinished") => return Settled::Finished,
+            Some("Network.loadingFailed") => {
+                let text = event["params"]["errorText"]
+                    .as_str()
+                    .unwrap_or("the page's request failed");
+                return Settled::Failed(text.to_string());
+            }
+            _ => {}
+        }
+    }
+    Settled::Silent
+}
+
 fn response_status(event: &Value) -> Option<u16> {
     u16::try_from(event["params"]["response"]["status"].as_u64()?).ok()
 }
@@ -480,6 +529,7 @@ async fn press(
     probe: &Probe,
     range: &str,
 ) -> anyhow::Result<Capture> {
+    let started = Instant::now();
     desk.cdp.click_point(probe.x, probe.y).await?;
     let events = desk
         .cdp
@@ -490,16 +540,10 @@ async fn press(
         )
         .await?;
     let Some(event) = events.last() else {
-        return Ok(Capture {
-            status: Status::Error,
-            http: None,
-            buckets: None,
-            history: None,
-            note: Some(format!(
-                "no {range} answer in {} s",
-                desk.limits.capture.as_secs()
-            )),
-        });
+        return Ok(unreadable(
+            None,
+            format!("no {range} answer in {} s", desk.limits.capture.as_secs()),
+        ));
     };
     let http = response_status(event);
     if refusal(http) {
@@ -514,10 +558,41 @@ async fn press(
             note,
         });
     }
-    let body = match request_id(event) {
-        Some(id) => desk.cdp.response_body(id).await.ok(),
-        None => None,
+    let Some(request_id) = request_id(event) else {
+        return Ok(unreadable(
+            http,
+            format!("the {range} response named no request"),
+        ));
     };
+    // Item 6: the response head arrives before the body can be read, so the walk
+    // waits for the page to say the request is over — with what is left of the
+    // capture wait, since the response itself already used part of it. The events
+    // the page sent in the meantime stayed queued, so a request that finished
+    // before this ask is answered at once.
+    let left = desk.limits.capture.saturating_sub(started.elapsed());
+    let settle = desk
+        .cdp
+        .take_events(left, desk.stop, settle_matcher(request_id))
+        .await?;
+    match settled(&settle) {
+        Settled::Finished => {}
+        Settled::Failed(text) => {
+            return Ok(unreadable(
+                http,
+                format!("the {range} request failed: {text}"),
+            ))
+        }
+        Settled::Silent => {
+            return Ok(unreadable(
+                http,
+                format!(
+                    "the {range} request did not finish in {} s",
+                    desk.limits.capture.as_secs()
+                ),
+            ))
+        }
+    }
+    let body = desk.cdp.response_body(request_id).await.ok();
     let parsed = body.and_then(|text| serde_json::from_str::<Value>(&text).ok());
     let (status, buckets, note) = capture_status(http, parsed.as_ref());
     Ok(Capture {
@@ -527,6 +602,17 @@ async fn press(
         history: if status == Status::Ok { parsed } else { None },
         note,
     })
+}
+
+/// A capture the walk could not read, saying why.
+fn unreadable(http: Option<u16>, reason: String) -> Capture {
+    Capture {
+        status: Status::Error,
+        http,
+        buckets: None,
+        history: None,
+        note: Some(reason),
+    }
 }
 
 fn finish(
@@ -945,6 +1031,67 @@ mod tests {
             .collect();
         assert_eq!(taken.len(), 1);
         assert_eq!(taken.last().and_then(response_status), Some(403));
+    }
+
+    const FINISHED: &str = "Network.loadingFinished";
+    const FAILED: &str = "Network.loadingFailed";
+
+    fn settle_event(method: &str, request_id: &str, error_text: Option<&str>) -> Value {
+        json!({
+            "method": method,
+            "params": {
+                "requestId": request_id,
+                "timestamp": 1.0,
+                "errorText": error_text,
+                "encodedDataLength": 4096,
+            }
+        })
+    }
+
+    #[test]
+    fn a_request_is_read_only_once_the_page_says_it_is_over() {
+        // Item 6: the response head and the end of a request are two events, and the
+        // walk asks for the body only after the second one, for its own request.
+        let done = settle_event(FINISHED, "R1", None);
+        let gone = settle_event(FAILED, "R1", Some("net::ERR_TIMED_OUT"));
+        let mute = settle_event(FAILED, "R1", None);
+        let other = settle_event(FINISHED, "R9", None);
+        let along = settle_event("Network.dataReceived", "R1", None);
+        let matcher = settle_matcher("R1");
+        assert!(matcher(&done) && matcher(&gone));
+        assert!(!matcher(&other) && !matcher(&along));
+        assert!(!is_settle_event(&along));
+        let response = json!({
+            "method": "Network.responseReceived",
+            "params": {"requestId": "R1"},
+        });
+        assert!(!is_settle_event(&response) && !matcher(&response));
+        // The three answers, oldest first being the order the page said them in.
+        assert_eq!(settled(&[]), Settled::Silent);
+        assert_eq!(settled(&[response, done.clone()]), Settled::Finished);
+        assert_eq!(
+            settled(&[gone.clone()]),
+            Settled::Failed("net::ERR_TIMED_OUT".to_string())
+        );
+        assert_eq!(
+            settled(&[mute]),
+            Settled::Failed("the page's request failed".to_string())
+        );
+        // A page that said both answers the failure, because it said it first.
+        assert_eq!(
+            settled(&[gone.clone(), done.clone()]),
+            Settled::Failed("net::ERR_TIMED_OUT".to_string())
+        );
+        assert_eq!(settled(&[done, gone]), Settled::Finished);
+        // A page the walk could not read is an error, and its note says which part.
+        let capture = unreadable(Some(200), "the month request did not finish".to_string());
+        assert_eq!(capture.status, Status::Error);
+        assert!(!capture.status.halts());
+        assert_eq!(capture.http, Some(200));
+        assert_eq!(
+            capture.note.as_deref(),
+            Some("the month request did not finish")
+        );
     }
 
     #[test]
