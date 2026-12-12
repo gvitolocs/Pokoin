@@ -292,7 +292,6 @@ export default function CardTile(props) {
               >
                 <span class="quote-trend-arrow" aria-hidden="true">{trend().dir === 'up' ? '▲' : '▼'}</span>
                 <span class="quote-trend-value">{`${Math.abs(trend().pct)}%`}</span>
-                <span class="quote-trend-facet">{trend().label}</span>
               </span>
             </Show>
             <div class={['quote-bar', showBid() ? '' : 'is-full']}>
