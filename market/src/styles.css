@@ -4238,6 +4238,20 @@ html.desk-tinted.desk-rainbow:root:root .card-page.flutter-page .card-desk .sell
   padding: 0 0.9rem;
   font-size: 0.82rem;
 }
+
+/* Narrow: a button keeps its words on one line, and the sentence takes the line
+   above the two buttons instead of being squeezed between them. */
+@media (max-width: 480px) {
+  .sell-strip-actions {
+    flex-wrap: wrap;
+  }
+  .sell-strip-actions .sell-strip-note {
+    flex: 1 0 100%;
+  }
+  .desk-form .sell-form.is-collapsed .sell-open {
+    white-space: nowrap;
+  }
+}
 .desk-form:has(> .sell-form:not(.is-collapsed)) {
   grid-area: auto;
   grid-column: 1 / -1;

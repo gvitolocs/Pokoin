@@ -149,9 +149,12 @@ let sellHintSeq = 0;
  * side; in preview a save writes the fixture row and never calls the API.
  * `variant="drawer"` lays the same fields out in the inventory drawer, with the
  * pricing menu the board's own `createPricing` store drives.
- * The collapsed desk strip takes `sellNowNote`, `onSellNow` and `sellNowProblem`
- * (PH-C072): with no buyer's offer to sell into, Sell now stays on the strip
- * disabled and says why, and "List yours" is untouched either way.
+ * The collapsed desk strip takes `sellNowNote`, `onSellNow`, `sellNowProblem` and
+ * `sellNowPending` (PH-C072): with no buyer's offer to sell into, Sell now stays
+ * on the strip disabled and says why, and "List yours" is untouched either way.
+ * `sellNowPending` is the third state — the book has not answered and the read has
+ * not failed — and there the button is on the strip disabled and silent: the desk
+ * knows nothing yet, so it claims neither an offer nor the lack of one (PH-R152).
  */
 export default function ListingForm(props) {
   const navigate = useGameNavigate();
@@ -1433,7 +1436,7 @@ export default function ListingForm(props) {
               <span class="sell-strip-note">{props.sellNowNote}</span>
             </Show>
             <span class="sell-strip-actions">
-              <Show when={props.onSellNow || props.sellNowProblem}>
+              <Show when={props.onSellNow || props.sellNowProblem || props.sellNowPending}>
                 <Show when={props.sellNowProblem}>
                   <span class="sell-strip-note" id={sellHintId} tabindex="0">{props.sellNowProblem}</span>
                 </Show>

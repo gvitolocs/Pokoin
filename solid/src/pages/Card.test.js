@@ -326,8 +326,10 @@ test('the two listing cells are the third desk row, capped by the viewport and w
   assert.doesNotMatch(cells, /HOUSE_OFFER_PKN|sellTarget\(\{ house: true \}/);
   // PH-C072: the strip sells into an offer of a buyer and nothing else. The 1 PKN
   // starting offer names no order, so it is never a target and never a sentence.
-  // A book read that failed says it is unavailable instead of that nobody offered.
-  assert.match(page, /const sellNowProblem = \(\) => buy\.error\(\) \|\| sellIntoProblem\(sellNowBid\(\), buy\.mine\(\)\);/);
+  // A book read that failed says it is unavailable instead of that nobody offered,
+  // and a book that has not answered says nothing at all (PH-R152).
+  assert.match(page, /const sellNowPending = \(\) => !buy\.known\(\) && !buy\.error\(\);/);
+  assert.match(page, /const sellNowProblem = \(\) => \(sellNowPending\(\) \? '' : buy\.error\(\) \|\| sellIntoProblem\(sellNowBid\(\), buy\.mine\(\)\)\);/);
   assert.match(page, /const sellNowRow = \(\) => \(sellNowProblem\(\) \? null : sellNowBid\(\)\);/);
   assert.doesNotMatch(page, /withHouseOffer/);
   const bar = fs.readFileSync(new URL('../components/desk/OfferBar.jsx', import.meta.url), 'utf8');
@@ -1061,7 +1063,10 @@ test('the sell strip names the buyer offer and never Pokoin (PH-C072)', () => {
   // The gate is a buyer's offer for the chips' facet; without one there is no row,
   // so no Pokoin price and no starting offer reaches a sentence on the desk.
   // A book read that failed says it is unavailable, never that nobody offered.
-  assert.match(sell, /const sellNowProblem = \(\) => buy\.error\(\) \|\| sellIntoProblem\(sellNowBid\(\), buy\.mine\(\)\);/);
+  // PH-R152: and a book that has not answered yet is neither — the strip is told
+  // it is waiting, so it keeps the button and says nothing.
+  assert.match(sell, /const sellNowPending = \(\) => !buy\.known\(\) && !buy\.error\(\);/);
+  assert.match(sell, /const sellNowProblem = \(\) => \(sellNowPending\(\) \? '' : buy\.error\(\) \|\| sellIntoProblem\(sellNowBid\(\), buy\.mine\(\)\)\);/);
   assert.match(sell, /const sellNowRow = \(\) => \(sellNowProblem\(\) \? null : sellNowBid\(\)\);/);
   assert.match(sell, /if \(!row\) return '';/);
   // The one note left is the buyer's, in the seller's own currency.
@@ -1069,7 +1074,28 @@ test('the sell strip names the buyer offer and never Pokoin (PH-C072)', () => {
   assert.doesNotMatch(sell, /`[^`]*Pokoin|house/);
   // The strip is handed both halves: the press when there is one, the reason when not.
   assert.match(page, /sellNowProblem=\{sellNowProblem\(\)\}/);
+  assert.match(page, /sellNowPending=\{sellNowPending\(\)\}/);
   assert.match(page, /onSellNow=\{sellNowTarget\(\) \? \(\) => buy\.pickSell\(sellNowTarget\(\)\) : undefined\}/);
+});
+
+// PH-R152: the strip's three states, in one order and from one book. A read that
+// failed is a claim the desk can make, so it is said whatever the book holds; a
+// book that has not answered is no claim at all, so the strip is silent and keeps
+// its button; only a book that has answered may say nobody offered.
+test('the sell strip is silent until the buy offers have answered (PH-R152)', () => {
+  const sell = page.slice(page.indexOf('const sellNowBid = () =>'), page.indexOf('// PH-C051 D9:'));
+  // Waiting means the book has not answered and nothing has failed.
+  assert.match(sell, /const sellNowPending = \(\) => !buy\.known\(\) && !buy\.error\(\);/);
+  // The failure outranks the wait, and the wait blanks the sentence entirely.
+  assert.match(sell, /sellNowPending\(\) \? '' : buy\.error\(\) \|\| sellIntoProblem\(/);
+  // With no sentence there is no reason for the strip to name, and no row to sell
+  // into: the button stays on the strip because the desk says it is waiting.
+  assert.match(sell, /const sellNowRow = \(\) => \(sellNowProblem\(\) \? null : sellNowBid\(\)\);/);
+  // The wait travels to the strip as its own value, never as a second rule.
+  assert.match(page, /sellNowPending=\{sellNowPending\(\)\}/);
+  const form = fs.readFileSync(new URL('../components/desk/ListingForm.jsx', import.meta.url), 'utf8');
+  assert.match(form, /<Show when=\{props\.onSellNow \|\| props\.sellNowProblem \|\| props\.sellNowPending\}>/);
+  assert.match(form, /aria-describedby=\{props\.sellNowProblem \? sellHintId : undefined\}/);
 });
 
 test('a ?sell=1 deep link opens Quick Sell only on a buyer offer', () => {

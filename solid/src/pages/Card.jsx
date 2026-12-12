@@ -1255,8 +1255,11 @@ function CardDesk(props) {
   // be filled and nobody would pay, so the strip sells when a buyer's own offer
   // stands, and says why it cannot otherwise.
   const sellNowBid = () => selectionBid(buy.book(), { condition: shownCond(), language: shownLang() });
+  // A book that has not answered is no offer, and also no claim that nobody
+  // offered: until it does the strip keeps Sell now disabled and says nothing.
+  const sellNowPending = () => !buy.known() && !buy.error();
   // A read that failed says so rather than that nobody offered, like the cell beside it.
-  const sellNowProblem = () => buy.error() || sellIntoProblem(sellNowBid(), buy.mine());
+  const sellNowProblem = () => (sellNowPending() ? '' : buy.error() || sellIntoProblem(sellNowBid(), buy.mine()));
   const sellNowRow = () => (sellNowProblem() ? null : sellNowBid());
   const sellNowNote = () => {
     const row = sellNowRow();
@@ -1877,6 +1880,7 @@ function CardDesk(props) {
                   onListed={onListed}
                   sellNowNote={sellNowNote()}
                   sellNowProblem={sellNowProblem()}
+                  sellNowPending={sellNowPending()}
                   onSellNow={sellNowTarget() ? () => buy.pickSell(sellNowTarget()) : undefined}
                 />
               </div>

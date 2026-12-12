@@ -109,8 +109,6 @@ export default function QuickSellDialog(props) {
   const askLabel = () => offerPriceLabel(askPkn() ?? pricePkn(), unit());
   // Below the offer, or not a price at all, nothing can be listed. The validity
   // sentence is the sell form's own, so both surfaces say the same thing.
-  // Below the offer, or not a price at all, nothing can be listed. The validity
-  // sentence is the sell form's own, so both surfaces say the same thing.
   const askProblem = () => {
     const invalid = listingAskProblem(askPkn(), copies());
     if (invalid) return invalid;

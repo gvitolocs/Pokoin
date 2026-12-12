@@ -13,6 +13,13 @@ function between(source, startMarker, endMarker, from = 0) {
   return source.slice(start, end);
 }
 
+/** The collapsed strip's action span, up to "List yours": the Sell now half of it. */
+function stripActions() {
+  const actions = form.slice(form.indexOf('<span class="sell-strip-actions">'));
+  assert.ok(actions.length > 20, 'the strip actions exist');
+  return actions.slice(0, actions.indexOf('List yours'));
+}
+
 test('the form never lists in a hidden PKN state after a reset', () => {
   assert.match(form, /const listIn = untrack\(currencyManual \? currency : sellerCurrency\);/);
   assert.match(form, /LIST_CURRENCIES\.filter\(\(code\) => code !== 'PKN'\)/);
@@ -90,7 +97,7 @@ test('the strip keeps a disabled Sell now with its reason instead of dropping it
   assert.ok(actions.length > 20, 'the strip actions exist');
   const strip = actions.slice(0, actions.indexOf('List yours'));
   // Both states render the same button; only the desk's Sell decides whether it works.
-  assert.match(strip, /<Show when=\{props\.onSellNow \|\| props\.sellNowProblem\}>/);
+  assert.match(strip, /<Show when=\{props\.onSellNow \|\| props\.sellNowProblem \|\| props\.sellNowPending\}>/);
   assert.match(strip, /class="btn ghost sell-open sell-now"/);
   assert.match(strip, /disabled=\{!props\.onSellNow\}/);
   assert.match(strip, /aria-disabled=\{props\.onSellNow \? undefined : 'true'\}/);
@@ -102,4 +109,33 @@ test('the strip keeps a disabled Sell now with its reason instead of dropping it
   assert.match(strip, /onClick=\{\(\) => props\.onSellNow\?\.\(\)\}/);
   // "List yours" is the same button in every state of the offer.
   assert.match(actions, /<button type="button" class="btn ghost sell-open" onClick=\{\(\) => setOpened\(true\)\}>List yours<\/button>/);
+});
+
+// PH-R152: the strip has a third state the desk hands over — the buy offers have
+// not answered and the read has not failed. The form decides nothing: it renders
+// what it is given, and the sentence and its description both hang off
+// props.sellNowProblem, so an empty one is a silent button.
+test('while the buy offers are not known the strip is a disabled button with no sentence', () => {
+  const strip = stripActions();
+  // Pending alone keeps the button on the strip: dropping it would be a second claim.
+  assert.match(strip, /<Show when=\{props\.onSellNow \|\| props\.sellNowProblem \|\| props\.sellNowPending\}>/);
+  // The sentence only ever exists under its own Show, on the problem.
+  assert.match(strip, /<Show when=\{props\.sellNowProblem\}>\n\s*<span class="sell-strip-note" id=\{sellHintId\} tabindex="0">\{props\.sellNowProblem\}<\/span>\n\s*<\/Show>/);
+  // Neither the description nor a press: both are keyed to the problem / handler.
+  assert.match(strip, /aria-describedby=\{props\.sellNowProblem \? sellHintId : undefined\}/);
+  assert.match(strip, /disabled=\{!props\.onSellNow\}/);
+  assert.match(strip, /aria-disabled=\{props\.onSellNow \? undefined : 'true'\}/);
+  assert.match(strip, /onClick=\{\(\) => props\.onSellNow\?\.\(\)\}/);
+  // The one sentence the form never invents: no text of its own beside the button.
+  assert.doesNotMatch(strip, /No buy offer/);
+});
+
+test('a known book with no offer gives the strip its sentence and its description', () => {
+  const strip = stripActions();
+  // The desk's sentence arrives as props.sellNowProblem; the button points at it.
+  assert.match(strip, /<span class="sell-strip-note" id=\{sellHintId\} tabindex="0">\{props\.sellNowProblem\}<\/span>/);
+  assert.match(strip, /aria-describedby=\{props\.sellNowProblem \? sellHintId : undefined\}/);
+  // Still no handler until an offer stands, so the button is off and marked off.
+  assert.match(strip, /disabled=\{!props\.onSellNow\}/);
+  assert.match(strip, /aria-disabled=\{props\.onSellNow \? undefined : 'true'\}/);
 });
