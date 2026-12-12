@@ -110,8 +110,10 @@ pub(crate) async fn auth(state: &DomainState, headers: &HeaderMap) -> Result<cra
         .map_err(ApiError::from)?;
     state.verifier().verify(token).await.map_err(ApiError::from)
 }
-/// Error codes the seller keeps in the body: `cardtrader_*` says whether the
-/// edit reached CardTrader at all, which the message alone does not carry.
+/// Error codes the seller keeps in the body. `cardtrader_*` says whether the
+/// edit reached CardTrader at all, which the message alone does not carry; a
+/// refused submission key names the listing it collided with, and that id rides
+/// in `meta` because no other relayed code has one.
 const RELAYED_CODES: &[&str] = &[
     "insufficient_quantity",
     "GAME_CARD_MISMATCH",
@@ -120,6 +122,8 @@ const RELAYED_CODES: &[&str] = &[
     "cardtrader_refused",
     "cardtrader_unreachable",
     "cardtrader_integration_unreadable",
+    "submission_key_reused",
+    "submission_listing_gone",
 ];
 
 pub(crate) fn response(result: Result<Value, ApiError>, private: bool) -> Response {
@@ -136,6 +140,9 @@ pub(crate) fn response(result: Result<Value, ApiError>, private: bool) -> Respon
             if let Some(code) = e.code.as_deref() {
                 if RELAYED_CODES.contains(&code) {
                     v["code"] = json!(code);
+                    if let Some(id) = e.meta.as_ref().and_then(|m| m.get("listingId")).cloned() {
+                        v["listingId"] = id;
+                    }
                 }
             }
             (e.status, Json(v)).into_response()
@@ -891,13 +898,217 @@ fn create_values(
 const CREATE_SQL:&str="insert into public.marketplace_user_listings (card_id, seller_uid, seller_name, seller_country, seller_reputation_label, condition, language, price_pkn, quantity_available, signed, reverse, first_edition, foil_state, variant_state, sealed, graded, grading_company, grade, certification_id, shipping_available, reserve_available, nft_available, seller_comment, source, source_listing_id, card_name, card_image_url, set_name, collector_number, location, altered, marketplace_game, status) values ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24,$25,$26,$27,$28,$29,$30,$31,$32,$33) returning *";
 fn valid_inventory_price(price:f64,status:&str)->bool { price.is_finite() && price >= 0.0 && (price > 0.0 || status == "paused") }
 
+/// `POST /api/marketplace-listings`. A body carrying `submissionKey` is looked up
+/// before anything is prepared or written: a key this seller already sent answers
+/// from what it stored, and only a key never used reaches the insert. The key and
+/// the listing it made are written in the listing's own transaction, so a create
+/// either stores its key or stores nothing. Without a key this is the plain create
+/// and the submission table is not touched.
 pub(crate) async fn create_listing(
     state: &DomainState,
     claims: &crate::Claims,
     body: &Value,
     requested_game: &str,
 ) -> Result<Value, ApiError> {
-    create_listing_keyed(state, claims, body, requested_game, None).await
+    let Some(key) = submission_key(body).map_err(|error| *error)? else {
+        return create_listing_keyed(state, claims, body, requested_game, None).await;
+    };
+    let seller = claims.uid.as_str();
+    let hash = request_hash(body, requested_game);
+    let replayed = replay_submission(state, seller, key, &hash, body)
+        .await
+        .map_err(|error| *error)?;
+    if let Some(listing) = replayed {
+        return Ok(listing);
+    }
+    let draft = match prepare_listing(state, claims, body, requested_game).await? {
+        Prepared::CardtraderOnly(result) => return Ok(result),
+        Prepared::Insert(draft) => draft,
+    };
+    let mut tx = state.write_db().begin().await?;
+    let (row, queued) = insert_listing(state, &mut tx, claims, &draft).await?;
+    let id = uuid::Uuid::parse_str(&live::field(&row, "id", 80))
+        .map_err(|_| ApiError::internal("Pokoin did not confirm the listing."))?;
+    let saved = sqlx::query(BIND_SUBMISSION_SQL)
+        .bind(seller)
+        .bind(key)
+        .bind(&hash)
+        .bind(id)
+        .execute(&mut *tx)
+        .await?
+        .rows_affected();
+    if saved == 0 {
+        // A second request sent this key while this one was writing: that one
+        // owns the listing, so this row is not needed and goes back.
+        tx.rollback().await?;
+        let winner = replay_submission(state, seller, key, &hash, body)
+            .await
+            .map_err(|error| *error)?;
+        return match winner {
+            Some(listing) => Ok(listing),
+            None => Err(ApiError::internal("Pokoin did not confirm the listing.")),
+        };
+    }
+    tx.commit().await?;
+    finish_created(state, claims, &row, queued, &draft).await
+}
+
+/// A create's optional `submissionKey`: 8 to 80 characters of `A-Z`, `a-z`,
+/// `0-9`, `_` or `-`. A body without it, or with it null, is created exactly as
+/// before; any other value is refused before anything is read or written. The error
+/// travels boxed, as `read_stored` in `crates/accounts/src/handlers/portfolio.rs`
+/// does it, because an unboxed `ApiError` makes this result large enough for clippy's
+/// `result_large_err`; every call site unboxes it.
+fn submission_key(body: &Value) -> Result<Option<&str>, Box<ApiError>> {
+    let shape = "submissionKey must be 8 to 80 of A-Z, a-z, 0-9, _ or -.";
+    let key = match &body["submissionKey"] {
+        Value::Null => return Ok(None),
+        Value::String(key) => key.as_str(),
+        _ => return Err(Box::new(ApiError::bad_request(shape))),
+    };
+    let len = key.chars().count();
+    let allowed = |b: u8| b.is_ascii_alphanumeric() || b == b'_' || b == b'-';
+    if !(8..=80).contains(&len) || !key.bytes().all(allowed) {
+        return Err(Box::new(ApiError::bad_request(shape)));
+    }
+    Ok(Some(key))
+}
+
+/// One key order, at every level: `serde_json` keeps the order a body arrived in,
+/// so the same request written two ways only agrees once keys are sorted.
+fn canonical_json(value: &Value) -> Value {
+    match value {
+        Value::Object(object) => {
+            let mut names = object.keys().cloned().collect::<Vec<_>>();
+            names.sort();
+            let mut sorted = serde_json::Map::new();
+            for name in names {
+                if let Some(item) = object.get(&name) {
+                    sorted.insert(name, canonical_json(item));
+                }
+            }
+            Value::Object(sorted)
+        }
+        Value::Array(items) => Value::Array(items.iter().map(canonical_json).collect()),
+        other => other.clone(),
+    }
+}
+
+/// What was asked, not how many times it was asked for: the body with its keys in
+/// one order and without `submissionKey`, which names the submission instead of
+/// describing it.
+fn canonical_body(body: &Value) -> String {
+    let mut sent = body.as_object().cloned().unwrap_or_default();
+    sent.remove("submissionKey");
+    let sorted = canonical_json(&Value::Object(sent));
+    serde_json::to_string(&sorted).unwrap_or_default()
+}
+
+/// The hash a replay is compared on: the canonical body and the game the request asks
+/// for, before `listing_game` picks the catalogue. The same body for another game is
+/// another submission.
+fn request_hash(body: &Value, game: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let mut hasher = Sha256::new();
+    hasher.update(canonical_body(body));
+    hasher.update([0u8]);
+    hasher.update(game.as_bytes());
+    hex::encode(hasher.finalize())
+}
+
+/// Stores a submission with the listing it made. `do nothing` is the whole
+/// point: the first writer of `(seller_uid, submission_key)` keeps the row, and
+/// the insert that stored nothing rolls its listing back and replays instead.
+const BIND_SUBMISSION_SQL: &str = "insert into public.marketplace_listing_submissions \
+     (seller_uid, submission_key, request_hash, listing_id) \
+     values ($1,$2,$3,$4) on conflict (seller_uid, submission_key) do nothing";
+
+/// The submission one seller stored under one key. Both lookups name the
+/// signed-in seller, so a key is never another seller's.
+const READ_SUBMISSION_SQL: &str = "select request_hash, listing_id \
+     from public.marketplace_listing_submissions where seller_uid = $1 and submission_key = $2";
+
+/// One listing of one seller, whole. A listing that was unlisted reads back with
+/// status `inactive`, and one that sold with `sold_out`: the row stays. Only the
+/// CardTrader import cleanup deletes listing rows, and only of imported stock
+/// (`crates/external/src/cardtrader/sync.rs` `delete_imported_cardtrader_stock`).
+const READ_LISTING_SQL: &str = "select to_jsonb(v) from (select * \
+     from public.marketplace_user_listings where id = $1 and seller_uid = $2) v";
+
+/// What an earlier send of this key did, answered before anything is written: the
+/// listing it made when this is the same request again, `submission_key_reused`
+/// when the body is a different request, `submission_listing_gone` when the
+/// CardTrader import removed the listing the key made, and `None` when this key has
+/// never been used. The error travels boxed, as `read_stored` in
+/// `crates/accounts/src/handlers/portfolio.rs` does it, so this result stays small
+/// enough for clippy; every call site unboxes it.
+async fn replay_submission(
+    state: &DomainState,
+    seller: &str,
+    key: &str,
+    hash: &str,
+    body: &Value,
+) -> Result<Option<Value>, Box<ApiError>> {
+    let read = |error: sqlx::Error| Box::new(ApiError::from(error));
+    let stored = sqlx::query(READ_SUBMISSION_SQL)
+        .bind(seller)
+        .bind(key)
+        .fetch_optional(state.write_db())
+        .await
+        .map_err(read)?;
+    let Some(stored) = stored else {
+        return Ok(None);
+    };
+    let stored_hash: String = stored.try_get("request_hash").map_err(read)?;
+    let listing_id: uuid::Uuid = stored.try_get("listing_id").map_err(read)?;
+    if stored_hash != hash {
+        let reused = ApiError::conflict("This submission key already made another listing.")
+            .with_code("submission_key_reused")
+            .with_meta(json!({"listingId": listing_id.to_string()}));
+        return Err(Box::new(reused));
+    }
+    let listing = sqlx::query_scalar::<_, Value>(READ_LISTING_SQL)
+        .bind(listing_id)
+        .bind(seller)
+        .fetch_optional(state.write_db())
+        .await
+        .map_err(read)?;
+    let Some(listing) = listing else {
+        let gone = ApiError::conflict("The listing this submission key made is gone.")
+            .with_code("submission_listing_gone");
+        return Err(Box::new(gone));
+    };
+    Ok(Some(
+        replay_listing(state, &listing, &sync::targets(&body["targets"])).await,
+    ))
+}
+
+/// The two fields that say where the seller's copies went. A create queues the
+/// push it asked for; a replay of that same request says the same words, and
+/// pushes nothing, because the listing it names was pushed when it was made.
+/// One function for both, so the two answers cannot drift apart.
+fn target_fields(listing: &mut Value, targets: &Value) {
+    // The seller reconcile lists it, in one CardTrader product with its
+    // identical copies (cardtrader::group), queued or not.
+    listing["cardtrader"] = if targets["cardtrader"] == true {
+        json!({"ok":true,"pending":true})
+    } else {
+        json!({"ok":true,"skipped":true,"reason":"not_requested"})
+    };
+    listing["targets"] = targets.clone();
+}
+
+/// A stored listing, in the shape a create returns — the same fields, the same
+/// values, because the request is the same one: the row enriched for the board,
+/// with nothing written, no push made and no sync event queued. A listing that was
+/// unlisted or sold in the meantime comes back `inactive` or `sold_out`, as it is
+/// now.
+async fn replay_listing(state: &DomainState, row: &Value, targets: &Value) -> Value {
+    let mut rows = vec![row.clone()];
+    live::enrich_sellers(state, &mut rows).await;
+    let mut listing = live::listing_row(&rows[0], true);
+    target_fields(&mut listing, targets);
+    listing
 }
 
 /// Binds a Seller API `list` idempotency key to the new row in the insert's
@@ -984,6 +1195,8 @@ pub(crate) async fn prepare_listing(
         require_reserve(state, claims).await?;
     }
     let targets = sync::targets(&body["targets"]);
+    // CardTrader-only: nothing of ours is written here, so there is no listing row
+    // for a `submissionKey` to point at and no submission is stored for it.
     if targets["pokoin"] == false && targets["cardtrader"] == true {
         let pushed = sync::push_listing(state, &claims.uid, body, false).await;
         let cardtrader = match pushed {
@@ -1044,14 +1257,7 @@ pub(crate) async fn finish_created(
     draft: &ListingDraft,
 ) -> Result<Value, ApiError> {
     let mut listing = finish_write(state, row, queued, &draft.game, &claims.uid).await?;
-    // The seller reconcile lists it, in one CardTrader product with its
-    // identical copies (cardtrader::group), queued or not.
-    listing["cardtrader"] = if draft.targets["cardtrader"] == true {
-        json!({"ok":true,"pending":true})
-    } else {
-        json!({"ok":true,"skipped":true,"reason":"not_requested"})
-    };
-    listing["targets"] = draft.targets.clone();
+    target_fields(&mut listing, &draft.targets);
     Ok(listing)
 }
 async fn decrement_listing(
@@ -2508,5 +2714,109 @@ mod listing_game_tests {
         }
         // No catalog knows the id: a lagging catalog must not block the listing.
         assert_eq!(pick_listing_game("pokemon", Some(false), &[], "999999", "New card").unwrap(), "pokemon");
+    }
+}
+
+#[cfg(test)]
+mod submission_tests {
+    use super::*;
+
+    #[test]
+    fn one_request_hashes_the_same_whatever_order_its_keys_arrive_in() {
+        let left = json!({
+            "cardId": "surge",
+            "pricePkn": 4,
+            "card": {"name": "Surge", "set": {"name": "Base", "id": 7}},
+        });
+        let right = json!({
+            "card": {"set": {"id": 7, "name": "Base"}, "name": "Surge"},
+            "pricePkn": 4,
+            "cardId": "surge",
+        });
+        assert_eq!(canonical_body(&left), canonical_body(&right));
+        assert_eq!(
+            request_hash(&left, "pokemon"),
+            request_hash(&right, "pokemon")
+        );
+        assert_eq!(
+            canonical_body(&json!({"b": 1, "a": {"d": 2, "c": [{"y": 1, "x": 2}]}})),
+            r#"{"a":{"c":[{"x":2,"y":1}],"d":2},"b":1}"#
+        );
+    }
+
+    #[test]
+    fn the_key_naming_the_submission_is_never_part_of_what_is_hashed() {
+        let plain = json!({"cardId": "surge", "pricePkn": 4});
+        let keyed = json!({"submissionKey": "first-listing", "cardId": "surge", "pricePkn": 4});
+        assert_eq!(
+            request_hash(&plain, "pokemon"),
+            request_hash(&keyed, "pokemon")
+        );
+    }
+
+    #[test]
+    fn another_value_or_another_game_is_another_submission() {
+        let base = json!({"cardId": "surge", "pricePkn": 4});
+        let priced = json!({"cardId": "surge", "pricePkn": 5});
+        let listed = json!({"cardId": "surge", "pricePkn": 4, "quantityAvailable": 2});
+        assert_ne!(
+            request_hash(&base, "pokemon"),
+            request_hash(&priced, "pokemon")
+        );
+        assert_ne!(
+            request_hash(&base, "pokemon"),
+            request_hash(&listed, "pokemon")
+        );
+        assert_ne!(
+            request_hash(&base, "pokemon"),
+            request_hash(&base, "one_piece")
+        );
+        // An array is an order, so the other order is the other request.
+        let photos = json!({"photos": ["a", "b"]});
+        let swapped = json!({"photos": ["b", "a"]});
+        assert_ne!(
+            request_hash(&photos, "pokemon"),
+            request_hash(&swapped, "pokemon")
+        );
+        assert_eq!(request_hash(&base, "pokemon").len(), 64);
+    }
+
+    #[test]
+    fn a_submission_key_is_absent_or_of_the_allowed_shape() {
+        for body in [json!({}), json!({"submissionKey": null})] {
+            assert_eq!(submission_key(&body).unwrap(), None);
+        }
+        let key = "first-listing";
+        assert_eq!(
+            submission_key(&json!({"submissionKey": key})).unwrap(),
+            Some(key)
+        );
+        // The other characters the shape allows: a digit, an underscore, a capital.
+        let mixed = "first_listing-No2";
+        assert_eq!(
+            submission_key(&json!({"submissionKey": mixed})).unwrap(),
+            Some(mixed)
+        );
+        let longest = "a".repeat(80);
+        assert!(submission_key(&json!({"submissionKey": longest.as_str()}))
+            .unwrap()
+            .is_some());
+        let too_long = "a".repeat(81);
+        for refused in [
+            "",
+            "abcdefg",
+            too_long.as_str(),
+            "abc 1234",
+            "abc.1234",
+            "abçdefgh",
+            "абвгдежз",
+        ] {
+            let error = submission_key(&json!({"submissionKey": refused})).unwrap_err();
+            assert_eq!(error.status.as_u16(), 400);
+        }
+        for wrong in [json!(5), json!(true), json!([]), json!({"a": 1})] {
+            let body = json!({"submissionKey": wrong});
+            assert_eq!(submission_key(&body).unwrap_err().status.as_u16(), 400);
+        }
     }
 }
