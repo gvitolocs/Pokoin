@@ -130,13 +130,30 @@ test('a cache key that is not an export, or names no expansion, is skipped', () 
   assert.deepEqual(rows, []);
 });
 
+// The day bounds the query itself names, read back out of its placeholders: a bound
+// the SQL does not ask for is not a bound, so a query that stops reading early cannot
+// be answered with rows it never asked for.
+function withinBounds(sql, params, rows) {
+  const slot = pattern => {
+    const match = sql.match(pattern);
+    const value = match && params ? params[Number(match[1]) - 1] : null;
+    return value === null || value === undefined ? null : String(value).slice(0, 10);
+  };
+  const from = slot(/>=\s*\$(\d+)::date/);
+  const to = slot(/<=\s*\$(\d+)::date/);
+  return rows.filter(row => (!from || row.day >= from) && (!to || row.day <= to));
+}
+
 function poolFor(handlers) {
   const sqls = [];
   return {
     sqls,
     async query(sql, params) {
       sqls.push(sql);
-      for (const [marker, rows] of handlers) if (sql.includes(marker)) return { rows };
+      for (const [marker, rows, bounded] of handlers) {
+        if (!sql.includes(marker)) continue;
+        return { rows: bounded ? withinBounds(sql, params, rows) : rows };
+      }
       throw Error('unexpected query: ' + sql.slice(0, 60));
     },
   };
@@ -182,7 +199,10 @@ const fullTable = cards => LAST_14.map(day => ({ day, cards: String(cards) }));
 
 function soldPool(overrides = []) {
   return poolFor([
-    ...overrides,
+    // An override of the sales rows is read the same way the database reads them: the
+    // fake keeps only what the query's own day bounds allow.
+    ...overrides.map(([marker, rows, bounded]) =>
+      [marker, rows, bounded ?? marker === 'sum(d.sample_count) as samples']),
     ['to_regclass', [{ has_sales: true, has_expansions: true }]],
     ['to_char(max(observed_day)', [{ day: ANCHOR }]],
     ['from set_rows', SETS],
@@ -191,6 +211,19 @@ function soldPool(overrides = []) {
       [{ expansion_id: 1001, nationality: 'unknown' }, { expansion_id: 1002, nationality: 'japanese' }]],
     ['sum(d.sample_count) as samples', EN_SALES.concat(JP_SALES)],
     ['count(distinct blueprint_id) as cards', fullTable(1000)],
+  ]);
+}
+
+// A set of its own, so the bounds tests do not move the fixtures the others read.
+const THIRD_SET = { expansion_id: 1003, set_name: 'Third Set',
+  first_imported: '2026-12-01 04:00:00+00', first_day: '2026-12-01', cards: '10', with_ct_id: '10' };
+
+function boundedPool(sales) {
+  return soldPool([
+    ['from set_rows', [THIRD_SET]],
+    ['from public.pokoin_pokemon_expansions', [{ expansion_id: 1003, nationality: 'unknown' }]],
+    ['without_picture', [{ expansion_id: 1003, without_picture: '0' }]],
+    ['sum(d.sample_count) as samples', sales],
   ]);
 }
 
@@ -238,6 +271,25 @@ test('a Chinese expansion counts ZH and not JP or EN', async () => {
   ]), { today: TODAY });
   assert.equal(rows[0].withSale, 1);
   assert.equal(rows[0].withWeek, 1);
+});
+
+test('a month figure counts the sale that lies outside the last thirty days', async () => {
+  // 45 days before the newest observed day, and again inside the last week: the older
+  // sale fills the earlier month window, which a query bounded at thirty days never reads.
+  const rows = await coverage(boundedPool([
+    sale(1003, 31, '2026-10-26', 'EN', 3), sale(1003, 31, '2026-12-08', 'EN', 3),
+  ]), { today: TODAY });
+  assert.equal(rows.length, 1);
+  assert.equal(rows[0].withSale, 1);
+  assert.equal(rows[0].withMonth, 1);
+});
+
+test('the month figure day is thirty days after the first samples arrived', async () => {
+  // 40 days before the newest observed day, so the running sum reaches three there.
+  const rows = await coverage(boundedPool([sale(1003, 32, '2026-10-31', 'EN', 3)]), { today: TODAY });
+  assert.equal(rows.length, 1);
+  assert.equal(rows[0].withSale, 1);
+  assert.equal(rows[0].firstMonthDay, '2026-11-30');
 });
 
 test('half of a set has passed the month figure day when half its cards reached it', async () => {
@@ -335,7 +387,9 @@ test('the sale query asks for near-mint rows and coalesces the null flags', asyn
   const pool = soldPool();
   await coverage(pool, { today: TODAY });
   const sales = pool.sqls.find(sql => sql.includes('sum(d.sample_count) as samples'));
-  assert.ok(sales.includes("d.condition = 'NM'"), sales);
+  assert.ok(sales.includes("upper(btrim(d.condition)) = 'NM'"), sales);
+  assert.ok(sales.includes('upper(btrim(d.language)) as language'), sales);
+  assert.ok(sales.includes('group by s.expansion_id, s.ct_id, d.observed_day, upper(btrim(d.language))'), sales);
   assert.ok(sales.includes('d.median_pkn > 0'), sales);
   for (const flag of ['graded', 'reverse', 'first_edition']) {
     assert.ok(sales.includes(`not coalesce(d.${flag}, false)`), `${flag}: ${sales}`);

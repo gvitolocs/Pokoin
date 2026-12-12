@@ -187,9 +187,10 @@ function languageFor(nationality) {
   return 'EN';
 }
 
-// Near-mint, the card's own language, and none of the graded, reverse or first
-// edition facets; `coalesce` keeps a null flag from dropping the row.
-const saleFacets = `d.condition = 'NM' and d.median_pkn > 0 and not coalesce(d.graded, false)
+// Near-mint in whichever spelling the row holds, and none of the graded, reverse or
+// first edition facets; `coalesce` keeps a null flag from dropping the row.
+const saleFacets = `upper(btrim(d.condition)) = 'NM' and d.median_pkn > 0
+    and not coalesce(d.graded, false)
     and not coalesce(d.reverse, false) and not coalesce(d.first_edition, false)`;
 
 function setRowsCte(raw) {
@@ -274,15 +275,19 @@ where expansion_id = any($1::bigint[])`, [ids]);
   let sold = [];
   let thin = [];
   if (anchor) {
+    // Only the upper bound: the earlier month window and the running sums both start
+    // at the first sale of a set that is new, so a lower bound of the last thirty days
+    // would leave every older sale unread and withMonth always zero.
     const sales = await pool.query(`${setCardsCte(raw)}
-select s.expansion_id, s.ct_id, d.observed_day::text as day, d.language,
+select s.expansion_id, s.ct_id, d.observed_day::text as day,
+       upper(btrim(d.language)) as language,
        sum(d.sample_count) as samples
 from set_cards s
 join public.cardtrader_sold_daily d on d.blueprint_id = s.ct_id
 where ${saleFacets}
-  and d.observed_day >= $2::date and d.observed_day <= $3::date
-group by s.expansion_id, s.ct_id, d.observed_day, d.language`,
-      [ids, shiftDay(anchor, -(MONTH_WINDOW_DAYS - 1)), anchor]);
+  and d.observed_day <= $2::date
+group by s.expansion_id, s.ct_id, d.observed_day, upper(btrim(d.language))`,
+      [ids, anchor]);
     sold = sales.rows || [];
     const days = await pool.query(`select observed_day::text as day,
        count(distinct blueprint_id) as cards
