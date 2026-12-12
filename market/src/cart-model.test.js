@@ -195,7 +195,7 @@ test('carousel pages follow the scroll position', () => {
 test('account cart wins when this browser has nothing unsynced', () => {
   const local = { items: [row({ id: 'a' })], saved: [], gift: false };
   const remote = { items: [row({ id: 'b' })], saved: [], gift: true, rev: 5 };
-  const { state, save } = mergeCartStates(local, remote, { uid: 'u1', rev: 4, dirty: false }, 'u1');
+  const { state, save } = mergeCartStates(local, remote, { uid: 'u1', rev: 4, dirty: false, synced: { items: [{ id: 'a', qty: 1, selected: true }], saved: [], gift: false } }, 'u1');
   assert.deepEqual(state.items.map((r) => r.id), ['b']);
   assert.equal(state.gift, true);
   assert.equal(save, false);

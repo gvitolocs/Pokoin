@@ -9,6 +9,7 @@ import { listingStock, nextCartQty } from './cart-qty.js';
 export const CART_KEY = 'pokoin.cartItems';
 export const SAVED_KEY = 'pokoin.cartSaved';
 export const GIFT_KEY = 'pokoin.cartGift';
+export const SYNC_KEY = 'pokoin.cartSync';
 export const CART_MAX = 400;
 export const SAVED_MAX = 200;
 
@@ -37,9 +38,49 @@ export function fromAccountRows(rows) {
   }));
 }
 
-/** Never throws: an uncaught quota error here unmounted the app (black screen). */
+/** The stored row lists and the gift flag as text, or null when a row list is missing or unreadable — a lost basket is not an empty one. */
+export function readStoredCartRaw() {
+  try {
+    const items = localStorage.getItem(CART_KEY);
+    const saved = localStorage.getItem(SAVED_KEY);
+    if (!Array.isArray(JSON.parse(items ?? 'null'))) return null;
+    if (!Array.isArray(JSON.parse(saved ?? 'null'))) return null;
+    return { items, saved, gift: localStorage.getItem(GIFT_KEY) || '' };
+  } catch (_) {
+    return null;
+  }
+}
+
+/**
+ * The sync record forgets the basket it remembered: rows that are not on disk
+ * make that basket a description of something this browser cannot check. A
+ * record that cannot be rewritten is taken out, since a stale one is worse.
+ */
+export function forgetSyncedBasket() {
+  let meta;
+  try {
+    meta = JSON.parse(localStorage.getItem(SYNC_KEY) || 'null');
+  } catch (_) {
+    meta = null;
+  }
+  if (!meta || typeof meta !== 'object' || meta.synced == null) return;
+  const next = { ...meta };
+  delete next.synced;
+  try {
+    localStorage.setItem(SYNC_KEY, JSON.stringify(next));
+  } catch (_) {
+    try {
+      localStorage.removeItem(SYNC_KEY);
+    } catch (__) {
+      /* nothing readable on disk either */
+    }
+  }
+}
+
+/** Never throws: an uncaught quota error here unmounted the app (black screen). Returns whether the rows are on disk. */
 export function writeCartRows(items) {
   const raw = JSON.stringify(items.slice(0, CART_MAX));
+  let written = true;
   try {
     localStorage.setItem(CART_KEY, raw);
   } catch (_) {
@@ -48,13 +89,16 @@ export function writeCartRows(items) {
       localStorage.setItem(CART_KEY, raw);
     } catch (__) {
       /* storage full or private mode: the cart lives in memory this session */
+      written = false;
     }
   }
+  return written;
 }
 
 /** Saved for later: same row shape as the cart, same quota guard. */
 export function writeSavedRows(items) {
   const raw = JSON.stringify(items.slice(0, SAVED_MAX));
+  let written = true;
   try {
     localStorage.setItem(SAVED_KEY, raw);
   } catch (_) {
@@ -63,16 +107,20 @@ export function writeSavedRows(items) {
       localStorage.setItem(SAVED_KEY, raw);
     } catch (__) {
       /* storage full or private mode: the list lives in memory this session */
+      written = false;
     }
   }
+  return written;
 }
 
 export function writeCartFlag(key, value) {
   try {
     if (value) localStorage.setItem(key, value);
     else localStorage.removeItem(key);
+    return true;
   } catch (_) {
     /* private mode: the flag lives in memory this session */
+    return false;
   }
 }
 

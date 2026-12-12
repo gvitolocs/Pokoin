@@ -81,7 +81,7 @@ id = "cart-sync"
 name = "Buyer cart, watchlist and recents persist across devices"
 money = true
 entry = ["solid/src/pages/Cart.jsx", "solid/src/stores/cart.js", "market/src/cart-api.js", "market/src/recents.js"]
-proof = ["market/src/recents.test.js", "pokoin-rust/crates/commerce/src/handlers/cart.rs::recent_ids_are_deduped_capped_and_positive"]
+proof = ["market/src/cart-join.test.js", "market/src/cart-sync-engine.test.js", "market/src/recents.test.js", "pokoin-rust/crates/commerce/src/handlers/cart.rs::recent_ids_are_deduped_capped_and_positive"]
 status = "partial"
 
 [[flow]]
