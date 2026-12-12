@@ -165,8 +165,9 @@ and `marketplace_card_versions.card_id` is unique, so no row is duplicated.
 **`cardsValuePkn` counts the other games' priced cards from now on.** A Pokémon
 listing whose `card_id` matches a Riftbound card used to be priced by the Pokémon
 blueprint the join answered with, or left unpriced; now its own game prices it.
-Past days keep the value they were stored with, so a seller whose collection holds
-another game sees one step up on the day this ships and a flat line afterwards.
+Past days keep the value they were stored with until the backfill below raises them, so a
+seller whose collection holds another game sees one step up — the day this ships, or the visit
+that raises their past days when that backfill runs — and a flat line afterwards.
 That is the intended change, not a re-pricing of history.
 
 Past days keep their stored **totals** forever: the 1-DR table only knows today's
@@ -182,6 +183,313 @@ frozen but which has no stored segments gets segments priced from today's holdin
 under that frozen total** — for those days the segments need not add up to
 `cardsValuePkn`. That is intended: rebuilding the totals of past days is what must
 never happen.
+
+## Other games on past days
+
+Freezing a day is right for the cards it was valued with and wrong for the games that
+only came to be priced later. `frozen_card_days` copies each past day unchanged, so
+**every day stored before the deploy keeps a Pokémon-only total**: a seller holding
+thousands of cards of a game whose prices began arriving on 2026-11-18 21:26 UTC (PR
+#640) reads a graph that steps up on the first day those prices were counted, with every
+day before it valuing only Pokémon. A later recompute draws that game's line on those
+past days from **today's** holdings — a frozen day with no stored segments gets segments
+priced from what is held now, under its frozen total — and leaves their totals exactly as
+they were stored, so a past day comes to carry a valued `game:` line beside a total that
+never absorbed it. The rule below repairs those days, once.
+
+**Which days miss a game, and which games, is read off the document day by day.** A
+day's own segments say what it was priced from, because every holding lands in exactly
+one `game:` segment (`segment_keys`) and the rest of the keys are further cuts of those
+same rows. `unpriced_frozen_days` therefore asks of each stored day, and never of the
+calendar, and answers with the games that day owes:
+
+* a day that names at least one `game:` line is judged **by its own lines and its total
+  together, whatever revision its document carries**, and which games it is owed is decided
+  by direction: with T the stored `cardsValuePkn`, P its `game:pokemon` line (0 when the day
+  names none) and G the sum of its other `game:` lines worth more than 0.01, a day whose G
+  is above 0.01 and whose T sits below P + G / 2 is owed **every other game whose line it
+  stores**, valued ones as well as nought ones; otherwise it is owed only a game **whose own
+  line it stores at nought**: `game:<g>` valued at 0.01 or less, while that game is worth
+  more than 0.01 on that day today. Direction, not "the total differs from the lines": the
+  size budget removes lines and never lowers a total, so a trimmed day's total can never sit
+  below its Pokémon line plus half of its surviving valued lines — what the test can fire on
+  is a day priced from Pokémon alone, its valued games' lines cut from today's holdings
+  beside a total that never absorbed them. **A game the day does not name is never added at
+  all**: a removed line's value is already inside that total, and adding its game again is a
+  double-add that the marker then closes;
+* a day that names **no** `game:` line is the only case the document decides, and the
+  revision decides it: with no `segmentsRevision`, or one below the current
+  `SEGMENTS_REVISION`, the days of that document were never cut by game at all and each
+  one of them is due every game; on the current revision a segment-less day is not a
+  candidate and is never raised.
+
+The per-day rule does not read the revision for a day that names games because the
+revision is no longer a single fact about the days beside it: a recompute that cannot
+finish the backfill keeps the revision the *stored* days were written under while writing
+days this very read cut, and marks nothing (below). A day's own lines and total, read
+together, are the only things that still say what that day was priced from — and they say
+it positively. What a day does not name is either a game nothing of was held or a line
+that was taken away, and the rule stops at what the day can actually testify to.
+
+That first case — a day that adds up yet prices one of the collection's games at nought —
+is what a failed read leaves behind. Riftbound timed out, its cards were held unpriced,
+and the pass wrote `game:riftbound: [0, …]` beside a Pokémon total that added up: a day
+that looks complete and is not. Judging a day by whether its lines add up could not tell
+*"nothing of that game was held"* from *"that game did not answer"*, and the marker then
+closed the wrong history; a game valued at nought while the collection holds it says which
+of the two it was. The sum still cannot say *which games to add* — which is why the lines
+name them, and the total only decides which of the named games a day is owed: one that sits
+below its Pokémon line plus half of its valued lines owes every other game whose line it
+stores, while a missing line is no invitation to add every game there is.
+
+**Once, on the frozen map, before the series is built.**
+`add_other_games_to_frozen_days` runs in `compute_history_series`, which `recompute_series` and
+the job both call, between `frozen_card_days` and `build_daily_series_with_segments`, over those
+candidates only, **game by game**: a day gains `value_holdings_on(that game's holdings, book,
+day)` for each game it is owed — each value added to `cardsValuePkn` with the same rounding the
+series uses, each quantity added to `cardsPriced`. It is per game and not one flat list because
+the verdict names exactly the games each day is owed — every one of them when the day's total
+cannot explain its valued lines, the nought ones alone otherwise — and a day's own total still
+cannot say which games to add by itself: that is how a degraded read's nought became permanent.
+`cardsHeld` and `cardsMove` stay exactly as stored: the holdings query has no game filter, so the
+day already counted those rows as held while pricing none of them, and a card that has since sold
+was still held on a day it is being valued for. `totalPkn` is derived from the raised value as
+always. A day nothing was added to is left byte-for-byte as it was stored. A day whose stored
+`cardsHeld` did not count the other games can come out with a priced count above it: the written
+row carries the sum, and the *next* read trims that count back at `cardsHeld` the way
+`compact_day` always trims it — the count is what gets capped, the value is not.
+
+**A recompute that cannot finish the backfill leaves the evidence alone**
+(`Backfill::keep`, `keep_stored_days`, `stored_segments_revision`). Two histories
+ended wrong *and* marked on such a visit, and both came from the same thing: a read that
+priced one game and not the other rewriting what the stored document said about its days.
+
+* A day whose `game:` lines the size budget had trimmed is not a day that priced every
+  game — but the degraded read re-cut its segments from **today's** holdings under its
+  frozen total, so the lines added up again, the day read as complete and the marker
+  closed a day that had lost a game to the budget.
+* A day that stored no `game:` line under an older `SEGMENTS_REVISION` is a day the
+  revision says is owed every game — but the degraded read stored those days beside
+  nought-valued lines of its own and the **current** revision over all of it, and the
+  next read judged them by the numbers of a pass it never ran.
+
+So a recompute that starts from an unmarked stored document and does not complete the
+backfill writes **every frozen day back exactly as it was stored**: the same totals, the
+same `segments` object or none, nothing rebuilt and nothing trimmed, and it keeps the
+`segmentsRevision` those days were written under. `fit_segments_budget` does not run on
+that write at all — the evidence it throws away is the evidence this rule exists to keep —
+so a document that then outgrows Firestore is the existing *computed but not stored* path,
+and the series stays as due as it was. A recompute that starts from **no** document has no
+evidence to keep and trims as it always did; what its oldest days then lose is in the
+limits below. Only today's row, any day the series starts later
+than the document's, the labels of today's segments and `updatedAt` are this read's own.
+No marker is written, so the next ordinary recompute reads the same evidence and finishes
+the job. A recompute of a document that already carries the marker keeps working exactly
+as it always did: its days were judged once, by a read that completed.
+
+**Complete or nothing.** A game that did not answer says nothing about what a past day
+held, and the recompute that raises days is the one that earns the marker over them, so
+`price_other_games` reports each game it was
+asked about and `GamesReport::complete` decides whether the read may touch history at
+all. A game is **priced** when both of its queries ran — an empty sold book is an answer,
+and those cards are simply worth nothing. It is **not priceable by design** when nothing
+resolves a database for it, when its database has no `cardtrader_sold_daily` — nine games
+really have no sold medians on this platform, and no later read changes that — or when it
+is past `OTHER_GAME_MAX` and was never asked. A database with no
+`marketplace_search_candidates` is deliberately **not** in that group, whatever that table
+is called upstream: every game the platform ingests has a catalog, so one that is missing
+is a database that is empty or still being restored, and it holds the backfill and the
+marker back the way a failed query does. Nothing forces a refresh any more, so a verdict
+that keeps failing costs that seller only the games those days never got — and a document
+marked over a game whose catalog arrives next week is wrong for good.
+Each of the two absences is decided by its own table's probe (`select to_regclass(…)`, run
+after the query that needs it failed, never read out of an error message), and the two
+tables give different verdicts: `GameTable::Sold` absent is *no prices*, `GameTable::Catalog`
+absent is *no blueprint ids*. A **probe that itself fails answers nothing** and keeps the
+failure a failure: an unreachable database is not a table that is missing, and on the sold
+table that is the whole difference between a read that is retried and a game priced at
+nought forever. None of the by-design verdicts holds the marker back. It **failed** when
+its read timed out (`OTHER_GAME_TIMEOUT`), its connection or query errored, or its
+database had no catalog to read from, and one failure is enough:
+that recompute raises no day, marks nothing, and writes its stored days as they were
+stored (above), so a later visit does the work.
+
+**One sentence decides the marker** (`games_coverage_marker`): it is written only by a
+recompute that priced every game the seller holds without a transient failure, or one that
+started from a stored document which already carries it and is on the current basis and
+series revision. A recompute that starts from no document at all, or from another basis or
+series revision — a full rebuild, which throws the stored days away and values the
+collection from today's stock — is therefore marked only when it is complete: what it
+stores prices one game at nought because that game did not answer, which is the very thing
+the marker promises the days beside it do not. Nothing else writes it, so an unmarked
+current document is exactly a series whose days have not been judged — which is what keeps
+it worth another look. A seller whose collection holds no other game is marked by the first
+recompute that runs: there was no game for that read to fail.
+
+**Nothing is forced.** `history_plan`, `stored_is_fresh` and `stored_is_current` answer as
+they did before this section existed: a fresh stored series is served fresh, a current
+stale one is served at once and recomputed behind the response, and anything else is
+computed before the answer. An unmarked document gets no exception, because the first recompute
+this plan asks for is the one the backfill runs on, for a seller the switch names — sold prices
+arrive once a day, and the ordinary visit that pays for one is the one that finishes the
+series — while a forced refresh would run a behind-response recompute on *every* visit of a
+collection whose game database keeps failing, which is the one case in which it can never
+finish. Those refreshes are bounded as they always were: one per uid in flight, so a request
+that finds its uid already refreshing is simply served its stored days.
+
+**A guarded write, for the documents that are still being repaired.** Two recomputes of
+one unmarked document are not equal: one priced every game and stores the raised days
+with the marker, the other failed on a game and stores them unraised without it. A
+whole-document write is last-writer-wins, so the degraded one arriving second would put
+back games the seller had already been given — and would do it to a document with a
+fresher `updatedAt`, which is what keeps anyone from looking again. So a recompute that
+started from a stored, unmarked document writes through a transaction that re-reads the
+document and commits only while Firestore's own `updateTime` is the one that was read
+with it; when it moved, nothing is written and the computed days still answer the
+request. The comparison is to the millisecond — the guard carries the read update time as
+`updated_at_ms` — so two recomputes that commit inside the same millisecond compare equal
+and both write. A marked source, or no source at all, replaces the document outright as it
+always did. The update time travels *beside* the JSON, in `StoredHistory`, and is never
+written into the document.
+
+**Why the revision stayed 4.** A `SERIES_REVISION` bump throws away every user's stored
+totals and rebuilds history from today's stock — the one thing this must not do, since
+the days being repaired hold the right Pokémon totals already. The repair adds the
+missing games to those totals and nothing else, on the same basis, so the marker records
+it instead of a new revision. `SEGMENTS_REVISION` stays 3 for the same reason.
+
+**What the backfill cannot know.** It adds a game's *last sold* price as of today,
+carried back to the day the way the Pokémon series carries its own prices back; the
+price that card sold for on 2026-10-14 is not recoverable. A card that has left the
+collection prices nothing, a game whose catalog names no blueprint prices nothing, and a
+slice that never sold leaves its days untouched. The stored `segments` of past days are
+not re-derived — they stay stored, or stay missing and are drawn from today's holdings
+under the frozen total, as the section above describes. And a document of another basis
+or revision is not repaired at all: the ordinary rebuild replaces it.
+
+**What the day rule cannot see, stated as limits.** It reads a day's own lines, so a day
+whose lines were *removed* keeps whatever the removal looks like:
+
+* **A day whose `game:` lines the size budget trimmed is left as it is.** Its total stays
+  what it was and its split no longer explains it — but the budget removes a line and never
+  lowers a total, so a trimmed day's total can never sit below its Pokémon line plus half
+  of its surviving valued lines: it never fires the direction test, and the rule adds
+  nothing to it. The safe side of that choice is the one that never inflates a total. The
+  trimmed day's value is the one thing it still gets right: the budget removes a line and
+  leaves the value it carried inside the total, so what such a day under-reports is its
+  per-game split, never the price the seller is shown. Trimming comes from any rebuild — the
+  degraded write keeps the lines it read, but a recompute that starts from **no** document
+  trims as it always did — and so a Pokémon-only day whose other-game lines were trimmed
+  before this change shipped is left as it is.
+* **A day whose other games are small beside a change in its Pokémon holdings can miss the
+  rule and stay as it is.** The test reads the day's `game:pokemon` line as today's cut —
+  those segments were drawn from today's holdings — so a seller whose Pokémon value moved
+  since that day can hold a total that sits above today's Pokémon line plus half of a small
+  valued line, and the day is left exactly as it was.
+* **A day that stores no `game:` line under the current `SEGMENTS_REVISION` is not a
+  candidate**, and is read the same way as a day that priced everything it names: as a day
+  that priced everything it holds. A Pokémon-only day of that shape therefore reads as
+  complete. The only other fact the document has is its marker — and a marker says that
+  every game was judged somewhere in the series, never which game is inside which day's
+  total.
+* **A raised day keeps the `game:` lines it was stored with** when its document is on the
+  current segments revision: the backfill raises `cardsValuePkn` and `cardsPriced` and
+  leaves the split beside them. Such a day's total then counts a game whose own line still
+  says nought — the value the seller is shown is right, that day's per-game split is stale.
+  The marker landing in the same write is what keeps the game from being added twice.
+
+The rule judges a day by its own segments, so it can only tell what a day *did* price
+from what it says it priced — and a degraded read is honest about that, because the game
+it could not price is the one line it leaves at nought. What the day cannot say is
+whether nought was the truth or a verdict it never got: the rule answers that from the
+collection as it stands on this request, which is why it adds a game only when that game
+is worth something today. A day whose Riftbound line is nought because the seller sold
+their last Riftbound card before it is never worth more than nought, so nothing is added
+to it and the marker closes it rightly.
+
+**`PORTFOLIO_GAMES_BACKFILL` is the off switch.** It is read once from the process environment
+when `DomainState` is built (`GamesBackfill::from_process_env`, asked per seller through
+`DomainState::games_backfill_enabled`) and never re-read. It takes three forms, read exactly as
+written: `on` runs the backfill for every seller, `off` for nobody, and `only:<uid>,<uid>` for
+the sellers it names, at most twenty of them. Nothing is trimmed or otherwise tidied, so a value
+that only looks like one of them — a space or a newline on either end — is none of them and is
+refused. An absent setting, or one that is empty, is the off default, said nothing about. A list
+of more than twenty ids, or one entry that is empty, longer than
+128 characters or holds a character outside `A-Z a-z 0-9 _ -`, refuses the whole setting rather
+than part of it, and so does any other text. The process logs
+that the setting was refused and which rule it broke, never the text it was given, and no user id
+of the list is ever logged or repeated in an error: `Debug` of the setting prints its form and
+how many ids it names. The decision is made in one place, `compute_history_series`, which
+turns it into a `Backfill` plan — raise, keep, mark, guard — so that no rule below asks the
+switch for itself.
+
+**Off is the write that existed before the backfill did**: no day raised, no marker written, no
+day kept back from the rebuild, `fit_segments_budget` applied, the current `SEGMENTS_REVISION`
+stored beside the days and the document replaced outright rather than written under the guard.
+The one thing off cannot take back is a document the backfill already raised. Its days are the
+raised ones, they stay the raised ones through every recompute that follows — complete or
+degraded — and its marker and its record are both carried forward. Throwing the switch back off
+is not an undo, and a seller taken off the `only:` list is the same case.
+
+**`gamesBackfill` is the way back, stored in the document**:
+
+```
+"gamesBackfill": { "at": "<ISO time of the write>",
+                   "days": { "<date>": [<old cardsValuePkn>, <old cardsPriced>] } }
+```
+
+It names exactly the days that write raised and no others. A raise that changed no day has no
+record of its own to store, and the record the document came with is carried forward in its
+place. Every later recompute carries it forward unchanged, whichever way the switch sits; it
+is dropped only when the document is rebuilt for another basis or series revision, which is the
+one write that drops the days it is about. The history route never answers with it: a response
+carries the days, their segments and the definitions, and the record stays server-side.
+`fit_segments_budget` neither counts nor trims it. The size gate below measures the record
+together with the rest of the document. At four hundred days that record costs about 11 KiB — a
+field name, the moment of the write, and 27 bytes per day it names — against the 1 MiB Firestore
+takes.
+
+**A raise is given up rather than refused by Firestore** (`firestore_document_bytes`,
+`GAMES_BACKFILL_MAX_BYTES`). `firestore_document_bytes` counts a document the way Firestore
+publishes that it counts one: a string is its UTF-8 bytes plus one, a number is eight, a boolean
+or a null is one, a map or an array is the sum of its parts, a field name is its bytes plus one,
+and thirty-two more for the document and its name. `compute_history_series` builds the document
+*with* its record, measures that, and past 900,000 bytes it raises nothing at all for that seller
+— no day, no marker, no record — and writes its stored days back exactly as they were stored,
+which is the write a recompute that could not finish the backfill already makes. One line is
+logged, without the uid, and the give-up is the plan's own outcome rather than a completed
+repair (`Backfill::oversize`), so it is told apart from one in the write that follows it; the
+next seller's document is measured on its own bytes.
+
+**`undo_games_backfill` is the rule that moves a value, and nothing but its tests calls it.** It
+is pure over one document: every day the record names resumes the `cardsValuePkn` and
+`cardsPriced` it was stored with before it was raised, the `totalPkn` derived from those moves
+with them, and the marker and the record itself go. A day the record does not name is left
+exactly as it is, and a document carrying no record is returned unchanged. It is kept as a rule
+over the stored document rather than as a route so that the switch can never be what quietly
+rewrites a seller's history: an operator who wants one series back the way it was applies this
+rule to that one document.
+
+**`job portfolio-backfill-check --limit=<n>` is the read-only count of all this.** It walks the
+collection one page at a time, ordered by document name, and for every document the backfill has
+not already reached it reads that seller's card book and runs the very rule above on it with the
+backfill switched on, then prints one JSON line of counts. A page of 25 costs 25 Firestore reads
+and the collection's total one read per started thousand of it, so that total is an aggregation
+query and not a walk; `--limit` caps the documents read, is required, and is refused above 5,000.
+It cannot write: the only Firestore handle it holds offers a count and a page, the state the rule
+runs on has no service account so `state.firestore()` is an error on it, and every connection it
+can reach refuses writes. That is why it needs three environment values or it refuses to start:
+`PGOPTIONS` carrying `-c default_transaction_read_only=on` — sqlx reads that variable for every
+connection whose options come from a url, so it reaches the game databases too — `RUST_LOG`
+exactly `off`, because the binary installs a subscriber for every job and a database error
+printed through it can carry a card id, and `MARKETPLACE_DATABASE_URL`, the one value every
+game's own database url is derived from. Its counts say what a backfill would change: documents
+read, already marked, unmarked and current, another basis or revision, unreadable, recomputes
+complete, held back by a game that did not answer, with no card book, not raised for size, past
+days judged and raised, the days a rule that raises only games stored at nought would skip, and
+four counts that must be nought — `pokemon_only_days_left`, `unexplained_changes`,
+`lowered_days`, `missing_days` — any one of which is printed and then exits non-zero. Nothing it
+prints names a seller, a document path, a card, an amount or a date.
 
 ## Custom collections
 

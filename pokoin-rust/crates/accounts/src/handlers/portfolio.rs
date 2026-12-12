@@ -3,7 +3,9 @@
 //! * `marketplace-portfolio-history` — the stored daily collection-value series.
 //!   Card values come from CardTrader sold medians only, so the pricing rules
 //!   live in [`crate::domain::portfolio_history`]. A stored series that is on
-//!   the current basis answers the request at once and is recomputed behind it.
+//!   the current basis answers the request at once and is recomputed behind it;
+//!   the other games of its past days are added by the first such recompute that
+//!   every game answered for.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
@@ -18,17 +20,20 @@ use crate::domain::portfolio_catalog::{
     catalog_select_sql, is_undefined_table, listing_join_sql, react_image_urls, urls_join_sql,
 };
 use crate::domain::portfolio_history::{
-    add_utc_days, build_daily_series_with_segments, clean_days, field_i64, frozen_card_days,
-    frozen_segment_days, holding_slices, sold_price_book, stored_is_current, stored_is_fresh,
-    top_movers, utc_day_key_ms, wallet_series, Holding, Mover, PricePoint, CARDS_BY_BLUEPRINT_SQL,
-    HISTORY_DAYS, HOLDINGS_SQL, PRICE_BASIS, SERIES_REVISION, SOLD_BY_BLUEPRINT_SQL,
+    add_utc_days, backfill_plan, build_daily_series_with_segments, clean_days, coerce_date_millis,
+    field_i64, firestore_document_bytes, frozen_card_days, frozen_segment_days,
+    games_backfill_field, games_coverage_missing, holding_slices, keep_stored_days,
+    sold_price_book, stored_is_current, stored_is_fresh, stored_segments_revision, top_movers,
+    utc_day_key_ms, wallet_series, Backfill, Holding, Mover, PricePoint, CARDS_BY_BLUEPRINT_SQL,
+    GAMES_BACKFILL_FIELD, GAMES_COVERAGE, HISTORY_DAYS, HOLDINGS_SQL, PRICE_BASIS, SERIES_REVISION,
+    SOLD_BY_BLUEPRINT_SQL,
 };
 use crate::domain::portfolio_segments::{
-    apply_catalog_rows, fit_segments_budget, game_of, merge_segment_labels, segment_defs,
-    segment_holdings, set_labels, POKEMON, SEGMENTS_REVISION, UNKNOWN_GAME,
+    apply_catalog_rows, fit_segments_budget, game_of, merge_segment_labels, other_game_holdings,
+    segment_defs, segment_holdings, set_labels, POKEMON, SEGMENTS_REVISION, UNKNOWN_GAME,
 };
 use crate::error::{ApiError, Result};
-use crate::firestore::{Direction, DocData, Firestore, Query as FirestoreQuery, Value};
+use crate::firestore::{Direction, DocData, Firestore, Query as FirestoreQuery};
 use crate::sql::{row_text, MarketplaceDb, SqlParam};
 use crate::state::DomainState;
 
@@ -40,13 +45,14 @@ const BALANCES: &str = "balances";
 const LEDGER_PAGE: i64 = 200;
 
 /// What the market read model answers with: the held slices, their sold price
-/// book, the same rows grouped per dashboard segment, and the set names those
-/// segments are labelled by.
+/// book, the same rows grouped per dashboard segment, the set names those
+/// segments are labelled by, and how each game it was asked about answered.
 type CardBook = (
     Vec<Holding>,
     HashMap<String, Vec<PricePoint>>,
     BTreeMap<String, Vec<Holding>>,
     BTreeMap<String, String>,
+    GamesReport,
 );
 
 /// The most games one seller's collection prices out of their own databases.
@@ -58,6 +64,14 @@ const OTHER_GAME_MAX: usize = 8;
 /// document past 1 MiB, and a document that cannot be written makes every later
 /// request recompute and fail again, so the series is trimmed well inside it.
 const SEGMENT_BUDGET_BYTES: usize = 600_000;
+
+/// What the whole document may cost when a recompute is about to raise its days. The raise
+/// only ever adds — it lengthens two numbers on every past day and writes a
+/// `gamesBackfill` beside them — and it is the one part of the write the segment budget
+/// cannot trim, so it is measured on its own: past this nothing is raised for that seller
+/// at all, and their series simply stays as it was stored. Well inside the MiB Firestore
+/// refuses, with room for the day rows the budget leaves in place.
+const GAMES_BACKFILL_MAX_BYTES: usize = 900_000;
 
 /// What one game's own catalog knows about its held cards, looked up by public
 /// card id. `ct_id` is the CardTrader blueprint its sold prices are filed under,
@@ -211,11 +225,23 @@ impl GameMiss {
     /// Whether this miss leaves the answer *incomplete* rather than merely
     /// unanswered: only a read that could have answered and did not is a fact about
     /// this request. It is what stops a valuation from drawing a total over a game
-    /// that did not answer, and what stops a stored document from being marked as
-    /// covering its games. A game this platform never prices is not half a market;
-    /// it is a game with no prices.
+    /// that did not answer. A game this platform never prices is not half a market;
+    /// it is a game with no prices. The marker a stored history document carries asks
+    /// [`GameMiss::blocks_marker`] instead, which holds back on more.
     fn blocks_backfill(&self) -> bool {
         !matches!(self, Self::NoDatabase | Self::NoCatalog | Self::NoSoldTable)
+    }
+
+    /// Whether a *stored document* may be marked as covering its games over this miss.
+    /// The verdict above is about the answer of one request; this is about a document
+    /// that promises games on days it no longer re-reads. A read that could have
+    /// answered and did not leaves those days possibly still missing a game, and so does
+    /// a database whose catalog is not there to be read: nothing forces a refresh any
+    /// more, so holding the marker back costs that game nothing but the days it is not in
+    /// yet. Only a platform that never prices a game — no database, no sold table — is a
+    /// fact the marker may be written over.
+    fn blocks_marker(&self) -> bool {
+        !matches!(self, Self::NoDatabase | Self::NoSoldTable)
     }
 
     /// The miss as one line of log text.
@@ -370,11 +396,20 @@ impl KeepAlive {
 #[derive(Debug, Default)]
 pub(crate) struct GamesReport {
     pricing: BTreeMap<String, GamePricing>,
+    /// Whether one of the reads was out of a database that leaves the coverage marker
+    /// held back although its verdict says the game is priceable (see
+    /// [`GameMiss::blocks_marker`]).
+    marker_blocked: bool,
 }
 
 impl GamesReport {
     pub(crate) fn record(&mut self, game: &str, pricing: GamePricing) {
         self.pricing.insert(game.to_string(), pricing);
+    }
+
+    /// One game whose read holds the coverage marker of a stored document back.
+    pub(crate) fn block_marker(&mut self) {
+        self.marker_blocked = true;
     }
 
     /// Whether nothing was left unanswered: every game either priced or was one this
@@ -385,6 +420,12 @@ impl GamesReport {
             .pricing
             .values()
             .any(|pricing| *pricing == GamePricing::Failed)
+    }
+
+    /// Whether a recompute may mark its document as covering its games: every game
+    /// answered for, and no day promised a game whose own database had nothing to read.
+    pub(crate) fn marks_games_covered(&self) -> bool {
+        self.complete() && !self.marker_blocked
     }
 }
 
@@ -563,6 +604,11 @@ async fn read_game_prices(
 /// and a read that failed *this time*. Only the second leaves the answer incomplete
 /// (see [`GamesReport`]).
 ///
+/// The stored history series asks one thing more of that report: a day it is adding
+/// games to is a promise about games its own database was read for, so a database that
+/// has no catalog to read holds the coverage marker back even when the verdict below
+/// calls that game priceable (see [`GameMiss::blocks_marker`]).
+///
 /// [`price_other_games`] is this with the real, database-backed source.
 pub(crate) async fn price_other_games(
     state: &DomainState,
@@ -649,8 +695,8 @@ pub(crate) async fn price_other_games_from<S: GamePriceSource>(
             }
             Ok(Err(miss)) => {
                 tracing::warn!(
-                    reason = %miss.reason(),
                     game = %game,
+                    reason = %miss.reason(),
                     "portfolio game prices are unavailable; its cards stay unpriced"
                 );
                 apply_catalog_rows(&game, rows, &[]);
@@ -665,6 +711,11 @@ pub(crate) async fn price_other_games_from<S: GamePriceSource>(
                 GameLookup::TimedOut
             }
         };
+        if let GameLookup::Answered(Err(miss)) = &lookup {
+            if miss.blocks_marker() {
+                report.block_marker();
+            }
+        }
         report.record(&game, pricing_of(lookup));
     }
     report
@@ -683,7 +734,8 @@ fn keep_pokemon_rows(rows: &mut Vec<Json>) {
 ///
 /// [`GameScope::PokemonOnly`] leaves the other games out of the answer entirely and
 /// never asks one of their databases; it is for the callers that rank Pokémon
-/// printings alone.
+/// printings alone. Its report is empty, which reads as complete: no game was left
+/// unanswered because none was asked about.
 async fn read_card_book(
     state: &DomainState,
     db: &MarketplaceDb,
@@ -703,18 +755,21 @@ async fn read_card_book(
     // The other games first: their rows only carry a priceable blueprint id once
     // their own catalog has confirmed one, and the sold query below reads them.
     let mut other_sold: Vec<Json> = Vec::new();
-    if scope == GameScope::AllGames {
+    let games = if scope == GameScope::AllGames {
         // How the games answered is reported here and not acted on: the stored series
         // is a daily graph whose line for today is drawn from what answered, and it
         // has priced partial books since before this report existed. The collections
         // valuation is the read that refuses to draw over a game that failed
-        // (see [`GamesReport`] and `read_collection_book`).
+        // (see [`GamesReport`] and `read_collection_book`). The history recompute carries
+        // the report no further than its coverage marker, which asks the report whether
+        // it may be written at all (see [`GamesReport::marks_games_covered`]).
         // No guard to keep alive: this route holds no valuation slot and no refresh
         // claim while it reads, so its reads are tied to nothing but this request.
-        let _games = price_other_games(state, &mut held, &mut other_sold, KeepAlive::none()).await;
+        price_other_games(state, &mut held, &mut other_sold, KeepAlive::none()).await
     } else {
         keep_pokemon_rows(&mut held);
-    }
+        GamesReport::default()
+    };
     let ids: BTreeSet<i64> = held
         .iter()
         .filter(|row| game_of(row) == POKEMON)
@@ -745,23 +800,107 @@ async fn read_card_book(
         sold_price_book(&sold),
         segments,
         labels,
+        games,
     ))
 }
 
-/// The stored series read, or `None` when there is nothing saved yet.
+/// The card book of one history recompute, held behind an opaque handle: the market
+/// read model's answer and how each game answered, and nothing a caller may take apart.
+/// The job that counts a backfill hands one straight to [`compute_history_series`].
+#[derive(Debug)]
+pub struct HistoryCardBook(CardBook);
+
+impl HistoryCardBook {
+    /// How many of a game's own databases were read to price this book: one for each game
+    /// whose catalog and whose sold medians answered. A game this platform never prices,
+    /// and one that did not answer, are no reads that happened.
+    pub fn game_reads(&self) -> usize {
+        let (_, _, _, _, games) = &self.0;
+        games
+            .pricing
+            .values()
+            .filter(|pricing| **pricing == GamePricing::Priced)
+            .count()
+    }
+}
+
+/// (a) The card book a history recompute reads: the held slices, their sold price book,
+/// the segments they are cut into, the names those segments are labelled by, and how each
+/// game answered. `None` when the market read model is unavailable or fails, which is the
+/// answer that recomputes nothing and writes nothing.
+pub async fn read_history_card_book(
+    state: &DomainState,
+    db: &MarketplaceDb,
+    uid: &str,
+) -> Option<HistoryCardBook> {
+    read_card_book(state, db, uid, GameScope::AllGames)
+        .await
+        .map(HistoryCardBook)
+}
+
+/// A stored history document: its fields, and the instant Firestore last wrote it.
 ///
-/// The error is boxed because an unboxed `ApiError` makes this signature result
-/// large enough for clippy's `result_large_err`; every call site unboxes it.
+/// The update time is kept *beside* the JSON and never written into it, because it is
+/// what a recompute compares before it replaces a document another process may have
+/// finished (see [`WriteGuard`]) and it is Firestore's own fact, not ours to store.
+#[derive(Debug, Clone)]
+struct StoredHistory {
+    doc: Json,
+    updated_at_ms: Option<i64>,
+}
+
+impl StoredHistory {
+    /// The guard a recompute of this document writes under.
+    fn write_guard(&self) -> WriteGuard {
+        if games_coverage_missing(Some(&self.doc)) {
+            return WriteGuard::WhileUnmoved {
+                updated_at_ms: self.updated_at_ms,
+            };
+        }
+        WriteGuard::Plain
+    }
+}
+
+/// Whether a history write may replace the stored document outright.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WriteGuard {
+    /// Nothing was stored, or what was stored already carries the marker: either way
+    /// there is no backfilled document here to lose, so the series just computed
+    /// replaces it exactly as it always did.
+    Plain,
+    /// A stored document that still misses its marker, read as it stood at
+    /// `updated_at_ms`. The days written here were judged against that snapshot: if
+    /// the document has been written since, another recompute replaced it already, and
+    /// its answer — complete where this one may not have been — is the better record.
+    /// Then nothing is written.
+    WhileUnmoved { updated_at_ms: Option<i64> },
+}
+
+/// The stored fields of a read document.
+fn stored_doc(stored: Option<&StoredHistory>) -> Option<&Json> {
+    stored.map(|stored| &stored.doc)
+}
+
+/// The stored series read, or `None` when there is nothing saved yet. The error is
+/// boxed: this signature is new, and `clippy::result_large_err` gates a returned
+/// `ApiError` by value.
 async fn read_stored(
     firestore: &Firestore,
     uid: &str,
-) -> std::result::Result<Option<Json>, Box<ApiError>> {
+) -> std::result::Result<Option<StoredHistory>, Box<ApiError>> {
     Ok(firestore
         .doc(format!("{HISTORY}/{uid}"))
         .get()
         .await
         .map_err(Box::new)?
-        .map(|document| document.to_plain_json()))
+        .map(|document| {
+            let doc = document.to_plain_json();
+            let update_time = document.update_time.map(Json::String);
+            StoredHistory {
+                doc,
+                updated_at_ms: coerce_date_millis(update_time.as_ref()),
+            }
+        }))
 }
 
 /// `readLedger(firestore, uid)` — newest first, best effort on the ordering.
@@ -830,14 +969,14 @@ async fn portfolio_history_inner(state: &DomainState, headers: &HeaderMap) -> Re
     let stored = read_stored(&firestore, &uid)
         .await
         .map_err(|error| *error)?;
-    match history_plan(stored.as_ref(), now_ms) {
+    match history_plan(stored_doc(stored.as_ref()), now_ms) {
         Plan::ServeFresh => Ok(history_body(
-            stored_days(stored.as_ref()),
-            stored_labels(stored.as_ref()).as_ref(),
+            stored_days(stored_doc(stored.as_ref())),
+            stored_labels(stored_doc(stored.as_ref())).as_ref(),
         )),
         Plan::ServeStaleAndRefresh => {
-            let days = stored_days(stored.as_ref());
-            let labels = stored_labels(stored.as_ref());
+            let days = stored_days(stored_doc(stored.as_ref()));
+            let labels = stored_labels(stored_doc(stored.as_ref()));
             spawn_history_refresh(state, &uid, stored);
             Ok(history_body(days, labels.as_ref()))
         }
@@ -867,6 +1006,12 @@ enum Plan {
 /// Past days are frozen and sold prices arrive once a day, so a stored series
 /// on the current basis is good enough to show immediately even when the last
 /// recompute is hours old. Waiting for one made every visit pay for it.
+///
+/// The other games of a stored document need no exception here: the backfill runs at the
+/// first recompute this plan asks for, whatever made one due, and a seller holding no
+/// other game is marked by the very first of them. A forced refresh would instead run one
+/// on every visit of a collection whose game database keeps failing, which is the one
+/// case in which it can never finish.
 fn history_plan(stored: Option<&Json>, now_ms: i64) -> Plan {
     if stored_is_fresh(stored, now_ms) {
         return Plan::ServeFresh;
@@ -903,37 +1048,97 @@ fn history_body(days: Vec<Json>, labels: Option<&Json>) -> Response {
     ok_no_store(body)
 }
 
-/// The recompute and its stored write: card book, ledger, balance, series.
-/// `None` when the market read model is unavailable, which writes nothing so
-/// the stored series survives.
-#[allow(clippy::result_large_err)]
-async fn recompute_series(
+/// How one recompute ended, as far as a caller that never writes is concerned.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HistoryOutcome {
+    /// Every game answered for, and the days this document was owed them were raised.
+    Raised,
+    /// Every game answered for, and no day was owed them, so no day was raised.
+    Nothing,
+    /// A game did not answer: no day was raised and the stored days are kept as stored.
+    HeldBack,
+    /// The document with the raise would be one Firestore refuses, so the raise was given
+    /// up on size and the stored days are kept as stored.
+    TooLarge,
+}
+
+/// What a recompute computes, and the plan its write follows.
+#[derive(Debug)]
+pub struct HistoryCompute {
+    /// The days and the labels the history route answers with.
+    pub days: Vec<Json>,
+    pub labels: Json,
+    /// The document a write of this recompute would store: marker, revision, record and all.
+    pub document: Json,
+    /// How the recompute ended, which is what decides whether it raised anything at all.
+    pub outcome: HistoryOutcome,
+    /// The bytes measured for the raise, and `None` where nothing was raised: the size of the
+    /// document the raise would have been written into. Where the raise was given up on that
+    /// size, `document` is the smaller stored one, so this is the size that mattered.
+    pub raised_bytes: Option<usize>,
+    /// The plan this compute followed, so that the route can take its write guard off it
+    /// (see [`Backfill::guarded`]). The guard itself and the write stay inside this module.
+    pub backfill: Backfill,
+}
+
+/// (b) What a recompute computes from a card book it was handed: the frozen days, the
+/// raise, the days, the labels, the marker, the revision, the stored values kept back and
+/// the size of the document the write would store.
+///
+/// The wallet line is an argument and not a read: the ledger and the balance decide nothing
+/// but it, so a caller that has no wallet — the job that counts a backfill — hands it an
+/// empty one and reads neither. `stored` is the document as it stands, or `None` where
+/// there is nothing stored yet.
+///
+/// Nothing this logs names a seller: the one line it may log is the size gate below, which
+/// reports the size of the limit and no document.
+///
+/// `now_ms` is an argument and not a clock read, because one recompute is one instant: a
+/// caller that walks a collection reads the clock once at the top of the walk and hands the
+/// same reading to every document, so no two documents of one walk are cut on two dates.
+pub fn compute_history_series(
     state: &DomainState,
     uid: &str,
     stored: Option<&Json>,
-) -> Result<Option<(Vec<Json>, Json)>> {
-    let now_ms = state.clock().now().timestamp_millis();
+    card: HistoryCardBook,
+    wallet: &[Json],
+    now_ms: i64,
+) -> HistoryCompute {
     let today_key = utc_day_key_ms(now_ms);
-    let firestore = state.firestore()?;
-
-    let card_book = match state.marketplace_db() {
-        Ok(db) => read_card_book(state, &db, uid, GameScope::AllGames).await,
-        Err(error) => {
-            tracing::debug!(%error, "portfolio read model is not configured");
-            None
-        }
-    };
-    let Some((holdings, book, held_segments, own_labels)) = card_book else {
-        return Ok(None);
-    };
-
-    let movements = read_ledger(&firestore, uid).await;
-    let balance = read_balance(&firestore, uid).await;
-    let wallet = wallet_series(&movements, balance, &today_key);
-    let frozen = frozen_card_days(stored, &today_key);
+    let HistoryCardBook((holdings, book, held_segments, own_labels, games)) = card;
+    // Complete-or-nothing: the stored days are judged only from a read that every game
+    // answered for. A game whose database merely failed to answer leaves each of those
+    // days possibly still missing it, and a day cannot be raised "partly", so this
+    // computes and writes exactly what a read without the backfill would have: no day
+    // raised, and no marker (see [`games_coverage_marker`]). A game database with no
+    // catalog to read is held back the same way, whatever its pricing verdict says.
+    let every_game_priced = games.marks_games_covered();
+    // Two recomputes of one unmarked document must not disagree about what its days
+    // were priced from: the one that cannot finish the backfill writes the days and the
+    // revision it read, rather than a degraded verdict dressed as a complete one.
+    //
+    // The switch belongs to none of the individual rules, so it is read once here and
+    // every consequence of it — raise, keep, mark, guard — comes off one plan. Off is the
+    // write that existed before the backfill did, down to replacing the document outright.
+    let mut backfill = backfill_plan(state.games_backfill_enabled(uid), stored, every_game_priced);
+    let mut frozen = frozen_card_days(stored, &today_key);
+    let mut raised = None;
+    if backfill.raise() {
+        // The days this document points at itself are the ones that price nothing for
+        // some game; they are raised game by game here, and the write below marks the
+        // document only when this read justified it. What it changed is recorded in the
+        // same breath, so that the days can be put back (see [`games_backfill_field`]).
+        raised = games_backfill_field(
+            &mut frozen,
+            stored,
+            &other_game_holdings(&held_segments, POKEMON),
+            &book,
+            &utc_iso(now_ms),
+        );
+    }
     let frozen_segments = frozen_segment_days(stored, &today_key);
-    let days = build_daily_series_with_segments(
-        &wallet,
+    let built = build_daily_series_with_segments(
+        wallet,
         &holdings,
         &book,
         &frozen,
@@ -941,38 +1146,236 @@ async fn recompute_series(
         &frozen_segments,
         &today_key,
     );
-    // The same trimmed days are stored and answered with, so what the seller sees
-    // is what the document holds.
-    let days = fit_segments_budget(&days, SEGMENT_BUDGET_BYTES);
+    // A recompute that owes the backfill and cannot complete it leaves the stored
+    // document's evidence alone, so it trims nothing either: what it must not lose is
+    // exactly what the size budget throws away. A document that then cannot be stored
+    // answers this request from the days it computed and stays as due as it was.
+    let mut days = if backfill.keep() {
+        keep_stored_days(&built, stored, &today_key)
+    } else {
+        fit_segments_budget(&built, SEGMENT_BUDGET_BYTES)
+    };
 
     // The set names a key was drawn with stay stored: a day frozen two weeks
     // ago still describes its line with the set it held then.
     let labels = merge_segment_labels(stored.and_then(|doc| doc.get("segmentLabels")), &own_labels);
 
-    let stored = firestore
-        .doc(format!("{HISTORY}/{uid}"))
-        .set(
-            DocData::new()
-                .set(
-                    "days",
-                    Value::Array(days.iter().map(Value::from_plain_json).collect()),
-                )
-                .set("segmentLabels", Value::from_plain_json(&labels))
-                .string("priceBasis", PRICE_BASIS)
-                .int("seriesRevision", SERIES_REVISION)
-                .int("segmentsRevision", SEGMENTS_REVISION)
-                .string("updatedAt", utc_iso(now_ms)),
-            false,
-        )
-        .await;
-    if let Err(error) = stored {
+    // A raise is the one part of this write that only ever adds to the document, so it is
+    // the part measured against what Firestore takes: past that, nothing at all is raised
+    // for this seller — no day, no marker, no `gamesBackfill` — and the days go back as
+    // they were stored, which is the write a recompute that could not finish already makes.
+    let measured = raised.as_ref().map(|field| {
+        let document = history_document(
+            &days,
+            &labels,
+            now_ms,
+            backfill.mark(stored),
+            stored_segments_revision(stored, backfill.keep()),
+            Some(field),
+        );
+        firestore_document_bytes(&document)
+    });
+    let mut outcome = if backfill.repair && !backfill.priced {
+        HistoryOutcome::HeldBack
+    } else if backfill.raise() {
+        HistoryOutcome::Raised
+    } else {
+        HistoryOutcome::Nothing
+    };
+    if measured.is_some_and(|bytes| backfill.raises_too_much(bytes, GAMES_BACKFILL_MAX_BYTES)) {
+        // Its own outcome, and a line of its own: the write is the one a recompute that
+        // cannot finish makes, but this one gave its raise up on size rather than on a game
+        // that did not answer. The seller is never named, because the size of their collection
+        // is the only fact worth having here.
+        tracing::warn!(
+            max_bytes = GAMES_BACKFILL_MAX_BYTES,
+            "portfolio history is too large for its other games to be backfilled; its \
+             stored days stay as they were"
+        );
+        backfill = backfill.given_up();
+        raised = None;
+        days = keep_stored_days(&built, stored, &today_key);
+        outcome = HistoryOutcome::TooLarge;
+    }
+
+    let document = history_document(
+        &days,
+        &labels,
+        now_ms,
+        backfill.mark(stored),
+        stored_segments_revision(stored, backfill.keep()),
+        backfill.games_backfill(raised.as_ref(), stored).as_ref(),
+    );
+    HistoryCompute {
+        days,
+        labels,
+        document,
+        outcome,
+        raised_bytes: measured,
+        backfill,
+    }
+}
+
+/// The recompute and its stored write: card book, ledger, balance, series.
+/// `None` when the market read model is unavailable, which writes nothing so
+/// the stored series survives.
+///
+/// (a) and (b) are called from here and not repeated: [`read_history_card_book`] reads the
+/// card book, [`compute_history_series`] computes the series from it and from the wallet
+/// line read below, and (c) writes what was computed under the guard its plan asked for.
+/// The job that counts a backfill calls only (a) and (b), with a wallet line of its own.
+/// The clock is read once here, at the top, and handed to (b): one recompute is one instant,
+/// so the wallet line and the days are never cut on two dates.
+#[allow(clippy::result_large_err)]
+async fn recompute_series(
+    state: &DomainState,
+    uid: &str,
+    stored: Option<&StoredHistory>,
+) -> Result<Option<(Vec<Json>, Json)>> {
+    let now_ms = state.clock().now().timestamp_millis();
+    let firestore = state.firestore()?;
+    let stored_doc = stored.map(|stored| &stored.doc);
+
+    let card_book = match state.marketplace_db() {
+        Ok(db) => read_history_card_book(state, &db, uid).await,
+        Err(error) => {
+            tracing::debug!(%error, "portfolio read model is not configured");
+            None
+        }
+    };
+    // With no card book nothing is computed, and so neither ledger is read: a day cannot
+    // be judged from a book that never arrived.
+    let Some(card) = card_book else {
+        return Ok(None);
+    };
+    let movements = read_ledger(&firestore, uid).await;
+    let balance = read_balance(&firestore, uid).await;
+    let wallet = wallet_series(&movements, balance, &utc_day_key_ms(now_ms));
+
+    let computed = compute_history_series(state, uid, stored_doc, card, &wallet, now_ms);
+    let guard = if computed.backfill.guarded() {
+        stored
+            .map(StoredHistory::write_guard)
+            .unwrap_or(WriteGuard::Plain)
+    } else {
+        WriteGuard::Plain
+    };
+    let data = DocData::from_json(&computed.document);
+
+    let written = match guard {
+        WriteGuard::Plain => firestore
+            .doc(format!("{HISTORY}/{uid}"))
+            .set(data, false)
+            .await
+            .map_err(Box::new),
+        WriteGuard::WhileUnmoved { updated_at_ms } => {
+            write_history_if_unmoved(&firestore, uid, data, updated_at_ms).await
+        }
+    };
+    if let Err(error) = written {
         // A series that cannot be written is still the series this collection
         // holds right now. Answering with it costs a recompute per visit; a 500
         // would leave the seller without a graph, on every visit, forever.
         tracing::warn!(%error, "portfolio history was computed but not stored");
     }
 
-    Ok(Some((days, labels)))
+    Ok(Some((computed.days, computed.labels)))
+}
+
+/// The document a computed series is stored as.
+///
+/// `mark` is the whole story of the other games: only a recompute that can stand
+/// behind it writes [`GAMES_COVERAGE`] (see
+/// [`games_coverage_marker`](crate::domain::portfolio_history::games_coverage_marker)), and
+/// an unmarked document whose games did not all answer stays as due as it was.
+///
+/// `segments_revision` is the revision the days beside it were cut under, which is
+/// [`SEGMENTS_REVISION`] except while a recompute leaves the stored days as they were and
+/// carries on the revision they were written under (see [`stored_segments_revision`]).
+/// `None` stores no such field, which is what a document carrying none keeps doing.
+///
+/// `games_backfill` is the days this write raised, or the ones the document already
+/// carried. `Backfill::games_backfill` answers which of the three a given recompute stores,
+/// and no field at all is what a series that never raised a day looks like.
+fn history_document(
+    days: &[Json],
+    labels: &Json,
+    now_ms: i64,
+    mark: bool,
+    segments_revision: Option<i64>,
+    games_backfill: Option<&Json>,
+) -> Json {
+    let mut doc = json!({
+        "days": days,
+        "segmentLabels": labels,
+        "priceBasis": PRICE_BASIS,
+        "seriesRevision": SERIES_REVISION,
+        "segmentsRevision": SEGMENTS_REVISION,
+        "updatedAt": utc_iso(now_ms),
+    });
+    match segments_revision {
+        Some(revision) => doc["segmentsRevision"] = json!(revision),
+        None => {
+            if let Some(object) = doc.as_object_mut() {
+                object.remove("segmentsRevision");
+            }
+        }
+    }
+    if mark {
+        doc["gamesCoverage"] = json!(GAMES_COVERAGE);
+    }
+    if let Some(field) = games_backfill {
+        doc[GAMES_BACKFILL_FIELD] = field.clone();
+    }
+    doc
+}
+
+/// The history write of a document that was read without a coverage marker: it
+/// commits only while the stored document is still the one those days were judged
+/// from.
+///
+/// A whole-document write is otherwise last-writer-wins, and the writers here are not
+/// equal: a recompute whose game read failed stores the unraised days and no marker,
+/// while one that completed stores the raised days with it. If the degraded one
+/// commits after the complete one, the document would go back to missing games it was
+/// already given — and, on a document the seller has since revisited, with a fresher
+/// `updatedAt` that keeps anyone from looking again. So the update time read with the
+/// document is re-read inside a transaction and the write dropped when it moved. The
+/// computed days still answer the request: they are this collection's series, only
+/// not the better record of its past.
+async fn write_history_if_unmoved(
+    firestore: &Firestore,
+    uid: &str,
+    data: DocData,
+    updated_at_ms: Option<i64>,
+) -> std::result::Result<(), Box<ApiError>> {
+    let reference = firestore.doc(format!("{HISTORY}/{uid}"));
+    let outcome = firestore
+        .run_transaction(move |transaction| {
+            let data = data.clone();
+            let reference = reference.clone();
+            Box::pin(async move {
+                let seen = transaction.get_doc(&reference).await?;
+                let seen_at = seen
+                    .and_then(|document| document.update_time.map(Json::String))
+                    .as_ref()
+                    .and_then(|value| coerce_date_millis(Some(value)));
+                if seen_at != updated_at_ms {
+                    return Ok(false);
+                }
+                transaction.set(&reference, data, false)?;
+                Ok(true)
+            })
+        })
+        .await
+        .map_err(Box::new)?;
+    if !outcome {
+        tracing::info!(
+            uid,
+            "portfolio history write dropped: the stored document moved since it was read"
+        );
+    }
+    Ok(())
 }
 
 /// Uids with a history refresh running in this process.
@@ -1012,7 +1415,7 @@ pub(super) fn claim_uid<'a>(
 
 /// Recompute behind the response, at most once per uid at a time. A request
 /// that finds the uid already refreshing just serves its stored series.
-fn spawn_history_refresh(state: &DomainState, uid: &str, stored: Option<Json>) {
+fn spawn_history_refresh(state: &DomainState, uid: &str, stored: Option<StoredHistory>) {
     let Some(claim) = claim_uid(refresh_claims(), uid) else {
         return;
     };
@@ -1218,7 +1621,7 @@ async fn portfolio_movers_inner(
     // The movers rank Pokémon printings, which no segment grouping changes. They
     // are a Pokémon leaderboard: another game's database is never asked here, so
     // a slow or broken Riftbound server cannot hold up this endpoint.
-    let Some((holdings, book, _, _)) =
+    let Some((holdings, book, _, _, _)) =
         read_card_book(state, &db, &claims.uid, GameScope::PokemonOnly).await
     else {
         return no_movers();
@@ -1857,6 +2260,25 @@ mod tests {
                 holdings[0].key
             );
         }
+    }
+
+    #[test]
+    fn a_game_that_was_never_asked_is_a_clear_not_a_failure() {
+        // Past the cap the game is not priceable by design, and a report of only
+        // such games still lets the backfill touch history.
+        let (_priced, cleared) = games_to_price(&one_card_per_game_across_thirteen());
+        assert!(
+            !cleared.is_empty(),
+            "thirteen games are past the cap of {OTHER_GAME_MAX}"
+        );
+        let mut report = GamesReport::default();
+        for game in &cleared {
+            report.record(game, GamePricing::NotPriceable);
+        }
+        assert!(
+            report.complete(),
+            "{cleared:?} were never asked about, so nothing failed on them"
+        );
     }
 
     #[test]
@@ -2647,8 +3069,145 @@ mod tests {
     }
 }
 
-/// The per-game verdicts that decide whether a valuation draws a total (see
-/// [`GamesReport`]).
+/// [`history_plan`] as the other games leave it, and the write guard an unmarked document
+/// writes under: the backfill rides the ordinary plan, and a recompute that cannot finish
+/// one does not overwrite a document another recompute may have completed underneath it.
+#[cfg(test)]
+mod games_coverage_plan {
+    use super::*;
+
+    /// 2026-11-20T06:00:00Z. A document written a minute ago is fresh at this instant.
+    const NOW: i64 = 1_795_154_400_000;
+
+    /// A current series written a minute ago on `segments_revision`, carrying the
+    /// coverage marker when `covered`.
+    fn stored(covered: bool, segments_revision: i64) -> StoredHistory {
+        let mut doc = json!({
+            "priceBasis": PRICE_BASIS,
+            "seriesRevision": SERIES_REVISION,
+            "segmentsRevision": segments_revision,
+            "updatedAt": utc_iso(NOW - 60_000),
+            "days": [{
+                "date": "2026-11-17", "currencyPkn": 100, "cardsValuePkn": 40, "cardsHeld": 2
+            }],
+        });
+        if covered {
+            doc["gamesCoverage"] = json!(GAMES_COVERAGE);
+        }
+        StoredHistory {
+            doc,
+            updated_at_ms: Some(NOW - 60_000),
+        }
+    }
+
+    /// The same series `minutes` old.
+    fn aged(series: &StoredHistory, minutes: i64) -> StoredHistory {
+        let mut aged = series.clone();
+        aged.doc["updatedAt"] = json!(utc_iso(NOW - minutes * 60_000));
+        aged
+    }
+
+    #[test]
+    fn an_unmarked_fresh_series_is_served_fresh() {
+        // Dropping the days is not what the marker is for: a forced refresh would run one
+        // on every visit of a collection whose game database keeps failing,
+        // which is the one case where it can never finish. The first ordinary recompute —
+        // the stale one below — does the same work for a collection that can.
+        for (title, revision) in [
+            ("on the current segments revision", SEGMENTS_REVISION),
+            (
+                "written before segments were stored at all",
+                SEGMENTS_REVISION - 1,
+            ),
+        ] {
+            let stored = stored(false, revision);
+            assert!(
+                games_coverage_missing(Some(&stored.doc)),
+                "{title}: its days are still due the backfill"
+            );
+            assert_eq!(
+                history_plan(Some(&stored.doc), NOW),
+                Plan::ServeFresh,
+                "{title}: a series recomputed a minute ago is not recomputed again"
+            );
+        }
+    }
+
+    #[test]
+    fn the_stale_refresh_an_unmarked_document_needs_is_the_one_it_already_had() {
+        // Twenty minutes old, so the ordinary plan asks for a refresh on its own: that is
+        // when the unmarked document's days are judged and raised, and a marked one is
+        // refreshed no differently.
+        for (title, covered) in [("unmarked", false), ("marked", true)] {
+            let stale = aged(&stored(covered, SEGMENTS_REVISION - 1), 20);
+            assert_eq!(
+                history_plan(Some(&stale.doc), NOW),
+                Plan::ServeStaleAndRefresh,
+                "{title}"
+            );
+        }
+        assert!(
+            games_coverage_missing(Some(&aged(&stored(false, SEGMENTS_REVISION), 20).doc)),
+            "and the document that is due the backfill is the one this plan refreshes"
+        );
+    }
+
+    #[test]
+    fn no_other_plan_moves() {
+        // Nothing stored, so nothing to serve: the recompute is the answer either way.
+        assert_eq!(history_plan(None, NOW), Plan::ComputeNow);
+
+        // An older series revision is not a series this backfill may judge.
+        let outdated = {
+            let mut stored = stored(false, SEGMENTS_REVISION);
+            stored.doc["seriesRevision"] = json!(SERIES_REVISION - 1);
+            stored
+        };
+        assert_eq!(history_plan(Some(&outdated.doc), NOW), Plan::ComputeNow);
+
+        // Another basis is discarded the same way.
+        let other_basis = {
+            let mut stored = stored(false, SEGMENTS_REVISION);
+            stored.doc["priceBasis"] = json!("tcgplayer");
+            stored
+        };
+        assert_eq!(
+            history_plan(Some(&other_basis.doc), NOW),
+            Plan::ComputeNow,
+            "and it is not due a backfill either"
+        );
+        assert!(!games_coverage_missing(Some(&other_basis.doc)));
+
+        // A marked series answers on the plain plan, fresh or not.
+        for minutes in [1, 20] {
+            let marked = aged(&stored(true, SEGMENTS_REVISION), minutes);
+            assert_eq!(
+                history_plan(Some(&marked.doc), NOW),
+                history_plan(Some(&marked.doc), NOW + minutes * 60_000),
+                "marked and {minutes} minutes old: only the clock moves the plan"
+            );
+        }
+    }
+
+    #[test]
+    fn only_a_recompute_from_an_unmarked_stored_series_is_guarded() {
+        assert_eq!(
+            stored(true, SEGMENTS_REVISION).write_guard(),
+            WriteGuard::Plain,
+            "a marked document, or one built from nothing, replaces as it always did"
+        );
+        assert_eq!(
+            stored(false, SEGMENTS_REVISION).write_guard(),
+            WriteGuard::WhileUnmoved {
+                updated_at_ms: Some(NOW - 60_000)
+            },
+            "an unmarked document may only be replaced while it sits where it was read"
+        );
+    }
+}
+
+/// The per-game verdicts that decide whether a valuation draws a total, and whether a
+/// backfill may raise days or write the coverage marker (see [`GamesReport`]).
 #[cfg(test)]
 mod game_pricing_verdict {
     use super::*;
@@ -2698,6 +3257,52 @@ mod game_pricing_verdict {
             verdict_of(transient),
             GamePricing::Failed,
             "a query that merely failed says nothing about what that game is worth"
+        );
+        assert_eq!(
+            pricing_of(GameLookup::TimedOut),
+            GamePricing::Failed,
+            "a game that did not answer in time is the same"
+        );
+    }
+
+    #[test]
+    fn only_a_game_that_could_not_answer_holds_the_backfill_back() {
+        for (case, miss) in [
+            ("no database configured", GameMiss::NoDatabase),
+            ("no sold table to price out of", GameMiss::NoSoldTable),
+        ] {
+            assert!(!miss.blocks_marker(), "{case}");
+            assert_eq!(
+                verdict_of(miss),
+                GamePricing::NotPriceable,
+                "{case} is not a reason to leave the days unjudged"
+            );
+        }
+        for (case, miss) in [
+            (
+                "a query that merely failed",
+                GameMiss::Transient("connection refused".to_string()),
+            ),
+            // A game database with no catalog is one that is empty or still being
+            // restored, and a document marked over it would promise games it never read.
+            // Nothing forces a refresh now, so blocking costs that game nothing but the
+            // days it is not in yet.
+            ("a database with no catalog", GameMiss::NoCatalog),
+        ] {
+            assert!(miss.blocks_marker(), "{case}");
+        }
+        assert_eq!(
+            verdict_of(GameMiss::Transient("connection refused".to_string())),
+            GamePricing::Failed,
+            "a query that merely failed says nothing about what that game is worth on a past day"
+        );
+        // The one place the two verdicts part: the shared read calls this game
+        // unpriceable, which is what a live valuation draws, and it is only the marker of
+        // a stored document that a catalog-less database holds back.
+        assert_eq!(
+            verdict_of(GameMiss::NoCatalog),
+            GamePricing::NotPriceable,
+            "a database with no catalog is a full answer to a valuation"
         );
         assert_eq!(
             pricing_of(GameLookup::TimedOut),
@@ -2757,5 +3362,687 @@ mod game_pricing_verdict {
             report.complete(),
             "the next request, retrying that game, can be complete"
         );
+    }
+}
+
+/// [`history_document`] — the fields a recompute leaves in the document, and when the
+/// coverage marker is one of them.
+#[cfg(test)]
+mod history_document_payload {
+    use super::*;
+    use crate::domain::portfolio_history::games_coverage_marker;
+
+    /// 2026-11-20T06:00:00Z.
+    const NOW: i64 = 1_795_154_400_000;
+
+    fn days() -> Vec<Json> {
+        vec![json!({"date": "2026-11-17", "cardsValuePkn": 40})]
+    }
+
+    fn series(covered: bool) -> Json {
+        let mut doc = json!({
+            "priceBasis": PRICE_BASIS,
+            "seriesRevision": SERIES_REVISION,
+            "segmentsRevision": SEGMENTS_REVISION,
+            "days": days(),
+        });
+        if covered {
+            doc["gamesCoverage"] = json!(GAMES_COVERAGE);
+        }
+        doc
+    }
+
+    /// What `recompute_series` stores for the document `source` and a read whose other
+    /// games answered the way `every_game_priced` says.
+    fn written_from(source: Option<&Json>, every_game_priced: bool) -> Json {
+        written_backfill(true, source, every_game_priced, None)
+    }
+
+    /// The same write for a seller the switch is as `on` has it, and for a recompute whose
+    /// raise recorded the days `raised`.
+    fn written_backfill(
+        on: bool,
+        source: Option<&Json>,
+        every_game_priced: bool,
+        raised: Option<&Json>,
+    ) -> Json {
+        let backfill = backfill_plan(on, source, every_game_priced);
+        history_document(
+            &days(),
+            &json!({"game:riftbound": "Riftbound"}),
+            NOW,
+            backfill.mark(source),
+            stored_segments_revision(source, backfill.keep()),
+            backfill.games_backfill(raised, source).as_ref(),
+        )
+    }
+
+    /// The stored fields of a document, sorted.
+    fn stored_fields(doc: &Json) -> Vec<String> {
+        let mut names = doc
+            .as_object()
+            .map(|map| map.keys().cloned().collect::<Vec<_>>())
+            .unwrap_or_default();
+        names.sort();
+        names
+    }
+
+    #[test]
+    fn the_document_marks_exactly_the_recomputes_that_priced_every_game() {
+        let unmarked = series(false);
+        let marked = series(true);
+        let outdated = {
+            let mut doc = series(false);
+            doc["seriesRevision"] = json!(SERIES_REVISION - 1);
+            doc
+        };
+        let other_basis = {
+            let mut doc = series(false);
+            doc["priceBasis"] = json!("tcgplayer");
+            doc
+        };
+        for (case, source, every_game_priced, has_marker) in [
+            ("nothing stored, every game priced", None, true, true),
+            (
+                "nothing stored, a game failed: the series it rebuilt prices that game at \
+                 nought on every day of it, marker included",
+                None,
+                false,
+                false,
+            ),
+            (
+                "an unmarked stored series, every game priced",
+                Some(&unmarked),
+                true,
+                true,
+            ),
+            (
+                "an unmarked stored series a game timed out on",
+                Some(&unmarked),
+                false,
+                false,
+            ),
+            (
+                "a marked stored series, every game priced",
+                Some(&marked),
+                true,
+                true,
+            ),
+            (
+                "a marked stored series a game timed out on",
+                Some(&marked),
+                false,
+                true,
+            ),
+            (
+                "a full rebuild of another series revision, a game timed out on",
+                Some(&outdated),
+                false,
+                false,
+            ),
+            (
+                "a full rebuild of another basis, a game timed out on",
+                Some(&other_basis),
+                false,
+                false,
+            ),
+        ] {
+            assert_eq!(
+                written_from(source, every_game_priced)
+                    .get("gamesCoverage")
+                    .is_some(),
+                has_marker,
+                "{case}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_degraded_recompute_keeps_the_segments_revision_its_days_came_from() {
+        let older = {
+            let mut doc = series(false);
+            doc["segmentsRevision"] = json!(SEGMENTS_REVISION - 1);
+            doc
+        };
+        // The days of an unmarked document are put back as they were stored (see
+        // [`keep_stored_days`]), and a day that names no game is judged by the revision
+        // beside it — so the degraded write carries that revision, not its own.
+        assert_eq!(
+            written_from(Some(&older), false)["segmentsRevision"],
+            json!(SEGMENTS_REVISION - 1),
+            "a day the degraded read could not judge is still a day of the revision that \
+             wrote it"
+        );
+        assert_eq!(
+            written_from(Some(&older), true)["segmentsRevision"],
+            json!(SEGMENTS_REVISION),
+            "the read that does write the current revision also wrote its game lines"
+        );
+        let headless = {
+            let mut doc = older.clone();
+            doc.as_object_mut()
+                .expect("a document is an object")
+                .remove("segmentsRevision");
+            doc
+        };
+        assert_eq!(
+            written_from(Some(&headless), false).get("segmentsRevision"),
+            None,
+            "and a document that carries none is not given one by a write that judged \
+             nothing"
+        );
+        // A marked document is not the one being repaired, so its recompute keeps storing
+        // the current revision and trimming as it always did.
+        assert_eq!(
+            written_from(Some(&series(true)), false)["segmentsRevision"],
+            json!(SEGMENTS_REVISION),
+            "a degraded read of a marked document is an ordinary write"
+        );
+        assert_eq!(
+            written_from(None, false)["segmentsRevision"],
+            json!(SEGMENTS_REVISION),
+            "and so is one that started from nothing"
+        );
+    }
+
+    #[test]
+    fn a_series_that_already_carries_the_marker_raises_nothing() {
+        assert!(
+            games_coverage_missing(Some(&series(false))),
+            "an unmarked current series is still due"
+        );
+        assert!(
+            !games_coverage_missing(Some(&series(true))),
+            "a marked one has been judged already, so its days are never raised again"
+        );
+        assert!(
+            games_coverage_marker(Some(&series(true)), false),
+            "and a later recompute keeps the marker even when a game fails"
+        );
+    }
+
+    #[test]
+    fn the_marker_is_the_only_field_a_covered_recompute_adds() {
+        let marked = written_from(None, true);
+        assert_eq!(
+            marked.get("gamesCoverage"),
+            Some(&json!(GAMES_COVERAGE)),
+            "the marker is stored as the number it is read as"
+        );
+        let mut without = marked.clone();
+        without
+            .as_object_mut()
+            .expect("a document is an object")
+            .remove("gamesCoverage");
+        assert_eq!(
+            without,
+            written_from(Some(&series(false)), false),
+            "the series itself is the same document either way"
+        );
+        // `preserve_order` keeps the fields in the order they were written, so the
+        // set is what the contract states and what this checks.
+        let mut keys = marked
+            .as_object()
+            .expect("a document is an object")
+            .keys()
+            .collect::<Vec<_>>();
+        keys.sort();
+        assert_eq!(
+            keys,
+            vec![
+                "days",
+                "gamesCoverage",
+                "priceBasis",
+                "segmentLabels",
+                "segmentsRevision",
+                "seriesRevision",
+                "updatedAt"
+            ],
+            "the stored field set is the contract the graph reads"
+        );
+    }
+
+    /// The record of a raise that touched the day [`days`] holds.
+    fn raise_record() -> Json {
+        json!({"at": utc_iso(NOW), "days": {"2026-11-17": [40, 2]}})
+    }
+
+    /// The defect's own document here: the current series, unmarked, its days written under
+    /// the segments revision before the one whose code priced them.
+    fn defect_document() -> Json {
+        let mut doc = series(false);
+        doc["segmentsRevision"] = json!(SEGMENTS_REVISION - 1);
+        doc
+    }
+
+    #[test]
+    fn the_switch_off_writes_the_document_the_backfill_replaced() {
+        let defect = defect_document();
+        let raised = raise_record();
+        for priced in [true, false] {
+            let off = written_backfill(false, Some(&defect), priced, Some(&raised));
+            assert_eq!(
+                off.get(GAMES_BACKFILL_FIELD),
+                None,
+                "off records no raise, and prices none it could record: priced={priced}"
+            );
+            assert_eq!(
+                off.get("gamesCoverage"),
+                None,
+                "off earns no marker, and a document the defect left has none to keep: \
+                 priced={priced}"
+            );
+            assert_eq!(
+                off["segmentsRevision"],
+                json!(SEGMENTS_REVISION),
+                "off stores the revision its days were cut under, which is today's: \
+                 priced={priced}"
+            );
+        }
+        // Field for field and value for value, this is the write that existed before the
+        // backfill did: six fields, and the days as this read priced them.
+        assert_eq!(
+            written_backfill(false, Some(&defect), true, Some(&raised)),
+            json!({
+                "days": days(),
+                "segmentLabels": {"game:riftbound": "Riftbound"},
+                "priceBasis": PRICE_BASIS,
+                "seriesRevision": SERIES_REVISION,
+                "segmentsRevision": SEGMENTS_REVISION,
+                "updatedAt": utc_iso(NOW),
+            }),
+            "the off write is main's document"
+        );
+        // The switch on is the only thing that changes that: the same read, the same document.
+        let on = written_backfill(true, Some(&defect), true, Some(&raised));
+        assert_eq!(
+            on.get(GAMES_BACKFILL_FIELD),
+            Some(&raised),
+            "the same write with the switch on stores the days it raised"
+        );
+        assert_eq!(
+            stored_fields(&on),
+            [
+                "days",
+                "gamesBackfill",
+                "gamesCoverage",
+                "priceBasis",
+                "segmentLabels",
+                "segmentsRevision",
+                "seriesRevision",
+                "updatedAt",
+            ],
+            "the record is the eighth field of a document that was raised"
+        );
+        assert_eq!(
+            written_backfill(true, Some(&defect), false, None)["segmentsRevision"],
+            json!(SEGMENTS_REVISION - 1),
+            "which is the field off changes: a recompute that owes the repair and cannot \
+             finish it keeps the revision its stored days were written under"
+        );
+    }
+
+    #[test]
+    fn only_a_write_that_raised_a_day_records_one() {
+        let defect = defect_document();
+        let raised = raise_record();
+        assert_eq!(
+            written_backfill(true, Some(&defect), false, Some(&raised)).get(GAMES_BACKFILL_FIELD),
+            None,
+            "a degraded repair raised nothing, so it records nothing"
+        );
+        assert_eq!(
+            written_backfill(true, Some(&defect), true, None).get(GAMES_BACKFILL_FIELD),
+            None,
+            "and neither does the read that found no day for its record to name"
+        );
+    }
+
+    #[test]
+    fn a_raised_document_keeps_everything_the_raise_left_it() {
+        let raised = raise_record();
+        let repaired = {
+            let mut doc = series(true);
+            doc[GAMES_BACKFILL_FIELD] = raised.clone();
+            doc
+        };
+        // Every recompute after the raise carries the record forward unchanged, and keeps the
+        // marker beside it: the switch says who is due a repair, not what a repaired series
+        // stores.
+        for on in [true, false] {
+            for priced in [true, false] {
+                let written = written_backfill(on, Some(&repaired), priced, Some(&raised));
+                assert_eq!(
+                    written.get("gamesCoverage"),
+                    Some(&json!(GAMES_COVERAGE)),
+                    "the marker of a repaired series survives a recompute however the switch \
+                     sits: on={on} priced={priced}"
+                );
+                assert_eq!(
+                    written.get(GAMES_BACKFILL_FIELD),
+                    Some(&raised),
+                    "and so does the record of its days: on={on} priced={priced}"
+                );
+            }
+        }
+        // A record is not carried only by the writes that cannot raise: a repair that ran and
+        // changed no day — the days it points at already price what they name — has no record
+        // of its own to store, and the one the document came with is still the way back to
+        // them. Such a document is unmarked, so this write is the raising kind.
+        let unmarked = {
+            let mut doc = series(false);
+            doc[GAMES_BACKFILL_FIELD] = raised.clone();
+            doc
+        };
+        assert_eq!(
+            written_backfill(true, Some(&unmarked), true, None).get(GAMES_BACKFILL_FIELD),
+            Some(&raised),
+            "a raise that changed no day carries the record it found, rather than losing it"
+        );
+        // Only a rebuild drops it, because a rebuild is the one write that drops the days the
+        // record is about.
+        let stale_series = {
+            let mut doc = repaired.clone();
+            doc["seriesRevision"] = json!(SERIES_REVISION - 1);
+            doc
+        };
+        let other_basis = {
+            let mut doc = repaired.clone();
+            doc["priceBasis"] = json!("tcgplayer");
+            doc
+        };
+        for (case, source) in [
+            ("another series revision", &stale_series),
+            ("another basis", &other_basis),
+        ] {
+            for on in [true, false] {
+                assert_eq!(
+                    written_backfill(on, Some(source), true, None).get(GAMES_BACKFILL_FIELD),
+                    None,
+                    "a series rebuilt on {case} loses the days it was raised on, and the way \
+                     back to them with them: on={on}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_document_too_large_for_its_record_is_left_as_it_was() {
+        let defect = defect_document();
+        let plan = backfill_plan(true, Some(&defect), true);
+        assert!(
+            plan.raise(),
+            "an unmarked current series is due its other games"
+        );
+        // The document exactly as the raise would store it, grown by a label the length of
+        // `bytes`: the field is in both documents, so one character of it is one byte.
+        let grown = |bytes: usize| {
+            history_document(
+                &days(),
+                &json!({"game:riftbound": "Riftbound", "filler": "x".repeat(bytes)}),
+                NOW,
+                plan.mark(Some(&defect)),
+                stored_segments_revision(Some(&defect), plan.keep()),
+                Some(&raise_record()),
+            )
+        };
+        let room = GAMES_BACKFILL_MAX_BYTES - firestore_document_bytes(&grown(0));
+        let snug = grown(room);
+        assert_eq!(
+            firestore_document_bytes(&snug),
+            GAMES_BACKFILL_MAX_BYTES,
+            "the gate is the largest document a raise is written into"
+        );
+        assert!(
+            !plan.raises_too_much(firestore_document_bytes(&snug), GAMES_BACKFILL_MAX_BYTES),
+            "and a document of exactly that size is raised"
+        );
+        let over = grown(room + 1);
+        assert!(
+            plan.raises_too_much(firestore_document_bytes(&over), GAMES_BACKFILL_MAX_BYTES),
+            "one byte more is a document Firestore would refuse"
+        );
+        // Giving the raise up is the same write a recompute that could not finish makes, down
+        // to the guard it is written under.
+        let given_up = plan.given_up();
+        assert!(!given_up.raise(), "no day is raised");
+        assert!(
+            given_up.keep(),
+            "the stored days go back exactly as they were stored"
+        );
+        assert!(
+            !given_up.mark(Some(&defect)),
+            "no marker is earned by a repair that did not happen"
+        );
+        assert_eq!(
+            given_up.games_backfill(Some(&raise_record()), Some(&defect)),
+            None,
+            "and no record is kept of days that were never changed"
+        );
+        assert_eq!(
+            stored_segments_revision(Some(&defect), given_up.keep()),
+            Some(SEGMENTS_REVISION - 1),
+            "with the revision those days were written under, not the one this code is on"
+        );
+        assert!(
+            given_up.guarded(),
+            "and the write is still the guarded one, because the document is still mid-repair"
+        );
+        assert!(
+            !plan.raises_too_much(
+                firestore_document_bytes(&grown(0)),
+                GAMES_BACKFILL_MAX_BYTES
+            ),
+            "the gate is one document's: the next seller's series is measured on its own bytes"
+        );
+    }
+}
+
+/// The compute half of a recompute on its own: a card book built here rather than read, a
+/// wallet line of nothing, and a stored document of the shape the defect left. Nothing here
+/// reaches Firestore or a database, because the compute half reaches neither.
+#[cfg(test)]
+mod history_compute {
+    use super::*;
+    use crate::state::{Clock, GamesBackfill};
+
+    /// 2026-11-20T06:00:00Z, the instant the payload tests above price their days against.
+    const NOW: i64 = 1_795_154_400_000;
+
+    /// The four past days of every stored document below, oldest first.
+    const PAST: [&str; 4] = ["2026-11-16", "2026-11-17", "2026-11-18", "2026-11-19"];
+
+    /// A clock that never moves, so the same document computes the same way twice.
+    struct Frozen;
+
+    impl Clock for Frozen {
+        fn now(&self) -> chrono::DateTime<chrono::Utc> {
+            chrono::DateTime::from_timestamp_millis(NOW).expect("the clock holds an instant")
+        }
+    }
+
+    /// A state with that clock and the backfill as `on` says. It carries no service account,
+    /// so [`DomainState::firestore`] is an error on it, and no market read model, so a
+    /// compute reads nothing but the card book it is handed.
+    fn state(on: bool) -> DomainState {
+        let state = DomainState::default().with_clock(Arc::new(Frozen));
+        if on {
+            return state.with_games_backfill(GamesBackfill::On);
+        }
+        state
+    }
+
+    /// Two Riftbound cards held since 2020-01-01 and priced at five apiece, and no game but
+    /// that one: every frozen day is owed the game, so a raise has something to add to each.
+    fn card_book() -> HistoryCardBook {
+        let holding = Holding {
+            key: "riftbound|1".to_string(),
+            qty: 2,
+            since: "2020-01-01".to_string(),
+        };
+        let priced = PricePoint {
+            day: "2020-01-01".to_string(),
+            pkn: 5.0,
+        };
+        let mut book: HashMap<String, Vec<PricePoint>> = HashMap::new();
+        book.insert("riftbound|1".to_string(), vec![priced]);
+        let mut segments = BTreeMap::new();
+        segments.insert("game:riftbound".to_string(), vec![holding]);
+        HistoryCardBook((
+            Vec::new(),
+            book,
+            segments,
+            BTreeMap::new(),
+            GamesReport::default(),
+        ))
+    }
+
+    /// The defect's own document, with a label of `filler` characters: the size of the
+    /// document a raise is measured on is what the gate reads, and this is the knob that
+    /// moves it. Its four past days are frozen, none of them is cut by game and its segments
+    /// revision is the one before this code's, so every one of them is owed every game.
+    fn defect(filler: &str) -> Json {
+        let day = |date: &str| {
+            json!({
+                "date": date, "currencyPkn": 0, "cardsValuePkn": 40, "totalPkn": 40,
+                "cardsPriced": 2, "cardsHeld": 4, "cardsKnown": true, "cardsMove": 0,
+            })
+        };
+        json!({
+            "days": [
+                day("2026-11-16"),
+                day("2026-11-17"),
+                day("2026-11-18"),
+                day("2026-11-19"),
+            ],
+            "priceBasis": PRICE_BASIS,
+            "seriesRevision": SERIES_REVISION,
+            "segmentsRevision": SEGMENTS_REVISION - 1,
+            "segmentLabels": { "filler": filler },
+            "updatedAt": utc_iso(NOW),
+        })
+    }
+
+    /// The card value one day of `days` carries, or nothing where that day is not there.
+    fn day_value(days: &[Json], date: &str) -> Json {
+        days.iter()
+            .find(|day| day.get("date").and_then(Json::as_str) == Some(date))
+            .and_then(|day| day.get("cardsValuePkn"))
+            .cloned()
+            .unwrap_or(Json::Null)
+    }
+
+    #[test]
+    fn a_document_too_large_for_its_raise_keeps_the_days_it_was_stored_with() {
+        let state = state(true);
+        let probe = compute_history_series(&state, "u-1", Some(&defect("")), card_book(), &[], NOW);
+        assert_eq!(
+            probe.outcome,
+            HistoryOutcome::Raised,
+            "an unmarked current series of four frozen days is due its other games"
+        );
+        let room = GAMES_BACKFILL_MAX_BYTES
+            .checked_sub(firestore_document_bytes(&probe.document))
+            .expect("the document a raise is measured on fits inside the limit");
+
+        // One character more than the room is a document Firestore would refuse.
+        let over = defect(&"x".repeat(room + 1));
+        let given_up = compute_history_series(&state, "u-1", Some(&over), card_book(), &[], NOW);
+        assert_eq!(
+            given_up.outcome,
+            HistoryOutcome::TooLarge,
+            "the raise was given up on size, not on a game that did not answer"
+        );
+        assert_eq!(
+            given_up.document.get("gamesCoverage"),
+            None,
+            "no marker is earned by a repair that did not happen"
+        );
+        assert_eq!(
+            given_up.document.get(GAMES_BACKFILL_FIELD),
+            None,
+            "and no record of days that were never changed"
+        );
+        for date in PAST {
+            assert_eq!(
+                day_value(&given_up.days, date),
+                json!(40),
+                "every past day comes back exactly as the document stored it: {date}"
+            );
+        }
+        // The size the gate read is the size of the document the raise would have been written
+        // into, and this recompute writes a smaller one: the two must not be confused.
+        assert!(
+            given_up
+                .raised_bytes
+                .is_some_and(|bytes| bytes > GAMES_BACKFILL_MAX_BYTES),
+            "the raise was measured past the limit it was given up on"
+        );
+        assert!(
+            given_up
+                .raised_bytes
+                .is_some_and(|bytes| bytes > firestore_document_bytes(&given_up.document)),
+            "and larger than the stored document this recompute writes instead"
+        );
+
+        // A document of exactly the room is the largest one a raise is written into, and the
+        // same call on it raises.
+        let snug = defect(&"x".repeat(room));
+        let raised = compute_history_series(&state, "u-1", Some(&snug), card_book(), &[], NOW);
+        assert_eq!(
+            raised.outcome,
+            HistoryOutcome::Raised,
+            "one byte less is a document Firestore takes"
+        );
+        assert_eq!(
+            raised.document.get("gamesCoverage"),
+            Some(&json!(GAMES_COVERAGE)),
+            "and the marker the read justified"
+        );
+        assert!(
+            raised.document.get(GAMES_BACKFILL_FIELD).is_some(),
+            "with the record of the days it raised"
+        );
+        for date in PAST {
+            assert_eq!(
+                day_value(&raised.days, date),
+                json!(50),
+                "each past day carries the game it was owed: {date}"
+            );
+        }
+        assert_eq!(
+            raised.raised_bytes,
+            Some(firestore_document_bytes(&raised.document)),
+            "where the raise was written, the measured size is the document's own"
+        );
+    }
+
+    #[test]
+    fn the_switch_off_raises_no_day_of_the_same_document() {
+        let state = state(false);
+        let computed =
+            compute_history_series(&state, "u-1", Some(&defect("")), card_book(), &[], NOW);
+        assert_eq!(
+            computed.outcome,
+            HistoryOutcome::Nothing,
+            "off is the write that existed before the backfill did"
+        );
+        assert_eq!(
+            computed.document.get("gamesCoverage"),
+            None,
+            "off earns no marker"
+        );
+        assert_eq!(
+            computed.document.get(GAMES_BACKFILL_FIELD),
+            None,
+            "off records no raise"
+        );
+        for date in PAST {
+            assert_eq!(
+                day_value(&computed.days, date),
+                json!(40),
+                "and raises no day of it either: {date}"
+            );
+        }
     }
 }

@@ -9,6 +9,7 @@ mod fee_profile;
 mod fx_rates;
 mod group_products;
 mod net_prices;
+mod portfolio_backfill_check;
 mod pricing_groups;
 mod referral;
 mod reprice;
@@ -32,6 +33,8 @@ struct Options {
     csv: Option<String>,
     /// `--game=<slug>`: the one game a per-game job works on.
     game: Option<String>,
+    /// `--limit=<n>`: the most documents a read-only check job may read.
+    limit: Option<usize>,
 }
 impl Options {
     fn parse(args: impl IntoIterator<Item = String>) -> Self {
@@ -56,6 +59,14 @@ impl Options {
             }
             if let Some(game) = arg.strip_prefix("--game=").filter(|v| !v.trim().is_empty()) {
                 options.game.get_or_insert_with(|| game.trim().to_string());
+            }
+            if let Some(limit) = arg
+                .strip_prefix("--limit=")
+                .filter(|v| !v.trim().is_empty())
+            {
+                if options.limit.is_none() {
+                    options.limit = limit.trim().parse::<usize>().ok();
+                }
             }
         }
         options
@@ -82,6 +93,7 @@ pub async fn run(name: &str) -> Result<()> {
         "search-delta" => search::run(&options).await,
         "search-reindex" => search::run_reindex(&options).await,
         "ux-events-retention" => ux_events_retention::run(&options).await,
+        "portfolio-backfill-check" => portfolio_backfill_check::run(&options).await,
         _ => bail!("Unknown native job: {name}"),
     }
 }
