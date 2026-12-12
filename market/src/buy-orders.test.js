@@ -27,12 +27,9 @@ import {
   selectionBid,
   sellIntoProblem,
   sellIntoBuyOrder,
-  sellToHouse,
   storedOfferUnit,
   orderStateLabel,
   validateBuyOrder,
-  withHouseOffer,
-  HOUSE_OFFER_PKN,
   offerUnit,
   OFFER_UNIT_KEY,
   BOOK_CACHE_KEY,
@@ -40,6 +37,7 @@ import {
   writeBookCache,
   sellableBid,
 } from './buy-orders.js';
+import * as buyOrders from './buy-orders.js';
 
 /** Every request the calls below make, with the body they posted. */
 async function captureBodies(run) {
@@ -101,39 +99,14 @@ test('the sell bodies carry the note only when there is something to send', asyn
     await sellIntoBuyOrder('o1', 1, 'tok');
     await sellIntoBuyOrder('o1', 1, 'tok', '   ');
     await sellIntoBuyOrder('o1', 1, 'tok', `${note}\r\n`);
-    await sellToHouse({
-      cardId: 42,
-      condition: 'NM',
-      language: 'EN',
-      reverse: true,
-      firstEdition: false,
-      quantity: 3,
-      card: { name: 'Pikachu', imageUrl: '/x.png', set: 'Base', number: '25/102' },
-      buyerMessage: note,
-    }, 'tok');
-    await sellToHouse({ cardId: 42, condition: 'SP', language: 'JP', quantity: 1 }, 'tok');
   });
   assert.ok(calls[0].url.endsWith('/api/marketplace-buy-orders/o%201/sell'), calls[0].url);
-  assert.ok(calls[4].url.endsWith('/api/marketplace-buy-orders/house/sell'), calls[4].url);
+  assert.equal(calls.length, 4, 'selling is one route: an offer id, and nothing else');
   assert.equal(calls[0].method, 'POST');
   assert.deepEqual(calls[0].body, { quantity: 2, buyer_message: note });
   assert.deepEqual(calls[1].body, { quantity: 1 }, 'no note at all: the key is absent, not empty');
   assert.deepEqual(calls[2].body, { quantity: 1 }, 'a blank note is no note');
   assert.deepEqual(calls[3].body, { quantity: 1, buyer_message: note }, 'the break the server folds is not sent');
-  assert.deepEqual(calls[4].body, {
-    card_id: '42',
-    condition: 'NM',
-    language: 'EN',
-    reverse: true,
-    first_edition: false,
-    quantity: 3,
-    card_name: 'Pikachu',
-    card_image_url: '/x.png',
-    set_name: 'Base',
-    collector_number: '25/102',
-    buyer_message: note,
-  });
-  assert.equal('buyer_message' in calls[5].body, false, 'the house sell sends no note when there is none');
 });
 
 test('a lone carriage return is folded to a line break like the server does', async () => {
@@ -188,31 +161,61 @@ test('the last book of a card is kept on the device for the next paint', () => {
   assert.equal(readBookCache('', { storage }), null);
 });
 
-test('every selection starts at the house offer of 1 PKN, shown in the visitor currency', () => {
-  assert.equal(HOUSE_OFFER_PKN, 1);
-  const real = { best_price_pkn: 120, quantity: 3, orders: 2, best_order_id: 'o1' };
-  assert.equal(withHouseOffer(real), real, 'a buyer offer is kept as it is');
-  for (const none of [null, undefined, {}, { best_price_pkn: 0 }, { best_price_pkn: 'x' }]) {
-    const house = withHouseOffer(none);
-    assert.equal(house.best_price_pkn, 1);
-    assert.equal(house.house, true);
-    assert.equal(house.best_order_id, undefined, 'nothing can be sold into the house offer');
+test('an empty selection names no amount and beats nothing (PH-C072)', () => {
+  // Pokoin's 1 PKN starting offer is gone, so a card nobody offered has no price
+  // anywhere: the bar shows no amount, its action is Make offer, and the form it
+  // opens starts on an empty field rather than on a price to beat.
+  const none = selectionBid([], { condition: 'NM', language: 'EN' });
+  assert.equal(none, null, 'a book with no rows answers no bid');
+  const bar = offerBarModel(none);
+  assert.deepEqual(bar, { hasOffer: false, button: 'Make offer', title: 'No offers yet' });
+  assert.equal(bar.hasOffer, false, 'no amount may be painted');
+  assert.equal(beatPricePkn(none), null, 'nothing to beat');
+  assert.equal(offerPrefill(none), '', 'the form opens empty');
+  for (const absent of [null, undefined, {}, { best_price_pkn: 0 }, { best_price_pkn: 'x' }]) {
+    assert.equal(offerBarModel(absent).button, 'Make offer', `${JSON.stringify(absent)} is no offer`);
+    assert.equal(beatPricePkn(absent), null);
   }
-  const model = offerBarModel(withHouseOffer(null));
-  assert.equal(model.hasOffer, true);
-  assert.equal(model.button, 'Beat offer');
-  assert.match(model.title, /starting offer: 1 PKN/);
-  // Beat offer on the floor is the smallest step above it, and the bar's amount is the floor converted.
-  assert.equal(beatPricePkn(withHouseOffer(null)), 2);
-  assert.equal(offerPriceLabel(HOUSE_OFFER_PKN, 'PKN'), '1 PKN');
-  assert.equal(offerPriceLabel(HOUSE_OFFER_PKN, 'USD'), '$0.005');
 });
 
-test('a desk Sell needs an offer of a buyer, never Pokoin’s starting one (PH-C072)', () => {
+test('a real offer beats one step above it, in the visitor’s own digits', () => {
+  const buyer = { best_order_id: 'o9', best_price_pkn: 120, quantity: 3, orders: 2 };
+  const bar = offerBarModel(buyer);
+  assert.deepEqual(bar, { hasOffer: true, button: 'Beat offer', title: '3 wanted · 2 buyers' });
+  assert.equal(beatPricePkn(buyer), 120 + beatStepPkn(120), 'one beat step, never a floor of 1');
+  assert.equal(offerPrefill(buyer), String(120 + beatStepPkn(120)));
+  assert.equal(beatStepPkn(1), 1, 'the smallest bid still steps by a whole PKN');
+});
+
+test('nothing the buy-order model builds carries a house offer (PH-C072)', () => {
+  const book = [
+    { condition: 'NM', language: 'EN', best_order_id: 'o1', best_price_pkn: 90, quantity: 1, orders: 1 },
+    { condition: 'NM', language: 'EN', best_order_id: 'o2', best_price_pkn: 120, quantity: 3, orders: 2, best_remaining: 2 },
+  ];
+  const built = [
+    offerBarModel(null),
+    offerBarModel(selectionBid([], { condition: 'NM', language: 'EN' })),
+    offerBarModel(selectionBid(book, { condition: 'NM', language: 'EN' })),
+    selectionBid(book, { condition: 'LP', language: 'EN' }),
+    bestBid(book, { condition: 'NM', language: 'EN' }),
+    sellableBid(book, [], { condition: 'NM', language: 'EN' }),
+    defaultOfferSettings({ condition: 'NM', language: 'EN' }),
+  ];
+  for (const row of built.filter(Boolean)) {
+    assert.equal('house' in row, false, `${JSON.stringify(row)} names a house offer`);
+    assert.equal('HOUSE_OFFER_PKN' in row, false);
+  }
+  // And the module itself exports no house offer to read.
+  assert.equal('HOUSE_OFFER_PKN' in buyOrders, false);
+  assert.equal('withHouseOffer' in buyOrders, false);
+  assert.equal('sellToHouse' in buyOrders, false);
+});
+
+test('a desk Sell needs an offer of a buyer and nothing else (PH-C072)', () => {
   const buyer = { best_order_id: 'o7', best_price_pkn: 120, condition: 'NM', language: 'EN' };
   assert.equal(sellIntoProblem(buyer), '', "someone else's offer can be sold into");
   assert.equal(sellIntoProblem(buyer, ['o7']), 'No buy offer to sell into yet.', "the visitor's own offer pays nobody");
-  assert.equal(sellIntoProblem(withHouseOffer(null)), 'No buy offer to sell into yet.', 'the 1 PKN floor names no order');
+  assert.equal(sellIntoProblem(selectionBid([], { condition: 'NM', language: 'EN' })), 'No buy offer to sell into yet.', 'a card nobody offered sells into nothing');
   for (const none of [null, undefined, {}, { best_price_pkn: 90 }, { best_order_id: '' }]) {
     assert.equal(sellIntoProblem(none), 'No buy offer to sell into yet.', `${JSON.stringify(none)} is no buyer's offer`);
   }

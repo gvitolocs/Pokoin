@@ -24,7 +24,6 @@ import {
   selectionBid,
   updateBuyOrder,
   validateBuyOrder,
-  withHouseOffer,
 } from '@market/buy-orders.js';
 import { CONDITIONS } from '@market/card-desk.js';
 import { game } from '@market/game.js';
@@ -77,8 +76,8 @@ export default function OfferBar(props) {
   const preview = buy.preview;
   const book = buy.book;
   const loading = () => !buy.known();
-  // The book read was refused: the bar shows the house offer it can still name,
-  // but it must not claim that nobody is buying.
+  // The book read was refused: the bar names no amount and says the offers are
+  // unavailable, rather than claiming that nobody is buying.
   const readFailed = () => Boolean(buy.error());
   const [open, setOpen] = createSignal(false);
   const [pos, setPos] = createSignal('');
@@ -143,11 +142,10 @@ export default function OfferBar(props) {
   }
 
   // The bar shows the offer for the desk's chips; the buttons act on the offer settings' tuple.
-  // With no buyer's offer the selection still has one: Pokoin's 1 PKN starting
-  // offer. So the bar always shows a price and the button is always Beat offer;
-  // the gear is the only way into the Define offer popup.
-  const bid = createMemo(() => withHouseOffer(selectionBid(book(), { condition: props.condition, language: props.language })));
-  const target = createMemo(() => withHouseOffer(selectionBid(book(), { condition: settings().condition, language: settings().language })));
+  // With no buyer's offer the selection has none: the bar names no amount and its
+  // button is Make offer, which opens the popup on an empty price (PH-C072).
+  const bid = createMemo(() => selectionBid(book(), { condition: props.condition, language: props.language }));
+  const target = createMemo(() => selectionBid(book(), { condition: settings().condition, language: settings().language }));
   const barModel = createMemo(() => offerBarModel(bid()));
   const model = createMemo(() => offerBarModel(target()));
   const beatPkn = () => beatPricePkn(target());
@@ -423,7 +421,7 @@ export default function OfferBar(props) {
       <div class={['offer-wrap', { 'is-above': props.above, 'is-loading': loading() }]} aria-busy={loading() ? 'true' : undefined}>
         <Show when={preview}><p class="seller-preview-banner" role="status">{BUYSELL_PREVIEW_BANNER}</p></Show>
         <div class="offer-bar" ref={(el) => { bar = el; }}>
-          <button type="button" class="offer-bar-price" title={loading() ? undefined : barModel().title} aria-label="Edit offer price" disabled={loading()} onClick={editPrice}>
+          <button type="button" class="offer-bar-price" title={loading() ? undefined : (readFailed() ? 'Offers unavailable' : barModel().title)} aria-label="Edit offer price" disabled={loading()} onClick={editPrice}>
             <BuySellIcon size="1.3em" />
             <Show when={!loading()} fallback={<span class="offer-bar-skel" aria-hidden="true" />}>
               <Show when={barModel().hasOffer} fallback={(

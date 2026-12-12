@@ -8,10 +8,11 @@ const bar = read('./desk/OfferBar.jsx');
 const css = read('../../../market/src/styles.css');
 
 /**
- * CARD-01 P4, the two buy-side panels. The house line is a client constant, so
- * both panels must show it in the frame the desk paints, not in the frame its
- * `marketplace-buy-orders` answer arrives — and the row it later gives up to a
- * real offer must cost the same, or the pair moves (P3).
+ * CARD-01 P4, the two buy-side panels. Both must paint in the frame the desk
+ * paints, not in the frame the `marketplace-buy-orders` answer arrives, and a row
+ * must cost the same before and after the answer that gives it up to a real offer
+ * or takes it away (P3). PH-C072: what they show comes from buyers' offers only —
+ * no house row, so an empty book shows no price and nothing to sell into.
  */
 test('the Buy offers cell names no buyer with nothing known about the book', () => {
   // The gate is the row list, which `createBuyBook` seeds to `[]` on a card this
@@ -63,9 +64,30 @@ test('a failed book read never makes the bar claim nobody is buying', () => {
   const none = bar.slice(bar.indexOf('<span class="offer-bar-none">'), bar.indexOf('<span class="offer-bar-label">'));
   assert.match(none, /\{readFailed\(\) \? 'Offers unavailable' : 'No offers yet'\}/);
   assert.match(none, /\{readFailed\(\) \? 'Unavailable' : 'No offers'\}/);
-  // The bar stays usable: Pokoin's own offer is a client constant, so Sell and
-  // the gear do not depend on a read that happened to fail.
+  // The bar stays usable: an empty price is typed by the visitor, so the button
+  // and the gear do not depend on a read that happened to fail.
   const sellBtn = bar.slice(bar.indexOf('class="offer-bar-btn"'), bar.indexOf('class="offer-bar-gear"'));
   assert.match(sellBtn, /disabled=\{busy\(\) \|\| loading\(\)\}/);
   assert.doesNotMatch(sellBtn, /readFailed/);
+});
+
+/**
+ * PH-C072, the top-right pill with no buyer's offer on the picked facet. The desk
+ * stands in for nobody: no amount appears, the one action is `Make offer`, and the
+ * form it opens starts empty rather than at a price the house invented.
+ */
+test('with no buyer offer the pill names no amount and asks for an offer', () => {
+  // The pill is the picked facet's selection, and a selection is null when no
+  // buyer offered it — there is no row of the desk's own to fall back to.
+  assert.match(bar, /const bid = createMemo\(\(\) => selectionBid\(book\(\), \{ condition: props\.condition, language: props\.language \}\)\);/);
+  assert.doesNotMatch(bar, /HOUSE_OFFER_PKN|withHouseOffer|house: true|sellToHouse/);
+  const amount = bar.slice(bar.indexOf('<Show when=\{barModel\(\)\.hasOffer\}'), bar.indexOf('</button>'));
+  assert.match(amount, /fallback=\{\(\s*<span class="offer-bar-none">/);
+  assert.ok(amount.indexOf('fallback') < amount.indexOf('offer-bar-amount'), 'the amount renders only when there is an offer');
+  assert.match(bar, /\{model\(\)\.button\}/);
+  // `Make offer` opens the same popup, and prefill leaves the field empty without
+  // an offer to beat.
+  assert.match(bar, /function main\(\) \{\n\s*if \(!model\(\)\.hasOffer\) \{\n\s*openPopup\(\);\n\s*return;\n\s*\}/);
+  assert.match(bar, /function prefill\(\) \{\n\s*const pkn = beatPkn\(\);\n\s*setPrice\(pkn \? offerPriceInput\(pkn, cur\(\)\) : ''\);\n\s*\}/);
+  assert.match(bar, /function openPopup\(\) \{[\s\S]*setPriceTouched\(false\);\n\s*prefill\(\);/);
 });

@@ -1251,10 +1251,9 @@ function CardDesk(props) {
 
   /** A Buy offers row is a request for a facet: pick it. A language this printing cannot be listed in stays out. */
   // The sell strip's Sell now sells into an offer of a buyer for the facet the
-  // chips picked (PH-C072). Pokoin's starting offer is not one of those: it names
-  // no order, so nothing could be filled and nobody would pay, and the desk never
-  // says it buys the card. So the strip sells when a buyer's own offer stands,
-  // and says why it cannot otherwise.
+  // chips picked (PH-C072). A card nobody offered has no such row: nothing could
+  // be filled and nobody would pay, so the strip sells when a buyer's own offer
+  // stands, and says why it cannot otherwise.
   const sellNowBid = () => selectionBid(buy.book(), { condition: shownCond(), language: shownLang() });
   // A read that failed says so rather than that nobody offered, like the cell beside it.
   const sellNowProblem = () => buy.error() || sellIntoProblem(sellNowBid(), buy.mine());
@@ -1266,21 +1265,17 @@ function CardDesk(props) {
   };
   /**
    * What the sell strip's Sell now sells into: this facet's best offer of a
-   * buyer, null when there is none to sell into. The book names nobody, so the
-   * dialog is told only what the desk knows: the card and this facet.
+   * buyer, null when there is none to sell into. The row owns its facets, so the
+   * dialog is told the offer and nothing the chips may still be moving.
    */
-  const sellNowTarget = () => sellTarget(sellNowRow(), {
-    condition: shownCond(),
-    language: shownLang(),
-    reverse: dealReverse(),
-  });
+  const sellNowTarget = () => sellTarget(sellNowRow());
   // PH-C051 D9: a quote-tile "Bid" press deep-links here with `?sell=1` plus the
   // best buy offer's OWN facet (`&condition=`/`&language=`) so Quick Sell opens
   // against THAT offer, not whatever facet the desk happens to show. Wait until
   // the book has answered (`known`), then fire once. PH-C072: with no buyer offer
   // for the carried facet nothing opens at all — a Sell that is disabled on the
-  // desk is disabled through this link too, and the desk never sells into
-  // Pokoin's starting offer.
+  // desk is disabled through this link too, because a Sell needs an offer of a
+  // buyer.
   let sellDeepLinkFired = false;
   createEffect(
     () => [String(searchParams.sell), buy.known()],
@@ -1298,7 +1293,7 @@ function CardDesk(props) {
             language: lang || shownLang(),
             reverse: dealReverse(),
           };
-          return sellTarget(sellableBid(buy.book(), buy.mine(), facets), facets)
+          return sellTarget(sellableBid(buy.book(), buy.mine(), facets))
             || untrack(sellNowTarget);
         }
         return untrack(sellNowTarget);
@@ -1333,7 +1328,7 @@ function CardDesk(props) {
    * The facets Quick Sell lets the seller change: the desk's own condition and
    * language chips, and Reverse / 1st Ed. where this printing has them. Each pick
    * resolves to that exact printing's best buyer offer (never the visitor's own),
-   * else Pokoin's starting offer.
+   * or to nothing when no buyer wants that printing (PH-C072).
    */
   const sellChoices = () => ({
     conditions: DEAL_CONDS,
@@ -1347,10 +1342,7 @@ function CardDesk(props) {
     reverseLabel: game().id === 'pokemon' ? 'Reverse' : 'Foil',
     firstEdition: Boolean(salesView().chips?.firstEdition),
   });
-  const resolveSell = (facets) => sellTarget(
-    sellableBid(buy.book(), buy.mine(), facets) || { house: true },
-    facets,
-  );
+  const resolveSell = (facets) => sellTarget(sellableBid(buy.book(), buy.mine(), facets));
   /** The desk's own card, as Quick Sell paints it. */
   const sellCard = () => {
     const row = card();

@@ -207,12 +207,16 @@ test('the desk loads one buy book and hands it to the bar and the Buy offers cel
   // popup has to pick up: the dialog is complete at click time, so it never
   // waits on a chip that may not have landed. One builder, one intent signal.
   const lib = fs.readFileSync(new URL('../lib/buy-book.js', import.meta.url), 'utf8');
-  assert.match(lib, /export function sellTarget\(row, facets = \{\}\)/);
+  assert.match(lib, /export function sellTarget\(row\) \{/);
   // A book row aggregates several buyers, so the copies cap is the best order's
-  // own remaining, never that total; the house offer caps at the order maximum.
-  assert.match(lib, /remaining: house\s*\?\s*MAX_BUY_ORDER_QUANTITY\s*: Math\.max\(1, Number\(row\.best_remaining \?\? row\.remaining\) \|\| 1\)/);
+  // own remaining, never that total.
+  assert.match(lib, /remaining: Math\.max\(1, Number\(row\.best_remaining \?\? row\.remaining\) \|\| 1\)/);
   assert.match(lib, /orderId = String\(row\.best_order_id \|\| row\.id \|\| ''\)/);
-  assert.match(lib, /pricePkn: house \? HOUSE_OFFER_PKN : Number\(row\.best_price_pkn \?\? row\.price_pkn\) \|\| 0/);
+  assert.match(lib, /pricePkn: Number\(row\.best_price_pkn \?\? row\.price_pkn\) \|\| 0/);
+  // A row that names no order is no target at all, and nothing built here carries
+  // a house flag: Pokoin's starting offer is gone (PH-C072).
+  assert.match(lib, /if \(!orderId\) return null;/);
+  assert.doesNotMatch(lib, /\bhouse\b|HOUSE_OFFER_PKN|facets = \{\}/);
   assert.match(lib, /pickSell\(target\) \{\s*if \(!target\) \{\s*setSellPick\(null\);\s*return;\s*\}\s*sellSeq \+= 1;\s*setSellPick\(\{ \.\.\.target, seq: sellSeq \}\);\s*\}/);
   // The counter makes a second press on the same row a new intent, and closing spends it.
   assert.match(lib, /let sellSeq = 0;/);
@@ -258,9 +262,8 @@ test('the two listing cells are the third desk row, capped by the viewport and w
   // The cap is a viewport count, not a CSS hide, so See all counts what is cut.
   assert.match(page, /const deskRows = \(\) => dealBookRows\(deskWidth\(\)\)/);
   assert.match(page, /window\.addEventListener\('resize', onResize, \{ passive: true \}\)/);
-  // PH-C072: the strip gates on sellIntoProblem (a buyer's own offer), not on
-  // buyOfferSellable plus a house fallback, so the desk imports only the row cap
-  // from the deal book.
+  // PH-C072: the strip gates on sellIntoProblem (a buyer's own offer), so the desk
+  // imports only the row cap from the deal book.
   assert.match(page, /import \{ dealBookRows \} from '@market\/deal-book\.js'/);
   // The chips are the desk's one selection: every one can be pressed, a pressed
   // one is kept even with nothing listed, and the sold graph plots what they pick.
@@ -288,10 +291,10 @@ test('the two listing cells are the third desk row, capped by the viewport and w
   // The sell strip is the same one line signed in or out; the form opens from it.
   assert.match(page, /sellNowNote=\{sellNowNote\(\)\}/);
   assert.match(page, /onSellNow=\{sellNowTarget\(\) \? \(\) => buy\.pickSell\(sellNowTarget\(\)\) : undefined\}/);
-  // The strip sells into this facet's best offer, or Pokoin's starting one with
-  // the chips as they stand: the target is built at click time, not read later.
-  assert.match(page, /const sellNowTarget = \(\) => sellTarget\(sellNowRow\(\), \{/);
-  assert.match(page, /condition: shownCond\(\),\s*language: shownLang\(\),\s*reverse: dealReverse\(\),/);
+  // The strip sells into this facet's best buyer offer, and the row owns its own
+  // facets: the target is built at click time from the offer, not read later.
+  assert.match(page, /const sellNowTarget = \(\) => sellTarget\(sellNowRow\(\)\);/);
+  assert.match(page, /const sellNowBid = \(\) => selectionBid\(buy\.book\(\), \{ condition: shownCond\(\), language: shownLang\(\) \}\);/);
   assert.doesNotMatch(page, /onSellNow=\{sellNowRow\(\) \? \(\) => buy\.pickSell\(shownCond/);
   const form = fs.readFileSync(new URL('../components/desk/ListingForm.jsx', import.meta.url), 'utf8');
   assert.match(form, /const collapsed = \(\) => !isEditing\(\) && !opened\(\);/);
@@ -1056,7 +1059,7 @@ test('the sell strip names the buyer offer and never Pokoin (PH-C072)', () => {
   const sell = page.slice(page.indexOf('const sellNowBid = () =>'), page.indexOf('// PH-C051 D9:'));
   assert.ok(sell.length > 100, 'the sell block exists');
   // The gate is a buyer's offer for the chips' facet; without one there is no row,
-  // so the price of Pokoin's starting offer never reaches a sentence on the desk.
+  // so no Pokoin price and no starting offer reaches a sentence on the desk.
   // A book read that failed says it is unavailable, never that nobody offered.
   assert.match(sell, /const sellNowProblem = \(\) => buy\.error\(\) \|\| sellIntoProblem\(sellNowBid\(\), buy\.mine\(\)\);/);
   assert.match(sell, /const sellNowRow = \(\) => \(sellNowProblem\(\) \? null : sellNowBid\(\)\);/);
@@ -1069,13 +1072,13 @@ test('the sell strip names the buyer offer and never Pokoin (PH-C072)', () => {
   assert.match(page, /onSellNow=\{sellNowTarget\(\) \? \(\) => buy\.pickSell\(sellNowTarget\(\)\) : undefined\}/);
 });
 
-test('a ?sell=1 deep link never opens Quick Sell on Pokoin’s starting offer', () => {
+test('a ?sell=1 deep link opens Quick Sell only on a buyer offer', () => {
   const deep = page.slice(page.indexOf('let sellDeepLinkFired = false;'), page.indexOf('// PH-C051: a CardTrader-cheapest Ask tile'));
   assert.ok(deep.length > 200, 'the sell deep link exists');
   // The carried facet sells into its buyer offer, or the chips' buyer offer; a book
   // with neither leaves the dialog closed, exactly as the disabled button does.
-  assert.match(deep, /sellTarget\(sellableBid\(buy\.book\(\), buy\.mine\(\), facets\), facets\)/);
-  assert.doesNotMatch(deep, /\|\| \{ house: true \}/);
+  assert.match(deep, /sellTarget\(sellableBid\(buy\.book\(\), buy\.mine\(\), facets\)\)/);
+  assert.doesNotMatch(deep, /\|\| \{ house: true \}|Pokoin/);
   assert.match(deep, /if \(!target\) return;/);
 });
 

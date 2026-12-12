@@ -6,10 +6,11 @@ const lib = fs.readFileSync(new URL('./buy-book.js', import.meta.url), 'utf8');
 const bar = fs.readFileSync(new URL('../components/desk/OfferBar.jsx', import.meta.url), 'utf8');
 
 /**
- * CARD-01 P4. The line the visitor waits for on the sell side is computed from
- * `HOUSE_OFFER_PKN`, a client constant, so nothing about it needs an answer: the
- * measured desk left the offer bar and the Buy offers cell silent for 1.26 s
- * because the book was `null` until its request landed.
+ * CARD-01 P4. The buy side never waits on nothing: the measured desk left the
+ * offer bar and the Buy offers cell silent for 1.26 s because the book was
+ * `null` until its request landed. An unseen book is an empty one, and an empty
+ * one is something the desk can draw (PH-C072: with no buyer's offer on it, no
+ * price and no Sell).
  */
 test('an unseen book is an empty one, and an empty one has something to say', () => {
   assert.match(lib, /const first = storedBook\(cardId, preview\);/);
@@ -56,4 +57,19 @@ test('a book read that fails is an error the cell can see', () => {
 test('the offer bar holds its skeleton for the flag and not for the rows', () => {
   assert.match(bar, /const loading = \(\) => !buy\.known\(\);/);
   assert.doesNotMatch(bar, /const loading = \(\) => book\(\) == null;/);
+});
+
+/**
+ * PH-C072: the sell intent is a buyer's order or nothing. A row that names no
+ * order has no target at all, and the target that is built carries only that
+ * order's own seven facts — no house key for a dialog to sell into.
+ */
+test('a sell intent is a buyer order, and carries no house offer', () => {
+  const body = lib.slice(lib.indexOf('export function sellTarget(row)'), lib.indexOf('/** What this device last saw'));
+  assert.ok(body.length > 200, 'the sell intent is built in one place');
+  assert.match(body, /if \(!orderId\) return null;/);
+  assert.match(body, /return \{\n\s*orderId,\n/);
+  const keys = [...body.matchAll(/^\s{4}([a-zA-Z]+):/gm)].map((match) => match[1]);
+  assert.deepEqual(keys, ['remaining', 'pricePkn', 'condition', 'language', 'reverse', 'firstEdition']);
+  assert.doesNotMatch(body, /house|HOUSE|Pokoin/);
 });
