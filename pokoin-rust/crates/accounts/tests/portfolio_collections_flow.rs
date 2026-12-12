@@ -33,6 +33,7 @@
 mod common;
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use axum::body::Body;
@@ -146,14 +147,26 @@ insert into public.cardtrader_sold_daily
 ";
 
 /// The series is drawn for a fixed day; the token still carries the real clock,
-/// which is what the verifier checks it against.
-struct Frozen;
+/// which is what the verifier checks it against. The clock answers that day plus the
+/// seconds it has been moved on by, so a list saved later is stamped later.
+#[derive(Default)]
+struct TestClock {
+    moved_on: AtomicI64,
+}
 
-impl Clock for Frozen {
+impl TestClock {
+    /// Moves the instant on by one second, still on the same day.
+    fn tick(&self) {
+        self.moved_on.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+impl Clock for TestClock {
     fn now(&self) -> chrono::DateTime<chrono::Utc> {
-        chrono::DateTime::parse_from_rfc3339(TODAY)
-            .expect("the frozen day is an instant")
-            .with_timezone(&chrono::Utc)
+        let day = chrono::DateTime::parse_from_rfc3339(TODAY)
+            .expect("the fixed day is an instant")
+            .with_timezone(&chrono::Utc);
+        day + chrono::Duration::seconds(self.moved_on.load(Ordering::Relaxed))
     }
 }
 
@@ -295,7 +308,7 @@ fn price_of(answer: &Json, position: usize) -> Option<f64> {
 
 /// Everything the route must answer for this seller, run apart from the setup so
 /// the tables it reads are dropped whichever way the assertions go.
-async fn price_a_wishlist(app: &axum::Router, token: &str, store: &Store) {
+async fn price_a_wishlist(app: &axum::Router, token: &str, store: &Store, clock: Arc<TestClock>) {
     let (status, wishlist) = write(
         app,
         "save",
@@ -388,7 +401,9 @@ async fn price_a_wishlist(app: &axum::Router, token: &str, store: &Store) {
     );
 
     // A second list prices the same card on its own, and shares the window: a card
-    // whose slice has not traded yet is held at nothing from the first day.
+    // whose slice has not traded yet is held at nothing from the first day. The clock
+    // moves on a second, so this list is stored after the first one.
+    clock.tick();
     let (status, both) = write(
         app,
         "save",
@@ -704,9 +719,10 @@ async fn a_wishlist_is_priced_by_the_market_not_by_what_the_seller_owns() {
     }
 
     let (state, store) = script_firestore();
+    let clock = Arc::new(TestClock::default());
     let state = state
         .with_marketplace_db(Some(MarketplaceDb::from_pool(pool.clone())))
-        .with_clock(Arc::new(Frozen));
+        .with_clock(clock.clone());
     let app = router(state);
     let token = sign_id_token(id_token_claims(
         SELLER,
@@ -728,7 +744,7 @@ async fn a_wishlist_is_priced_by_the_market_not_by_what_the_seller_owns() {
         let store = store.clone();
         let game_url = game_url.clone();
         tokio::spawn(async move {
-            price_a_wishlist(&app, &token, &store).await;
+            price_a_wishlist(&app, &token, &store, clock).await;
             a_game_with_no_sold_book_and_a_game_that_never_answered(&app, &token, &game_url).await;
         })
         .await
