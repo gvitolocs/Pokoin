@@ -318,7 +318,7 @@ fn status_answer(config: &Config, at: Time) -> (Value, Option<String>) {
         Err(error) => (
             state::List::default(),
             at,
-            Some(format!("the list file: {error}")),
+            Some(format!("the list file {}: {error}", config.list.display())),
         ),
     };
     let (queue, _) = state::load_queue(&config.state_dir.join("queue.json"));
@@ -421,7 +421,7 @@ async fn walk(config: &Config, base: &str, client: &Cdp, stop: &AtomicBool) -> E
     let (mut list, mut changed) = match state::read_list(&config.list) {
         Ok(read) => read,
         Err(error) => {
-            eprintln!("walk: the list file: {error}");
+            eprintln!("walk: the list file {}: {error}", config.list.display());
             return ExitCode::from(EXIT_ARGS);
         }
     };
@@ -565,7 +565,10 @@ async fn walk(config: &Config, base: &str, client: &Cdp, stop: &AtomicBool) -> E
             // A day the walk cannot write down is a day it cannot pace. The
             // page stays closed — opening it would spend the owner's traffic on a
             // count that the next restart will not see — and the unit is told.
-            eprintln!("walk: guard.json was not written, so no page was opened: {error}");
+            eprintln!(
+                "walk: guard.json was not written, so no page was opened: {}: {error}",
+                guard_path.display()
+            );
             return ExitCode::from(EXIT_ARGS);
         }
         let visit = page::visit(&desk, &product, want_annual).await;
@@ -755,10 +758,16 @@ fn stopped(
 /// said out loud and does not stop the walk: the raw lines are the record.
 fn save(queue_path: &Path, queue: &state::Queue, guard_path: &Path, guard: &state::Guard) {
     if let Err(error) = state::save_queue(queue_path, queue) {
-        eprintln!("walk: queue.json was not written: {error}");
+        eprintln!(
+            "walk: queue.json was not written: {}: {error}",
+            queue_path.display()
+        );
     }
     if let Err(error) = state::save_guard(guard_path, guard) {
-        eprintln!("walk: guard.json was not written: {error}");
+        eprintln!(
+            "walk: guard.json was not written: {}: {error}",
+            guard_path.display()
+        );
     }
 }
 

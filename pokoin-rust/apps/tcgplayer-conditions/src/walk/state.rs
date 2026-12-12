@@ -357,13 +357,9 @@ fn openable(entry: &Entry, at: Time, list_changed: Time) -> bool {
             return false;
         }
     }
-    if entry.last_status.as_deref() == Some(STATUS_NOT_FOUND)
+    !(entry.last_status.as_deref() == Some(STATUS_NOT_FOUND)
         && time_field(entry.last_tried_at.as_ref())
-            .is_some_and(|tried| tried.timestamp() >= list_changed.timestamp())
-    {
-        return false;
-    }
-    true
+            .is_some_and(|tried| tried.timestamp() >= list_changed.timestamp()))
 }
 
 /// Fold one page outcome into the queue.

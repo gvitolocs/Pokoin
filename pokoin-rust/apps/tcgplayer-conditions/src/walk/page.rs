@@ -156,9 +156,11 @@ impl RawWriter {
         let mut file = std::fs::OpenOptions::new()
             .create(true)
             .append(true)
-            .open(&path)?;
+            .open(&path)
+            .map_err(|error| anyhow::anyhow!("{}: {error}", path.display()))?;
         let whole = format!("{line}\n");
-        file.write_all(whole.as_bytes())?;
+        file.write_all(whole.as_bytes())
+            .map_err(|error| anyhow::anyhow!("{}: {error}", path.display()))?;
         Ok(())
     }
 }
@@ -1211,7 +1213,7 @@ mod tests {
         assert_eq!(settled(&[]), Settled::Silent);
         assert_eq!(settled(&[response, done.clone()]), Settled::Finished);
         assert_eq!(
-            settled(&[gone.clone()]),
+            settled(std::slice::from_ref(&gone)),
             Settled::Failed("net::ERR_TIMED_OUT".to_string())
         );
         assert_eq!(
