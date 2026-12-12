@@ -1,16 +1,25 @@
 #!/usr/bin/env bash
-# pokoin-web: scan staged content for secrets, and refuse commits from the
-# canonical (main) worktree.
+# pokoin-web: scan staged content for secrets, and refuse a commit made in the
+# main checkout of this repository or in a folder with no mark of its own.
 #
-# /home/nez/Projects/pokoin-web is the integration/deployment checkout, not a
-# development workspace (see AGENTS.md and docs/paseo-development.md). Other
-# agents may hold uncommitted work in that tree; committing there risks
-# mixing it into history. Code changes belong in a Paseo/git worktree.
+# The main checkout is the integration/deployment tree, not a development
+# workspace (see AGENTS.md and docs/paseo-development.md). Other agents may hold
+# uncommitted work in it; committing there risks mixing it into history. Code
+# changes belong in a Paseo/git worktree. Which folder is the main checkout is
+# not hardcoded here: scripts/setup-git-hooks.sh writes pokoin.mainCheckout into
+# the folder's own git settings, and only the mark false lets a commit through.
 #
+# - The staged secret scan comes first, so no early `exit 0` skips it, and it
+#   runs the gitleaks binary this host has: $GITLEAKS, else gitleaks on PATH,
+#   else $HOME/.local/bin/gitleaks (docs/SECRETS.md). Where there is none it
+#   prints one warning and the commit goes on to the checks below.
 # - Linked worktrees are NEVER blocked: the guard only fires when the commit
 #   would be created in the repository's main working tree (detected via git
 #   metadata, not hardcoded paths).
-# - Intentional integration/maintenance commits in the canonical checkout
+# - There, pokoin.mainCheckout decides: only the answer false lets the commit
+#   through. No mark, true, a value git does not accept and any error from git
+#   all refuse it.
+# - Intentional integration/maintenance commits in the main checkout
 #   bypass it explicitly:
 #       POKOIN_ALLOW_CANONICAL_COMMIT=1 git commit ...
 #
@@ -18,10 +27,32 @@
 
 set -euo pipefail
 
+# gitleaks_binary: prints the binary to use, returns 1 when this host has none.
+# COPY OF THE FUNCTION OF THE SAME NAME IN .githooks/pre-push: both hooks have
+# to find the same binary, and a test compares the two copies byte for byte.
+gitleaks_binary() {
+  local gl="${GITLEAKS:-gitleaks}"
+  if [[ "$gl" == */* ]]; then
+    if [ -f "$gl" ] && [ -x "$gl" ]; then
+      printf '%s' "$gl"
+      return 0
+    fi
+  elif command -v "$gl" > /dev/null 2>&1; then
+    printf '%s' "$gl"
+    return 0
+  fi
+  if [ -f "$HOME/.local/bin/gitleaks" ] && [ -x "$HOME/.local/bin/gitleaks" ]; then
+    printf '%s' "$HOME/.local/bin/gitleaks"
+    return 0
+  fi
+  return 1
+}
+
 # Staged secret scan (docs/SECRETS.md). Placed before the checks below so no
-# early `exit 0` skips it. Skipped only when gitleaks is not installed.
-if command -v gitleaks >/dev/null 2>&1; then
-  if ! gitleaks protect --staged --redact --no-banner; then
+# early `exit 0` skips it. Where this host has no gitleaks it says so once and
+# the commit goes on to the checks below.
+if gl_bin="$(gitleaks_binary)"; then
+  if ! "$gl_bin" protect --staged --redact --no-banner; then
     cat >&2 <<'EOF'
 ================================================================================
 pokoin-web: commit rejected, gitleaks found a secret in the staged content.
@@ -33,6 +64,8 @@ ever pushed, and tell the owner of the credential. See docs/SECRETS.md.
 EOF
     exit 1
   fi
+else
+  echo 'pre-commit: WARNING gitleaks is not installed, so the staged content was NOT secret-scanned. The push hook and the CI secret-gate still scan it.' >&2
 fi
 
 if [[ "${POKOIN_ALLOW_CANONICAL_COMMIT:-}" == "1" ]]; then
@@ -45,6 +78,14 @@ common_dir="$(cd "$common_dir" && pwd -P)"
 
 if [[ "$git_dir" != "$common_dir" ]]; then
   # Linked worktree: normal development flow.
+  exit 0
+fi
+
+# The mark scripts/setup-git-hooks.sh writes into this folder's own git settings.
+# Only the answer false lets the commit through; no mark, true, a value git does
+# not accept and any error from git all refuse it.
+mark="$(git config --worktree --type=bool --get pokoin.mainCheckout 2>/dev/null)" || mark=
+if [[ "$mark" == "false" ]]; then
   exit 0
 fi
 
@@ -67,6 +108,9 @@ If this is an intentional integration/maintenance commit in the canonical
 checkout, re-run it with:
 
     POKOIN_ALLOW_CANONICAL_COMMIT=1 git commit ...
+
+A clone of its own is not the main checkout, so scripts/setup-git-hooks.sh
+marks it pokoin.mainCheckout=false when the main checkout is on this host.
 ================================================================================
 EOF
 exit 1

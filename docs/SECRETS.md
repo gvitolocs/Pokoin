@@ -14,8 +14,11 @@ gitleaks detect --no-git -s . --redact --no-banner; echo exit=$?   # 0 == clean
 
 `--redact` keeps the matched value out of your terminal and out of CI logs.
 `.githooks/pre-commit` runs `gitleaks protect --staged --redact --no-banner`
-and fails the commit on a finding, when `gitleaks` is on `PATH` (the hook stays
-silent on hosts without it, so nothing else breaks). Enable the hook with
+and fails the commit on a finding. It runs the gitleaks binary of this host —
+`$GITLEAKS`, else `gitleaks` on `PATH`, else `$HOME/.local/bin/gitleaks` — and
+where there is none it prints one warning that the staged content was not
+scanned and lets the commit go on to its other checks; the push hook and the CI
+secret-gate still scan it. Enable the hook with
 `scripts/setup-git-hooks.sh`. The hook file must stay executable in git (mode
 100755) or git skips it silently; `scripts/ci-secret-scan.test.sh` checks this.
 

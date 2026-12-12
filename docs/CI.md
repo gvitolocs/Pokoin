@@ -197,11 +197,22 @@ Every run that ends is logged: one line in `$HOME/pokoin-deploy/ci-gate.log` wit
 
 `.githooks/pre-push` is the local front door of that gate. A pull request is merged on GitHub and never passes through a local `git push`, so every local push that updates `refs/heads/main` is a direct push: 11 of the 161 first-parent commits on `main` in the 30 days before this hook existed were exactly that. For a remote url of this repository (`POKOIN_PUSH_GUARD_URL_RE` names it) the hook
 
+- **holds back what is not published yet**, every ref and not only `main`, a deletion excepted: `scripts/check-release-hold.sh` reads the whole message of every commit the ref publishes and refuses the push when one of them carries the `Release: hold` line. A work tree without that script refuses the push too, and so does any exit of it other than 0.
 - **secret-scans what it publishes**, every ref and not only `main`, a deletion excepted: `gitleaks detect --redact --log-opts=<remote sha>..<local sha>`, or `<local sha> --not --remotes=<remote>` for commits no remote branch has yet. A finding refuses the push (docs/SECRETS.md). Where this host has no gitleaks, it prints one warning that the push was not scanned and lets it pass; the CI `secret-gate` is unchanged by that.
 - **refuses, for `refs/heads/main`,** deleting it, and any push that does not fast-forward the remote `main` (a rewrite of published history — refused even when the checks of that commit are green, and a remote sha this clone does not have counts as not an ancestor). Otherwise it runs `scripts/require-ci-green.sh --no-wait` on the commit, so a check that is still running is a refusal, never a wait.
 
 The hook adds no switch of its own: the emergency path is the gate's `POKOIN_CI_OVERRIDE` above, logged and ops-recorded, and an agent never sets it. Every other remote passes silently.
 
-Both are refusals only where the hook runs: it needs `core.hooksPath=.githooks` (`scripts/setup-git-hooks.sh`; active in every worktree on nezopt) and `git push --no-verify` skips it. That is why the deploy gate above is what makes an untested commit unshippable — the deploy entry points call `scripts/require-ci-green.sh` again, so a commit that reached `main` unchecked may sit there but will not ship.
+Every check is a refusal only where the hook runs: it needs `core.hooksPath=.githooks` (`scripts/setup-git-hooks.sh`; active in every worktree on nezopt) and `git push --no-verify` skips it. One more way to keep it out: `git -c core.hooksPath=/dev/null …` switches this hook off as well, so it is never used for a push. `scripts/check-fast` fails where `origin` is this repository and the hook is not active, and prints the command that makes it active. That is why the deploy gate above is what makes an untested commit unshippable — the deploy entry points call `scripts/require-ci-green.sh` again, so a commit that reached `main` unchecked may sit there but will not ship.
 
 `scripts/pre-push-hook.test.sh` covers it on throwaway repositories (the hook called directly with git's arguments and the ref lines on stdin, a fake `gh` through `GH=`, real gitleaks for the scan cases) and runs in the `gate-tests` job of `.github/workflows/repo-ci.yml`. Its last cases go through a real `git push` from a throwaway linked work tree with `core.hooksPath` set, so the guard is exercised in the environment git itself hands a hook (`GIT_DIR`, `GIT_PREFIX`) and not only in a hand-made imitation of it; what it pushes to is a bare repository under the test's own temp directory, never GitHub.
+
+Some changes are published on the day of their release; until then every commit of such a change carries a
+`Release: hold` line. `.githooks/pre-push` calls `scripts/check-release-hold.sh <remote name>` for every ref it
+publishes, with the ref lines it is given on stdin; for every ref but a deletion the check reads the whole message
+of each commit that line publishes — the ranges the scan above builds, kept the same in both files, and a test
+compares the two copies byte for byte. A line that is nothing but `Release: hold` holds the commit wherever it
+stands: any case, spaces, tabs and a CR around it allowed; the words in a sentence, a quoted `"Release: hold"`,
+`Release: holding` and `Release-date: hold` are not it. It names the ref and the short ids and never a word of a
+message, and exits 0 clean, 1 held, 2 it could not find out — anything but 0 tells the hook not to push, and so does
+a work tree without the script. No switch turns it off; its tests run in `gate-tests`.

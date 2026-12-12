@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Run: bash scripts/pre-push-hook.test.sh
 # Tests .githooks/pre-push. Throwaway repositories; the hook is called directly, exactly as git calls it: two arguments
-# (remote name, remote url) and the ref lines on stdin — except in the last section (cases 21 to 25), which runs real
+# (remote name, remote url) and the ref lines on stdin — except in the last section (cases 21 to 31), which runs real
 # `git push` commands instead, because only git itself can show what it puts in a hook's environment (PKN-15). The fake
 # `gh` arrives through GH= as in
 # scripts/require-ci-green.test.sh and reuses that test's fixtures under scripts/testdata/check-runs/ (derived with jq,
@@ -38,7 +38,7 @@ fail() {
 ok() { echo "ok: $*"; }
 # core.hooksPath is forced empty: a host that sets it globally (scripts/setup-git-hooks.sh, or a CI lane that wraps
 # this repository's own hooks) would run the canonical-checkout guard inside every throwaway fixture below and refuse
-# its base commit. Only the fixture *commits* are ungoverned this way: cases 21 to 25 push with git itself, with
+# its base commit. Only the fixture *commits* are ungoverned this way: cases 21 to 31 push with git itself, with
 # core.hooksPath set on the fixture work tree, so the hook under test still runs there.
 gitq() { git -c user.name=t -c user.email=t@example.invalid -c core.hooksPath= "$@"; }
 
@@ -84,6 +84,9 @@ mkdir -p "$repo/scripts"
 # committed and published because the gate compares its bytes with origin/main's copy of the same path.
 cp "$root/scripts/require-ci-green.sh" "$repo/scripts/require-ci-green.sh"
 cp "$root/scripts/require-ci-green.sh" "$t/pristine-gate.sh"
+# The hook also runs <top level>/scripts/check-release-hold.sh on every push to this repository, so the fixture has
+# to carry a copy of it too; it is left untracked, because no check compares it with origin/main.
+cp "$root/scripts/check-release-hold.sh" "$repo/scripts/check-release-hold.sh"
 cp "$root/.gitleaks.toml" "$repo/.gitleaks.toml"
 printf 'rust-gate\n' > "$repo/scripts/ci-required-checks"
 echo x > "$repo/f.txt"
@@ -188,6 +191,38 @@ push origin https://github.com/gvitolocs/pokoin-extra.git "refs/heads/main $MAIN
 want_rc 0 "2c near-miss url"
 gh_quiet "2c near-miss url"
 ok "2c: github.com/gvitolocs/pokoin-extra -> 0, gh not called"
+
+# 2d. the address of this repository in another shape or in other capitals is guarded like it: the same red push to
+#     main is refused with the push guidance, and gh is called, which only ever happens for this repository.
+for u in \
+  'https://GitHub.com/Gvitolocs/Pokoin.git' \
+  'ssh://git@ssh.github.com:443/gvitolocs/pokoin.git' \
+  'ssh://git@github.com:22/gvitolocs/pokoin' \
+  'git@ssh.github.com:gvitolocs/pokoin.git' \
+  'https://github.com:443/gvitolocs/pokoin/'
+do
+  EV=("${gate_env[@]}" "FAKE_GH_FIXTURE=$t/fx-fail.json")
+  push origin "$u" "refs/heads/main $MAIN2 refs/heads/main $MAIN1"
+  want_rc 1 "2d $u"
+  gh_used "2d $u"
+  has "$MAIN_TEXT" "2d $u"
+done
+ok "2d: the shapes and the capitals of this repository's url are guarded like it"
+
+# 2e. urls that are not this repository: the very same push passes silently, gh is not called and nothing is printed.
+for u in \
+  'https://github.com/gvitolocs/pokoin-extra.git' \
+  'https://notgithub.com/gvitolocs/pokoin.git' \
+  'https://github.com.example.org/gvitolocs/pokoin.git' \
+  'ssh://git@ssh.github.com:443/someone/pokoin.git'
+do
+  EV=("${gate_env[@]}" "FAKE_GH_FIXTURE=$t/fx-fail.json")
+  push origin "$u" "refs/heads/main $MAIN2 refs/heads/main $MAIN1"
+  want_rc 0 "2e $u"
+  gh_quiet "2e $u"
+  if [ -s "$t/out" ]; then fail "2e $u: said something: $(cat "$t/out")"; fi
+done
+ok "2e: a near-miss, a look-alike host and another owner's path -> 0, gh not called, nothing printed"
 
 # 3. main with green checks: allowed, by the gate, with the caller it logs
 EV=("${gate_env[@]}" "FAKE_GH_FIXTURE=$t/fx-green.json")
@@ -397,6 +432,7 @@ repo2="$t/repo-never-fetched"
 gitq init -q "$repo2"
 mkdir -p "$repo2/scripts"
 cp "$t/pristine-gate.sh" "$repo2/scripts/require-ci-green.sh"
+cp "$root/scripts/check-release-hold.sh" "$repo2/scripts/check-release-hold.sh"
 cp "$root/.gitleaks.toml" "$repo2/.gitleaks.toml"
 printf 'rust-gate\n' > "$repo2/scripts/ci-required-checks"
 echo one > "$repo2/f.txt"
@@ -418,6 +454,23 @@ has "This check has no override." "20 origin/main never fetched"
 has "$MAIN_TEXT" "20 origin/main never fetched"
 ok "20: a checkout that has not fetched origin/main -> 1 with the gate's message, gh not called"
 
+# 20b. a last ref line that ends at end of file, with no newline after it, is read and checked like any other: the
+#      held commit of that line holds the push back.
+gitq -C "$repo" checkout -q -b hold-branch "$MAIN2"
+printf 'held\n' > "$repo/held.txt"
+gitq -C "$repo" add held.txt
+gitq -C "$repo" commit -q --cleanup=verbatim -m 'hold-subject' -m 'Release: hold'
+HOLD_SHA="$(gitq -C "$repo" rev-parse HEAD)"
+gitq -C "$repo" checkout -q main
+: > "$t/in"
+printf 'refs/heads/hold-branch %s refs/heads/hold-branch %s' "$HOLD_SHA" "$ZERO" > "$t/in"
+rc=0
+( cd "$repo" && env "${gate_env[@]}" bash "$hook" origin "$POKOIN_URL" < "$t/in" ) > "$t/out" 2>&1 || rc=$?
+want_rc 1 "20b a last ref line without a newline"
+has 'refs/heads/hold-branch holds 1 commit(s) marked "Release: hold"' "20b a last ref line without a newline"
+has "the release-hold check did not pass, so nothing was pushed." "20b a last ref line without a newline"
+ok "20b: a ref line that ends at end of file -> 1 with the release-hold refusal"
+
 # ---- the hook as git really runs it: a throwaway repository pushed to for real (PKN-15) ----
 # Every case above calls the hook by hand with git's own arguments, so not one of them can see what git puts in a
 # hook's environment. It exports GIT_DIR (absolute, and inside a linked work tree the work tree's own gitdir),
@@ -425,9 +478,10 @@ ok "20: a checkout that has not fetched origin/main -> 1 with the gate's message
 # `rev-parse --show-toplevel`, which with GIT_DIR set and no GIT_WORK_TREE answers the directory it was called
 # from, so its self-check refused EVERY push to main ("origin/main has no require-ci-green.sh") before it ever
 # asked GitHub. These cases run real `git push` commands and so cannot be passed by calling the hook correctly:
-# a linked work tree with core.hooksPath=.githooks holding a copy of the real hook and the real gate, a local bare
-# repository as origin whose main holds the same gate files, that bare's path presented as this repository through
-# POKOIN_PUSH_GUARD_URL_RE, and the same fake gh as the cases above. core.hooksPath is set on the work tree only and
+# a linked work tree with core.hooksPath=.githooks holding a copy of the real hook, the real gate and a copy of
+# scripts/check-release-hold.sh, a local bare repository as origin whose main holds the same gate files, that bare's
+# path presented as this repository through POKOIN_PUSH_GUARD_URL_RE, and the same fake gh as the cases above.
+# core.hooksPath is set on the work tree only and
 # only after the base commit was published from the clone, so the fixture reaches origin/main with no guard to
 # fake a green answer for. That the refusals below arrive through a real push is also what proves the hook ran at
 # all: an inactive core.hooksPath would have answered 0 for them.
@@ -440,6 +494,7 @@ gitq -C "$e2e_clone" symbolic-ref HEAD refs/heads/main
 mkdir -p "$e2e_clone/.githooks" "$e2e_clone/scripts"
 cp "$hook" "$e2e_clone/.githooks/pre-push"
 cp "$root/scripts/require-ci-green.sh" "$e2e_clone/scripts/require-ci-green.sh"
+cp "$root/scripts/check-release-hold.sh" "$e2e_clone/scripts/check-release-hold.sh"
 printf 'rust-gate\n' > "$e2e_clone/scripts/ci-required-checks"
 cp "$root/.gitleaks.toml" "$e2e_clone/.gitleaks.toml"
 echo base > "$e2e_clone/f.txt"
@@ -457,16 +512,34 @@ e2e_commit() { # e2e_commit <message>: one new commit on the detached work-tree 
   gitq -C "$e2e_wt" commit -q -m "$1"
   E2E_SHA="$(gitq -C "$e2e_wt" rev-parse HEAD)"
 }
-e2e_push() { # e2e_push <label> <fixture> <refspec> [<directory git runs from>]
-  local from="${4:-$e2e_wt}"
+e2e_hold_commit() { # e2e_hold_commit <message>: one new commit whose message carries Release: hold, its id in E2E_SHA
+  echo "$1" > "$e2e_wt/f.txt"
+  gitq -C "$e2e_wt" add f.txt
+  gitq -C "$e2e_wt" commit -q --cleanup=verbatim -m "$1" -m 'Release: hold'
+  E2E_SHA="$(gitq -C "$e2e_wt" rev-parse HEAD)"
+}
+e2e_push_at() { # e2e_push_at <label> <fixture> <directory git runs from> <refspec>...: a real git push of every refspec
+  local label=$1 fixture=$2 from=$3
+  shift 3
   : > "$t/gh-calls"
   rm -f "$t/e2e-gate.log"
   rc=0
-  env "${E2E_ENV[@]}" "FAKE_GH_CALLS=$t/gh-calls" "FAKE_GH_FIXTURE=$2" \
-    git -C "$from" push origin "$3" > "$t/out" 2>&1 || rc=$?
-  if grep -qF -- 'was NOT secret-scanned' "$t/out"; then fail "$1: gitleaks did not run although it is here ($gl)"; fi
+  env "${E2E_ENV[@]}" "FAKE_GH_CALLS=$t/gh-calls" "FAKE_GH_FIXTURE=$fixture" \
+    git -C "$from" push origin "$@" > "$t/out" 2>&1 || rc=$?
+  if grep -qF -- 'was NOT secret-scanned' "$t/out"; then fail "$label: gitleaks did not run although it is here ($gl)"; fi
+}
+e2e_push() { # e2e_push <label> <fixture> <refspec> [<directory git runs from>]
+  e2e_push_at "$1" "$2" "${4:-$e2e_wt}" "$3"
 }
 remote_main() { gitq -C "$e2e_origin" rev-parse --verify --quiet refs/heads/main || printf none; }
+remote_ref_sha() { # remote_ref_sha <branch>: what the bare origin has on that branch, or none
+  gitq -C "$e2e_origin" rev-parse --verify --quiet "refs/heads/$1" || printf none
+}
+remote_lacks_ref() { # remote_lacks_ref <branch> <label>: the branch is not on the bare origin at all
+  if gitq -C "$e2e_origin" rev-parse --verify --quiet "refs/heads/$1" > /dev/null 2>&1; then
+    fail "$2: the bare origin has $1, so something was published after all"
+  fi
+}
 remote_lacks() { # remote_lacks <sha> <label>: the refused commit never reached the bare repository at all
   if gitq -C "$e2e_origin" cat-file -e "$1^{commit}" 2> /dev/null; then
     fail "$2: the bare origin holds the refused commit $1, so something was published after all"
@@ -526,5 +599,95 @@ hasnt "origin/main has no require-ci-green.sh" "25 push main red from scripts/"
   || fail "25 push main red from scripts/: the refused commit reached the remote, which is now $(remote_main)"
 remote_lacks "$E2E_SUB_RED" "25 push main red from scripts/"
 ok "24/25: the same push from a subdirectory of the work tree behaves exactly the same, green and red"
+
+# 26. a real push of a branch whose commits carry Release: hold: refused by the release-hold check, with the hook's
+#     own sentence, and the branch never reaches the bare origin.
+e2e_hold_commit e2e-held
+E2E_HELD="$E2E_SHA"
+e2e_push "26 push a held branch" "$t/fx-fail.json" "HEAD:refs/heads/e2e-held-branch"
+want_rc 1 "26 push a held branch"
+gh_quiet "26 push a held branch"
+has 'refs/heads/e2e-held-branch holds 1 commit(s) marked "Release: hold"' "26 push a held branch"
+has "the release-hold check did not pass, so nothing was pushed." "26 push a held branch"
+remote_lacks_ref e2e-held-branch "26 push a held branch"
+remote_lacks "$E2E_HELD" "26 push a held branch"
+ok "26: a real push of a branch with a held commit -> 1 with the hook's sentence, nothing on the bare origin"
+# Case 26 left the work tree on the held commit, and every case below commits on top of it, so their branches would
+# carry the Release: hold line too and be held back as well. Take the work tree back to the commit before it.
+gitq -C "$e2e_wt" reset -q --hard HEAD~1
+
+# 27. a real push of a branch whose commits are clean: allowed, and the bare origin takes it
+e2e_commit e2e-clean-branch
+E2E_CLEAN="$E2E_SHA"
+e2e_push "27 push a clean branch" "$t/fx-fail.json" "HEAD:refs/heads/e2e-clean-branch"
+want_rc 0 "27 push a clean branch"
+gh_quiet "27 push a clean branch"
+[ "$(remote_ref_sha e2e-clean-branch)" = "$E2E_CLEAN" ] \
+  || fail "27 push a clean branch: the bare origin has $(remote_ref_sha e2e-clean-branch), not the pushed $E2E_CLEAN"
+ok "27: a real push of a branch with clean commits -> 0, and the bare origin has it"
+
+# 28. the work tree without scripts/check-release-hold.sh: refused for that and nothing is published. The file is
+#     put back afterwards, byte for byte.
+e2e_commit e2e-missing-check
+E2E_MISSING="$E2E_SHA"
+rm "$e2e_wt/scripts/check-release-hold.sh"
+e2e_push "28 push without the check script" "$t/fx-fail.json" "HEAD:refs/heads/e2e-missing-branch"
+want_rc 1 "28 push without the check script"
+gh_quiet "28 push without the check script"
+has "the release-hold check is not here" "28 push without the check script"
+remote_lacks_ref e2e-missing-branch "28 push without the check script"
+remote_lacks "$E2E_MISSING" "28 push without the check script"
+cp "$root/scripts/check-release-hold.sh" "$e2e_wt/scripts/check-release-hold.sh"
+[ -z "$(gitq -C "$e2e_wt" status --porcelain -- scripts/check-release-hold.sh)" ] \
+  || fail "28: the check script was not restored byte for byte"
+ok "28: a work tree without the check script -> 1 with the hook's sentence, and the file is back"
+
+# 29. a scripts/check-release-hold.sh in the work tree that ends with 2: the push is refused for that and nothing is
+#     published. The real file is put back afterwards, byte for byte.
+e2e_commit e2e-broken-check
+E2E_BROKEN="$E2E_SHA"
+{ printf 'exit 2\n'; tail -n +2 "$root/scripts/check-release-hold.sh"; } > "$e2e_wt/scripts/check-release-hold.sh"
+e2e_push "29 push with a check that exits 2" "$t/fx-fail.json" "HEAD:refs/heads/e2e-broken-branch"
+want_rc 1 "29 push with a check that exits 2"
+gh_quiet "29 push with a check that exits 2"
+has "the release-hold check did not pass, so nothing was pushed." "29 push with a check that exits 2"
+remote_lacks_ref e2e-broken-branch "29 push with a check that exits 2"
+remote_lacks "$E2E_BROKEN" "29 push with a check that exits 2"
+cp "$root/scripts/check-release-hold.sh" "$e2e_wt/scripts/check-release-hold.sh"
+[ -z "$(gitq -C "$e2e_wt" status --porcelain -- scripts/check-release-hold.sh)" ] \
+  || fail "29: the check script was not restored byte for byte"
+ok "29: a check script that exits 2 -> 1 with the hook's sentence, and the real file is back"
+
+# 30. a push that only deletes a branch: nothing is published, so the check holds nothing back and the branch is gone
+#     from the bare origin
+e2e_commit e2e-delete-target
+E2E_DELETED="$E2E_SHA"
+e2e_push "30 push the branch to delete" "$t/fx-fail.json" "HEAD:refs/heads/e2e-delete-branch"
+want_rc 0 "30 push the branch to delete"
+[ "$(remote_ref_sha e2e-delete-branch)" = "$E2E_DELETED" ] \
+  || fail "30: the bare origin does not have the branch to delete"
+e2e_push_at "30 delete the branch" "$t/fx-fail.json" "$e2e_wt" ":refs/heads/e2e-delete-branch"
+want_rc 0 "30 delete the branch"
+gh_quiet "30 delete the branch"
+[ "$(remote_ref_sha e2e-delete-branch)" = none ] \
+  || fail "30: the branch is still on the bare origin after the deletion"
+ok "30: a push that only deletes a branch -> 0, and the branch is gone from the bare origin"
+
+# 31. two branches in one push, the second one held: refused, and neither of them is on the bare origin
+e2e_commit e2e-two-clean
+E2E_TWO_CLEAN="$E2E_SHA"
+e2e_hold_commit e2e-two-held
+E2E_TWO_HELD="$E2E_SHA"
+e2e_push_at "31 push two branches" "$t/fx-fail.json" "$e2e_wt" \
+  "$E2E_TWO_CLEAN:refs/heads/e2e-two-a" "$E2E_TWO_HELD:refs/heads/e2e-two-b"
+want_rc 1 "31 push two branches"
+gh_quiet "31 push two branches"
+has 'refs/heads/e2e-two-b holds 1 commit(s) marked "Release: hold"' "31 push two branches"
+has "the release-hold check did not pass, so nothing was pushed." "31 push two branches"
+remote_lacks_ref e2e-two-a "31 push two branches"
+remote_lacks_ref e2e-two-b "31 push two branches"
+remote_lacks "$E2E_TWO_CLEAN" "31 push two branches"
+remote_lacks "$E2E_TWO_HELD" "31 push two branches"
+ok "31: two branches in one push, the second one held -> 1, and neither is on the bare origin"
 
 echo "pre-push-hook.test: all cases passed"

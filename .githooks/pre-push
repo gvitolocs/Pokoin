@@ -7,12 +7,15 @@
 # A pull request is merged on GitHub and never passes through a local git push, so every local push that updates
 # refs/heads/main IS a direct push to main. This hook is what such a push has to get past:
 #
-#   1. Secret scan, for every ref published to this repository (a deletion publishes nothing, so it is skipped).
+#   1. Release-hold check, for every ref published to this repository (a deletion publishes nothing, so it is
+#      skipped): scripts/check-release-hold.sh reads the whole message of every commit a ref publishes and holds
+#      back the push when one of them carries the Release: hold line.
+#   2. Secret scan, for every ref published to this repository (a deletion publishes nothing, so it is skipped).
 #      The repository is public: a pushed secret is public at once, and CI only finds it afterwards.
-#   2. main additionally takes only a fast-forward commit whose required GitHub checks are already green on it
+#   3. main additionally takes only a fast-forward commit whose required GitHub checks are already green on it
 #      (scripts/require-ci-green.sh --no-wait, so a run that is still going is a refusal, never a wait).
 #
-# Both checks are refusals, not warnings, and this hook adds no switch of its own: the owner's emergency switch is
+# Every check is a refusal, not a warning, and this hook adds no switch of its own: the owner's emergency switch is
 # the gate's POKOIN_CI_OVERRIDE, which is logged and recorded in ops.
 #
 # It runs only where core.hooksPath=.githooks is set (scripts/setup-git-hooks.sh), and `git push --no-verify` skips
@@ -21,14 +24,15 @@
 # This hook never touches the network by itself and never calls gh unless a line targets main.
 #
 # Environment:
-#   POKOIN_PUSH_GUARD_URL_RE   ERE of the remote url that counts as this repository (default below)
+#   POKOIN_PUSH_GUARD_URL_RE   ERE of the remote url that counts as this repository (default below), compared
+#                              without regard to capitals
 #   GITLEAKS                   the gitleaks binary (default: gitleaks on PATH, else $HOME/.local/bin/gitleaks)
 #   GH                         the gh binary, inherited by scripts/require-ci-green.sh
 set -euo pipefail
 
 ZERO='0000000000000000000000000000000000000000'
 MAIN_REF=refs/heads/main
-URL_RE_DEFAULT='^(https?://|ssh://|git://|file://)?([^/@]+@)?github\.com[:/]gvitolocs/pokoin(\.git)?/?$'
+URL_RE_DEFAULT='^([a-z][a-z0-9+.-]*://)?([^/@]+@)?(ssh\.|www\.)?github\.com\.?(:[0-9]+)?[:/]+gvitolocs/+pokoin(\.git)?/*$'
 MAIN_TEXT='pre-push: main takes only a commit whose required checks are already green on GitHub. Push your branch and open a pull request; merge it there when its checks pass. (An agent never overrides this: stop and report.)'
 
 remote_name="${1:-}"
@@ -138,17 +142,35 @@ guard_main() {
   fi
 }
 
-# Every other remote passes untouched and silently.
-if ! [[ "$remote_url" =~ $url_re ]]; then
+# Every other remote passes untouched and silently. The address is compared without regard to capitals, so a url
+# written GitHub.com/Gvitolocs/Pokoin counts as this repository; nocasematch is taken away again on every way out
+# of the comparison, so nothing else here is compared that way.
+shopt -s nocasematch
+this_repo=0
+if [[ "$remote_url" =~ $url_re ]]; then
+  this_repo=1
+fi
+shopt -u nocasematch
+if [ "$this_repo" != 1 ]; then
   exit 0
 fi
 
 lines=()
-while IFS= read -r ref_line; do
+# The || [ -n "$ref_line" ] is the whole point: a last line that ends at end of file, with no newline after it, is
+# a ref line like any other.
+while IFS= read -r ref_line || [ -n "$ref_line" ]; do
   if [ -n "$ref_line" ]; then
     lines+=("$ref_line")
   fi
 done
+
+if [ "${#lines[@]}" -gt 0 ]; then
+  find_toplevel
+  hold_check="$toplevel/scripts/check-release-hold.sh"
+  [ -f "$hold_check" ] || refuse "the release-hold check is not here ($hold_check); this checkout predates it or it was removed."
+  printf '%s\n' "${lines[@]}" | bash "$hold_check" "$remote_name" \
+    || refuse "the release-hold check did not pass, so nothing was pushed."
+fi
 
 i=0
 while [ "$i" -lt "${#lines[@]}" ]; do
