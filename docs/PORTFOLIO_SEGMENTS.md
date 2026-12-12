@@ -243,8 +243,9 @@ below its Pokémon line plus half of its valued lines owes every other game whos
 stores, while a missing line is no invitation to add every game there is.
 
 **Once, on the frozen map, before the series is built.**
-`add_other_games_to_frozen_days` runs in `recompute_series` between `frozen_card_days`
-and `build_daily_series_with_segments`, over those candidates only, **game by game**: a
+`add_other_games_to_frozen_days` runs in `compute_history_series`, which `recompute_series` and
+the job both call, between `frozen_card_days` and `build_daily_series_with_segments`, over those
+candidates only, **game by game**: a
 day gains `value_holdings_on(that game's holdings, book, day)` for each game it is owed —
 each value added to `cardsValuePkn` with the same rounding the series uses, each quantity
 added to `cardsPriced`. It is per game and not one flat list because the verdict names
@@ -420,8 +421,9 @@ of more than twenty ids, or one entry that is empty, longer than
 than part of it, and so does any other text. The process logs
 that the setting was refused and which rule it broke, never the text it was given, and no user id
 of the list is ever logged or repeated in an error: `Debug` of the setting prints its form and
-how many ids it names. The decision is made in one place, `recompute_series`, which turns it into
-a `Backfill` plan — raise, keep, mark, guard — so that no rule below asks the switch for itself.
+how many ids it names. The decision is made in one place, `compute_history_series`, which
+turns it into a `Backfill` plan — raise, keep, mark, guard — so that no rule below asks the
+switch for itself.
 
 **Off is the write that existed before the backfill did**: no day raised, no marker written, no
 day kept back from the rebuild, `fit_segments_budget` applied, the current `SEGMENTS_REVISION`
@@ -453,13 +455,13 @@ takes.
 `GAMES_BACKFILL_MAX_BYTES`). `firestore_document_bytes` counts a document the way Firestore
 publishes that it counts one: a string is its UTF-8 bytes plus one, a number is eight, a boolean
 or a null is one, a map or an array is the sum of its parts, a field name is its bytes plus one,
-and thirty-two more for the document and its name. `recompute_series` builds the document *with*
-its record, measures that, and past 900,000 bytes it raises nothing at all for that seller — no
-day, no marker, no record — and writes its stored days back exactly as they were stored, which is
-the write a recompute that could not finish the backfill already makes. One line is logged,
-without the uid, and the give-up is the plan's own outcome rather than a completed repair
-(`Backfill::oversize`), so it is told apart from one in the write that follows it; the next
-seller's document is measured on its own bytes.
+and thirty-two more for the document and its name. `compute_history_series` builds the document
+*with* its record, measures that, and past 900,000 bytes it raises nothing at all for that seller
+— no day, no marker, no record — and writes its stored days back exactly as they were stored,
+which is the write a recompute that could not finish the backfill already makes. One line is
+logged, without the uid, and the give-up is the plan's own outcome rather than a completed
+repair (`Backfill::oversize`), so it is told apart from one in the write that follows it; the
+next seller's document is measured on its own bytes.
 
 **`undo_games_backfill` is the rule that moves a value, and nothing but its tests calls it.** It
 is pure over one document: every day the record names resumes the `cardsValuePkn` and
@@ -478,11 +480,12 @@ and the collection's total one read per started thousand of it, so that total is
 query and not a walk; `--limit` caps the documents read, is required, and is refused above 5,000.
 It cannot write: the only Firestore handle it holds offers a count and a page, the state the rule
 runs on has no service account so `state.firestore()` is an error on it, and every connection it
-can reach refuses writes. That is why it needs two environment values or it refuses to start:
+can reach refuses writes. That is why it needs three environment values or it refuses to start:
 `PGOPTIONS` carrying `-c default_transaction_read_only=on` — sqlx reads that variable for every
-connection whose options come from a url, so it reaches the game databases too — and `RUST_LOG`
+connection whose options come from a url, so it reaches the game databases too — `RUST_LOG`
 exactly `off`, because the binary installs a subscriber for every job and a database error
-printed through it can carry a card id. Its counts say what a backfill would change: documents
+printed through it can carry a card id, and `MARKETPLACE_DATABASE_URL`, the one value every
+game's own database url is derived from. Its counts say what a backfill would change: documents
 read, already marked, unmarked and current, another basis or revision, unreadable, recomputes
 complete, held back by a game that did not answer, with no card book, not raised for size, past
 days judged and raised, the days a rule that raises only games stored at nought would skip, and

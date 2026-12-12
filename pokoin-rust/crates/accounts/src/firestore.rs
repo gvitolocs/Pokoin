@@ -1341,20 +1341,28 @@ impl Firestore {
     }
 
     /// How many documents `query` matches, answered by one `runAggregationQuery` and
-    /// with no document read: the count of a collection a walk is about to walk.
-    pub async fn count(&self, query: &Query) -> Result<i64> {
+    /// with no document read: the count of a collection a walk is about to walk. The refusal
+    /// is boxed and not an `ApiError` by value, as `domain/portfolio_collections.rs` boxes its
+    /// own: `ApiError` is wide, and this is a count a caller turns into its own sentence.
+    pub async fn count(&self, query: &Query) -> std::result::Result<i64, Box<ApiError>> {
         let url = query.count_url(&self.inner.base);
         let request = HttpRequest::new("POST", url)
             .json(&count_payload(query))
             .map_err(|error| ApiError::internal(error.to_string()))?;
-        let response = self.authorized_send(request).await?;
+        // A box has no `From` for a `FirestoreError`, so it becomes an `ApiError` first.
+        let response = match self.authorized_send(request).await {
+            Ok(response) => response,
+            Err(error) => return Err(ApiError::from(error).into()),
+        };
         if !response.is_success() {
-            return Err(Self::error_from(&response).into());
+            return Err(ApiError::from(Self::error_from(&response)).into());
         }
         let answer: Json = serde_json::from_slice(&response.body)
             .map_err(|error| ApiError::internal(error.to_string()))?;
         count_from(&answer).ok_or_else(|| {
-            ApiError::internal("the Firestore count answer carried no count value".to_string())
+            Box::new(ApiError::internal(
+                "the Firestore count answer carried no count value".to_string(),
+            ))
         })
     }
 

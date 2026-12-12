@@ -243,7 +243,10 @@ impl BackfillReader {
         };
         let mut read = Vec::new();
         for document in documents {
-            read.push(ReadDocument::new(document.name, document.to_plain_json()));
+            // The fields are read before the name is moved: `to_plain_json` borrows the whole
+            // document, and a name moved out of it first leaves it partly moved.
+            let fields = document.to_plain_json();
+            read.push(ReadDocument::new(document.name, fields));
         }
         Ok(read)
     }
@@ -589,8 +592,9 @@ fn date_of(day: &Json) -> Option<&str> {
     day.get("date").and_then(Json::as_str)
 }
 
-/// The day of a series that carries `date`, and nothing where the series has none.
-fn day_on(days: &[Json], date: &str) -> Option<&Json> {
+/// The day of a series that carries `date`, and nothing where the series has none. The answer
+/// is a day of `days` and borrows from it alone, so the lifetime is named and `date` stays free.
+fn day_on<'a>(days: &'a [Json], date: &str) -> Option<&'a Json> {
     days.iter().find(|row| date_of(row) == Some(date))
 }
 
@@ -686,7 +690,7 @@ fn sessions_are_read_only(marketplace: Answer, games: &[Answer]) -> bool {
     marketplace == Answer::ReadOnly && !games.contains(&Answer::NotReadOnly)
 }
 
-/// The urls of the game databases this run writes through: every game of `INGEST_GAMES` that
+/// The urls of the game databases this run reads through: every game of `INGEST_GAMES` that
 /// is not Pokémon and for which the state resolves a url, an empty one being no market to ask.
 fn game_urls(state: &DomainState) -> Vec<String> {
     INGEST_GAMES

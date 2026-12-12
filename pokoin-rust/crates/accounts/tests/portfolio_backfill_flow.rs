@@ -1263,12 +1263,69 @@ async fn a_stored_series_gains_the_other_games_once() {
         "the game the failed read could not price joins the days it was held on, and no \
          game that day did price is added a second time"
     );
+    // The two records differ, and the product is right: `gamesBackfill.days` names the days
+    // a visit raised. The visit that never failed was stored the four days of the 16th to
+    // the 19th and raised those four. The visit that failed could not price the game, so it
+    // froze the whole series it found — the 10th to the 20th — and this visit, with the game
+    // answering again, found ten of those days unraised and recorded the ten: the 20th is
+    // today and not a frozen day. The record is therefore cut out of both documents here and
+    // only here, and `comparable_document` and `series_without_moves` keep it for every other
+    // caller, where which days a repair claims to have touched is the fact the comparison
+    // exists for.
+    let without_the_record = |document: &Json| {
+        let mut doc = series_without_moves(document);
+        if let Some(map) = doc.as_object_mut() {
+            map.remove("gamesBackfill");
+        }
+        doc
+    };
     assert_eq!(
-        series_without_moves(&retried),
-        series_without_moves(&fields),
+        without_the_record(&retried),
+        without_the_record(&fields),
         "and the degraded detour cost the series nothing but the day's move of the days \
          it froze, which is the move of the basket priced then: every value of every day \
          is the one the visit that never failed wrote"
+    );
+    // And the two records themselves, each exactly: the ten days the failed visit froze,
+    // every one of them recorded with the value and the count that visit stored it with and
+    // not with what the raise gave it — read out of that document and not written down here.
+    const FROZEN_DAYS: [&str; 10] = [
+        "2026-11-10",
+        "2026-11-11",
+        "2026-11-12",
+        "2026-11-13",
+        "2026-11-14",
+        "2026-11-15",
+        "2026-11-16",
+        "2026-11-17",
+        "2026-11-18",
+        "2026-11-19",
+    ];
+    let retried_names = field_names(&retried["gamesBackfill"]["days"]);
+    assert_eq!(
+        retried_names, FROZEN_DAYS,
+        "the record names exactly those ten days, and no day beside them: {retried_names:?}"
+    );
+    for date in FROZEN_DAYS {
+        let stored = written_row(&degraded, date);
+        let recorded = numbers_of(&retried["gamesBackfill"]["days"][date]);
+        assert_eq!(
+            recorded,
+            Json::Array(vec![
+                numbers_of(&stored["cardsValuePkn"]),
+                numbers_of(&stored["cardsPriced"]),
+            ]),
+            "{date} is recorded with the value and the count the failed visit stored it \
+             with, and not with what the raise gave it: recorded {recorded}, stored \
+             {stored}"
+        );
+    }
+    let complete_names = field_names(&fields["gamesBackfill"]["days"]);
+    assert_eq!(
+        complete_names,
+        ["2026-11-16", "2026-11-17", "2026-11-18", "2026-11-19"],
+        "and the visit that never failed named exactly the four days it was stored with: \
+         {complete_names:?}"
     );
 
     // Two recomputes of one unmarked document, the degraded one last. The complete
