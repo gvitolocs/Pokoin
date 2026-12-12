@@ -1,0 +1,21 @@
+[package]
+name = "catalogue-fix"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+# Applies the reviewed name and set corrections of one other game's catalogue
+# (docs/NEW_SET_IMPORT.md, "Correcting a name or a set (other games)").
+[lib]
+path = "src/lib.rs"
+
+[[bin]]
+name = "pokoin-catalogue-fix"
+path = "src/main.rs"
+
+[dependencies]
+sqlx = { workspace = true }
+tokio = { workspace = true }
+
+[lints.rust]
+unsafe_code = "forbid"

@@ -691,11 +691,38 @@ contains it. The message adds these lines (wording from `import_check_lines`):
 
 What the nightly does NOT do: it adds cards, and it never updates one it already
 holds. A name, set, number or picture that CardTrader corrects later stays old
-until someone applies it. No command for that exists yet (Manual / unsupported).
+until someone applies it. A name or a set of another game is corrected by
+`apps/catalogue-fix`, below; a number and a picture stay Manual / unsupported.
 
 A card lands in the game whose set CardTrader files it under. Example, 2026-12-12:
 the Pokémon card Shinx (114215) is filed under the Magic set Arena League Promos,
 so it sits in the Magic database.
+
+### Correcting a name or a set (other games)
+
+The nightly import check says how many names and sets differ. A person reviews
+them and keeps the lines to apply in `<database>-differences.tsv`, one line per
+correction. Then `apps/catalogue-fix` applies it to one game database, taking
+the address only from `MARKETPLACE_WRITER_DATABASE_URL`: the CardTrader source
+row, the row the shop searches and the card's address row change together, one
+card per transaction, with the database's own projection functions. Every line
+of the list is checked before the database is opened.
+
+Without `--apply` nothing is written: the whole run is one read-only
+transaction. With `--apply`, `--undo` is required and names a file that must not
+exist yet; each card's lines go to it, swapped round, before that card is
+committed, so the file can name a card whose commit failed and the run back says
+`already right`.
+
+```text
+pokoin-catalogue-fix --database pokoin_one_piece --list differences.tsv
+pokoin-catalogue-fix --database pokoin_one_piece --list differences.tsv \
+  --undo undo.tsv --apply
+```
+
+Running the undo file back as `--list` takes everything back. Pokémon is refused
+(`Pokémon corrections are not supported`), numbers are not covered, and the
+nightly does not revert a correction: it only adds cards.
 
 ## 10. Recorded runs (2026-11-13, nezopt, 22:16 UTC)
 
