@@ -225,7 +225,7 @@ test('a page without randomUUID names its key from getRandomValues', async () =>
     randomUUID: undefined,
     getRandomValues: (bytes) => {
       for (let index = 0; index < bytes.length; index += 1) {
-        seed = (seed * 31 + 17) % 256;
+        seed = (seed * 37 + 17) % 256;
         bytes[index] = seed;
       }
       return bytes;

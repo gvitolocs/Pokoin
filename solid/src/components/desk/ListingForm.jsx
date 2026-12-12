@@ -503,7 +503,6 @@ export default function ListingForm(props) {
     priceTyped = fresh.priceTyped;
     boxTouched = fresh.boxTouched;
     listingStarted = false;
-    // Another card or another listing is another send, with a key of its own.
     submission = createSubmissionKey();
     setSentListingId('');
     setOwnLocation(fresh.ownLocation);
