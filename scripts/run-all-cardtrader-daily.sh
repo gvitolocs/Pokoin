@@ -37,9 +37,10 @@ POKOIN_DAILY_MEM_NEWSET="${POKOIN_DAILY_MEM_NEWSET-6G}"
 # from the rest of the run. Set it empty and the stage gets no CPUQuota at all.
 POKOIN_DAILY_CPU_NEWSET="${POKOIN_DAILY_CPU_NEWSET-400%}"
 # How many cards one night of the newset stage reads: the OCR work list holds about 14,000 cards and
-# a night that read them all would run past the morning. The stage passes it as --limit, and the
-# same command line carries --skip-layout, which leaves the artwork-layout script out of the night
-# until it logs in as the same database role as the other steps.
+# a night that read them all would run past the morning. 0 means no cut, so a night set to 0 would
+# read the whole list. The stage passes it as --limit, and the same command line carries
+# --skip-layout, which leaves the artwork-layout script out of the night until it logs in as the
+# same database role as the other steps.
 POKOIN_NEWSET_LIMIT="${POKOIN_NEWSET_LIMIT:-300}"
 POKOIN_DAILY_MEM_CARDS="${POKOIN_DAILY_MEM_CARDS-6G}"
 POKOIN_DAILY_MEM_PRICES="${POKOIN_DAILY_MEM_PRICES-2G}"

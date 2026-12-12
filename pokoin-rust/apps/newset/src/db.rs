@@ -29,9 +29,10 @@ pub const DEFAULT_SCHEMA: &str = "public";
 pub const NOTE_EXPIRY_DAYS: i64 = 30;
 /// The only database `--apply` may write when it is not the test database.
 pub const PRODUCTION_DATABASE: &str = "pokoin_marketplace";
-/// The role that owns the writer book. The nightly writes only as a role that is not
-/// this one and is not a member of it, so a session that is either — or a superuser —
-/// is refused before its first read (migration 154 is the limited login).
+/// The role that owns the writer book. The nightly writes only as a role that is neither
+/// this one nor a member of it, and that cannot widen its own rights: a superuser, a role
+/// that may create roles or bypass row security, or a member of `pg_write_all_data` is
+/// refused before its first read (migration 154 is the limited login).
 pub const OWNER_ROLE: &str = "pokoin_marketplace";
 /// How long [`Db::open`] waits for the connection before it gives up: a writer that
 /// takes the socket and never answers it must not hold a nightly until morning. Every
@@ -155,13 +156,18 @@ pub async fn connect_bounded(
 }
 
 /// The one query that answers the role rule: who the session is, and whether it is a
-/// superuser or is, or is a member of, [`OWNER_ROLE`]. A role is always a member of
-/// itself, so the owner is caught by the same answer.
+/// superuser, may create roles, may bypass row security, or is, or is a member of,
+/// [`OWNER_ROLE`] or `pg_write_all_data`. A role is always a member of itself, so either
+/// of those two caught by name is caught by the same answer. Both memberships are asked
+/// through `pg_roles` by name, so a server that has neither role answers no rather than
+/// failing on a role that is not there.
 pub fn role_query() -> String {
     format!(
-        "select session_user::text, (select rolsuper from pg_roles where rolname = session_user) \
-         or exists (select 1 from pg_roles r where r.rolname = '{OWNER_ROLE}' \
-         and pg_has_role(session_user, r.oid, 'MEMBER'))"
+        "select session_user::text, (select rolsuper or rolcreaterole or rolbypassrls from \
+         pg_roles where rolname = session_user) or exists (select 1 from pg_roles r where \
+         r.rolname = '{OWNER_ROLE}' and pg_has_role(session_user, r.oid, 'MEMBER')) or \
+         exists (select 1 from pg_roles r where r.rolname = 'pg_write_all_data' and \
+         pg_has_role(session_user, r.oid, 'MEMBER'))"
     )
 }
 
@@ -192,8 +198,8 @@ pub fn role_decision(
              limited role"
         )),
         Some(true) => Err(format!(
-            "refusing to write: {named} is a superuser or a member of the owner role \
-             `{OWNER_ROLE}`, and the nightly writes only as a limited role"
+            "refusing to write: {named} is the owner role `{OWNER_ROLE}`, a member of it, or has \
+             rights beyond a limited role, and the nightly writes only as a limited role"
         )),
         Some(false) => Ok(()),
     }
@@ -253,9 +259,10 @@ impl Db {
     }
 
     /// The role rule for `--apply`, asked of the server before the first read of a
-    /// table: the session must not be a superuser, the owner role or a member of it.
-    /// Called only on the write path, so [`role_decision`] is told `apply` here, and a
-    /// NULL or failed answer is the refusal that rule describes.
+    /// table: the session must be a limited role — not a superuser, not able to widen its
+    /// own rights, and neither [`OWNER_ROLE`] nor a member of it. Called only on the write
+    /// path, so [`role_decision`] is told `apply` here, and a NULL or failed answer is the
+    /// refusal that rule describes.
     pub async fn require_limited_role(&mut self) -> Result<(), String> {
         let row = sqlx::query(&role_query())
             .fetch_optional(&mut self.conn)
@@ -425,6 +432,31 @@ mod tests {
         assert!(unknown.contains("limited role"), "{unknown}");
         // No URL is in any of them, because the rule never sees one.
         assert!(!owner.contains("://"), "{owner}");
+    }
+
+    #[test]
+    fn the_role_query_asks_for_every_way_a_session_can_be_above_a_limited_role() {
+        let sql = role_query();
+        for asked in [
+            "rolsuper",
+            "rolcreaterole",
+            "rolbypassrls",
+            OWNER_ROLE,
+            "pg_write_all_data",
+            "pg_has_role",
+        ] {
+            assert!(sql.contains(asked), "{sql} does not ask for {asked}");
+        }
+        // One row of two columns, the second the whole answer: the role the message names
+        // comes first, so a refusal can say who it read.
+        assert!(
+            sql.starts_with("select session_user::text,"),
+            "{sql} does not lead with the role name"
+        );
+        // Both memberships are asked through pg_has_role on a row read by name, so a server
+        // without one of the two roles answers no instead of failing on a role that is not
+        // there.
+        assert_eq!(sql.matches("pg_has_role").count(), 2, "{sql}");
     }
 
     #[test]
