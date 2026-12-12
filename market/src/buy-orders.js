@@ -431,6 +431,16 @@ export function withHouseOffer(bid) {
 }
 
 /**
+ * Why the desk cannot sell into `bid`, or '' when it can: Sell needs an offer of
+ * a buyer that is not the visitor's own. The house row `withHouseOffer` returns
+ * names no order, so there is nothing to fill and nobody to pay, and the desk
+ * never claims Pokoin buys the card (PH-C072). `mine` holds the visitor's ids.
+ */
+export function sellIntoProblem(bid, mine = []) {
+  return bid?.best_order_id && !mine.includes(bid.best_order_id) ? '' : 'No buy offer to sell into yet.';
+}
+
+/**
  * What the card-page offer bar says for one selection (`bid` is selectionBid()):
  * `button` is the right segment, `title` the hover/aria text on the price part.
  */

@@ -25,6 +25,7 @@ import {
   expiryLabel,
   offerLanguages,
   selectionBid,
+  sellIntoProblem,
   sellIntoBuyOrder,
   sellToHouse,
   storedOfferUnit,
@@ -205,6 +206,19 @@ test('every selection starts at the house offer of 1 PKN, shown in the visitor c
   assert.equal(beatPricePkn(withHouseOffer(null)), 2);
   assert.equal(offerPriceLabel(HOUSE_OFFER_PKN, 'PKN'), '1 PKN');
   assert.equal(offerPriceLabel(HOUSE_OFFER_PKN, 'USD'), '$0.005');
+});
+
+test('a desk Sell needs an offer of a buyer, never Pokoin’s starting one (PH-C072)', () => {
+  const buyer = { best_order_id: 'o7', best_price_pkn: 120, condition: 'NM', language: 'EN' };
+  assert.equal(sellIntoProblem(buyer), '', "someone else's offer can be sold into");
+  assert.equal(sellIntoProblem(buyer, ['o7']), 'No buy offer to sell into yet.', "the visitor's own offer pays nobody");
+  assert.equal(sellIntoProblem(withHouseOffer(null)), 'No buy offer to sell into yet.', 'the 1 PKN floor names no order');
+  for (const none of [null, undefined, {}, { best_price_pkn: 90 }, { best_order_id: '' }]) {
+    assert.equal(sellIntoProblem(none), 'No buy offer to sell into yet.', `${JSON.stringify(none)} is no buyer's offer`);
+  }
+  // A row aggregated over several buyers still names its best order, so it sells.
+  const aggregate = { ...buyer, best_order_id: 'o8', quantity: 4, orders: 3 };
+  assert.equal(sellIntoProblem(aggregate, ['o7']), '', "the best order is not the visitor's");
 });
 
 test('offers under ten cents keep their sub-cent digits, so 1 PKN and 2 PKN read differently', () => {
