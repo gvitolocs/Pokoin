@@ -334,12 +334,11 @@ struct RouteLimit {
     class: LimitClass,
 }
 
-fn route_limits() -> [RouteLimit; 8] {
+fn route_limits() -> [RouteLimit; 7] {
     use LimitClass::{BestEffort, Global};
     [
         RouteLimit { method: Method::POST, path: "/api/register-email", scope: "register-email-ip", limit: 10, window_seconds: 3600, class: Global },
         RouteLimit { method: Method::POST, path: "/api/verify-email-signup", scope: "verify-signup-ip", limit: 30, window_seconds: 3600, class: Global },
-        RouteLimit { method: Method::POST, path: "/api/pokoin-assistant", scope: "pokoin-assistant-ip", limit: 20, window_seconds: 60, class: Global },
         // Recognition proxies: each call is GPU/CPU work on a scan worker.
         RouteLimit { method: Method::POST, path: "/api/scan/identify", scope: "scan-identify-ip", limit: 120, window_seconds: 60, class: BestEffort },
         RouteLimit { method: Method::POST, path: "/api/scan/identify-album", scope: "scan-identify-album-ip", limit: 30, window_seconds: 60, class: BestEffort },
