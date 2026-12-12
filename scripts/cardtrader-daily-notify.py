@@ -113,6 +113,85 @@ def catalogue_gaps(catalog, stages):
     return [], False
 
 
+def import_check_lines(catalog):
+    """What CardTrader corrected since we imported it, and what a new set still lacks.
+
+    The catalogue stage writes `check: {drift, coverage}` per game (or `{error}`). A
+    malformed entry is ignored, as every other report field here is, and none of these
+    lines changes the status of the run.
+    """
+    games = catalog.get("games")
+    if not isinstance(games, list):
+        return []
+    totals = dict.fromkeys(("set", "name", "number", "identity"), 0)
+    identity_ids, new_sets, thin_days, failed = [], [], [], []
+    for game in games:
+        if not isinstance(game, dict):
+            continue
+        database = game.get("database")
+        if not isinstance(database, str) or not database:
+            database = "unknown game"
+        check = game.get("check")
+        if not isinstance(check, dict):
+            continue
+        error = check.get("error")
+        if isinstance(error, str) and error:
+            failed.append(database)
+            continue
+        drift = check.get("drift")
+        if isinstance(drift, dict):
+            for kind in totals:
+                bucket = drift.get(kind)
+                totals[kind] += count(bucket.get("count")) if isinstance(bucket, dict) else 0
+            identity = drift.get("identity")
+            if isinstance(identity, dict) and isinstance(identity.get("examples"), list):
+                identity_ids += [str(item["id"]) for item in identity["examples"]
+                                 if isinstance(item, dict) and isinstance(item.get("id"), (str, int))
+                                 and not isinstance(item.get("id"), bool)]
+        coverage = check.get("coverage")
+        if isinstance(coverage, list):
+            for row in coverage:
+                if not isinstance(row, dict):
+                    continue
+                cards = row.get("cards")
+                if not isinstance(cards, int) or isinstance(cards, bool) or cards < 0:
+                    continue
+                name = row.get("set")
+                new_sets.append((cards, name if isinstance(name, str) and name else "unknown set", database, row))
+                days = row.get("thinDays")
+                if isinstance(days, list):
+                    thin_days += [day for day in days if isinstance(day, str) and day]
+    lines = []
+    if any(totals.values()):
+        changed = (f"Changed at CardTrader since we imported: {totals['set']} sets, "
+                   f"{totals['name']} names, {totals['number']} numbers")
+        if totals["identity"]:
+            changed += f"; {totals['identity']} may now be a different card ({', '.join(identity_ids[:3])})"
+        lines.append(changed + ".")
+    for cards, name, database, row in sorted(new_sets, key=lambda item: (-item[0], item[1], item[2]))[:6]:
+        line = f"New set {name} ({database}): {cards} cards, {count(row.get('withoutPicture'))} without a picture"
+        if row.get("withSale") is None:
+            lines.append(line + ". No sale history yet.")
+            continue
+        sales = count(row.get("withSale"))
+        line += (f", {sales} with a near-mint sale, {count(row.get('withWeek'))} with a week figure, "
+                 f"{count(row.get('withMonth'))} with a month figure")
+        day = row.get("firstMonthDay")
+        if sales == 0:
+            line += ". No sale history yet."
+        elif count(row.get("withMonth")) == 0 and isinstance(day, str) and day:
+            line += f". First month figure possible {day}."
+        else:
+            line += "."
+        lines.append(line)
+    if thin_days:
+        days = sorted(set(thin_days))[:5]
+        lines.append(f"Sales data looks incomplete on {', '.join(days)}: the figures above may be too low.")
+    if failed:
+        lines.append("Import check failed for: " + ", ".join(failed) + ".")
+    return lines
+
+
 def build_summary(root, started_at, exit_code, stages, analytics, code=None):
     listing = read_report(root / "listing-dump-status.json")
     catalog = read_report(root / "status.json")
@@ -184,6 +263,7 @@ def build_summary(root, started_at, exit_code, stages, analytics, code=None):
         if parts:
             lines.append("New expansions deferred to the next run (CardTrader export not ready): "
                          + "; ".join(parts) + ".")
+    lines.extend(import_check_lines(catalog))
     if status == "complete":
         lines.append("Catalogue, pictures and artwork stages completed.")
     lines.append("Daily prices are listing asks; inferred sold prices remain separate.")
