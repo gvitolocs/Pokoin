@@ -1651,6 +1651,26 @@ mod book_tests {
         }
     }
 
+    #[test]
+    fn rarity_expression_keeps_its_keywords_apart() {
+        let sql = catalog_rarity_expr("c", "b");
+        let words: Vec<&str> = sql.split_whitespace().collect();
+        for keyword in ["when", "and", "then", "else", "end,"] {
+            assert!(
+                words.contains(&keyword),
+                "{keyword} is not a word of its own in: {sql}"
+            );
+        }
+        assert!(!sql.contains("casewhen") && !sql.contains("nullthen") && !sql.contains("nullend"));
+        assert!(book_rarity_sql(true).contains("c.card_id = any($1::bigint[])"));
+        assert!(book_rarity_sql(false).contains("c.card_id::text = any($1::text[])"));
+    }
+}
+
+#[cfg(test)]
+mod seller_db_tests {
+    use super::*;
+
     /// The rarity keys pick the rows the shop's local filter picks.
     #[tokio::test]
     async fn rarity_keys_select_the_right_labels() {
@@ -1684,18 +1704,6 @@ mod book_tests {
             }
             assert_eq!(query.fetch_all(&mut *conn).await.unwrap(), expected, "{key}");
         }
-    }
-
-    #[test]
-    fn rarity_expression_keeps_its_keywords_apart() {
-        let sql = catalog_rarity_expr("c", "b");
-        let words: Vec<&str> = sql.split_whitespace().collect();
-        for keyword in ["when", "and", "then", "else", "end,"] {
-            assert!(words.contains(&keyword), "{keyword} is not a word of its own in: {sql}");
-        }
-        assert!(!sql.contains("casewhen") && !sql.contains("nullthen") && !sql.contains("nullend"));
-        assert!(book_rarity_sql(true).contains("c.card_id = any($1::bigint[])"));
-        assert!(book_rarity_sql(false).contains("c.card_id::text = any($1::text[])"));
     }
 
     /// The rarity expression and the book's rarity column run on Postgres and
