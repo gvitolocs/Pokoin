@@ -65,12 +65,39 @@ const AUTH_ERROR_TEXT = Object.freeze({
   'auth/popup-blocked': 'Your browser blocked the Google window. Allow pop-ups and try again.',
 });
 
+/** `/api/register-email` answers 2xx with `{ verificationEmail: { ok, id?, skipped?, reason? } }`.
+ * Only `skipped: true` says no mail went out; `ok: false` on its own does not.
+ * A later server refuses instead, with 503 and `code: email_unavailable`. */
+export const EMAIL_UNAVAILABLE_CODE = 'email_unavailable';
+export const EMAIL_UNAVAILABLE_MESSAGE = "We can't send confirmation emails at the moment. Please sign in with Google or try again later.";
+
+export function verificationEmailNotSent(answer) {
+  return answer?.verificationEmail?.skipped === true;
+}
+
+export function emailUnavailableError() {
+  const error = new Error(EMAIL_UNAVAILABLE_MESSAGE);
+  error.code = EMAIL_UNAVAILABLE_CODE;
+  return error;
+}
+
+export function isEmailUnavailable(error) {
+  return error?.code === EMAIL_UNAVAILABLE_CODE || error?.body?.code === EMAIL_UNAVAILABLE_CODE;
+}
+
+/** A 429 inside the minute says nothing about the last mail, so the page's own
+ * memory of it decides what the visitor is told. */
+export function showsEmailUnavailable(error, mailUnavailable) {
+  return isEmailUnavailable(error) || (error?.status === 429 && mailUnavailable === true);
+}
+
 /**
  * Words a person can act on for a sign-in failure. Firebase's own text
  * ("Firebase: Error (auth/network-request-failed).") never reaches the page;
  * our API's messages pass through unchanged.
  */
 export function authErrorMessage(error, fallback = 'Sign in failed.') {
+  if (isEmailUnavailable(error)) return EMAIL_UNAVAILABLE_MESSAGE;
   const raw = String(error?.message || '');
   const code = String(error?.code || raw.match(/\((auth\/[a-z-]+)\)/)?.[1] || '');
   if (AUTH_ERROR_TEXT[code]) return AUTH_ERROR_TEXT[code];
