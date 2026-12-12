@@ -134,6 +134,14 @@ test('spaces around a joining backslash stay', () => {
   assert.deepEqual(shape(['PHT_X=tail  \\', '  b']), ['PHT_X=tail    b']);
 });
 
+test('a join at the end of an unquoted line keeps the spaces before the backslash', () => {
+  assert.deepEqual(shape(['PHT_A=made-up-one  \\', '', 'PHT_B=made-up-after']),
+    ['PHT_A=made-up-one  ', 'PHT_B=made-up-after']);
+  assert.deepEqual(shape(['PHT_A=made-up-one  \\', '   ', 'PHT_B=made-up-after']),
+    ['PHT_A=made-up-one  ', 'PHT_B=made-up-after']);
+  assert.deepEqual(shape(['PHT_A=made-up-one  \\', '']), ['PHT_A=made-up-one  ']);
+});
+
 test('spaces around the equals sign and at the start of a line are not part of the key', () => {
   assert.deepEqual(shape(['PHT_P =spaced-key', '  PHT_Q=indented']),
     ['PHT_P=spaced-key', 'PHT_Q=indented']);
@@ -185,6 +193,22 @@ test('a backslash as the very last character of the text stops', () => {
   stops(`PHT_A=made-up-before-${MARKER}\nPHT_B=made-up-${MARKER}\\`, 2);
 });
 
+test('a backslash directly before a carriage return stops', () => {
+  stops([
+    `PHT_A=made-up-before-${MARKER}`,
+    `PHT_B=made-up-${MARKER}\\\r`,
+    'PHT_C=made-up-after',
+  ].join('\n'), 2);
+});
+
+test('a backslash directly before a carriage return inside double quotes stops', () => {
+  stops([
+    `PHT_A=made-up-before-${MARKER}`,
+    `PHT_B="made-up-${MARKER}\\\r`,
+    'PHT_C=made-up-after',
+  ].join('\n'), 2);
+});
+
 test('a comment line whose last character is a backslash stops', () => {
   stops([`PHT_A=made-up-before-${MARKER}`, `# made-up-${MARKER}\\`].join('\n'), 2);
 });
@@ -195,6 +219,11 @@ test('a NUL character stops', () => {
 
 test('text that is not valid UTF-8 stops', () => {
   stops(Buffer.from(`PHT_A=made-up-before-${MARKER}\nPHT_B=made-up-${MARKER}\xff\n`, 'latin1'), 2);
+});
+
+test('three empty lines before a character that cannot be read still stop on that line', () => {
+  stops(Buffer.from(`PHT_A=made-up-before-${MARKER}\n\n\n\nPHT_B=made-up-${MARKER}\xff\n`, 'latin1'), 5);
+  stops(Buffer.from(`PHT_A=made-up-before-${MARKER}\n\n\n\nPHT_B=made-up-${MARKER}\u0000\n`, 'utf8'), 5);
 });
 
 // One made-up file with every shape above, read by systemd and by the reader, compared.
@@ -219,6 +248,8 @@ const SHAPES = [
   'PHT_M=made-up-first',
   'PHT_M=made-up-second',
   'PHT_N=made-up-two\r',
+  'PHT_U=made-up-join  \\',
+  '',
   'PHT_O=esc-space\\ ',
   'PHT_P =spaced-key',
   '  PHT_Q=indented',
@@ -261,6 +292,10 @@ test('systemd reads the made-up file to the same rows', (t) => {
       last.set(row.slice(0, row.indexOf('=')), row);
     }
     assert.deepEqual([...last.values()].map(visible).sort(), systemd);
+    const compared = systemd.length;
+    t.diagnostic(`compared ${compared} rows`);
+    assert.notEqual(compared, 0, 'systemd returned no row');
+    assert.equal(compared, last.size, `systemd returned ${compared} rows for ${last.size} keys`);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

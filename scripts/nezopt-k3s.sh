@@ -167,8 +167,9 @@ def count_ends(data, offset):
     while index < offset:
         if data[index] in (13, 10):
             ends += 1
+            carriage = data[index] == 13
             index += 1
-            if index < offset and data[index] == 10:
+            if carriage and index < offset and data[index] == 10:
                 index += 1
         else:
             index += 1
@@ -259,7 +260,9 @@ try:
                         if after in (DQ, BS, "`", "$"):
                             value.append(after)
                             index += 2
-                        elif after in "\r\n":
+                        elif after == "\r":
+                            stop(start)
+                        elif after == "\n":
                             index = next_line(index + 1)
                         else:
                             value.append(BS)
@@ -278,7 +281,10 @@ try:
                     if index + 1 >= n:
                         stop(start)
                     after = text[index + 1]
-                    if after in "\r\n":
+                    if after == "\r":
+                        stop(start)
+                    if after == "\n":
+                        keep = len(value)
                         index = next_line(index + 1)
                     else:
                         value.append(after)
