@@ -136,6 +136,10 @@ const CARDTRADER_REFUSALS = new Set(['cardtrader_facet_unsupported', 'cardtrader
 /** No stack the seller confirmed: the listing takes its box's next free slot. */
 const NO_BOX_SLOT = { box: '', suffix: '' };
 
+// The disabled Sell now names its reason in its own element, so a keyboard user
+// reaches the sentence a disabled button cannot announce. One id per form.
+let sellHintSeq = 0;
+
 /**
  * "List your card" / "Edit listing".
  * Effects mirror the React dependency lists through memoized keys, so a card
@@ -145,10 +149,14 @@ const NO_BOX_SLOT = { box: '', suffix: '' };
  * side; in preview a save writes the fixture row and never calls the API.
  * `variant="drawer"` lays the same fields out in the inventory drawer, with the
  * pricing menu the board's own `createPricing` store drives.
+ * The collapsed desk strip takes `sellNowNote`, `onSellNow` and `sellNowProblem`
+ * (PH-C072): with no buyer's offer to sell into, Sell now stays on the strip
+ * disabled and says why, and "List yours" is untouched either way.
  */
 export default function ListingForm(props) {
   const navigate = useGameNavigate();
   const gameId = currentGame().id;
+  const sellHintId = `sell-now-hint-${(sellHintSeq += 1)}`;
   const foils = listingFoilOptions(gameId);
   const listChips = listingExtraChips(gameId);
   const card = () => props.card;
@@ -1425,8 +1433,20 @@ export default function ListingForm(props) {
               <span class="sell-strip-note">{props.sellNowNote}</span>
             </Show>
             <span class="sell-strip-actions">
-              <Show when={props.onSellNow}>
-                <button type="button" class="btn ghost sell-open sell-now" onClick={() => props.onSellNow()}>Sell now</button>
+              <Show when={props.onSellNow || props.sellNowProblem}>
+                <Show when={props.sellNowProblem}>
+                  <span class="sell-strip-note" id={sellHintId} tabindex="0">{props.sellNowProblem}</span>
+                </Show>
+                <button
+                  type="button"
+                  class="btn ghost sell-open sell-now"
+                  disabled={!props.onSellNow}
+                  aria-disabled={props.onSellNow ? undefined : 'true'}
+                  aria-describedby={props.sellNowProblem ? sellHintId : undefined}
+                  onClick={() => props.onSellNow?.()}
+                >
+                  Sell now
+                </button>
               </Show>
               <button type="button" class="btn ghost sell-open" onClick={() => setOpened(true)}>List yours</button>
             </span>

@@ -80,3 +80,26 @@ test('a box name cannot be typed in the sell form, so the ask only ever meets a 
   assert.match(form, /<label class="sell-field location-pick">\n\s*<span class="sell-drawer-label">Location · private<\/span>\n\s*<select/);
   assert.doesNotMatch(form, /onInput=\{\(event\) => (setBox|chooseBox)/, 'no typing writes a box');
 });
+
+// PH-C072: the collapsed desk strip. The desk only hands over a Sell when a buyer
+// has an offer to sell into, and says why when it has none — the button stays on
+// the strip disabled rather than vanishing, and its reason is where a keyboard can
+// reach it, because a disabled button takes no focus of its own.
+test('the strip keeps a disabled Sell now with its reason instead of dropping it', () => {
+  const actions = form.slice(form.indexOf('<span class="sell-strip-actions">'));
+  assert.ok(actions.length > 20, 'the strip actions exist');
+  const strip = actions.slice(0, actions.indexOf('List yours'));
+  // Both states render the same button; only the desk's Sell decides whether it works.
+  assert.match(strip, /<Show when=\{props\.onSellNow \|\| props\.sellNowProblem\}>/);
+  assert.match(strip, /class="btn ghost sell-open sell-now"/);
+  assert.match(strip, /disabled=\{!props\.onSellNow\}/);
+  assert.match(strip, /aria-disabled=\{props\.onSellNow \? undefined : 'true'\}/);
+  // The reason is the sentence next to the button and its accessible description.
+  assert.match(strip, /<span class="sell-strip-note" id=\{sellHintId\} tabindex="0">\{props\.sellNowProblem\}<\/span>/);
+  assert.match(strip, /aria-describedby=\{props\.sellNowProblem \? sellHintId : undefined\}/);
+  assert.match(form, /const sellHintId = `sell-now-hint-\$\{\(sellHintSeq \+= 1\)\}`;/);
+  // A press sells through the desk only: with nothing to sell into there is no handler.
+  assert.match(strip, /onClick=\{\(\) => props\.onSellNow\?\.\(\)\}/);
+  // "List yours" is the same button in every state of the offer.
+  assert.match(actions, /<button type="button" class="btn ghost sell-open" onClick=\{\(\) => setOpened\(true\)\}>List yours<\/button>/);
+});
