@@ -35,6 +35,7 @@ import json
 from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
+from urllib.parse import urlsplit
 
 import numpy as np
 from PIL import Image, ImageDraw, ImageFont
@@ -734,16 +735,96 @@ def psql(sql: str) -> str:
     return proc.stdout.decode()
 
 
-def _writer_connect():
+_WRITER_IDENTITY_SQL = (
+    "select session_user::text, "
+    "(select rolsuper from pg_roles where rolname = session_user) "
+    "or exists (select 1 from pg_roles r where r.rolname = 'pokoin_marketplace' "
+    "and pg_has_role(session_user, r.oid, 'MEMBER'))"
+)
+
+
+def _writer_secrets() -> list[str]:
+    """The URL and its address parts; none of these may reach any printed text."""
+    url = _WRITER_URL or ""
+    secrets = [url]
     try:
-        return _PSYCOPG.connect(_WRITER_URL)
+        parsed = urlsplit(url)
+    except ValueError:
+        parsed = None
+    if parsed is not None:
+        for part in (parsed.username, parsed.password, parsed.hostname):
+            if part:
+                secrets.append(part)
+    return [secret for secret in secrets if secret]
+
+
+def _writer_redact(text: str) -> str:
+    for secret in _writer_secrets():
+        text = text.replace(secret, "[redacted]")
+    return text
+
+
+def _writer_error_detail(exc) -> str:
+    """Class plus the server's own primary message, redacted; never str(exc)."""
+    primary = getattr(getattr(exc, "diag", None), "message_primary", None)
+    if primary:
+        return f"{type(exc).__name__}: {_writer_redact(str(primary))}"
+    return type(exc).__name__
+
+
+def _writer_close_quietly(conn) -> None:
+    try:
+        conn.close()
+    except Exception:
+        pass
+
+
+def _writer_discard(conn) -> None:
+    try:
+        conn.rollback()
+    except Exception:
+        pass
+    _writer_close_quietly(conn)
+
+
+def _writer_connect():
+    """The one function that opens writer connections; every connection passes
+    the limited-role identity check before any other statement runs."""
+    try:
+        conn = _PSYCOPG.connect(_WRITER_URL)
     except Exception as exc:
-        # The driver's message can carry the URL, user, or password: print none of it.
+        # A connect error has no server message: print the class only.
         sys.stderr.write(
             f"artwork-layout: --writer-url connection failed ({type(exc).__name__}); "
             "the connection URL was not printed\n"
         )
+        raise SystemExit(2) from None
+    try:
+        with conn.cursor() as cur:
+            cur.execute(_WRITER_IDENTITY_SQL)
+            row = cur.fetchone()
+    except Exception as exc:
+        _writer_discard(conn)
+        sys.stderr.write(
+            f"artwork-layout: --writer-url needs a limited role; the identity check failed "
+            f"({_writer_error_detail(exc)}); the connection URL was not printed\n"
+        )
+        raise SystemExit(2) from None
+    if row is None:
+        _writer_discard(conn)
+        sys.stderr.write(
+            "artwork-layout: --writer-url needs a limited role; the identity query returned no row\n"
+        )
         raise SystemExit(2)
+    role, limited = row[0], row[1]
+    if limited is not False:
+        _writer_discard(conn)
+        sys.stderr.write(
+            f'artwork-layout: --writer-url needs a limited role; session user "{role}" '
+            "is superuser or a pokoin_marketplace member\n"
+        )
+        raise SystemExit(2)
+    return conn
 
 
 def _writer_rows(sql: str) -> list:
@@ -751,16 +832,23 @@ def _writer_rows(sql: str) -> list:
     try:
         with conn.cursor() as cur:
             cur.execute(sql)
-            return cur.fetchall()
-    finally:
-        conn.close()
+            rows = cur.fetchall()
+    except Exception as exc:
+        _writer_discard(conn)
+        sys.stderr.write(
+            f"artwork-layout: --writer-url read failed ({_writer_error_detail(exc)}); "
+            "the connection URL was not printed\n"
+        )
+        raise SystemExit(2) from None
+    _writer_close_quietly(conn)
+    return rows
 
 
 def _writer_group(row) -> dict:
     """Same group the container path builds from tab text; NULL prints as ''."""
     version, ct_id, card_id, name, number, rarity, nationality, set_name = row
     return {
-        "version": version,
+        "version": "" if version is None else version,
         "ct_id": int(ct_id),
         "card_id": int(card_id),
         "name": "" if name is None else name,
@@ -934,15 +1022,15 @@ def _apply_rows_writer(
             )
         conn.commit()
     except Exception as exc:
-        conn.rollback()
-        conn.close()
-        # The driver's message can carry the URL, user, or password: print none of it.
+        # rollback/close can raise themselves on a gone connection: swallow both,
+        # then end with this line and the exit code, never a traceback.
+        _writer_discard(conn)
         sys.stderr.write(
-            f"artwork-layout: --writer-url apply failed ({type(exc).__name__}); "
+            f"artwork-layout: --writer-url apply failed ({_writer_error_detail(exc)}); "
             "the transaction was rolled back; the connection URL was not printed\n"
         )
-        raise SystemExit(2)
-    conn.close()
+        raise SystemExit(2) from None
+    _writer_close_quietly(conn)
 
 
 def apply_rows(version_rows: list[tuple[str, str, str]], leftover_rows: list[tuple[int, str, str, str]]) -> None:
