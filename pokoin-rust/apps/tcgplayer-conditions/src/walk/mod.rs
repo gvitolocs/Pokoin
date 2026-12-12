@@ -1282,9 +1282,35 @@ mod tests {
         let mut guard = state::Guard::default();
         let running = AtomicBool::new(false);
         // Nothing recorded, and a page that went out an hour ago: no wait.
+        let began = Instant::now();
         assert!(keep_gap(&config, None, &guard, &running).await);
+        assert!(
+            began.elapsed() < Duration::from_secs(1),
+            "a day with no page in it is no gap"
+        );
         guard.take_page(state::shift(Utc::now(), -3600));
+        let began = Instant::now();
         assert!(keep_gap(&config, None, &guard, &running).await);
+        assert!(
+            began.elapsed() < Duration::from_secs(1),
+            "an hour-old page is no gap either"
+        );
+        // Item 16: the gap is kept rather than answered. A page that went out
+        // twenty-nine seconds ago leaves a second of the default thirty before the
+        // next one — a keep_gap that returned at once fails here, and so does one
+        // that sleeps the whole gap again.
+        let page = Instant::now() - Duration::from_secs(29);
+        let began = Instant::now();
+        assert!(keep_gap(&config, Some(page), &guard, &running).await);
+        let took = began.elapsed();
+        assert!(
+            took >= Duration::from_millis(900),
+            "the rest of the gap was skipped: {took:?}"
+        );
+        assert!(
+            took < Duration::from_secs(5),
+            "the whole gap was slept over again: {took:?}"
+        );
         // A page that went out a moment ago holds the next one back, whether the
         // walk remembers it in this process or only in the guard; a signal ends it.
         guard.take_page(Utc::now());
@@ -1296,9 +1322,40 @@ mod tests {
     #[tokio::test]
     async fn a_wait_ends_when_the_walk_is_told_to_stop() {
         let running = AtomicBool::new(false);
+        let began = Instant::now();
         assert!(nap(Duration::from_millis(20), &running).await);
+        // Item 16: the wait is the length asked for, not a token return that the
+        // pace is only in the caller's head.
+        assert!(
+            began.elapsed() >= Duration::from_millis(15),
+            "a nap returned before its time was up"
+        );
         let ending = AtomicBool::new(true);
+        let began = Instant::now();
         assert!(!nap(Duration::from_secs(60), &ending).await);
+        let took = began.elapsed();
+        assert!(
+            took < Duration::from_secs(2),
+            "a stop cost {took:?} of a minute's wait"
+        );
+        // A stop that arrives in the middle of a long wait ends it on the next poll.
+        let stopping = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&stopping);
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            flag.store(true, Ordering::Relaxed);
+        });
+        let began = Instant::now();
+        assert!(!nap(Duration::from_secs(60), &stopping).await);
+        let took = began.elapsed();
+        assert!(
+            took >= Duration::from_millis(100),
+            "the stop was not the one that ended the wait: {took:?}"
+        );
+        assert!(
+            took < Duration::from_secs(3),
+            "a stop that arrived mid-wait was read late: {took:?}"
+        );
     }
 
     #[tokio::test]

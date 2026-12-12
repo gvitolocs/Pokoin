@@ -225,8 +225,20 @@ pub fn history_prefix(product: i64) -> String {
 }
 
 /// Is this URL the page asking for one range of this product's history?
+///
+/// Item 16: the range is read as the query's own pair, not searched for as text.
+/// `xrange=month` is another parameter and `range=months` is another value; both used
+/// to pass for the month ask, and a year's buckets would have been written down as
+/// thirty daily ones.
 pub fn is_history_url(url: &str, product: i64, range: &str) -> bool {
-    url.starts_with(&history_prefix(product)) && url.contains(&format!("range={range}"))
+    let Ok(parsed) = reqwest::Url::parse(url) else {
+        return false;
+    };
+    parsed.as_str().starts_with(&history_prefix(product))
+        && parsed
+            .query_pairs()
+            .get("range")
+            .is_some_and(|given| &*given == range)
 }
 
 /// The events to wait for: one range's response, oldest of the page's own asks.
@@ -937,6 +949,31 @@ mod tests {
         parse_time(text).expect("the test timestamp parses")
     }
 
+    /// A directory under the system temp dir that is gone when the test ends, panic
+    /// or not.
+    struct Scratch {
+        path: PathBuf,
+    }
+
+    impl Scratch {
+        fn new(tag: &str) -> Scratch {
+            static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            let count = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let path = std::env::temp_dir().join(format!(
+                "tcgplayer-walk-page-{tag}-{}-{count}",
+                std::process::id()
+            ));
+            std::fs::create_dir_all(&path).expect("the scratch directory is created");
+            Scratch { path }
+        }
+    }
+
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.path);
+        }
+    }
+
     #[test]
     fn a_refusal_outranks_a_friendly_title() {
         assert_eq!(
@@ -1059,6 +1096,26 @@ mod tests {
             662185,
             RANGE_ANNUAL
         ));
+        // Item 16: `range` has to be the query's own pair and its own value, so a
+        // parameter that merely ends with the word, or a value that begins with it,
+        // cannot have a year's buckets written down as thirty days.
+        assert!(!is_history_url(
+            "https://infinite-api.tcgplayer.com/price/history/662185/detailed?xrange=month",
+            662185,
+            RANGE_MONTH
+        ));
+        assert!(!is_history_url(
+            "https://infinite-api.tcgplayer.com/price/history/662185/detailed?range=months",
+            662185,
+            RANGE_MONTH
+        ));
+        assert!(!is_history_url(
+            "https://infinite-api.tcgplayer.com/price/history/662185/detailed",
+            662185,
+            RANGE_MONTH
+        ));
+        // A product id that is the front of a longer one is another product.
+        assert!(!is_history_url(month, 6621, RANGE_MONTH));
     }
 
     fn document_response(loader: &str, kind: &str, status: u16) -> Value {
@@ -1264,6 +1321,47 @@ mod tests {
         );
         assert!(!line.contains('\n'));
         assert!(line.starts_with("{\"productId\":662185"));
+    }
+
+    #[test]
+    fn the_raw_file_is_named_for_the_day_and_holds_whole_lines() {
+        let dir = Scratch::new("raw");
+        let desk = RawWriter::new(dir.path.clone());
+        let noon = at("2026-12-12T08:00:00Z");
+        let next = at("2026-12-13T00:00:01Z");
+        desk.append(r#"{"productId":662185,"range":"month"}"#, noon)
+            .expect("the first line of the day");
+        desk.append(r#"{"productId":662186,"range":"annual"}"#, noon)
+            .expect("the second line of the day");
+        // Item 16: one file per UTC day, and a reader of it sees whole lines only —
+        // two appends are two lines, the first still there under the second, and no
+        // half of a json object that `load` would have to throw away.
+        assert_eq!(
+            std::fs::read_to_string(dir.path.join("2026-12-12.jsonl")).expect("the day's file"),
+            concat!(
+                r#"{"productId":662185,"range":"month"}"#,
+                "\n",
+                r#"{"productId":662186,"range":"annual"}"#,
+                "\n"
+            )
+        );
+        // The next day is a file of its own: a day's lines never straddle two names,
+        // and an append to one does not rewrite the other.
+        desk.append(r#"{"productId":662187,"range":"month"}"#, next)
+            .expect("the next day's first line");
+        assert_eq!(
+            std::fs::read_to_string(dir.path.join("2026-12-13.jsonl"))
+                .expect("the next day's file"),
+            concat!(r#"{"productId":662187,"range":"month"}"#, "\n")
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.path.join("2026-12-12.jsonl"))
+                .expect("the day's file")
+                .lines()
+                .count(),
+            2,
+            "a line for the next day did not land in this one"
+        );
     }
 
     #[test]

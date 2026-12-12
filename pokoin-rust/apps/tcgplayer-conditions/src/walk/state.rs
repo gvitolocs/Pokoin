@@ -802,6 +802,28 @@ mod tests {
     }
 
     #[test]
+    fn a_refusal_and_a_check_page_are_no_failure_and_park_nothing() {
+        // Item 16: a refusal and a check page stop the walk for a person to read. They
+        // must not also park the product — a park would spend the cycle in silence and
+        // bring the walk back to the same refusal as though nothing had happened.
+        for status in [STATUS_REFUSED, STATUS_CHECK_PAGE] {
+            let mut queue = Queue::new();
+            let first = at("2026-12-05T00:00:00Z");
+            record(&mut queue, 1, STATUS_ERROR, false, first, 7);
+            record(&mut queue, 1, status, false, shift(first, 60), 7);
+            record(&mut queue, 1, status, false, shift(first, 120), 7);
+            let tracked = queue.get(&1).expect("the product is tracked");
+            assert_eq!(tracked.failures, 1, "{status} is no failure of the walk");
+            assert_eq!(tracked.parked_until, None, "{status} parks nothing");
+            assert_eq!(tracked.last_status.as_deref(), Some(status));
+            assert_eq!(
+                tracked.last_ok_at, None,
+                "{status} is no answer about the price"
+            );
+        }
+    }
+
+    #[test]
     fn the_annual_capture_is_remembered_once() {
         let mut queue = Queue::new();
         record(
