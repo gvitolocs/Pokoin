@@ -7,8 +7,10 @@ import io
 import os
 import sys
 import tempfile
+import types
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from PIL import Image, ImageDraw
 
@@ -871,6 +873,385 @@ class CtIdMainWiring(unittest.TestCase):
         self.assertEqual(classified, [["v1", "v2"]])
         self.assertNotIn("no ct ids given", text)
         self.assertEqual(loaded, [{"limit": 0, "versions": None}])
+
+
+WRITER_KEY = "MARKETPLACE_WRITER_DATABASE_URL"
+FAKE_URL = "postgresql://fakeuser:fakepass@fakehost:5432/fakedb"
+
+# The container psql path prints NULL as empty text; the writer path must
+# build the same groups from tuples whose NULLs are None.
+CONTAINER_TEXT = (
+    "v1\t10\t20\tPikachu\t1/100\tCommon\t\tBase Set\n"
+    "v1\t11\t21\t\t2/100\tRare\tjapanese\t\n"
+)
+WRITER_ROWS = (
+    ("v1", 10, 20, "Pikachu", "1/100", "Common", None, "Base Set"),
+    ("v1", 11, 21, None, "2/100", "Rare", "japanese", None),
+)
+EXPECTED_GROUPS = {
+    "v1": [
+        {
+            "version": "v1",
+            "ct_id": 10,
+            "card_id": 20,
+            "name": "Pikachu",
+            "number": "1/100",
+            "rarity": "Common",
+            "nationality": "",
+            "set_name": "Base Set",
+        },
+        {
+            "version": "v1",
+            "ct_id": 11,
+            "card_id": 21,
+            "name": "",
+            "number": "2/100",
+            "rarity": "Rare",
+            "nationality": "japanese",
+            "set_name": "",
+        },
+    ]
+}
+
+
+class FailSubprocess:
+    """Any subprocess.run call (docker, psql) fails the test."""
+
+    def run(self, *args, **kwargs):
+        raise AssertionError("subprocess.run must not run on the --writer-url path")
+
+
+class FailTempfile:
+    """Any temp file (docker csv staging) fails the test."""
+
+    def NamedTemporaryFile(self, *args, **kwargs):
+        raise AssertionError("the --writer-url apply path must not write files")
+
+
+class FakeCursor:
+    def __init__(self, conn):
+        self.conn = conn
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False
+
+    def execute(self, sql, params=None):
+        self.conn.execute(sql, params)
+
+    def fetchall(self):
+        return list(self.conn.rows)
+
+
+class FakeConn:
+    def __init__(self, rows=(), fail_on=(), error_text=""):
+        self.rows = rows
+        self.fail_on = set(fail_on)
+        self.error_text = error_text
+        self.calls = []
+        self.commits = 0
+        self.rollbacks = 0
+        self.closed = False
+
+    def cursor(self):
+        return FakeCursor(self)
+
+    def execute(self, sql, params=None):
+        self.calls.append((sql, params))
+        if len(self.calls) in self.fail_on:
+            raise RuntimeError(self.error_text or "fake statement failure")
+
+    def commit(self):
+        self.commits += 1
+
+    def rollback(self):
+        self.rollbacks += 1
+
+    def close(self):
+        self.closed = True
+
+
+class FakePsycopg(types.ModuleType):
+    def __init__(self):
+        super().__init__("psycopg")
+        self.urls = []
+        self.conns = []
+        self.rows = ()
+        self.fail_on = ()
+        self.statement_error = ""
+        self.connect_error = ""
+
+    def connect(self, url):
+        self.urls.append(url)
+        if self.connect_error:
+            raise RuntimeError(self.connect_error)
+        conn = FakeConn(
+            rows=self.rows, fail_on=self.fail_on, error_text=self.statement_error
+        )
+        self.conns.append(conn)
+        return conn
+
+
+class WriterUrl(unittest.TestCase):
+    def set_writer(self, url, psycopg_mod):
+        """Point the module at the fake writer URL; restore on pass or failure."""
+        old_url, old_psy = MOD._WRITER_URL, MOD._PSYCOPG
+        MOD._WRITER_URL = url
+        MOD._PSYCOPG = psycopg_mod
+        self.addCleanup(setattr, MOD, "_WRITER_URL", old_url)
+        self.addCleanup(setattr, MOD, "_PSYCOPG", old_psy)
+
+    def env_with(self, key_value):
+        env = {
+            name: value for name, value in os.environ.items() if name != WRITER_KEY
+        }
+        if key_value is not None:
+            env[WRITER_KEY] = key_value
+        return env
+
+    def run_main_missing_writer_env(self, key_value):
+        """main() with --writer-url and a missing/blank variable; nothing may run."""
+        called = []
+
+        def recorder(name):
+            def fn(*args, **kwargs):
+                called.append(name)
+                return {}
+
+            return fn
+
+        patched = {
+            "load_ocr_rows": recorder("load_ocr_rows"),
+            "load_groups": recorder("load_groups"),
+            "load_no_chrome_groups": recorder("load_no_chrome_groups"),
+            "index_leftovers": recorder("index_leftovers"),
+            "classify_groups": recorder("classify_groups"),
+            "classify_each_leftover": recorder("classify_each_leftover"),
+        }
+        stderr = io.StringIO()
+        stdout = io.StringIO()
+        code = None
+        with contextlib.ExitStack() as stack:
+            stack.enter_context(mock.patch.dict(os.environ, self.env_with(key_value), clear=True))
+            stack.enter_context(
+                mock.patch.object(sys, "argv", ["artwork-layout.py", "--writer-url"])
+            )
+            stack.enter_context(mock.patch.object(sys, "stderr", stderr))
+            stack.enter_context(mock.patch.object(sys, "stdout", stdout))
+            for name, value in patched.items():
+                stack.enter_context(mock.patch.object(MOD, name, value))
+            code = MOD.main()
+        return code, stderr.getvalue(), stdout.getvalue(), called
+
+    def test_missing_writer_env_stops_before_anything_runs(self):
+        code, err, _out, called = self.run_main_missing_writer_env(None)
+        self.assertNotEqual(code, 0)
+        self.assertIn(WRITER_KEY, err)
+        self.assertEqual(called, [])
+        self.assertEqual(MOD._WRITER_URL, None)
+
+    def test_blank_writer_env_stops_before_anything_runs(self):
+        code, err, _out, called = self.run_main_missing_writer_env("   ")
+        self.assertNotEqual(code, 0)
+        self.assertIn(WRITER_KEY, err)
+        self.assertEqual(called, [])
+        self.assertEqual(MOD._WRITER_URL, None)
+
+    def test_main_reads_through_the_fake_psycopg_and_never_docker(self):
+        fake = FakePsycopg()
+        fake.rows = WRITER_ROWS
+        # main() assigns the module globals itself; restore them after the test.
+        self.set_writer(None, None)
+        captured = []
+
+        def fake_classify(groups, *args, **kwargs):
+            captured.append(groups)
+            return [], []
+
+        stdout = io.StringIO()
+        cwd = os.getcwd()
+        with tempfile.TemporaryDirectory() as tmp:
+            os.chdir(tmp)
+            try:
+                with contextlib.ExitStack() as stack:
+                    stack.enter_context(
+                        mock.patch.dict(os.environ, self.env_with(FAKE_URL), clear=True)
+                    )
+                    stack.enter_context(mock.patch.dict(sys.modules, {"psycopg": fake}))
+                    stack.enter_context(
+                        mock.patch.object(
+                            sys, "argv", ["artwork-layout.py", "--writer-url"]
+                        )
+                    )
+                    stack.enter_context(mock.patch.object(sys, "stdout", stdout))
+                    stack.enter_context(
+                        mock.patch.object(MOD, "subprocess", FailSubprocess())
+                    )
+                    stack.enter_context(
+                        mock.patch.object(MOD, "load_ocr_rows", lambda *a, **k: {})
+                    )
+                    stack.enter_context(
+                        mock.patch.object(MOD, "index_leftovers", lambda *a, **k: {})
+                    )
+                    stack.enter_context(
+                        mock.patch.object(MOD, "classify_groups", fake_classify)
+                    )
+                    code = MOD.main()
+            finally:
+                os.chdir(cwd)
+        self.assertEqual(code, 0)
+        self.assertEqual(fake.urls, [FAKE_URL])
+        self.assertEqual(len(fake.conns), 1)
+        conn = fake.conns[0]
+        self.assertTrue(conn.closed)
+        self.assertEqual(len(conn.calls), 1)
+        self.assertIn("marketplace_search_candidates", conn.calls[0][0])
+        self.assertEqual(captured[0], EXPECTED_GROUPS)
+
+    def test_writer_groups_match_the_container_tab_text(self):
+        def fake_psql(sql):
+            return CONTAINER_TEXT
+
+        with mock.patch.object(MOD, "psql", fake_psql):
+            container_groups = MOD.load_groups()
+            container_no_chrome = MOD.load_no_chrome_groups()
+        self.assertEqual(container_groups, EXPECTED_GROUPS)
+        self.assertEqual(container_no_chrome, EXPECTED_GROUPS)
+
+        fake = FakePsycopg()
+        fake.rows = WRITER_ROWS
+        self.set_writer(FAKE_URL, fake)
+        with mock.patch.object(MOD, "subprocess", FailSubprocess()):
+            writer_groups = MOD.load_groups()
+            writer_no_chrome = MOD.load_no_chrome_groups()
+        self.assertEqual(writer_groups, EXPECTED_GROUPS)
+        self.assertEqual(writer_no_chrome, EXPECTED_GROUPS)
+        self.assertEqual(fake.urls, [FAKE_URL, FAKE_URL])
+        for conn in fake.conns:
+            self.assertTrue(conn.closed)
+
+    def test_apply_rows_runs_the_three_statements_in_one_commit(self):
+        fake = FakePsycopg()
+        self.set_writer(FAKE_URL, fake)
+        with mock.patch.object(MOD, "tempfile", FailTempfile()), \
+                mock.patch.object(MOD, "subprocess", FailSubprocess()):
+            MOD.apply_rows(
+                [("v1", "bleed", "catalog_unanimous"), ("v2", "window", "mixed_majority")],
+                [
+                    (10, "window", "agree:no_chrome", "v1"),
+                    (11, "bleed", "catalog_missing_scan", "v2"),
+                ],
+            )
+        self.assertEqual(fake.urls, [FAKE_URL])
+        self.assertEqual(len(fake.conns), 1)
+        conn = fake.conns[0]
+        self.assertEqual(len(conn.calls), 3)
+        sqls = [sql for sql, _params in conn.calls]
+        self.assertIn("update public.pokoin_version_sets", sqls[0])
+        self.assertIn("art_layout_source", sqls[0])
+        self.assertIn("updated_at = now()", sqls[0])
+        self.assertIn("manual:", sqls[0])
+        self.assertIn("insert into public.marketplace_leftover_art_layouts", sqls[1])
+        self.assertIn("on conflict (ct_id) do update", sqls[1])
+        self.assertIn("manual:", sqls[1])
+        self.assertIn("update public.marketplace_search_candidates", sqls[2])
+        self.assertEqual(
+            conn.calls[0][1],
+            (["v1", "v2"], ["bleed", "window"], ["catalog_unanimous", "mixed_majority"]),
+        )
+        self.assertEqual(
+            conn.calls[1][1],
+            (
+                [10, 11],
+                ["window", "bleed"],
+                ["agree:no_chrome", "catalog_missing_scan"],
+                ["v1", "v2"],
+            ),
+        )
+        self.assertEqual(conn.calls[2][1], (["v1", "v2"], [10, 11]))
+        self.assertEqual(conn.commits, 1)
+        self.assertEqual(conn.rollbacks, 0)
+        self.assertTrue(conn.closed)
+        for sql in sqls:
+            self.assertNotIn("create temp table", sql)
+            self.assertNotIn("\\copy", sql)
+
+    def test_second_statement_error_rolls_back_without_commit(self):
+        fake = FakePsycopg()
+        fake.fail_on = {2}
+        fake.statement_error = "fake failure on statement two"
+        self.set_writer(FAKE_URL, fake)
+        stderr = io.StringIO()
+        with mock.patch.object(sys, "stderr", stderr):
+            with self.assertRaises(SystemExit) as caught:
+                MOD.apply_rows([("v1", "bleed", "catalog")], [(10, "window", "src", "v1")])
+        self.assertEqual(caught.exception.code, 2)
+        conn = fake.conns[0]
+        self.assertEqual(len(conn.calls), 2)
+        self.assertEqual(conn.rollbacks, 1)
+        self.assertEqual(conn.commits, 0)
+        self.assertTrue(conn.closed)
+        lines = [line for line in stderr.getvalue().splitlines() if line.strip()]
+        self.assertEqual(len(lines), 1)
+
+    def test_both_row_lists_empty_write_nothing(self):
+        fake = FakePsycopg()
+        self.set_writer(FAKE_URL, fake)
+        MOD.apply_rows([], [])
+        self.assertEqual(fake.urls, [])
+        self.assertEqual(fake.conns, [])
+
+    def test_connect_error_never_prints_the_url_user_or_password(self):
+        fake = FakePsycopg()
+        fake.connect_error = (
+            "connection to server at fakehost failed: password authentication failed "
+            f"for user fakeuser with password fakepass: {FAKE_URL}"
+        )
+        self.set_writer(FAKE_URL, fake)
+        stdout = io.StringIO()
+        stderr = io.StringIO()
+        with mock.patch.object(sys, "stdout", stdout), \
+                mock.patch.object(sys, "stderr", stderr):
+            with self.assertRaises(SystemExit):
+                MOD.apply_rows([("v1", "bleed", "catalog")], [])
+        printed = stdout.getvalue() + stderr.getvalue()
+        for secret in (FAKE_URL, "fakeuser", "fakepass", "fakehost"):
+            self.assertNotIn(secret, printed)
+        self.assertTrue(printed.strip())
+
+    def test_load_error_never_prints_the_url_user_or_password(self):
+        fake = FakePsycopg()
+        fake.connect_error = (
+            f"server at fakehost refused user fakeuser password fakepass: {FAKE_URL}"
+        )
+        self.set_writer(FAKE_URL, fake)
+        stdout = io.StringIO()
+        stderr = io.StringIO()
+        with mock.patch.object(sys, "stdout", stdout), \
+                mock.patch.object(sys, "stderr", stderr):
+            with self.assertRaises(SystemExit):
+                MOD.load_groups()
+        printed = stdout.getvalue() + stderr.getvalue()
+        for secret in (FAKE_URL, "fakeuser", "fakepass", "fakehost"):
+            self.assertNotIn(secret, printed)
+        self.assertTrue(printed.strip())
+
+    def test_without_the_flag_psql_is_still_the_database_function(self):
+        self.assertIsNone(MOD._WRITER_URL)
+        calls = []
+
+        def fake_psql(sql):
+            calls.append(sql)
+            return CONTAINER_TEXT
+
+        with mock.patch.object(MOD, "psql", fake_psql), \
+                mock.patch.object(MOD, "subprocess", FailSubprocess()):
+            groups = MOD.load_groups()
+        self.assertEqual(len(calls), 1)
+        self.assertIn("marketplace_search_candidates", calls[0])
+        self.assertEqual(groups, EXPECTED_GROUPS)
 
 
 if __name__ == "__main__":
