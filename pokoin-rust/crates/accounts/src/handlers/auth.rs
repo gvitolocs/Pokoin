@@ -193,6 +193,15 @@ pub async fn register_email(
     }
 }
 
+/// The one answer for a confirmation mail that cannot be sent: the caller hears
+/// that no mail is coming, never the mail service's own text.
+fn confirmation_mail_unavailable() -> ApiError {
+    ApiError::unavailable(
+        "We can't send confirmation emails at the moment. Please sign in with Google or try again later.",
+    )
+    .with_code("email_unavailable")
+}
+
 async fn register_email_inner(state: &DomainState, body: &Bytes) -> Result<Response> {
     let body = parse_body(body);
     let email = string_field(&body, "email").trim().to_ascii_lowercase();
@@ -231,6 +240,19 @@ async fn register_email_inner(state: &DomainState, body: &Bytes) -> Result<Respo
         Ok(_) => return Err(ApiError::conflict("Email is already registered.")),
         Err(error) if error.not_found() => {}
         Err(error) => return Err(identity_to_api(error)),
+    }
+
+    // Nothing is stored while no mail can be sent: a pending sign-up nobody can
+    // open the link of is a dead end, not a signup.
+    if !state.emails().is_configured() {
+        tracing::error!(
+            crate_name = "accounts",
+            event = "email_not_sent",
+            kind = "confirmation",
+            reason = "not_configured",
+            "email not sent"
+        );
+        return Err(confirmation_mail_unavailable());
     }
 
     let secret = state.pending_signup_secret()?;
@@ -274,7 +296,12 @@ async fn register_email_inner(state: &DomainState, body: &Bytes) -> Result<Respo
         crate::firebase::urlencode(&token)
     );
     let message = verification_email(state.email_config(), &email, &username, &link);
-    let delivery = state.emails().send(message).await?;
+    let delivery = match state.emails().send(message).await {
+        Ok(delivery) if delivery.ok => delivery,
+        // The sender has already written the one line for this mail; the
+        // mail service's own text never reaches the caller.
+        _ => return Err(confirmation_mail_unavailable()),
+    };
 
     Ok(ok(json!({
         "ok": true,
@@ -335,6 +362,19 @@ async fn resend_verification(state: &DomainState, email: &str) -> Result<Respons
         ));
     }
 
+    // No fresh token and no rewrite while no mail can be sent: the pending
+    // sign-up keeps the token the caller may still hold.
+    if !state.emails().is_configured() {
+        tracing::error!(
+            crate_name = "accounts",
+            event = "email_not_sent",
+            kind = "confirmation",
+            reason = "not_configured",
+            "email not sent"
+        );
+        return Err(confirmation_mail_unavailable());
+    }
+
     // The raw token only ever existed in the first email, so a resend mints a
     // fresh token and supersedes the previous pending doc: one active token per
     // email at any time.
@@ -386,7 +426,12 @@ async fn resend_verification(state: &DomainState, email: &str) -> Result<Respons
         crate::firebase::urlencode(&token)
     );
     let message = verification_email(state.email_config(), email, &username, &link);
-    let delivery = state.emails().send(message).await?;
+    let delivery = match state.emails().send(message).await {
+        Ok(delivery) if delivery.ok => delivery,
+        // The sender has already written the one line for this mail; the
+        // mail service's own text never reaches the caller.
+        _ => return Err(confirmation_mail_unavailable()),
+    };
 
     Ok(ok(json!({
         "ok": true,
