@@ -116,15 +116,15 @@ def catalogue_gaps(catalog, stages):
 def import_check_lines(catalog):
     """What CardTrader corrected since we imported it, and what a new set still lacks.
 
-    The catalogue stage writes `check: {drift, coverage}` per game (or `{error}`). A
-    malformed entry is ignored, as every other report field here is, and none of these
-    lines changes the status of the run.
+    The catalogue stage writes `check: {drift, differences, coverage}` per game (or
+    `{error}`). A malformed entry is ignored, as every other report field here is, and
+    none of these lines changes the status of the run.
     """
     games = catalog.get("games")
     if not isinstance(games, list):
         return []
     totals = dict.fromkeys(("set", "name", "number", "identity"), 0)
-    identity_ids, new_sets, thin_days, failed = [], [], [], []
+    identity_ids, new_sets, thin_days, failed, difference_files = [], [], [], [], []
     for game in games:
         if not isinstance(game, dict):
             continue
@@ -148,6 +148,8 @@ def import_check_lines(catalog):
                 identity_ids += [str(item["id"]) for item in identity["examples"]
                                  if isinstance(item, dict) and isinstance(item.get("id"), (str, int))
                                  and not isinstance(item.get("id"), bool)]
+        if count(check.get("differences")) > 0:
+            difference_files.append(database)
         coverage = check.get("coverage")
         if isinstance(coverage, list):
             for row in coverage:
@@ -168,6 +170,13 @@ def import_check_lines(catalog):
         if totals["identity"]:
             changed += f"; {totals['identity']} may now be a different card ({', '.join(identity_ids[:3])})"
         lines.append(changed + ".")
+        # The catalogue stage wrote every difference of these games into the run folder;
+        # the counts above are only a summary of it.
+        if difference_files:
+            named = sorted(difference_files)
+            tail = f" and {len(named) - 6} more" if len(named) > 6 else ""
+            lines.append("Full list: <database>-differences.tsv in the run folder, for "
+                         + ", ".join(named[:6]) + tail + ".")
     for cards, name, database, row in sorted(new_sets, key=lambda item: (-item[0], item[1], item[2]))[:6]:
         line = f"New set {name} ({database}): {cards} cards, {count(row.get('withoutPicture'))} without a picture"
         if row.get("withSale") is None:

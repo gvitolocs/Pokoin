@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { coverage, drift, gameExports } from './catalogue-import-check.cjs';
+import { coverage, drift, driftRows, driftTsv, gameExports } from './catalogue-import-check.cjs';
 
 const NAMES = { 100: 'Delta Reign', 200: 'Prismatic Evolutions' };
 
@@ -85,6 +85,82 @@ test('example lists stop at ten but keep every count', () => {
   assert.equal(result.missing.count, 15);
   assert.equal(result.missing.examples.length, 10);
   assert.equal(result.missing.examples[9].id, 1009);
+});
+
+test('a card that differs in set, name and number is three rows', () => {
+  const rows = driftRows([exported(5, 'Mewtwo ex', { expansion_id: 200, number: 'BT2-030' })],
+    [held(5, 'Mewtwo GX', { number: '030' })], NAMES);
+  assert.deepEqual(rows, [
+    { id: 5, field: 'name', ours: 'Mewtwo GX', theirs: 'Mewtwo ex', card: 'Mewtwo ex', setId: '200' },
+    { id: 5, field: 'number', ours: '030', theirs: 'BT2-030', card: 'Mewtwo ex', setId: '200' },
+    { id: 5, field: 'set', ours: '100 Delta Reign', theirs: '200 Prismatic Evolutions',
+      card: 'Mewtwo ex', setId: '200' },
+  ]);
+});
+
+test('a set this run never named is written as its id alone', () => {
+  const rows = driftRows([exported(5, 'Pikachu', { expansion_id: 300 })], [held(5)], NAMES);
+  assert.deepEqual(rows, [{ id: 5, field: 'set', ours: '100 Delta Reign', theirs: '300',
+    card: 'Pikachu', setId: '300' }]);
+});
+
+test('a card only one side lists is no difference at all', () => {
+  assert.deepEqual(driftRows([exported(7)], [held(8)], NAMES), []);
+});
+
+test('every difference comes back, not ten per field', () => {
+  const exports = Array.from({ length: 15 }, (_, index) => exported(1000 + index, 'Mewtwo ex', { number: 'BT2-030' }));
+  const rows = driftRows(exports,
+    Array.from({ length: 15 }, (_, index) => held(1000 + index, 'Mewtwo GX', { number: '030' })), NAMES);
+  assert.equal(rows.length, 30);
+  assert.equal(rows.filter(row => row.field === 'name').length, 15);
+  assert.equal(rows.filter(row => row.field === 'number').length, 15);
+});
+
+test('an empty number on either side is no difference', () => {
+  const blank = driftRows([exported(5, 'Pikachu', { number: '' })], [held(5, 'Pikachu', { number: '012' })], NAMES);
+  assert.deepEqual(blank, []);
+  const ours = driftRows([exported(5, 'Pikachu', { number: '012' })], [held(5, 'Pikachu')], NAMES);
+  assert.deepEqual(ours, []);
+});
+
+test('rows are ordered by field and then by id as a number', () => {
+  const exports = [exported(10, 'Mewtwo ex', { expansion_id: 200 }), exported(2, 'Gardevoir ex'),
+    exported(9, 'Mr Rime')];
+  const ours = [held(2, 'Gardevoir GX'), held(9, 'Mr Mime'), held(10, 'Mewtwo GX')];
+  const rows = driftRows(exports, ours, NAMES);
+  assert.deepEqual(rows.map(row => row.field + ' ' + row.id), ['name 2', 'name 9', 'name 10', 'set 10']);
+});
+
+test('the counts of drift and the rows of driftRows are the same comparison', () => {
+  const exports = [exported(1, 'Mewtwo ex', { expansion_id: 200, number: 'BT2-030' }), exported(2, 'Gardevoir ex'),
+    exported(3, 'Pikachu', { number: '001/095' }), exported(4, 'Pikachu', { expansion_id: 200 }),
+    exported(9, 'Lost Card')];
+  const ours = [held(1, 'Mewtwo GX', { number: '030' }), held(2, 'Gardevoir GX'),
+    held(3, 'Pikachu', { number: '7' }), held(4, 'Pikachu'), held(8, 'Old Scan')];
+  const kinds = drift(exports, ours, NAMES);
+  const rows = driftRows(exports, ours, NAMES);
+  for (const field of ['set', 'name', 'number']) {
+    assert.equal(kinds[field].count, rows.filter(row => row.field === field).length, field);
+  }
+  assert.equal(rows.length, kinds.set.count + kinds.name.count + kinds.number.count);
+});
+
+test('a number example holds the id, the name and the two numbers, and nothing else', () => {
+  const result = drift([exported(5, 'Pikachu', { number: 'BT2-030' })], [held(5, 'Pikachu', { number: '030' })], NAMES);
+  assert.deepEqual(result.number.examples, [{ id: 5, name: 'Pikachu', exportedNumber: 'BT2-030', ourNumber: '030' }]);
+});
+
+test('the differences file is the header alone when nothing differs', () => {
+  assert.equal(driftTsv([]), 'id\tfield\tours\ttheirs\tcard\tsetId\n');
+  assert.equal(driftTsv(driftRows([exported(5)], [held(5)], NAMES)), 'id\tfield\tours\ttheirs\tcard\tsetId\n');
+});
+
+test('a tab, a carriage return or a line feed inside a value becomes one space', () => {
+  const row = { id: 7, field: 'set', ours: '100 Delta\tReign', theirs: '200\rPrismatic\nEvolutions',
+    card: 'Pikachu\tex', setId: '200' };
+  assert.equal(driftTsv([row]), 'id\tfield\tours\ttheirs\tcard\tsetId\n'
+    + '7\tset\t100 Delta Reign\t200 Prismatic Evolutions\tPikachu ex\t200\n');
 });
 
 // One cache, two games: the check of the second game must not read the first game's

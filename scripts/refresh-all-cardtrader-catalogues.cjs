@@ -3,7 +3,7 @@
 const fs=require('node:fs'), path=require('node:path'), cp=require('node:child_process'), readline=require('node:readline');
 const sibling='/home/nez/Projects/Startup/Pokoin/cardvault/pokemon_card_vault';
 const importer=require(sibling+'/scripts/cardtrader-multigame-import.js');
-const {drift,gameExports,coverage,readRawRows}=require('./catalogue-import-check.cjs');
+const {drift,driftRows,driftTsv,gameExports,coverage,readRawRows}=require('./catalogue-import-check.cjs');
 const {Pool}=require(sibling+'/node_modules/pg');
 const apply=process.argv.includes('--apply');
 const root=process.env.POKOIN_CATALOG_RUN_ROOT||'/home/nez/data/pokoin-catalog-refresh/'+new Date().toISOString().slice(0,10);
@@ -75,12 +75,19 @@ async function cachedExports(ids){
  }
  return gameExports(entries,ids);
 }
-// Read-only and never fatal: a failed check leaves the import result and the exit code alone.
-async function importCheck(pool,schema,table,dry){
+// Read-only apart from the differences file of its own game, and never fatal: a failed
+// check leaves the import result and the exit code alone. The exports and our rows are
+// read once for both comparisons: `drift` counts what changed, `driftRows` lists every
+// difference, which the nightly message only points at.
+async function importCheck(pool,schema,table,dry,db){
  try{
   const progress=dry.expansionProgress||[];
   const names=Object.fromEntries(progress.map(p=>[String(p.expansion_id),p.expansion_name]));
-  return {drift:drift(await cachedExports(progress.map(p=>p.expansion_id)),await readRawRows(pool,schema,table),names),
+  const exportRows=await cachedExports(progress.map(p=>p.expansion_id));
+  const rawRows=await readRawRows(pool,schema,table);
+  const differences=driftRows(exportRows,rawRows,names);
+  fs.writeFileSync(path.join(root,db+'-differences.tsv'),driftTsv(differences));
+  return {drift:drift(exportRows,rawRows,names),differences:differences.length,
    coverage:await coverage(pool,{schema,table})};
  }catch(e){return {error:e.message};}
 }
@@ -135,7 +142,7 @@ async function main(){
     await project(pool,target,categories.filter(c=>Number(c.game_id)===gameId));
    }
    const entry={database:db,gameId,name:game.name,counts:result.counts,finishedAt:new Date().toISOString(),
-    check:await importCheck(pool,schema,table,dry)};
+    check:await importCheck(pool,schema,table,dry,db)};
    report.games.push(entry);
    console.log(new Date().toISOString(),'DONE',db,JSON.stringify(result.counts));
   }catch(e){report.errors.push({database:db,error:e.message});console.error(new Date().toISOString(),'FAIL',db,e.message);}
