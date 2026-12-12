@@ -136,7 +136,7 @@ function newRowsCte() {
 )`;
 }
 
-const saleFacets = `d.median_pkn > 0 and not d.graded and not d.reverse and not d.first_edition`;
+const saleFacets = 'd.median_pkn > 0 and not d.graded and not d.reverse and not d.first_edition';
 
 async function coverage(pool, options = {}) {
   const raw = quoted(options.schema || 'public') + '.' + quoted(options.table || 'pokoin_pokemon_blueprints');
@@ -225,8 +225,8 @@ group by s.expansion_id, s.ct_id, d.observed_day`,
       const recentFrom = shiftDay(anchor, -(TREND_WINDOW_DAYS - 1));
       const baselineTo = shiftDay(anchor, -TREND_WINDOW_DAYS);
       const baselineFrom = shiftDay(anchor, -(2 * TREND_WINDOW_DAYS - 1));
-      for (const days of chip.values()) {
-        const ordered = days.filter(Boolean).sort();
+      for (const cardDays of chip.values()) {
+        const ordered = cardDays.filter(Boolean).sort();
         if (ordered.length < 2) continue;
         chipCandidates.push(shiftDay(ordered[1], TREND_WINDOW_DAYS));
         const recent = ordered.filter(day => day >= recentFrom).length;
@@ -260,4 +260,4 @@ function readRawRows(pool, schema, table) {
     .then(result => result.rows || []);
 }
 
-module.exports = { drift, coverage, readRawRows, TREND_WINDOW_DAYS, TREND_MIN_DAYS, NEW_SET_WINDOW_DAYS, NEW_SET_MIN_CARDS };
+module.exports = { drift, coverage, readRawRows };
