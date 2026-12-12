@@ -192,6 +192,13 @@ async fn cardrails_token_inner(
 /// site's own rule (`users/{uid}.role` is `silver`/`admin`, or `silverUntil`
 /// lies in the future): `{uid, email, silver, silverUntil, role, profile}`.
 /// Card Rails grants its Pro features on `silver` and re-asks at least daily.
+///
+/// Another program reads this answer, so its shape is fixed: every 200 carries
+/// `silver` as `true` or `false`, while `silverUntil` and `role` may be empty.
+/// `profile` is in every 200 answer too: `false` means that the user has no
+/// profile. A 404 with `user_not_found` says only that no such user exists;
+/// every failure answers another status. The tests that fix this are in
+/// `tests/cardrails.rs`.
 pub async fn cardrails_membership(
     State(state): State<DomainState>,
     headers: HeaderMap,
