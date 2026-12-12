@@ -290,17 +290,23 @@ function CheckoutDesk() {
   );
 
   // One question per page load: are PKN purchases paused?
-  createEffect(() => {
-    if (pknPause() !== undefined) return undefined;
-    let cancelled = false;
-    getBearer()
-      .then((token) => fetchSellerSettings(token))
-      .then((data) => { if (!cancelled) setPknPause(pknPauseOf(data)); })
-      .catch(() => { if (!cancelled) setPknPause(null); });
-    return () => {
-      cancelled = true;
-    };
-  });
+  createEffect(
+    () => {
+      if (pknPause() !== undefined) return undefined;
+      return 'ask';
+    },
+    (ask) => {
+      if (!ask) return undefined;
+      let cancelled = false;
+      getBearer()
+        .then((token) => fetchSellerSettings(token))
+        .then((data) => { if (!cancelled) setPknPause(pknPauseOf(data)); })
+        .catch(() => { if (!cancelled) setPknPause(null); });
+      return () => {
+        cancelled = true;
+      };
+    },
+  );
 
   // Server quote for a card payment (debounced); the server re-prices every line.
   createEffect(

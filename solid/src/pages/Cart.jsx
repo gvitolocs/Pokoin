@@ -136,17 +136,23 @@ export default function Cart() {
   // failed (behave as now), object = the API's answer. The buyer's saved
   // useBalance choice stays stored; the discount just is not shown or spent.
   const [pknPause, setPknPause] = createSignal(undefined);
-  createEffect(() => {
-    if (pknPause() !== undefined || !signedIn()) return undefined;
-    let cancelled = false;
-    getBearer()
-      .then((token) => fetchSellerSettings(token))
-      .then((data) => { if (!cancelled) setPknPause(pknPauseOf(data)); })
-      .catch(() => { if (!cancelled) setPknPause(null); });
-    return () => {
-      cancelled = true;
-    };
-  });
+  createEffect(
+    () => {
+      if (pknPause() !== undefined || !signedIn()) return undefined;
+      return 'ask';
+    },
+    (ask) => {
+      if (!ask) return undefined;
+      let cancelled = false;
+      getBearer()
+        .then((token) => fetchSellerSettings(token))
+        .then((data) => { if (!cancelled) setPknPause(pknPauseOf(data)); })
+        .catch(() => { if (!cancelled) setPknPause(null); });
+      return () => {
+        cancelled = true;
+      };
+    },
+  );
   const discountPaused = () => pknPause()?.purchases === true;
 
   const live = createCartLive({ items, saved, applyLive: applyCartLive, excludeSellerUid: uid });
