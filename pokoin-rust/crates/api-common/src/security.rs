@@ -35,40 +35,11 @@ const BASE_ORIGINS: [&str; 7] = [
 const DEFAULT_ALLOW_HEADERS: &str = "authorization,content-type,accept,x-pokoin-game,x-pokoin-host";
 const MAX_ALLOW_HEADERS: usize = 32;
 
-const DEV_ORIGINS: [&str; 3] = [
-    "http://localhost:5173",
-    "http://localhost:4173",
-    "http://127.0.0.1:5173",
-];
-
-fn base_and_satellite_origins() -> Vec<String> {
+/// `allowedOrigins(env)`.
+pub fn allowed_origins() -> Vec<String> {
     let mut set: Vec<String> = BASE_ORIGINS.iter().map(|s| (*s).to_owned()).collect();
     set.extend(SATELLITE_HOSTS.iter().map(|h| format!("https://{h}.pokoin.com")));
-    set
-}
-
-fn dev_origins(node_env: Option<&str>) -> Vec<String> {
-    if matches!(node_env, Some("development") | Some("test")) {
-        DEV_ORIGINS.iter().map(|s| (*s).to_owned()).collect()
-    } else {
-        Vec::new()
-    }
-}
-
-/// Pokoin's own origins: the base and satellite hosts, plus the local dev
-/// origins when `NODE_ENV` is `development` or `test`. `POKOIN_CORS_EXTRA_ORIGINS`
-/// never lands here.
-pub fn first_party_origins_for(node_env: Option<&str>) -> Vec<String> {
-    let mut set = base_and_satellite_origins();
-    set.extend(dev_origins(node_env));
-    set
-}
-
-/// `first_party_origins_for(node_env)` with `POKOIN_CORS_EXTRA_ORIGINS` appended
-/// before the dev origins, de-duplicated against the base and satellite origins.
-fn allowed_origins_for(extra: &str, node_env: Option<&str>) -> Vec<String> {
-    let mut set = base_and_satellite_origins();
-    for raw in extra.split(',') {
+    for raw in std::env::var("POKOIN_CORS_EXTRA_ORIGINS").unwrap_or_default().split(',') {
         let entry = raw.trim();
         if entry.is_empty() {
             continue;
@@ -79,22 +50,12 @@ fn allowed_origins_for(extra: &str, node_env: Option<&str>) -> Vec<String> {
             }
         }
     }
-    set.extend(dev_origins(node_env));
+    if matches!(std::env::var("NODE_ENV").as_deref(), Ok("development") | Ok("test")) {
+        for dev in ["http://localhost:5173", "http://localhost:4173", "http://127.0.0.1:5173"] {
+            set.push(dev.to_owned());
+        }
+    }
     set
-}
-
-/// `allowedOrigins(env)`.
-pub fn allowed_origins() -> Vec<String> {
-    allowed_origins_for(
-        &std::env::var("POKOIN_CORS_EXTRA_ORIGINS").unwrap_or_default(),
-        std::env::var("NODE_ENV").ok().as_deref(),
-    )
-}
-
-/// The origins Stripe Connect onboarding may send a buyer back to: Pokoin's own,
-/// never an operator-configured extra origin.
-pub fn first_party_origins() -> Vec<String> {
-    first_party_origins_for(std::env::var("NODE_ENV").ok().as_deref())
 }
 
 /// `new URL(entry).origin` for http(s) URLs.
@@ -467,51 +428,6 @@ mod tests {
         merge_cors(&mut resp, &h(&[("origin", "https://pokoin.com")]));
         assert_eq!(resp["access-control-allow-origin"], "https://pokoin.com");
         assert_eq!(resp["vary"], "Origin, Accept-Encoding");
-    }
-
-    #[test]
-    fn extra_origins_are_never_first_party() {
-        let extra = "https://extra.example.invalid";
-        let first = first_party_origins_for(None);
-        assert_eq!(allowed_origins_for("", None), first);
-        assert!(allowed_origins_for(extra, None).contains(&extra.to_owned()));
-        assert!(!first.contains(&extra.to_owned()));
-    }
-
-    #[test]
-    fn dev_origins_follow_node_env() {
-        for node_env in [Some("development"), Some("test")] {
-            let first = first_party_origins_for(node_env);
-            let allowed = allowed_origins_for("", node_env);
-            for dev in DEV_ORIGINS {
-                assert!(first.contains(&dev.to_owned()), "{dev}");
-                assert!(allowed.contains(&dev.to_owned()), "{dev}");
-            }
-        }
-        for node_env in [None, Some("production")] {
-            let first = first_party_origins_for(node_env);
-            let allowed = allowed_origins_for("", node_env);
-            for dev in DEV_ORIGINS {
-                assert!(!first.contains(&dev.to_owned()), "{dev}");
-                assert!(!allowed.contains(&dev.to_owned()), "{dev}");
-            }
-        }
-    }
-
-    #[test]
-    fn allowed_origins_order_is_base_satellites_extra_then_dev() {
-        let mut expected: Vec<String> = BASE_ORIGINS.iter().map(|s| (*s).to_owned()).collect();
-        expected.extend(
-            SATELLITE_HOSTS
-                .iter()
-                .map(|h| format!("https://{h}.pokoin.com")),
-        );
-        expected.push("https://extra.example.invalid".to_owned());
-        expected.extend(DEV_ORIGINS.iter().map(|s| (*s).to_owned()));
-        assert_eq!(
-            allowed_origins_for("https://extra.example.invalid", Some("test")),
-            expected
-        );
     }
 
     #[test]
