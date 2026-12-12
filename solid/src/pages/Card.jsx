@@ -101,8 +101,9 @@ import { resolveDealLanguage, writeDealLanguage } from '@market/deal-pref.js';
 import { game, gameHref, publicGamePath } from '@market/game.js';
 import { cardDocumentTitle, displayName, printingIdentity } from '@market/identity.js';
 import { deskLanguageChips, deskLanguageChoice } from '@market/listing-languages.js';
+import { exclusivePrintLanguage, exclusivePrintLabel } from '@market/exclusive-print-language.js';
 import { applyListingLive, subscribeListingLive } from '@market/listing-live.js';
-import { conditionChipSrc, publicListingSellerName, sellerHref } from '@market/listing-meta.js';
+import { conditionChipSrc, publicShopSellerLabel, sellerHref } from '@market/listing-meta.js';
 import { listingsKnown, rememberListingRows } from '@market/listings-cache.js';
 import { flagSrc, languagesForNationality } from '@market/locale.js';
 import { currencyFromSearch, fiatFromPkn, pknRateLabel } from '@market/pkn.js';
@@ -806,8 +807,12 @@ function CardDesk(props) {
     const row = mergeDeskCard(stubCard(), page()?.card || null);
     if (!row) return { id: cardId, card_id: cardId };
     const nationality = String(row.nationality || setNationality() || '').trim();
-    if (!nationality || row.nationality === nationality) return row;
-    return { ...row, nationality };
+    // A printing that exists in one printed language only (Riftbound's Korean
+    // Fan Festa promos): the desk opens on it and captions the scan.
+    const printLanguage = exclusivePrintLanguage(deskGame, row);
+    const base = (!nationality || row.nationality === nationality) ? row : { ...row, nationality };
+    if (!printLanguage || base.printLanguage === printLanguage) return base;
+    return { ...base, printLanguage };
   });
   const themeCard = () => page()?.card || stubCard() || { id: cardId, card_id: cardId };
   const pageTheme = createMemo(() => deskTheme(themeCard()));
@@ -960,6 +965,8 @@ function CardDesk(props) {
           listed: listedLangData(),
           country: sellerSettings()?.shipFromCountry,
         }),
+      printLanguage: row.printLanguage,
+      pinned: Boolean(langPinned() && dealLang()),
     });
   });
   // A pressed grade is kept as pressed. Before any press: the chosen grade when
@@ -1090,6 +1097,9 @@ function CardDesk(props) {
       // yellow one. The word beside it stays `Pokoin` — the chips say the rest.
       pkCondition: priceHistory()?.condition,
       pkLanguage: priceHistory()?.language,
+      // The TCGplayer line follows the same grade, and says so when the answer
+      // has that grade's own days: the released chip is no grade to name.
+      tpCondition: priceHistory()?.condition,
     })
     : []));
   // Pokoin's own price right now: the cheapest live listing of the picked grade,
@@ -1727,7 +1737,7 @@ function CardDesk(props) {
                   <DeskArtFrame
                     card={card()}
                     art={heroArt()}
-                    note={reverseOn() ? `${REVERSE_SCAN_LABEL} scan` : ''}
+                    note={reverseOn() ? `${REVERSE_SCAN_LABEL} scan` : exclusivePrintLabel(deskGame, card())}
                     offers={shop.offers}
                     onZoom={openZoom}
                   />
@@ -1901,13 +1911,14 @@ function CardDesk(props) {
                           <Show when={offersReady() && canBuy()}>
                             {/* The Vault is Pokoin's own stock: no seller line, and never the admin account's name. */}
                             <Show when={!isVaultOffer(dealPick())}>
+                              {/* The handle, not the display name: it is what the shop page it links to is addressed by. */}
                               <p class="deal-sold-by">
                                 Sold by{' '}
                                 <Show
                                   when={sellerHref(dealPick(), lang)}
-                                  fallback={<span>{publicListingSellerName(dealPick()) || 'seller'}</span>}
+                                  fallback={<span>{publicShopSellerLabel(dealPick()) || 'seller'}</span>}
                                 >
-                                  <a href={gameHref(sellerHref(dealPick(), lang))}>{publicListingSellerName(dealPick()) || 'seller'}</a>
+                                  <a href={gameHref(sellerHref(dealPick(), lang))}>{publicShopSellerLabel(dealPick()) || 'seller'}</a>
                                 </Show>
                               </p>
                             </Show>

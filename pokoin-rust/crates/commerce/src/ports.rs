@@ -1536,6 +1536,24 @@ pub struct StripeClient {
     http: reqwest::Client,
     secret: String,
     api_version: Option<String>,
+    base: String,
+}
+
+/// The Stripe API root: https, or http on a loopback host (tests only).
+pub fn checked_stripe_base(raw: &str) -> Result<String, String> {
+    let base = raw.trim().trim_end_matches('/');
+    let loopback = base.strip_prefix("http://").is_some_and(|rest| {
+        let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+        let host = authority
+            .rsplit_once(':')
+            .map_or(authority, |(host, _)| host);
+        host == "127.0.0.1" || host == "localhost"
+    });
+    if base.starts_with("https://") || loopback {
+        Ok(base.to_string())
+    } else {
+        Err("Stripe API base must be https.".to_string())
+    }
 }
 
 impl StripeClient {
@@ -1552,23 +1570,47 @@ impl StripeClient {
                 .map_err(|_| ApiError::internal("Stripe client could not be created."))?,
             secret,
             api_version: config.stripe_api_version.clone(),
+            base: checked_stripe_base(&config.stripe_api_base).map_err(ApiError::internal)?,
         })
     }
 
     async fn form(&self, method: reqwest::Method, path: &str, form: &[(String, String)]) -> ApiResult<Value> {
-        let url = format!("https://api.stripe.com{path}");
-        let mut request = self
-            .http
-            .request(method, url)
-            .bearer_auth(&self.secret)
-            .form(form);
-        if let Some(version) = &self.api_version {
-            request = request.header("Stripe-Version", version);
-        }
-        let response = request
-            .send()
+        self.form_keyed(method, path, form, None)
             .await
-            .map_err(|_| ApiError::unavailable("Stripe is unavailable."))?;
+            .map_err(|e| *e)
+    }
+
+    /// `form`, with an `Idempotency-Key` when one is given. A keyed request
+    /// is sent once more, with the same key, when the first try got no answer
+    /// at all (transport error or timeout); an answer of any status is final.
+    async fn form_keyed(
+        &self,
+        method: reqwest::Method,
+        path: &str,
+        form: &[(String, String)],
+        idempotency_key: Option<&str>,
+    ) -> Result<Value, Box<ApiError>> {
+        let url = format!("{}{path}", self.base);
+        let attempts = if idempotency_key.is_some() { 2 } else { 1 };
+        let mut answer = None;
+        for _ in 0..attempts {
+            let mut request = self
+                .http
+                .request(method.clone(), &url)
+                .bearer_auth(&self.secret)
+                .form(form);
+            if let Some(version) = &self.api_version {
+                request = request.header("Stripe-Version", version);
+            }
+            if let Some(key) = idempotency_key {
+                request = request.header("Idempotency-Key", key);
+            }
+            answer = request.send().await.ok();
+            if answer.is_some() {
+                break;
+            }
+        }
+        let response = answer.ok_or_else(|| ApiError::unavailable("Stripe is unavailable."))?;
         let status = response.status();
         let payload: Value = response
             .json()
@@ -1580,7 +1622,7 @@ impl StripeClient {
                 .and_then(|error| error.get("message"))
                 .and_then(Value::as_str)
                 .unwrap_or("Stripe request failed.");
-            return Err(ApiError::new(
+            return Err(Box::new(ApiError::new(
                 axum::http::StatusCode::from_u16(if status == reqwest::StatusCode::BAD_REQUEST {
                     400
                 } else {
@@ -1588,7 +1630,7 @@ impl StripeClient {
                 })
                 .unwrap_or(axum::http::StatusCode::BAD_GATEWAY),
                 message,
-            ));
+            )));
         }
         Ok(payload)
     }
@@ -1596,7 +1638,7 @@ impl StripeClient {
     pub async fn retrieve_checkout_session(&self, session_id: &str) -> ApiResult<Value> {
         let response = self
             .http
-            .get(format!("https://api.stripe.com/v1/checkout/sessions/{session_id}"))
+            .get(format!("{}/v1/checkout/sessions/{session_id}", self.base))
             .bearer_auth(&self.secret)
             .send()
             .await
@@ -1614,8 +1656,18 @@ impl StripeClient {
         self.form(reqwest::Method::POST, &format!("/v1/checkout/sessions/{session_id}/expire"), &[]).await
     }
 
-    pub async fn create_checkout_session(&self, form: Vec<(String, String)>) -> ApiResult<Value> {
-        self.form(reqwest::Method::POST, "/v1/checkout/sessions", &form).await
+    pub async fn create_checkout_session(
+        &self,
+        form: Vec<(String, String)>,
+        idempotency_key: &str,
+    ) -> Result<Value, Box<ApiError>> {
+        self.form_keyed(
+            reqwest::Method::POST,
+            "/v1/checkout/sessions",
+            &form,
+            Some(idempotency_key),
+        )
+        .await
     }
 
     pub async fn create_account(&self, form: Vec<(String, String)>) -> ApiResult<Value> {
@@ -1625,7 +1677,7 @@ impl StripeClient {
     pub async fn retrieve_account(&self, account_id: &str) -> ApiResult<Value> {
         let response = self
             .http
-            .get(format!("https://api.stripe.com/v1/accounts/{account_id}"))
+            .get(format!("{}/v1/accounts/{account_id}", self.base))
             .bearer_auth(&self.secret)
             .send()
             .await
@@ -1643,7 +1695,7 @@ impl StripeClient {
     pub async fn list_prices(&self, lookup_key: &str, fiat_cents: i64) -> ApiResult<Option<String>> {
         let response = self
             .http
-            .get("https://api.stripe.com/v1/prices")
+            .get(format!("{}/v1/prices", self.base))
             .bearer_auth(&self.secret)
             .query(&[
                 ("lookup_keys[]", lookup_key.to_string()),
@@ -1697,7 +1749,7 @@ impl StripeClient {
 
     /// `stripe.refunds.create` (Separate Charges and Transfers refunds).
     pub async fn create_refund(&self, form: Vec<(String, String)>, idempotency_key: &str) -> ApiResult<Value> {
-        let url = "https://api.stripe.com/v1/refunds";
+        let url = format!("{}/v1/refunds", self.base);
         let response = self
             .http
             .post(url)
@@ -1728,17 +1780,14 @@ impl StripeClient {
     }
 
     pub async fn retrieve_transfer(&self, transfer_id: &str) -> ApiResult<Value> {
-        self.get_json(
-            &format!("https://api.stripe.com/v1/transfers/{transfer_id}"),
-            &[],
-        )
-        .await
+        self.get_json(&format!("{}/v1/transfers/{transfer_id}", self.base), &[])
+            .await
     }
 
     pub async fn list_transfers(&self, transfer_group: &str) -> ApiResult<Vec<Value>> {
         let payload = self
             .get_json(
-                "https://api.stripe.com/v1/transfers",
+                &format!("{}/v1/transfers", self.base),
                 &[
                     ("transfer_group".to_string(), transfer_group.to_string()),
                     ("limit".to_string(), "100".to_string()),
@@ -1759,7 +1808,7 @@ impl StripeClient {
         form: Vec<(String, String)>,
         idempotency_key: &str,
     ) -> ApiResult<Value> {
-        let url = format!("https://api.stripe.com/v1/transfers/{transfer_id}/reversals");
+        let url = format!("{}/v1/transfers/{transfer_id}/reversals", self.base);
         let response = self
             .http
             .post(&url)
@@ -1796,7 +1845,7 @@ impl StripeClient {
     ) -> ApiResult<Value> {
         let response = self
             .http
-            .post("https://api.stripe.com/v1/transfers")
+            .post(format!("{}/v1/transfers", self.base))
             .bearer_auth(&self.secret)
             .header("Idempotency-Key", idempotency_key)
             .form(&form)
@@ -1825,10 +1874,15 @@ impl StripeClient {
 
     /// Exact processor costs, including the single fixed-charge component.
     pub async fn payment_charge_with_fees(&self, intent: &str) -> ApiResult<Value> {
-        let payload = self.get_json(
-            &format!("https://api.stripe.com/v1/payment_intents/{intent}"),
-            &[("expand[]".into(), "latest_charge.balance_transaction".into())],
-        ).await?;
+        let payload = self
+            .get_json(
+                &format!("{}/v1/payment_intents/{intent}", self.base),
+                &[(
+                    "expand[]".into(),
+                    "latest_charge.balance_transaction".into(),
+                )],
+            )
+            .await?;
         Ok(payload.get("latest_charge").cloned().unwrap_or(Value::Null))
     }
 
@@ -1836,7 +1890,7 @@ impl StripeClient {
     pub async fn retrieve_payment_intent_charge(&self, payment_intent_id: &str) -> ApiResult<String> {
         let payload = self
             .get_json(
-                &format!("https://api.stripe.com/v1/payment_intents/{payment_intent_id}"),
+                &format!("{}/v1/payment_intents/{payment_intent_id}", self.base),
                 &[("expand[]".to_string(), "latest_charge".to_string())],
             )
             .await?;
@@ -1971,7 +2025,187 @@ mod tests {
             http: reqwest::Client::new(),
             secret: "sk_test".into(),
             api_version: None,
+            base: "https://api.stripe.com".into(),
         }
+    }
+
+    /// A scripted Stripe on 127.0.0.1: each connection gets the next step, a
+    /// full reply (`Some((status, body))`) or a dropped connection (`None`).
+    /// The raw text of every request it read is kept in `requests`.
+    struct MockStripe {
+        base: String,
+        requests: Arc<std::sync::Mutex<Vec<String>>>,
+        stop: Arc<std::sync::atomic::AtomicBool>,
+        worker: Option<std::thread::JoinHandle<()>>,
+    }
+
+    impl Drop for MockStripe {
+        fn drop(&mut self) {
+            self.stop.store(true, std::sync::atomic::Ordering::SeqCst);
+            if let Some(worker) = self.worker.take() {
+                let _ = worker.join();
+            }
+        }
+    }
+
+    fn request_is_complete(raw: &[u8]) -> bool {
+        let text = String::from_utf8_lossy(raw).to_ascii_lowercase();
+        let Some((head, body)) = text.split_once("\r\n\r\n") else {
+            return false;
+        };
+        let wanted = head
+            .lines()
+            .find_map(|line| line.strip_prefix("content-length:"))
+            .and_then(|value| value.trim().parse::<usize>().ok())
+            .unwrap_or(0);
+        body.len() >= wanted
+    }
+
+    fn mock_stripe(script: Vec<Option<(u16, &'static str)>>) -> MockStripe {
+        use std::io::{Read, Write};
+        use std::sync::atomic::Ordering;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let requests = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (seen, halt) = (requests.clone(), stop.clone());
+        let worker = std::thread::spawn(move || {
+            for step in script {
+                let mut socket = loop {
+                    match listener.accept() {
+                        Ok((socket, _)) => break socket,
+                        Err(_) if halt.load(Ordering::SeqCst) => return,
+                        Err(_) => std::thread::sleep(Duration::from_millis(5)),
+                    }
+                };
+                socket.set_nonblocking(false).unwrap();
+                socket
+                    .set_read_timeout(Some(Duration::from_secs(5)))
+                    .unwrap();
+                let mut raw = Vec::new();
+                let mut chunk = [0u8; 4096];
+                while !request_is_complete(&raw) {
+                    match socket.read(&mut chunk) {
+                        Ok(0) | Err(_) => break,
+                        Ok(read) => raw.extend_from_slice(&chunk[..read]),
+                    }
+                }
+                seen.lock()
+                    .unwrap()
+                    .push(String::from_utf8_lossy(&raw).to_string());
+                if let Some((status, body)) = step {
+                    let reply = format!(
+                        "HTTP/1.1 {status} X\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = socket.write_all(reply.as_bytes());
+                }
+            }
+        });
+        MockStripe {
+            base,
+            requests,
+            stop,
+            worker: Some(worker),
+        }
+    }
+
+    fn stripe_at(base: &str) -> StripeClient {
+        StripeClient {
+            base: base.into(),
+            ..stripe_stub()
+        }
+    }
+
+    fn sent_keys(mock: &MockStripe) -> Vec<String> {
+        mock.requests
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(|raw| {
+                raw.lines()
+                    .find(|line| line.to_ascii_lowercase().starts_with("idempotency-key:"))
+                    .map(|line| line["idempotency-key:".len()..].trim().to_string())
+            })
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn checkout_session_create_sends_the_idempotency_key() {
+        let mock = mock_stripe(vec![Some((200, r#"{"id":"cs_1"}"#))]);
+        let session = stripe_at(&mock.base)
+            .create_checkout_session(vec![("mode".into(), "payment".into())], "order_checkout:o1")
+            .await
+            .unwrap();
+        assert_eq!(session["id"], "cs_1");
+        assert_eq!(sent_keys(&mock), ["order_checkout:o1"]);
+        assert!(mock.requests.lock().unwrap()[0].starts_with("POST /v1/checkout/sessions "));
+    }
+
+    #[tokio::test]
+    async fn checkout_session_create_retries_a_dropped_connection_once_with_the_same_key() {
+        let mock = mock_stripe(vec![None, Some((200, r#"{"id":"cs_2"}"#))]);
+        let session = stripe_at(&mock.base)
+            .create_checkout_session(vec![("mode".into(), "payment".into())], "pkn_checkout:u:1")
+            .await
+            .unwrap();
+        assert_eq!(session["id"], "cs_2");
+        assert_eq!(sent_keys(&mock), ["pkn_checkout:u:1", "pkn_checkout:u:1"]);
+        // A second drop is not retried again.
+        let mock = mock_stripe(vec![None, None, Some((200, r#"{"id":"cs_3"}"#))]);
+        let failed = stripe_at(&mock.base)
+            .create_checkout_session(vec![], "order_checkout:o2")
+            .await;
+        assert!(failed.is_err());
+        assert_eq!(sent_keys(&mock).len(), 2);
+    }
+
+    #[tokio::test]
+    async fn checkout_session_create_does_not_retry_a_stripe_error_answer() {
+        for status in [400, 402, 500] {
+            let mock = mock_stripe(vec![
+                Some((status, r#"{"error":{"message":"declined"}}"#)),
+                Some((200, r#"{"id":"cs_late"}"#)),
+            ]);
+            let failed = stripe_at(&mock.base)
+                .create_checkout_session(vec![], "order_checkout:o3")
+                .await;
+            assert!(failed.is_err(), "{status}");
+            assert_eq!(sent_keys(&mock).len(), 1, "{status}");
+        }
+    }
+
+    #[test]
+    fn stripe_base_url_refuses_plain_http_off_localhost() {
+        for refused in [
+            "http://api.stripe.com",
+            "http://example.test:8080",
+            "http://127.0.0.1.example.test",
+            "http://localhost.example.test",
+            "ftp://127.0.0.1",
+            "api.stripe.com",
+        ] {
+            assert!(checked_stripe_base(refused).is_err(), "{refused}");
+        }
+        assert_eq!(
+            checked_stripe_base("https://api.stripe.com/").unwrap(),
+            "https://api.stripe.com"
+        );
+        assert_eq!(
+            checked_stripe_base("http://127.0.0.1:4010").unwrap(),
+            "http://127.0.0.1:4010"
+        );
+        assert_eq!(
+            checked_stripe_base("http://localhost:4010").unwrap(),
+            "http://localhost:4010"
+        );
+        let config = CommerceConfig {
+            stripe_secret_key: Some("sk_test".into()),
+            stripe_api_base: "http://api.stripe.com".into(),
+            ..CommerceConfig::default()
+        };
+        assert!(StripeClient::from_config(&config).is_err());
     }
 
     fn signed_header(secret: &str, timestamp: i64, payload: &[u8]) -> String {

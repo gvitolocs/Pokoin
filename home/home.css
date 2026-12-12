@@ -1125,10 +1125,11 @@ html:not(.js) .home-rail {
   bottom: 0;
   z-index: 2;
   display: flex;
+  flex-wrap: wrap;
   align-items: flex-end;
-  justify-content: space-between;
   gap: 0.3rem;
-  /* A row of controls inside the art's inset, never a strip over the picture. */
+  /* A row of controls inside the art's inset, never a strip over the picture.
+     Wrapping (not shrinking) keeps a long price inside its own pill. */
   padding: 0 0.45rem 0.45rem;
   pointer-events: none;
 }
@@ -1137,6 +1138,7 @@ html:not(.js) .home-rail {
 .landing-rail .tile-quote .quote-bid {
   flex: 0 1 auto;
   min-width: 0;
+  overflow: hidden;
   pointer-events: auto;
   touch-action: manipulation;
   border: 0;
@@ -1177,6 +1179,9 @@ html:not(.js) .home-rail {
 }
 
 .landing-rail .tile-quote .quote-bid {
+  /* Auto margin (not `justify-content`) holds the Bid right, so a wrapped Bid
+     keeps its side instead of dropping under the Buy pill. */
+  margin-left: auto;
   text-align: right;
   align-items: flex-end;
   border-radius: 10px;
@@ -1197,6 +1202,13 @@ html:not(.js) .home-rail {
   color: #fff;
 }
 
+/* A condition-tinted pill keeps its own hue; the inline tint wins the background,
+   so a slight darkening (not a red swap) signals hover and keyboard focus. */
+.landing-rail .tile-quote .quote-ask[data-condition]:hover,
+.landing-rail .tile-quote .quote-ask[data-condition]:focus-visible {
+  filter: brightness(0.94) saturate(1.04);
+}
+
 .landing-rail .tile-quote .quote-bid:hover,
 .landing-rail .tile-quote .quote-bid:focus-visible {
   background: rgb(0 0 0 / 0.74);
@@ -1208,6 +1220,16 @@ html:not(.js) .home-rail {
   font-weight: 700;
   opacity: 0.82;
   white-space: nowrap;
+}
+
+/* The offer's language flag rides inside the one-line Buy pill, before "Buy". */
+.landing-rail .tile-quote .quote-flag {
+  width: 0.85rem;
+  height: 0.85rem;
+  flex: none;
+  align-self: center;
+  border-radius: 50%;
+  object-fit: cover;
 }
 
 .landing-rail .tile-quote .quote-amt {
@@ -1301,6 +1323,10 @@ html:not(.js) .home-rail {
 .landing-rail .tile-quote .quote-trend.is-down { color: #ff7a7a; }
 .landing-rail .tile-quote .quote-trend-arrow { font-size: 0.55rem; flex: none; }
 .landing-rail .tile-quote .quote-trend-value { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+/* The facet says what the figure measured, so it never reads as the other scope:
+   one size class under the value, and the chip's own gap is its left spacing.
+   flex: none keeps it whole — an extreme figure ellipsises the value instead. */
+.landing-rail .tile-quote .quote-trend-facet { font-size: 0.8em; opacity: 0.8; flex: none; white-space: nowrap; }
 
 .landing-rail .tile-meta {
   position: relative;

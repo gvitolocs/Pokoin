@@ -5,6 +5,7 @@
 import { cardFromCatalogRow } from './api.js';
 import { listingFoilOptions } from './listing-faces.js';
 import { conditionShort } from './listing-meta.js';
+import { readListingLanguageForPrint } from './exclusive-print-language.js';
 import {
   defaultCardLanguage,
   getSearchLang,
@@ -114,7 +115,7 @@ export function matchDeal(rows, language, condition, card = null) {
   return pricedOffers(rows).find((offer) => {
     // Same language reading as the chips (listedDealLanguages): an empty
     // CardTrader language is the print language, JA/CN/TW are JP/ZH/ZHT.
-    if (language && offerLanguage(offer, card) !== language) {
+    if (language && deskOfferLanguage(offer, card) !== language) {
       return false;
     }
     // Same grades as the condition chips: LP / Lightly Played is SP.
@@ -196,6 +197,17 @@ export function offerLanguage(offer, card) {
   return raw;
 }
 
+/**
+ * The language a listing counts as on the desk's chips, Best Deal and graph.
+ * Same as `offerLanguage`, except that on a printing that exists in one
+ * language only (`card.printLanguage`, exclusive-print-language.js) a blank or
+ * EN listing reads as that print language. The sell form keeps `offerLanguage`,
+ * so editing a listing never rewrites its stored language.
+ */
+export function deskOfferLanguage(offer, card) {
+  return readListingLanguageForPrint(offerLanguage(offer, card), card?.printLanguage);
+}
+
 export function blankListingForm(card) {
   return {
     price: '',
@@ -245,7 +257,7 @@ export function listingFormFromOffer(offer, card) {
 
 /** Language chips list languages with a priced offer, like the deal. */
 export function listedDealLanguages(offers, card) {
-  const codes = [...new Set(pricedOffers(offers).map((row) => offerLanguage(row, card)).filter(Boolean))];
+  const codes = [...new Set(pricedOffers(offers).map((row) => deskOfferLanguage(row, card)).filter(Boolean))];
   const allowed = new Set(languagesForNationality(card?.nationality, codes));
   return LIST_LANGS.filter((code) => allowed.has(code));
 }
@@ -253,7 +265,7 @@ export function listedDealLanguages(offers, card) {
 /** Grades with offers, in `language` when one is given (the chips grey out per language). */
 export function listedDealConditions(offers, language = '', card = null) {
   const rows = language
-    ? (offers || []).filter((row) => offerLanguage(row, card) === language)
+    ? (offers || []).filter((row) => deskOfferLanguage(row, card) === language)
     : (offers || []);
   const present = new Set(rows.map((row) => moodCondition(row)));
   return DEAL_CONDS.filter((row) => present.has(row.value));

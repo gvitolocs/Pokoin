@@ -18,7 +18,7 @@ This repository owns the native Rust shared API gateway:
 `pokoin-rust/crates/external/src/scan.rs` and `routes/scan.rs`. It forwards
 unchanged uploads to the nezopt GPU worker through the Pi SSH loopback tunnel
 (`127.0.0.1:18151` → nezopt `:8099`), then falls back to the Pi CPU container
-(`127.0.0.1:18150`). Responses preserve worker JSON and `X-Scan-Worker`.
+(`127.0.0.1:18150`). Responses keep the worker JSON except a top-level `host` key, and `X-Scan-Worker` is `primary` or `fallback`.
 The Pi shared API currently listens on `127.0.0.1:18082`; the former Node
 container/port 18080 is retired. Do not restart it for scanner deployment.
 

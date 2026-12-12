@@ -3232,6 +3232,7 @@ async fn a_failed_stripe_event_releases_its_claim_so_the_retry_runs() {
             "type": "checkout.session.completed",
             "data": { "object": {
                 "id": "cs_test_1",
+                "payment_status": "paid",
                 "metadata": { "uid": "buyer-1", "pknAmount": pkn, "fiatCents": "500" },
             } },
         })
@@ -3292,6 +3293,7 @@ async fn an_abandoned_stripe_claim_is_handled_again() {
         "type": "checkout.session.completed",
         "data": { "object": {
             "id": "cs_test_2",
+            "payment_status": "paid",
             "metadata": { "uid": "buyer-2", "pknAmount": "500", "fiatCents": "500" },
         } },
     });
@@ -4992,4 +4994,96 @@ async fn one_transfer_request_id_belongs_to_one_account() {
     assert_eq!(available_pkn(&firestore, "carol-1").await, 750);
     assert_eq!(available_pkn(&firestore, "bob-1").await, 500);
     assert_eq!(mock.keys_with_prefix("ledger_entries/").len(), 6);
+}
+
+fn pkn_top_up_event(event_id: &str, event_type: &str, payment_status: Option<&str>) -> Value {
+    let mut session = json!({
+        "id": "cs_topup_1",
+        "metadata": { "uid": "topup-buyer", "pknAmount": "1000", "fiatCents": "500" },
+    });
+    if let Some(status) = payment_status {
+        session["payment_status"] = json!(status);
+    }
+    json!({ "id": event_id, "type": event_type, "data": { "object": session } })
+}
+
+#[tokio::test]
+async fn pkn_top_up_completed_but_unpaid_credits_nothing() {
+    use pokoin_commerce::handlers::stripe::process_verified_event;
+    let (state, firestore, _mock) = state_harness_with_store(|_| {}).await;
+    for (index, status) in [Some("unpaid"), Some("no_payment_required"), None]
+        .into_iter()
+        .enumerate()
+    {
+        let event = pkn_top_up_event(
+            &format!("evt_unpaid_{index}"),
+            "checkout.session.completed",
+            status,
+        );
+        let response = process_verified_event(&state, &event).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+    }
+    assert_eq!(
+        store::balance(&firestore, "topup-buyer")
+            .await
+            .unwrap()
+            .available_pkn,
+        0
+    );
+    // Nothing was consumed: the purchase key stays free for the paid event.
+    let key = store::idempotency_doc_id("stripe_pkn_purchase:cs_topup_1");
+    let marker = firestore
+        .document_path("commerce_idempotency", &key)
+        .unwrap();
+    assert!(firestore.get_document(&marker).await.unwrap().is_none());
+}
+
+#[tokio::test]
+async fn pkn_top_up_paid_credits_once() {
+    use pokoin_commerce::handlers::stripe::process_verified_event;
+    let (state, firestore, _mock) = state_harness_with_store(|_| {}).await;
+    let paid = pkn_top_up_event("evt_paid_1", "checkout.session.completed", Some("paid"));
+    process_verified_event(&state, &paid).await.unwrap();
+    let balance = || async {
+        store::balance(&firestore, "topup-buyer")
+            .await
+            .unwrap()
+            .available_pkn
+    };
+    assert_eq!(balance().await, 1_000);
+    // The same event again, and a second event for the same session.
+    process_verified_event(&state, &paid).await.unwrap();
+    let again = pkn_top_up_event("evt_paid_2", "checkout.session.completed", Some("paid"));
+    process_verified_event(&state, &again).await.unwrap();
+    assert_eq!(balance().await, 1_000);
+}
+
+#[tokio::test]
+async fn pkn_top_up_async_success_credits_once_after_an_unpaid_completed() {
+    use pokoin_commerce::handlers::stripe::process_verified_event;
+    let (state, firestore, _mock) = state_harness_with_store(|_| {}).await;
+    let balance = || async {
+        store::balance(&firestore, "topup-buyer")
+            .await
+            .unwrap()
+            .available_pkn
+    };
+    let completed = pkn_top_up_event("evt_async_1", "checkout.session.completed", Some("unpaid"));
+    process_verified_event(&state, &completed).await.unwrap();
+    assert_eq!(balance().await, 0);
+
+    let success = pkn_top_up_event(
+        "evt_async_2",
+        "checkout.session.async_payment_succeeded",
+        Some("paid"),
+    );
+    process_verified_event(&state, &success).await.unwrap();
+    assert_eq!(balance().await, 1_000);
+
+    // Stripe resends the success event, and a late paid completed event
+    // arrives for the same session: neither credits again.
+    process_verified_event(&state, &success).await.unwrap();
+    let late = pkn_top_up_event("evt_async_3", "checkout.session.completed", Some("paid"));
+    process_verified_event(&state, &late).await.unwrap();
+    assert_eq!(balance().await, 1_000);
 }

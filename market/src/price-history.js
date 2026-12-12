@@ -318,6 +318,32 @@ function tcgplayerSeries(tcgplayer, reverse) {
   };
 }
 
+/**
+ * The grade the TCGplayer line may follow: the desk's own condition chip, in the
+ * desk's own spelling. A released chip ("Any condition"), a word the desk does not
+ * list and nothing said at all are no pick, and no pick has no leg of its own —
+ * the ask sends the default floor for a released chip, so the answer beside it is
+ * that floor's line and not the one the visitor asked for.
+ */
+function tcgplayerConditionPick(condition) {
+  const want = String(condition ?? '').trim().toUpperCase();
+  return CM_OFFER_FLOORS.find((floor) => String(floor).toUpperCase() === want) || '';
+}
+
+/**
+ * The picked grade's own TCGplayer days, or none to draw. The leg is used only
+ * when it says it priced that grade: `status: "ok"`, a day with a market price and
+ * a sale in the last 30 days. A leg an older server never answers, one that is
+ * empty, unavailable or unsupported and one whose grade nobody sold are the same
+ * word here — the line stays the all-conditions one, so the graph never relabels a
+ * series with a grade its days did not come from.
+ */
+function tcgplayerConditionDays(leg, condition) {
+  if (!condition || !leg || leg.status !== 'ok') return [];
+  if (!(Number(leg.soldLast30Days) > 0)) return [];
+  return pricedDays(dayRowsOf(leg), (row) => row?.marketPkn);
+}
+
 /** Cardmarket answers per product; the desk is one product, so `products[0]`. */
 function cardmarketDays(cardmarket, reverse) {
   const product = Array.isArray(cardmarket?.products) ? cardmarket.products[0] : null;
@@ -398,17 +424,28 @@ function cardmarketOffersLine(facet) {
  * another grade or language keeps the other lines it has and is no Pokoin line.
  * The label is `Pokoin` either way — the chips above the plot already say which
  * grade and language is picked.
+ *
+ * `tpCondition` is the desk's condition chip as it was pressed, and it is the one
+ * word the TCGplayer line can be narrowed by: with a real grade picked and a
+ * `tcgplayerConditions` leg that priced it, the line is drawn from that leg and
+ * named `TCGplayer · SP`, because these days are one grade's and not the product's.
+ * A released chip, an answer that has no such leg or never priced it, and a grade
+ * nobody sold in the window all leave the all-conditions line, with the name it has
+ * always had. It is still the one TCGplayer line either way.
  */
 export function priceSourceSeries(history, {
-  reverse, cmCondition, cmLanguage, pkCondition, pkLanguage,
+  reverse, cmCondition, cmLanguage, pkCondition, pkLanguage, tpCondition,
 } = {}) {
   const foil = reverse === true;
   const bucket = history?.bucket === 'week' ? 'week' : 'day';
   const facet = cmOfferFacet(cmCondition, cmLanguage);
   const mine = pkOfferFacet(pkCondition, pkLanguage);
   const tcgplayer = tcgplayerSeries(history?.tcgplayer, foil);
+  const picked = tcgplayerConditionPick(tpCondition);
+  const conditionsDays = tcgplayerConditionDays(history?.tcgplayerConditions, picked);
+  const followsCondition = conditionsDays.length > 0;
   const daysByKey = {
-    tcgplayer: tcgplayer.days,
+    tcgplayer: followsCondition ? conditionsDays : tcgplayer.days,
     cardmarket: cardmarketDays(history?.cardmarket, foil),
     cardtrader_ask: cardtraderAskDays(history?.cardtrader),
     pokoin: pokoinFacetMatches(history?.pokoin, mine, foil) ? pokoinAskDays(history?.pokoin) : [],
@@ -420,6 +457,10 @@ export function priceSourceSeries(history, {
     gapDays: graphGapDays(source, bucket),
     days: daysByKey[source.key] || [],
     ...tailByKey[source.key],
+    ...(source.key === 'tcgplayer' && followsCondition ? {
+      label: `TCGplayer · ${picked}`,
+      short: `TP·${picked}`,
+    } : null),
   }));
   const offers = {
     ...cardmarketOffersLine(facet),

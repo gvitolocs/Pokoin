@@ -13,6 +13,18 @@ rails = SourceFileLoader(
 ).load_module()
 
 
+def _refuse_database(sql="", *_args, **_kwargs):
+    raise AssertionError(
+        "a test reached the database: replace rails.psql_json_lines in this test "
+        f"(sql starts: {str(sql)[:60]})"
+    )
+
+
+# Fail-closed guard: psql_json_lines is the only place sync-marketplace-rails.py
+# starts a subprocess. No test may reach it without installing its own stand-in.
+rails.psql_json_lines = _refuse_database
+
+
 FIXTURE_SET_ALIASES = (
     "storm emeralda",
     "storm emeralda (japanese)",
@@ -352,8 +364,10 @@ class NewCardsRaritySpacingTests(unittest.TestCase):
 
 class StockQuoteTilePayloadTests(unittest.TestCase):
     # PH-C051: the tile payload carries ask count, bid (highest open buy offer +
-    # count) and a 7d-vs-prior-7d sold trend. The trend math and the stamp are
-    # pure; the SQL fields are asserted as text so no database is needed.
+    # count) and a 30d-vs-prior-30d sold trend measured per language near mint, or
+    # over every condition and language when no near-mint month qualifies.
+    # The trend math and the stamp are pure; the SQL fields are asserted as text so
+    # no database is needed.
 
     # TREND_MIN_DAYS distinct positive sale days, flat at `value`.
     @staticmethod
@@ -361,10 +375,16 @@ class StockQuoteTilePayloadTests(unittest.TestCase):
         n = rails.TREND_MIN_DAYS if n is None else n
         return [value] * n
 
-    def test_trend_min_days_is_five_in_each_window(self):
-        # The approved rule: 5 distinct positive days in EACH 7-day window.
-        self.assertEqual(rails.TREND_MIN_DAYS, 5)
-        self.assertEqual(rails.TREND_WINDOW_DAYS, 7)
+    def test_trend_rule_constants_are_monthly_near_mint(self):
+        # The approved rule: TREND_MIN_DAYS distinct positive near-mint sale days in
+        # EACH 30-day window, measured per EN / JP / ZH printing.
+        self.assertEqual(rails.TREND_MIN_DAYS, 2)
+        self.assertEqual(rails.TREND_WINDOW_DAYS, 30)
+        self.assertEqual(rails.TREND_CONDITION, "NM")
+        self.assertEqual(rails.TREND_LANGUAGES, ("EN", "JP", "ZH"))
+        # A card with no such market falls back to every condition and language, and
+        # the facet says so — the fallback is never labelled near mint.
+        self.assertEqual(rails.TREND_FALLBACK_FACET, "ALL")
 
     def test_sold_trend_pct_up(self):
         self.assertEqual(rails.sold_trend_pct([20, 20, 21, 22, 22], [16, 16, 17, 18, 18]), 23.53)
@@ -394,7 +414,7 @@ class StockQuoteTilePayloadTests(unittest.TestCase):
         self.assertEqual(
             rails.sold_trend_pct([0, "x", 20, 20, 21, 22, 22], [-5, 16, 16, 17, 18, 18]), 23.53
         )
-        self.assertIsNone(rails.sold_trend_pct([0, "x", 20, 21, 22], self.days(10)))
+        self.assertIsNone(rails.sold_trend_pct([0, "x", 20], self.days(10)))
 
     def test_sold_trend_pct_no_positive_baseline_is_none(self):
         self.assertIsNone(rails.sold_trend_pct(self.days(20), [0, 0, 0, 0, 0]))
@@ -404,48 +424,330 @@ class StockQuoteTilePayloadTests(unittest.TestCase):
         # rule instead of trusting whoever stamped the payload.
         trend = rails.sold_trend(self.days(20, 6), self.days(10, 5))
         self.assertEqual(trend, {"pct": 100.0, "recentDays": 6, "baselineDays": 5})
-        self.assertIsNone(rails.sold_trend(self.days(20, 4), self.days(10, 9)))
+        self.assertIsNone(rails.sold_trend(self.days(20, 1), self.days(10, 9)))
+
+    ANCHOR = datetime(2026, 1, 31, tzinfo=timezone.utc).date()
+
+    # One sold row: card, language, `offset` days before the anchor, median `value`.
+    # `scope` is omitted so a row built here is the shape the pre-fallback read had.
+    @staticmethod
+    def sold_row(cid, offset, value, language="EN", *, anchor=None, scope=None):
+        anchor = StockQuoteTilePayloadTests.ANCHOR if anchor is None else anchor
+        row = {
+            "card_id": cid,
+            "language": language,
+            "day": (anchor - timedelta(days=offset)).isoformat(),
+            "median_pkn": value,
+        }
+        if scope is not None:
+            row["scope"] = scope
+        return row
+
+    # `offsets` sale days in one language, flat at `value`.
+    def sale_rows(self, cid, offsets, value, language="EN", *, anchor=None, scope=None):
+        return [
+            self.sold_row(cid, offset, value, language=language, anchor=anchor, scope=scope)
+            for offset in offsets
+        ]
+
+    # The fallback scope: every condition and language pooled under the literal 'ALL'.
+    def all_rows(self, cid, offsets, value):
+        return self.sale_rows(cid, offsets, value, language="ALL", scope=rails.TREND_FALLBACK_FACET)
+
+    # The recent month is offsets 0..29, the baseline month offsets 30..59.
+    RECENT = (0, 1, 2, 3, 4)
+    BASELINE = (30, 31, 32, 33, 34)
 
     def test_sold_trend_map_buckets_by_window(self):
-        # today = 20 Jan: the recent window is 14-20 Jan, the baseline 7-13 Jan.
-        today = datetime(2026, 1, 20, tzinfo=timezone.utc).date()
+        # A: 5 recent days against 5 baseline days; B: recent days and no baseline
+        # at all, so it is too thin and gets no entry.
         rows = (
-            [{"card_id": "A", "day": f"2026-01-{d:02d}", "median_pkn": 20} for d in range(16, 21)]
-            + [{"card_id": "A", "day": f"2026-01-{d:02d}", "median_pkn": 10} for d in range(8, 13)]
-            + [
-                # B: 4 recent days and no baseline days at all -> too thin, no entry.
-                {"card_id": "B", "day": f"2026-01-{d:02d}", "median_pkn": 30}
-                for d in range(17, 21)
-            ]
+            self.sale_rows("A", self.RECENT, 20)
+            + self.sale_rows("A", self.BASELINE, 10)
+            + self.sale_rows("B", (0, 1, 2, 3), 30)
         )
         self.assertEqual(
-            rails.sold_trend_map(rows, today=today),
-            {"A": {"pct": 100.0, "recentDays": rails.TREND_MIN_DAYS, "baselineDays": rails.TREND_MIN_DAYS}},
+            rails.sold_trend_map(rows, today=self.ANCHOR),
+            {
+                "A": {
+                    "pct": 100.0,
+                    "recentDays": 5,
+                    "baselineDays": 5,
+                    "language": "EN",
+                    "facet": "30d:NM:EN",
+                }
+            },
         )
-        self.assertNotIn("B", rails.sold_trend_map(rows, today=today))
 
     def test_sold_trend_map_counts_distinct_days_not_rows(self):
-        # A duplicated row for one day is one sale day, so it cannot fake the minimum.
-        today = datetime(2026, 1, 20, tzinfo=timezone.utc).date()
-        rows = (
-            [{"card_id": "A", "day": f"2026-01-{d:02d}", "median_pkn": 20} for d in (16, 17, 18, 18, 19, 19)]
-            + [{"card_id": "A", "day": f"2026-01-{d:02d}", "median_pkn": 10} for d in range(8, 13)]
+        # Six rows on one day are ONE sale day: they cannot reach the minimum alone.
+        thin = self.sale_rows("A", (0, 0, 0, 0, 0, 0), 20) + self.sale_rows("A", self.BASELINE, 10)
+        self.assertEqual(rails.sold_trend_map(thin, today=self.ANCHOR), {})
+        # Duplicates inside a qualifying window collapse, so the evidence stays honest.
+        rows = self.sale_rows("A", (0, 0, 1, 2, 2), 20) + self.sale_rows("A", (30, 31), 10)
+        self.assertEqual(
+            rails.sold_trend_map(rows, today=self.ANCHOR)["A"],
+            {"pct": 100.0, "recentDays": 3, "baselineDays": 2, "language": "EN", "facet": "30d:NM:EN"},
         )
-        self.assertEqual(rails.sold_trend_map(rows, today=today), {})
 
     def test_sold_trend_map_anchors_on_latest_day_when_today_absent(self):
         # No explicit today: the latest observed sale day anchors the windows.
-        rows = (
-            [{"card_id": "A", "day": f"2026-01-{d:02d}", "median_pkn": 20} for d in range(9, 16)]
-            + [{"card_id": "A", "day": f"2026-01-{d:02d}", "median_pkn": 10} for d in range(2, 8)]
-        )
+        rows = self.sale_rows("A", (1, 2, 3, 4, 5, 6, 7), 20) + self.sale_rows("A", (31, 32, 33, 34, 35, 36), 10)
         self.assertEqual(
             rails.sold_trend_map(rows),
-            {"A": {"pct": 100.0, "recentDays": 7, "baselineDays": 6}},
+            {
+                "A": {
+                    "pct": 100.0,
+                    "recentDays": 7,
+                    "baselineDays": 6,
+                    "language": "EN",
+                    "facet": "30d:NM:EN",
+                }
+            },
         )
+
+    def test_sold_trend_map_keeps_the_language_with_more_sale_days(self):
+        # JP is measured on 7 sale days, EN on 5: the chip carries JP.
+        rows = (
+            self.sale_rows("A", (0, 1, 2), 20)
+            + self.sale_rows("A", (30, 31), 10, language="EN")
+            + self.sale_rows("A", (0, 1, 2, 3), 30, language="JP")
+            + self.sale_rows("A", (30, 31, 32), 15, language="JP")
+        )
+        self.assertEqual(
+            rails.sold_trend_map(rows, today=self.ANCHOR),
+            {
+                "A": {
+                    "pct": 100.0,
+                    "recentDays": 4,
+                    "baselineDays": 3,
+                    "language": "JP",
+                    "facet": "30d:NM:JP",
+                }
+            },
+        )
+
+    def test_sold_trend_map_breaks_a_language_tie_on_en(self):
+        # Equal evidence: EN wins even when the JP rows arrive first, so the chip
+        # does not flip between runs on row order.
+        rows = (
+            self.sale_rows("A", (0, 1), 30, language="JP")
+            + self.sale_rows("A", (30, 31), 15, language="JP")
+            + self.sale_rows("A", (0, 1), 20)
+            + self.sale_rows("A", (30, 31), 10)
+        )
+        self.assertEqual(
+            rails.sold_trend_map(rows, today=self.ANCHOR)["A"],
+            {"pct": 100.0, "recentDays": 2, "baselineDays": 2, "language": "EN", "facet": "30d:NM:EN"},
+        )
+
+    def test_sold_trend_map_ignores_other_languages_and_missing_language(self):
+        # An IT market, however active, is not one of the three printings the tile
+        # measures; a row without a language is not either. ZH is.
+        ignored = self.sale_rows("A", self.RECENT, 20, language="IT") + self.sale_rows(
+            "A", self.BASELINE, 10, language="IT"
+        )
+        self.assertEqual(rails.sold_trend_map(ignored, today=self.ANCHOR), {})
+        no_language = [
+            {k: v for k, v in row.items() if k != "language"}
+            for row in self.sale_rows("B", self.RECENT, 20) + self.sale_rows("B", self.BASELINE, 10)
+        ]
+        self.assertEqual(rails.sold_trend_map(no_language, today=self.ANCHOR), {})
+        zh = self.sale_rows("C", self.RECENT, 20, language="ZH") + self.sale_rows("C", self.BASELINE, 10, language="zh")
+        self.assertEqual(
+            rails.sold_trend_map(zh, today=self.ANCHOR),
+            {
+                "C": {
+                    "pct": 100.0,
+                    "recentDays": 5,
+                    "baselineDays": 5,
+                    "language": "ZH",
+                    "facet": "30d:NM:ZH",
+                }
+            },
+        )
+
+    def test_sold_trend_map_window_bounds(self):
+        # 31 to 60 days before the anchor is the baseline month; 61 is outside.
+        inside = self.sale_rows("A", (0, 1), 20) + self.sale_rows("A", (30, 59), 10)
+        self.assertEqual(
+            rails.sold_trend_map(inside, today=self.ANCHOR)["A"],
+            {"pct": 100.0, "recentDays": 2, "baselineDays": 2, "language": "EN", "facet": "30d:NM:EN"},
+        )
+        # Only the 61-day row remains once the in-window baseline day is dropped:
+        # a single baseline day is too thin, so no chip.
+        outside = self.sale_rows("B", (0, 1), 20) + self.sale_rows("B", (60,), 10)
+        self.assertEqual(rails.sold_trend_map(outside, today=self.ANCHOR), {})
 
     def test_sold_trend_map_empty_is_empty(self):
         self.assertEqual(rails.sold_trend_map([]), {})
+
+    def test_sold_trend_map_falls_back_to_all_conditions(self):
+        # A card that only ever traded in played conditions, in languages the chip
+        # does not measure: the pooled scope carries the month instead of no chip.
+        rows = self.all_rows("A", self.RECENT, 20) + self.all_rows("A", self.BASELINE, 10)
+        self.assertEqual(
+            rails.sold_trend_map(rows, today=self.ANCHOR),
+            {
+                "A": {
+                    "pct": 100.0,
+                    "recentDays": 5,
+                    "baselineDays": 5,
+                    "language": None,
+                    "facet": "30d:ALL",
+                }
+            },
+        )
+
+    def test_sold_trend_map_near_mint_beats_the_fallback(self):
+        # Both scopes qualify. The near-mint figure wins whatever the day counts say,
+        # so a chip that can name the printing never claims the pooled one.
+        rows = (
+            self.all_rows("A", range(0, 9), 5)
+            + self.all_rows("A", range(30, 39), 5)
+            + self.sale_rows("A", (0, 1), 20)
+            + self.sale_rows("A", (30, 31), 10)
+        )
+        self.assertEqual(
+            rails.sold_trend_map(rows, today=self.ANCHOR)["A"],
+            {"pct": 100.0, "recentDays": 2, "baselineDays": 2, "language": "EN", "facet": "30d:NM:EN"},
+        )
+
+    def test_sold_trend_map_falls_back_when_near_mint_is_too_thin(self):
+        # One near-mint day in the baseline month is not a measurement; the pooled
+        # scope is, so the tile still carries a chip.
+        rows = (
+            self.sale_rows("A", (0, 1), 20)
+            + self.sale_rows("A", (30,), 10)
+            + self.all_rows("A", (0, 1, 2), 20)
+            + self.all_rows("A", (30, 31, 32), 10)
+        )
+        self.assertEqual(
+            rails.sold_trend_map(rows, today=self.ANCHOR),
+            {
+                "A": {
+                    "pct": 100.0,
+                    "recentDays": 3,
+                    "baselineDays": 3,
+                    "language": None,
+                    "facet": "30d:ALL",
+                }
+            },
+        )
+
+    def test_sold_trend_map_too_thin_in_both_scopes_gets_no_entry(self):
+        rows = (
+            self.sale_rows("A", (0, 1), 20)
+            + self.sale_rows("A", (30,), 10)
+            + self.all_rows("A", (0,), 20)
+            + self.all_rows("A", (30, 31), 10)
+        )
+        self.assertEqual(rails.sold_trend_map(rows, today=self.ANCHOR), {})
+
+    def test_sold_trend_map_scopes_are_not_pooled_with_near_mint(self):
+        # Two days near mint and two days pooled are two measurements of two
+        # different things: neither reaches TREND_MIN_DAYS by borrowing the other.
+        rows = (
+            self.sale_rows("A", (0, 1), 20, language="JP")
+            + self.sale_rows("A", (30, 31), 10, language="JP")
+            + self.all_rows("A", (0, 1), 20)
+            + self.all_rows("A", (30, 31), 10)
+        )
+        measured = rails.sold_trend_map(rows, today=self.ANCHOR)
+        self.assertEqual(measured["A"]["facet"], "30d:NM:JP")
+        self.assertEqual(measured["A"]["recentDays"], 2)
+        self.assertEqual(measured["A"]["baselineDays"], 2)
+
+    def test_sold_trend_map_row_without_scope_is_near_mint(self):
+        # The pre-fallback read sent no scope key at all: it keeps its old meaning,
+        # and an unknown scope still measures nothing.
+        unscoped = self.sale_rows("A", self.RECENT, 20) + self.sale_rows("A", self.BASELINE, 10)
+        stamped = self.sale_rows("A", self.RECENT, 20, scope="NM") + self.sale_rows(
+            "A", self.BASELINE, 10, scope="NM"
+        )
+        self.assertEqual(
+            rails.sold_trend_map(unscoped, today=self.ANCHOR),
+            rails.sold_trend_map(stamped, today=self.ANCHOR),
+        )
+        other = [
+            {**row, "scope": "LP"}
+            for row in self.sale_rows("B", self.RECENT, 20) + self.sale_rows("B", self.BASELINE, 10)
+        ]
+        self.assertEqual(rails.sold_trend_map(other, today=self.ANCHOR), {})
+
+    def test_sold_trend_map_anchor_spans_both_scopes(self):
+        # The newest row of EITHER scope anchors the windows: here only the pooled
+        # sale happened on the anchor day, and the near-mint months are measured
+        # against it. Anchoring on the near-mint rows alone drops a day above it and
+        # leaves the chip unproven.
+        rows = (
+            self.all_rows("A", (0,), 15)
+            + self.sale_rows("A", (2, 3), 20)
+            + self.sale_rows("A", (32, 33), 10)
+        )
+        self.assertEqual(
+            rails.sold_trend_map(rows),
+            {
+                "A": {
+                    "pct": 100.0,
+                    "recentDays": 2,
+                    "baselineDays": 2,
+                    "language": "EN",
+                    "facet": "30d:NM:EN",
+                }
+            },
+        )
+
+    def test_sold_median_windows_sql_carries_both_scopes(self):
+        # One statement, two scopes: the near-mint facet rows UNION the pooled
+        # fallback rows, each labelled so sold_trend_map can tell them apart.
+        sql = rails.sold_median_windows_sql(60)
+        near_mint, _, pooled = sql.partition("UNION ALL")
+        self.assertIn("UNION ALL", sql)
+        self.assertIn("'NM' AS scope", near_mint)
+        self.assertIn("'ALL' AS scope", pooled)
+        self.assertIn("'ALL' AS language", pooled)
+        # The fallback is every condition and every language, so it filters neither;
+        # a graded / reverse / first-edition sale is still not a comparable sale.
+        self.assertNotIn("d.condition", pooled)
+        self.assertNotIn("d.language", pooled)
+        self.assertIn("NOT coalesce(d.graded, false)", pooled)
+        self.assertIn("NOT coalesce(d.reverse, false)", pooled)
+        self.assertIn("NOT coalesce(d.first_edition, false)", pooled)
+        self.assertIn("GROUP BY c.card_id, d.observed_day", pooled)
+        # ...and the near-mint half keeps measuring one printing.
+        self.assertIn("upper(btrim(d.condition)) = 'NM'", near_mint)
+        self.assertIn("upper(btrim(d.language)) IN ('EN','JP','ZH')", near_mint)
+        self.assertEqual(sql.count("percentile_cont(0.5)"), 2)
+        self.assertEqual(sql.count("c.product_type = 'card'"), 2)
+
+    def test_sold_median_windows_sql_carries_the_facet_filters(self):
+        sql = rails.sold_median_windows_sql(60)
+        self.assertIn("upper(btrim(d.condition)) = 'NM'", sql)
+        self.assertIn("upper(btrim(d.language)) IN ('EN','JP','ZH')", sql)
+        self.assertIn("NOT coalesce(d.graded, false)", sql)
+        self.assertIn("NOT coalesce(d.reverse, false)", sql)
+        self.assertIn("NOT coalesce(d.first_edition, false)", sql)
+        self.assertIn("upper(btrim(d.language)) AS language", sql)
+        self.assertIn("GROUP BY c.card_id, upper(btrim(d.language)), d.observed_day", sql)
+        self.assertIn("SET statement_timeout = '40s'", sql)
+        self.assertIn("- (60 - 1)", sql)
+        self.assertIn("c.item_kind = 'single'", sql)
+        self.assertIn("c.product_type = 'card'", sql)
+        self.assertIn("d.median_pkn > 0", sql)
+
+    def test_sold_median_windows_read_defaults_to_two_months(self):
+        # The read covers both 30-day windows and keeps its own statement budget.
+        seen = []
+        rails.psql_json_lines = lambda sql, timeout=45, required=False: (seen.append((sql, timeout)), [])[1]
+        try:
+            self.assertEqual(rails.psql_sold_median_windows(), [])
+        finally:
+            rails.psql_json_lines = _refuse_database
+        sql, timeout = seen[0]
+        self.assertEqual(timeout, 60)
+        self.assertIn("- (60 - 1)", sql)
+        self.assertEqual(sql, rails.sold_median_windows_sql(60))
 
     def test_tile_sql_carries_the_offer_count_and_median(self):
         # The concrete ask/bid listing now comes from the shared view, not inline
@@ -574,8 +876,10 @@ class StockQuoteTilePayloadTests(unittest.TestCase):
             "askLanguage": "DE", "offers": 12, "bidPkn": 9.0,
             "bidCondition": "NM", "bidLanguage": "EN", "bids": 3,
         }}
-        # "9" is already queried (no quote) so this stays hermetic — no psql subprocess.
+        # "9" is already queried (no quote) so the quote read stays off the database.
         rails._QUOTE_CACHE["done"] = {"42", "9"}
+        # tiles_from_cards/rail still stamp the trend, whose read this test wants empty.
+        rails.psql_json_lines = lambda sql, timeout=45, required=False: []
         try:
             cards = [{"card_id": "42", "id": "42"}, {"card_id": "9", "id": "9"}]
             rails.stamp_quote(cards)
@@ -587,12 +891,19 @@ class StockQuoteTilePayloadTests(unittest.TestCase):
             one_rail = rails.rail("spotlight", [{"card_id": "42", "id": "42"}])
             self.assertEqual(one_rail["cards"][0]["bidPkn"], 9.0)
         finally:
+            rails.psql_json_lines = _refuse_database
             rails._QUOTE_CACHE.clear()
 
     def _seed_cache(self, mapping):
         rails._TREND_CACHE.clear()
         rails._TREND_CACHE["map"] = {
-            cid: {"pct": pct, "recentDays": rails.TREND_MIN_DAYS, "baselineDays": rails.TREND_MIN_DAYS}
+            cid: {
+                "pct": pct,
+                "recentDays": rails.TREND_MIN_DAYS,
+                "baselineDays": rails.TREND_MIN_DAYS,
+                "language": "EN",
+                "facet": "30d:NM:EN",
+            }
             for cid, pct in mapping.items()
         }
 
@@ -607,13 +918,38 @@ class StockQuoteTilePayloadTests(unittest.TestCase):
             rails._TREND_CACHE.clear()
 
     def test_stamp_trend_carries_the_day_counts(self):
-        # The percentage never travels without the evidence that earned it.
+        # The percentage never travels without the evidence that earned it, and the
+        # evidence names the facet it was measured on.
         self._seed_cache({"42": -8.5})
         try:
             cards = [{"card_id": "42", "id": "42"}]
             rails.stamp_trend(cards)
             self.assertEqual(cards[0]["trendRecentDays"], rails.TREND_MIN_DAYS)
             self.assertEqual(cards[0]["trendBaselineDays"], rails.TREND_MIN_DAYS)
+            self.assertEqual(cards[0]["trendFacet"], "30d:NM:EN")
+        finally:
+            rails._TREND_CACHE.clear()
+
+    def test_stamp_trend_writes_the_fallback_facet(self):
+        # The stamp is the same shape for the fallback: it carries the scope the
+        # figure was measured on, so the tile can say "All" instead of "NM EN".
+        rails._TREND_CACHE.clear()
+        rails._TREND_CACHE["map"] = {
+            "42": {
+                "pct": 12.5,
+                "recentDays": 6,
+                "baselineDays": 5,
+                "language": None,
+                "facet": "30d:ALL",
+            }
+        }
+        try:
+            cards = [{"card_id": "42", "id": "42"}]
+            rails.stamp_trend(cards)
+            self.assertEqual(cards[0]["trendFacet"], "30d:ALL")
+            self.assertEqual(cards[0]["trendPct"], 12.5)
+            self.assertEqual(cards[0]["trendRecentDays"], 6)
+            self.assertEqual(cards[0]["trendBaselineDays"], 5)
         finally:
             rails._TREND_CACHE.clear()
 
@@ -623,22 +959,35 @@ class StockQuoteTilePayloadTests(unittest.TestCase):
         self._seed_cache({})
         try:
             cards = [{"card_id": "9", "id": "9", "trendPct": 12.5, "trendRecentDays": 2,
-                      "trend_baseline_days": 3}]
+                      "trendFacet": "blend", "trend_facet": "facet", "trend_baseline_days": 3}]
             rails.stamp_trend(cards)
-            for key in ("trendPct", "trendRecentDays", "trendBaselineDays", "trend_baseline_days"):
+            for key in ("trendPct", "trendRecentDays", "trendBaselineDays", "trendFacet",
+                        "trend_facet", "trend_baseline_days"):
                 self.assertNotIn(key, cards[0])
         finally:
             rails._TREND_CACHE.clear()
 
     def test_tiles_from_cards_and_rail_carry_the_trend(self):
         self._seed_cache({"7": -3.0})
+        # tiles_from_cards/rail also stamp the quote, whose read this test wants empty.
+        rails.psql_json_lines = lambda sql, timeout=45, required=False: []
         try:
             tiles = rails.tiles_from_cards([{"card_id": "7", "id": "7", "name": "Pikachu"}])
             self.assertEqual(tiles[0]["payload"]["trendPct"], -3.0)
             one_rail = rails.rail("spotlight", [{"card_id": "7", "id": "7"}])
             self.assertEqual(one_rail["cards"][0]["trendPct"], -3.0)
         finally:
+            rails.psql_json_lines = _refuse_database
             rails._TREND_CACHE.clear()
+
+
+class DatabaseGuardTests(unittest.TestCase):
+    def test_psql_json_lines_outside_a_stand_in_raises(self):
+        # The module installs a fail-closed guard over rails.psql_json_lines, so a
+        # test that forgets its own stand-in cannot start a docker/psql subprocess.
+        with self.assertRaises(AssertionError) as ctx:
+            rails.psql_json_lines("select 1")
+        self.assertIn("reached the database", str(ctx.exception))
 
 
 if __name__ == "__main__":

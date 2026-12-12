@@ -310,14 +310,21 @@ def has_tile_price(card: dict) -> bool:
     return amount > 0
 
 
-TREND_WINDOW_DAYS = 7
-# A chip needs this many DISTINCT positive sold-data days in EACH 7-day window (the
-# last week and the week before it). Two days was one lucky trade against one unlucky
-# trade, so a quiet market changed colour every few days; five says the median moved
-# across a real stretch of both weeks. TREND_MIN_DAYS is the ONE definition — the
-# tile re-checks the counts it ships with, so a payload stamped by an older, looser
-# rule cannot draw a badge either.
-TREND_MIN_DAYS = 5
+TREND_WINDOW_DAYS = 30
+# A chip needs this many DISTINCT positive near-mint sale days in EACH 30-day window
+# (the last month and the month before it). Five said almost nothing: a month of thin
+# data left most tiles blank, so the owner chose coverage over smoothness on
+# 2026-12-05. TREND_MIN_DAYS is the ONE definition — the tile re-checks the counts it
+# ships with, so a payload stamped by an older, looser rule cannot draw a badge either.
+TREND_MIN_DAYS = 2
+# The chip measures one printing facet only: near mint, in the card's own language.
+TREND_CONDITION = "NM"
+# Order is the tie-break: a card equally well measured in EN and JP shows EN.
+TREND_LANGUAGES = ("EN", "JP", "ZH")
+# A card with no near-mint figure still gets the chip, measured over EVERY condition
+# and language together, so a priced card never shows a bare price while the market it
+# actually traded in is right there. The facet names that scope, so the tile can say it.
+TREND_FALLBACK_FACET = "ALL"
 
 
 def _median(values: list[float]) -> float:
@@ -344,7 +351,7 @@ def _as_date(value) -> date | None:
 
 
 def sold_trend(recent, baseline):
-    """The weekly sold-median move WITH THE EVIDENCE BEHIND IT, or None when thin.
+    """The monthly sold-median move WITH THE EVIDENCE BEHIND IT, or None when thin.
 
     Returns {"pct", "recentDays", "baselineDays"}; the day counts are how many
     positive sale-day medians actually went into each window, so a consumer can
@@ -388,30 +395,49 @@ def sold_trend_pct(recent, baseline):
 
 
 def sold_trend_map(rows, *, today=None):
-    """Bucket batched (card_id, day, median_pkn) rows into {card_id: evidence}.
+    """Bucket batched (card_id, scope, language, day, median_pkn) rows into {card_id: evidence}.
 
     The recent window is the last TREND_WINDOW_DAYS calendar days ending `today`
     (the latest observed sale day when not given, so a market that lags real
     time still trends on its own data); the baseline is the equal window before
     it. Days are keyed, so the counts are DISTINCT sale days and a duplicated row
-    cannot inflate them. A card with too few such days in either window yields no
-    entry.
+    cannot inflate them.
+
+    A near-mint row is measured per language and the card keeps ONE: the language
+    with the most distinct sale days across both windows, TREND_LANGUAGES order
+    breaking a tie. A row in a language outside TREND_LANGUAGES is ignored, and a
+    card with too few sale days in either window yields no near-mint entry. Only
+    then does the scope 'ALL' fallback apply to the same card — every condition and
+    language pooled, measured under the same rule. A card with a qualifying
+    near-mint entry never falls back, however thin it is.
+
+    A row carrying no `scope` is near mint, so a caller that predates the fallback
+    keeps its meaning.
     """
     parsed = []
     latest = None
     for row in rows or []:
         cid = str(row.get("card_id") or "").strip()
+        scope = str(row.get("scope") or TREND_CONDITION).strip().upper()
+        language = str(row.get("language") or "").strip().upper()
         day = _as_date(row.get("day"))
         pkn = row.get("median_pkn")
         if not cid or day is None or pkn is None:
             continue
+        if scope == TREND_CONDITION:
+            if language not in TREND_LANGUAGES:
+                continue
+        elif scope != TREND_FALLBACK_FACET:
+            continue
+        else:
+            language = TREND_FALLBACK_FACET
         try:
             value = float(pkn)
         except (TypeError, ValueError):
             continue
         if value <= 0:
             continue
-        parsed.append((cid, day, value))
+        parsed.append((cid, scope, language, day, value))
         if latest is None or day > latest:
             latest = day
     anchor = _as_date(today) if today is not None else latest
@@ -420,36 +446,82 @@ def sold_trend_map(rows, *, today=None):
     recent_from = anchor - timedelta(days=TREND_WINDOW_DAYS - 1)
     baseline_to = recent_from - timedelta(days=1)
     baseline_from = baseline_to - timedelta(days=TREND_WINDOW_DAYS - 1)
-    buckets: dict[str, dict[str, dict]] = {}
-    for cid, day, value in parsed:
+    buckets: dict[tuple[str, str, str], dict[str, dict]] = {}
+    for cid, scope, language, day, value in parsed:
         if recent_from <= day <= anchor:
             side = "recent"
         elif baseline_from <= day <= baseline_to:
             side = "baseline"
         else:
             continue
-        buckets.setdefault(cid, {"recent": {}, "baseline": {}})[side][day] = value
-    out: dict[str, dict] = {}
-    for cid, bucket in buckets.items():
+        key = (cid, scope, language)
+        if key not in buckets:
+            buckets[key] = {"recent": {}, "baseline": {}}
+        buckets[key][side][day] = value
+    near_mint: dict[str, dict[str, dict]] = {}
+    fallback: dict[str, dict] = {}
+    for (cid, scope, language), bucket in buckets.items():
         trend = sold_trend(list(bucket["recent"].values()), list(bucket["baseline"].values()))
-        if trend is not None:
-            out[cid] = trend
+        if trend is None:
+            continue
+        if scope == TREND_FALLBACK_FACET:
+            fallback[cid] = {
+                **trend,
+                "language": None,
+                "facet": f"{TREND_WINDOW_DAYS}d:{TREND_FALLBACK_FACET}",
+            }
+            continue
+        near_mint.setdefault(cid, {})[language] = {
+            **trend,
+            "language": language,
+            "facet": f"{TREND_WINDOW_DAYS}d:{TREND_CONDITION}:{language}",
+        }
+    out: dict[str, dict] = {}
+    for cid, measured in near_mint.items():
+        # Most distinct sale days wins; a tie falls back to TREND_LANGUAGES order,
+        # so the chip is stable rather than dependent on the row order of the read.
+        out[cid] = max(
+            measured.values(),
+            key=lambda entry: (
+                entry["recentDays"] + entry["baselineDays"],
+                -TREND_LANGUAGES.index(entry["language"]),
+            ),
+        )
+    for cid, entry in fallback.items():
+        out.setdefault(cid, entry)
     return out
 
 
-def psql_sold_median_windows(days: int = 21) -> list[dict]:
-    """Per single card per sale day, the median sold PKN over the last `days`.
+def sold_median_windows_sql(days: int) -> str:
+    """The SQL behind `psql_sold_median_windows`, split out so it can be asserted.
 
-    One scan of cardtrader_sold_daily joined to the candidate, keyed to the
-    public card_id so the stamp survives publish_card's ct_id strip. Anchored to
-    the latest observed day so a market that lags still trends on its own window.
+    Two scopes in one read, each one row per card and sale day:
+
+      scope 'NM'  — near-mint, ungraded, non-reverse, non-first-edition sales in a
+        TREND_LANGUAGES language, grouped per language, so the chip measures the
+        printing the tile shows rather than every condition and language mixed.
+      scope 'ALL' — the same card and day over EVERY condition and language
+        together, still ungraded, non-reverse and non-first-edition. This is the
+        fallback for a card that has no near-mint market at all.
+
+    The language list and the conditions come from the module constants — they are
+    never input.
     """
-    sql = f"""
+    languages = ",".join(f"'{language}'" for language in TREND_LANGUAGES)
+    condition = TREND_CONDITION.replace("'", "")
+    fallback = TREND_FALLBACK_FACET.replace("'", "")
+    anchor = (
+        "d.observed_day >= (SELECT max(observed_day) FROM public.cardtrader_sold_daily)"
+        f" - ({int(days)} - 1)"
+    )
+    return f"""
 {session_sql("40s")}
 SELECT row_to_json(t)
 FROM (
   SELECT
     c.card_id::text AS card_id,
+    '{condition}' AS scope,
+    upper(btrim(d.language)) AS language,
     d.observed_day::text AS day,
     percentile_cont(0.5) WITHIN GROUP (ORDER BY d.median_pkn) AS median_pkn
   FROM public.cardtrader_sold_daily d
@@ -458,11 +530,44 @@ FROM (
   WHERE c.item_kind = 'single'
     AND c.product_type = 'card'
     AND d.median_pkn > 0
-    AND d.observed_day >= (SELECT max(observed_day) FROM public.cardtrader_sold_daily) - ({int(days)} - 1)
+    AND upper(btrim(d.condition)) = '{condition}'
+    AND upper(btrim(d.language)) IN ({languages})
+    AND NOT coalesce(d.graded, false)
+    AND NOT coalesce(d.reverse, false)
+    AND NOT coalesce(d.first_edition, false)
+    AND {anchor}
+  GROUP BY c.card_id, upper(btrim(d.language)), d.observed_day
+  UNION ALL
+  SELECT
+    c.card_id::text AS card_id,
+    '{fallback}' AS scope,
+    '{fallback}' AS language,
+    d.observed_day::text AS day,
+    percentile_cont(0.5) WITHIN GROUP (ORDER BY d.median_pkn) AS median_pkn
+  FROM public.cardtrader_sold_daily d
+  JOIN public.marketplace_search_candidates c
+    ON c.ct_id = d.blueprint_id
+  WHERE c.item_kind = 'single'
+    AND c.product_type = 'card'
+    AND d.median_pkn > 0
+    AND NOT coalesce(d.graded, false)
+    AND NOT coalesce(d.reverse, false)
+    AND NOT coalesce(d.first_edition, false)
+    AND {anchor}
   GROUP BY c.card_id, d.observed_day
 ) t;
 """
-    return psql_json_lines(sql, timeout=60)
+
+
+def psql_sold_median_windows(days: int = 60) -> list[dict]:
+    """Per single card, scope and sale day, the median sold PKN over `days`.
+
+    Two TREND_WINDOW_DAYS windows (60 days by default), so the monthly trend and its
+    baseline come from one read. Anchored to the latest observed day so a market that
+    lags still trends on its own window, and keyed to the public card_id so the stamp
+    survives publish_card's ct_id strip.
+    """
+    return psql_json_lines(sold_median_windows_sql(days), timeout=60)
 
 
 _TREND_CACHE: dict = {}
@@ -501,6 +606,7 @@ def stamp_trend(cards: list[dict]) -> list[dict]:
         card["trendPct"] = entry["pct"]
         card["trendRecentDays"] = entry["recentDays"]
         card["trendBaselineDays"] = entry["baselineDays"]
+        card["trendFacet"] = entry["facet"]
     return cards
 
 
