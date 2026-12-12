@@ -15,8 +15,8 @@
 #
 #     <local ref> <local sha> <remote ref> <remote sha>
 #
-# — and it runs in the directory and with the GIT_* environment git hands that hook. Nothing calls it yet; the call
-# is the lead's to add (docs/CI.md, "Pushing to main").
+# — and it runs in the directory and with the GIT_* environment git hands that hook. `.githooks/pre-push` calls it
+# for every ref of a push to this repository (docs/CI.md, "Pushing to main").
 #
 # Every commit of every line is looked at, in the range that line publishes, so a commit the remote already has is
 # not examined again and a deletion, which publishes nothing, is skipped. The report names the ref and the short ids
@@ -119,6 +119,11 @@ while [ "$i" -lt "${#lines[@]}" ]; do
       held=1
     fi
   done <<< "$stream"
+  # git answered, but no line of what it answered was a commit record: the answer cannot be read, so this push
+  # cannot be judged. An empty answer is no commit published, which is not this.
+  if [ -n "$stream" ] && [ -z "$id" ]; then
+    die "git answered for $remote_ref with text that carries no commit record."
+  fi
   if [ "$held" = 1 ]; then
     ids+=("$id")
   fi

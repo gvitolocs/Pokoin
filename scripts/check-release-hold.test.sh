@@ -351,21 +351,59 @@ want_rc 1 "27 the last ref line has no newline"
 has "$(held_line refs/heads/held 1)" "27 the last ref line has no newline"
 ok "27: a ref line that ends at end of file -> 1, naming that ref"
 
-# 28. last, because it leaves a replace ref behind: git replace points the commit at a copy whose message lacks the
+# 28. git answers with text that carries no commit record at all: the push cannot be judged, which is exit 2 and
+#     never 0. A fake git, first on PATH for this one call, answers `log` with one ordinary line and hands every
+#     other call to the real git.
+fakebin="$t/fake-bin"
+mkdir -p "$fakebin"
+real_git="$(command -v git)"
+cat > "$fakebin/git" <<'FAKE'
+#!/usr/bin/env bash
+for a in "$@"; do
+  if [ "$a" = log ]; then
+    echo 'an ordinary line, with no record marker in front of it'
+    exit 0
+  fi
+done
+exec "$GIT_REAL" "$@"
+FAKE
+chmod +x "$fakebin/git"
+: > "$t/in"
+printf '%s\n' "refs/heads/held $HELD refs/heads/held $ZERO" > "$t/in"
+rc=0
+( cd "$repo" && PATH="$fakebin:$PATH" GIT_REAL="$real_git" bash "$check" origin < "$t/in" ) > "$t/out" 2>&1 || rc=$?
+want_rc 2 "28 git answers without a commit record"
+has 'git answered for refs/heads/held with text that carries no commit record.' "28 git answers without a commit record"
+ok "28: a git answer of text with no commit record in it -> 2, naming the ref"
+
+# 29. the secret scan of .githooks/pre-push and this check have to be pointed at the same commits, so the two files
+#     carry the publish_range function of the same bytes.
+func_lines() { # func_lines <file>: the lines of publish_range, from its header to its closing brace
+  awk '/^publish_range\(\) \{/{f=1} f{print} f && /^\}/{exit}' "$1"
+}
+hook_range="$(func_lines "$here/../.githooks/pre-push")"
+check_range="$(func_lines "$here/check-release-hold.sh")"
+: > "$t/out"
+[ -n "$hook_range" ] || fail "29 publish_range: .githooks/pre-push carries no publish_range function"
+[ -n "$check_range" ] || fail "29 publish_range: scripts/check-release-hold.sh carries no publish_range function"
+[ "$hook_range" = "$check_range" ] || fail "29 publish_range: the two files do not carry the same function"
+ok "29: publish_range is the same in .githooks/pre-push and scripts/check-release-hold.sh"
+
+# 30. last, because it leaves a replace ref behind: git replace points the commit at a copy whose message lacks the
 # line, and the check reads the message of the commit that is really pushed. The expected id is read back the same
 # way, with --no-replace-objects before the word log, or it would be the substitute's id.
 gitq -C "$repo" checkout -q -b hold-replaced "$MAIN"
-commit_with r28 'replaced-subject' 'Release: hold'
+commit_with r30 'replaced-subject' 'Release: hold'
 REPLACED="$NEW"
 HIDDEN="$(gitq -C "$repo" commit-tree "${REPLACED}^{tree}" -p "$MAIN" -m 'replaced-subject')"
 gitq -C "$repo" replace "$REPLACED" "$HIDDEN"
 gitq -C "$repo" checkout -q main
 run_check origin "refs/heads/hold-replaced $REPLACED refs/heads/hold-replaced $ZERO"
-want_rc 1 "28 a replace ref hides the line"
-has "$(held_line refs/heads/hold-replaced 1)" "28 a replace ref hides the line"
+want_rc 1 "30 a replace ref hides the line"
+has "$(held_line refs/heads/hold-replaced 1)" "30 a replace ref hides the line"
 has "marked commits: $(gitq --no-replace-objects -C "$repo" log -1 --pretty=format:%h "$REPLACED")" \
-  "28 a replace ref hides the line"
-hasnt "$(short_id "$HIDDEN")" "28 a replace ref hides the line"
-ok "28: a git replace with a message that lacks the line -> still 1, naming the pushed commit"
+  "30 a replace ref hides the line"
+hasnt "$(short_id "$HIDDEN")" "30 a replace ref hides the line"
+ok "30: a git replace with a message that lacks the line -> still 1, naming the pushed commit"
 
 echo "check-release-hold.test: all cases passed"

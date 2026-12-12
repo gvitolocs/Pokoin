@@ -45,7 +45,9 @@ checkout. It is **not** a development workspace:
   repository and nearly shipped half-finished work. Commits made directly
   in the canonical checkout are rejected by `.githooks/pre-commit` unless
   `POKOIN_ALLOW_CANONICAL_COMMIT=1` is set for an intentional integration
-  or maintenance operation.
+  or maintenance operation. Which folder is the canonical checkout is the mark
+  `pokoin.mainCheckout` that `scripts/setup-git-hooks.sh` writes into each
+  folder's own git settings, and only `false` lets a commit through.
 - A local push that updates `refs/heads/main` is a direct push, so
   `.githooks/pre-push` refuses it unless that commit's required GitHub checks
   are already green on it, and refuses deleting or rewriting `main` whatever

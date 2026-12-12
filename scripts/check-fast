@@ -17,12 +17,20 @@
 #            fails only if its primary span (after macro expansion) overlaps added or modified lines.
 #            Any clippy or compiler error fails.
 #   the shell lint (ShellCheck) follows the same rule on changed shell scripts.
+#   push-hook  not diff-based: where origin is this repository the pre-push hook has to be active, that is the file
+#              `git rev-parse --git-path hooks/pre-push` names exists, is executable and is .githooks/pre-push
+#              itself. Skipped on GitHub Actions, with no origin, and where no address of origin is this
+#              repository.
 # A skipped step is printed as SKIPPED with its reason and is never counted as passed.
 # Exit: 0 nothing failed, 1 a step failed, 2 usage error or refused to start (low disk, no git).
 set -euo pipefail
 
 usage() { sed -n '2,10p' "$0" | sed 's/^# \{0,1\}//' >&2; exit "${1:-2}"; }
 die() { echo "check-fast: $*" >&2; exit 2; }
+
+# The address of this repository, the line .githooks/pre-push carries as well: the hook and this step have to agree
+# on which remote url is this repository.
+URL_RE_DEFAULT='^([a-z][a-z0-9+.-]*://)?([^/@]+@)?(ssh\.|www\.)?github\.com\.?(:[0-9]+)?[:/]+gvitolocs/+pokoin(\.git)?/*$'
 
 ref=origin/main
 do_db=0
@@ -353,6 +361,40 @@ capped() {
 }
 
 # ---- steps ---------------------------------------------------------------------------------------
+step_push_hook() {
+    if [ "${GITHUB_ACTIONS:-}" = true ]; then
+        REASON="nothing is pushed from GitHub Actions"
+        return 3
+    fi
+    local urls push_urls u ours=0 hook
+    if ! urls=$(git remote get-url --all origin 2> /dev/null); then
+        REASON="no origin remote here"
+        return 3
+    fi
+    push_urls=$(git remote get-url --push --all origin 2> /dev/null || true)
+    # The address is compared without regard to capitals, as .githooks/pre-push compares it.
+    shopt -s nocasematch
+    while IFS= read -r u; do
+        [ -n "$u" ] || continue
+        if [[ "$u" =~ $URL_RE_DEFAULT ]]; then
+            ours=1
+        fi
+    done <<< "$urls"$'\n'"$push_urls"
+    shopt -u nocasematch
+    if [ "$ours" = 0 ]; then
+        REASON="no address of origin is this repository"
+        return 3
+    fi
+    hook=$(git rev-parse --git-path hooks/pre-push 2> /dev/null) || hook=
+    if [ -n "$hook" ] && [ -f "$hook" ] && [ -x "$hook" ] && [ "$hook" -ef "$root/.githooks/pre-push" ]; then
+        REASON="the pre-push hook of this checkout is active"
+        return 0
+    fi
+    echo "pushes from this checkout are not checked by the pre-push hook; scripts/setup-git-hooks.sh makes it active"
+    REASON="the pre-push hook is not active"
+    return 1
+}
+
 step_diffgate() {
     local dg=${POKOIN_DIFFGATE:-$HOME/.local/bin/diffgate}
     [ -x "$dg" ] || { REASON="$dg not installed"; return 3; }
@@ -478,6 +520,7 @@ step_gitleaks() {
 # ---- run -----------------------------------------------------------------------------------------
 echo "check-fast: base $(git rev-parse --short "$base") (merge base of $ref and HEAD), ${#live[@]} changed file(s), crates: ${crates[*]:-none}" >&2
 
+run_step push-hook step_push_hook
 run_step diffgate step_diffgate
 [ "$ws_change" = 1 ] && run_step workspace step_workspace
 run_step rustfmt step_rustfmt

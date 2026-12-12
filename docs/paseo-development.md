@@ -181,8 +181,11 @@ agent starts
 
 ## Hooks and guards
 
-- `.githooks/pre-commit` rejects commits made in the canonical main
-  worktree. Intentional integration/maintenance commits bypass it with
+- `.githooks/pre-commit` rejects commits made in the main checkout, or in a
+  folder with no mark: the mark `pokoin.mainCheckout`, which
+  `scripts/setup-git-hooks.sh` writes into each folder's own git settings, is
+  what says so, and only `false` lets a commit through.
+  Intentional integration/maintenance commits bypass it with
   `POKOIN_ALLOW_CANONICAL_COMMIT=1`. Commits in linked worktrees are never
   blocked. Enable per clone/worktree: `scripts/setup-git-hooks.sh`
   (sets a per-worktree `core.hooksPath`, so linked worktrees keep default
