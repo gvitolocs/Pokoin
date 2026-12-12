@@ -449,7 +449,7 @@ id = "signup-email"
 name = "Visitor registers with an emailed code"
 money = false
 entry = ["solid/src/pages/Auth.jsx", "market/src/email-signup.js"]
-proof = ["pokoin-rust/crates/accounts/tests/router_contract.rs", "pokoin-rust/crates/accounts/src/domain/pending_signup.rs", "market/src/email-signup.test.js"]
+proof = ["pokoin-rust/crates/accounts/tests/router_contract.rs", "pokoin-rust/crates/accounts/src/domain/pending_signup.rs", "market/src/email-signup.test.js", "pokoin-rust/crates/accounts/tests/register_email.rs::a_sign_up_answers_503_and_stores_nothing_when_no_mail_service_is_configured"]
 status = "partial"
 
 [[flow]]

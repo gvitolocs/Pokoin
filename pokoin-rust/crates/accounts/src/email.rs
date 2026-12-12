@@ -100,6 +100,13 @@ impl EmailDelivery {
 #[async_trait]
 pub trait EmailSender: Send + Sync + 'static {
     async fn send(&self, message: EmailMessage) -> Result<EmailDelivery>;
+
+    /// Whether this sender can deliver at all. `true` unless the sender knows it
+    /// has no credentials, so a caller can answer truthfully before it stores
+    /// anything or claims a mail is on its way.
+    fn is_configured(&self) -> bool {
+        true
+    }
 }
 
 /// Posts to Resend. Without an API key every send is `skipped`, matching the
@@ -132,8 +139,22 @@ struct ResendResponse {
 
 #[async_trait]
 impl EmailSender for ResendEmailSender {
+    fn is_configured(&self) -> bool {
+        self.api_key.is_some()
+    }
+
     async fn send(&self, message: EmailMessage) -> Result<EmailDelivery> {
         let Some(api_key) = &self.api_key else {
+            // One countable line per mail that did not leave the process, and
+            // never the address, the name, the link, the key or the mail
+            // service's answer text. `kind` is left out: the sender does not
+            // know which mail it was asked to carry.
+            tracing::error!(
+                crate_name = "accounts",
+                event = "email_not_sent",
+                reason = "not_configured",
+                "email not sent"
+            );
             return Ok(EmailDelivery::skipped("RESEND_API_KEY is not configured."));
         };
         let request = HttpRequest::new("POST", RESEND_ENDPOINT)
@@ -146,14 +167,32 @@ impl EmailSender for ResendEmailSender {
                 "text": message.text,
             }))
             .map_err(|error| ApiError::internal(error.to_string()))?;
-        let response = send_with_retry(&self.transport, request, self.retry)
-            .await
-            .map_err(|_| ApiError::new(axum::http::StatusCode::BAD_GATEWAY, "Email delivery failed."))?;
+        let response = match send_with_retry(&self.transport, request, self.retry).await {
+            Ok(response) => response,
+            Err(_) => {
+                tracing::error!(
+                    crate_name = "accounts",
+                    event = "email_not_sent",
+                    reason = "unreachable",
+                    "email not sent"
+                );
+                return Err(ApiError::new(
+                    axum::http::StatusCode::BAD_GATEWAY,
+                    "Email delivery failed.",
+                ));
+            }
+        };
         let payload: Option<ResendResponse> = serde_json::from_slice(&response.body).ok();
         if !response.is_success() {
             let detail = payload
                 .and_then(|payload| payload.message.or(payload.error))
                 .unwrap_or_else(|| "Email delivery failed.".to_string());
+            tracing::error!(
+                crate_name = "accounts",
+                event = "email_not_sent",
+                reason = "refused",
+                "email not sent"
+            );
             return Err(ApiError::new(
                 axum::http::StatusCode::BAD_GATEWAY,
                 detail,
@@ -168,6 +207,10 @@ pub struct NullEmailSender;
 
 #[async_trait]
 impl EmailSender for NullEmailSender {
+    fn is_configured(&self) -> bool {
+        false
+    }
+
     async fn send(&self, _message: EmailMessage) -> Result<EmailDelivery> {
         Ok(EmailDelivery::skipped("email sender is not configured."))
     }

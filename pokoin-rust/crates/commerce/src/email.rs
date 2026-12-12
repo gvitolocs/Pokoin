@@ -101,6 +101,16 @@ pub async fn send_email(
     html: &str,
 ) -> Result<EmailDelivery, ApiError> {
     let Some(api_key) = resend_api_key() else {
+        // One countable line per mail that did not leave the process, and never
+        // the address, the name, the link, the key or the mail service's answer
+        // text. `kind` is left out: this function does not know which mail it
+        // was asked to carry.
+        tracing::error!(
+            crate_name = "commerce",
+            event = "email_not_sent",
+            reason = "not_configured",
+            "email not sent"
+        );
         return Ok(EmailDelivery::skipped("RESEND_API_KEY is not configured."));
     };
     let body = json!({
@@ -116,7 +126,15 @@ pub async fn send_email(
         .json(&body)
         .send()
         .await
-        .map_err(|_| ApiError::unavailable("Email delivery failed."))?;
+        .map_err(|_| {
+            tracing::error!(
+                crate_name = "commerce",
+                event = "email_not_sent",
+                reason = "unreachable",
+                "email not sent"
+            );
+            ApiError::unavailable("Email delivery failed.")
+        })?;
     let status = response.status();
     let payload: Value = response.json().await.unwrap_or_else(|_| json!({}));
     if !status.is_success() {
@@ -125,6 +143,12 @@ pub async fn send_email(
             .or_else(|| payload.get("error"))
             .and_then(Value::as_str)
             .unwrap_or("Email delivery failed.");
+        tracing::error!(
+            crate_name = "commerce",
+            event = "email_not_sent",
+            reason = "refused",
+            "email not sent"
+        );
         return Err(ApiError::new(
             axum::http::StatusCode::BAD_GATEWAY,
             message.to_string(),
