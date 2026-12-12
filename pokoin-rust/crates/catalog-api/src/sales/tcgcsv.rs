@@ -12,6 +12,9 @@ use sqlx::postgres::{PgConnectOptions, PgPoolOptions, PgSslMode};
 use sqlx::PgPool;
 
 use crate::shared::js;
+use crate::shared::table_presence::{self, Presence};
+
+use super::history_sources;
 
 /// Failures carry the Node `statusCode` (503 = unconfigured).
 pub enum TcgError {
@@ -49,6 +52,38 @@ fn pool(history: bool) -> Option<PgPool> {
         )
     })
     .clone()
+}
+
+/// The `tcgplayerConditions` leg's own pool, built the same lazy way as `pool` and
+/// from the same `TCGCSV_DATABASE_URL` and `TCGCSV_DATABASE_SSL` (no variable of
+/// its own: a database that is not configured is not configured for either leg).
+/// The history pool holds one connection, so the two TCGplayer legs of one request
+/// would queue on it, and a slow condition statement could cost the `tcgplayer` leg
+/// its 5 s acquire — a line missing for the price of a sibling's query.
+fn condition_pool() -> Option<PgPool> {
+    static CONDITIONS: OnceLock<Option<PgPool>> = OnceLock::new();
+    CONDITIONS
+        .get_or_init(|| {
+            let url = std::env::var("TCGCSV_DATABASE_URL")
+                .ok()
+                .filter(|v| !v.trim().is_empty())?;
+            let mut options = PgConnectOptions::from_str(&url).ok()?;
+            options = if std::env::var("TCGCSV_DATABASE_SSL").as_deref() == Ok("0") {
+                options.ssl_mode(PgSslMode::Disable)
+            } else {
+                options.ssl_mode(PgSslMode::VerifyFull)
+            };
+            options = options
+                .options([("statement_timeout", "5000")])
+                .application_name("pokoin-tcgcsv-conditions");
+            Some(
+                PgPoolOptions::new()
+                    .max_connections(1)
+                    .acquire_timeout(Duration::from_secs(5))
+                    .connect_lazy_with(options),
+            )
+        })
+        .clone()
 }
 
 /// The products and categories the card maps to, defaults included.
@@ -388,6 +423,375 @@ pub async fn read_tcgplayer_graph_history(
         None => view_observations(&pool, &products, &categories, from, to).await?,
     };
     Ok(history_payload(game, card_id, from, to, observations))
+}
+
+/// Why the `tcgplayerConditions` read did not answer, as the `status` of its
+/// block. Every case is a leg that says what it could not do and draws no line:
+/// an answer of `ok` with no days would read as a source that has none, which is
+/// a different fact and one the desk cannot tell apart from a table that is not
+/// there, a database that is down or a chip nobody collects.
+pub enum TcgConditionFailure {
+    /// No `pkCondition` on the request: the visitor holds no grade chip, so the leg
+    /// was never asked and read nothing.
+    NotAsked,
+    /// A game whose printings TCGplayer's condition series is not collected for.
+    UnsupportedGame,
+    /// A `cmLanguage` chip the table names no language of.
+    UnsupportedLanguage,
+    /// A `cmCondition` chip it names no grade of. `cm_offer_facet` 400s those
+    /// before this leg runs, so the status is the mapping's own guard.
+    UnsupportedCondition,
+    /// `TCGCSV_DATABASE_URL` unset or empty: the caller refines it, as the
+    /// `tcgplayer` leg does, between `unconfigured` and an unreachable database.
+    Unconfigured,
+    /// The card maps to no TCGplayer product, so no series of any condition.
+    NoProduct,
+    /// The probe says the database has no `tcg_condition_daily`.
+    MissingTable,
+    /// The probe itself failed, which says nothing about the table.
+    ProbeFailed,
+    /// A statement of the leg failed.
+    Db(sqlx::Error),
+}
+
+impl TcgConditionFailure {
+    /// The `status` the block carries. A table that is not migrated yet, a card
+    /// with no product, a facet nobody collects and a chip nobody picked have no
+    /// data to plot; only a database that could not be asked is an outage, and only
+    /// an outage keeps the answer out of the cache.
+    pub fn status(&self) -> &'static str {
+        match self {
+            TcgConditionFailure::NotAsked => "not_asked",
+            TcgConditionFailure::UnsupportedGame => "unsupported_game",
+            TcgConditionFailure::UnsupportedLanguage => "unsupported_language",
+            TcgConditionFailure::UnsupportedCondition => "unsupported_condition",
+            TcgConditionFailure::Unconfigured => "unconfigured",
+            TcgConditionFailure::NoProduct | TcgConditionFailure::MissingTable => "empty",
+            TcgConditionFailure::ProbeFailed | TcgConditionFailure::Db(_) => "unavailable",
+        }
+    }
+}
+
+/// The five values of `TCG_CONDITION_HISTORY_SQL`, in its `$1..$5` order: the
+/// products it is watched under, the condition name, the language column —
+/// `NullText` for the desk's "any language", which the statement's
+/// `($3::text is null or …)` then leaves unfiltered — and the two day bounds. Pure,
+/// because the order is the only thing that ties a value to a placeholder: a swap of
+/// two same-typed binds is invisible in the answer and visible only here.
+fn condition_binds(
+    products: &[i64],
+    condition: &str,
+    language: Option<&str>,
+    from: &str,
+    to: &str,
+) -> Vec<Bind> {
+    vec![
+        Bind::BigIntArray(products.to_vec()),
+        Bind::Text(condition.to_owned()),
+        match language {
+            Some(language) => Bind::Text(language.to_owned()),
+            None => Bind::NullText,
+        },
+        Bind::Text(from.to_owned()),
+        Bind::Text(to.to_owned()),
+    ]
+}
+
+/// The condition days of the mapped products: one grade, the language the chip
+/// names or `None` for the desk's "any language", the asked range. The rows come
+/// back in the statement's order, which is the group order the leg's series choice
+/// folds.
+async fn condition_rows(
+    pool: &PgPool,
+    products: &[i64],
+    condition: &str,
+    language: Option<&str>,
+    from: &str,
+    to: &str,
+) -> Result<Vec<Value>, sqlx::Error> {
+    pg::pool_rows(
+        pool,
+        history_sources::TCG_CONDITION_HISTORY_SQL,
+        &condition_binds(products, condition, language, from, to),
+    )
+    .await
+}
+
+/// Whether the visitor picked a grade for the `tcgplayerConditions` leg, which is
+/// the only thing that says so: the web always sends `cmCondition` — it defaults to
+/// NM — so that chip cannot tell an asked grade from the desk's "Any condition",
+/// while the desk says `pkCondition` only while a grade is held. An unsaid, empty or
+/// blank chip is a released one.
+fn condition_asked(pk_condition: Option<&str>) -> bool {
+    pk_condition.is_some_and(|word| !word.trim().is_empty())
+}
+
+/// The rows of the `tcgplayerConditions` leg of a card: the same TCGplayer
+/// products the `tcgplayer` leg reads, in the grade and language the desk's
+/// `cmCondition`/`cmLanguage` chips name, over the asked range. Nothing is read
+/// before the leg knows it can answer: a chip nobody picked, a game that is not
+/// Pokémon, a chip it has no name for, no condition pool, a card that maps to no
+/// product and a database without `tcg_condition_daily` are each an error the caller
+/// turns into the block's status, and none of them reaches Postgres (PH-02).
+///
+/// `pk_condition` is the desk's raw `pkCondition`, and it is a gate only: the grade
+/// plotted is `cm_condition`, which is what the line's price is read for.
+///
+/// The rows alone, not the block: the PKN of a day needs the rates, which the
+/// handler reads in the same join, so it builds the block once both are there —
+/// exactly how the `tcgplayer` block is built.
+pub async fn read_tcgplayer_conditions(
+    game: &str,
+    card_id: &str,
+    pk_condition: Option<&str>,
+    cm_condition: &str,
+    cm_language: &str,
+    from: &str,
+    to: &str,
+) -> Result<Vec<Value>, TcgConditionFailure> {
+    if !condition_asked(pk_condition) {
+        return Err(TcgConditionFailure::NotAsked);
+    }
+    if game != "pokemon" {
+        return Err(TcgConditionFailure::UnsupportedGame);
+    }
+    let Some(language) = history_sources::tcg_condition_language(cm_language) else {
+        return Err(TcgConditionFailure::UnsupportedLanguage);
+    };
+    let Some(condition) = history_sources::tcg_condition_of(cm_condition) else {
+        return Err(TcgConditionFailure::UnsupportedCondition);
+    };
+    let Some(pool) = condition_pool() else {
+        return Err(TcgConditionFailure::Unconfigured);
+    };
+    let (products, _) = mapped_products_categories(&pool, game, card_id)
+        .await
+        .map_err(|error| match error {
+            // The pool was reached, so the mapping failed in the database; the
+            // other arm cannot happen and is named rather than assumed.
+            TcgError::Db(error) => TcgConditionFailure::Db(error),
+            TcgError::Unconfigured => TcgConditionFailure::Unconfigured,
+        })?;
+    if products.is_empty() {
+        return Err(TcgConditionFailure::NoProduct);
+    }
+    let table = history_sources::TCG_CONDITION_TABLE;
+    match table_presence::presence(&pool, table).await {
+        Presence::Present => {}
+        Presence::Missing => return Err(TcgConditionFailure::MissingTable),
+        Presence::ProbeFailed => return Err(TcgConditionFailure::ProbeFailed),
+    }
+    condition_rows(&pool, &products, condition, language.column(), from, to)
+        .await
+        .map_err(|error| {
+            history_sources::warn_query(table, &error);
+            TcgConditionFailure::Db(error)
+        })
+}
+
+#[cfg(test)]
+mod condition_tests {
+    use super::*;
+
+    /// The leg's statement, every value of its facet bound: a literal product id,
+    /// condition, language or day would be a query shaped by the request.
+    #[test]
+    fn the_condition_statement_binds_its_facet() {
+        let sql = history_sources::TCG_CONDITION_HISTORY_SQL;
+        // Five parameters, six `$`: the language is bound twice, once to test for
+        // null and once to compare.
+        assert_eq!(sql.matches('$').count(), 6, "{sql}");
+        assert!(sql.contains("product_id = any($1)"), "{sql}");
+        assert!(sql.contains("condition = $2"), "{sql}");
+        assert!(sql.contains("($3::text is null or language = $3)"), "{sql}");
+        assert!(sql.contains("day between $4::date and $5::date"), "{sql}");
+        assert!(
+            sql.contains("order by product_id, variant, language, bucket_days, day"),
+            "{sql}"
+        );
+        assert!(sql.starts_with("select day::text as day"), "{sql}");
+        for column in [
+            "variant",
+            "language",
+            "bucket_days",
+            "market_cents",
+            "quantity_sold",
+            "transaction_count",
+            "low_sale_cents",
+            "high_sale_cents",
+            "product_id",
+        ] {
+            assert!(sql.contains(column), "{column} is not read: {sql}");
+        }
+        assert_eq!(
+            history_sources::TCG_CONDITION_TABLE,
+            "public.tcg_condition_daily"
+        );
+    }
+
+    /// A bind as the statement receives it: the array as its joined ids, a text as
+    /// itself, a null text empty. Anything else is not a bind of this statement.
+    fn bound(bind: &Bind) -> String {
+        match bind {
+            Bind::BigIntArray(values) => values
+                .iter()
+                .map(|value| value.to_string())
+                .collect::<Vec<_>>()
+                .join(","),
+            Bind::Text(text) => text.clone(),
+            Bind::NullText => String::new(),
+            other => panic!("{other:?} is not a bind of the condition statement"),
+        }
+    }
+
+    /// Which value reaches which `$n`. The statement is the only place that order is
+    /// written down, so the test asks it what each placeholder filters and the binds
+    /// what they carry, and joins the two by the number: position `n` of the array is
+    /// what `pg::pool_rows` binds to `$n`. A condition bound to `$3` or a `to` bound
+    /// to `$4` is invisible in the answer — both are plain text, and the range and the
+    /// facet only look plausible — so nothing but this would notice.
+    #[test]
+    fn the_condition_binds_answer_the_placeholders_of_their_statement() {
+        let sql = history_sources::TCG_CONDITION_HISTORY_SQL;
+        let products = [662185i64, 589965];
+        let binds = condition_binds(
+            &products,
+            "Near Mint",
+            Some("English"),
+            "2026-11-01",
+            "2026-12-01",
+        );
+        assert_eq!(binds.len(), 5);
+        for (placeholder, filter, expected) in [
+            ("$1", "product_id = any($1)", "662185,589965"),
+            ("$2", "condition = $2", "Near Mint"),
+            ("$3", "language = $3", "English"),
+            ("$4", "day between $4::date", "2026-11-01"),
+            ("$5", "and $5::date order by", "2026-12-01"),
+        ] {
+            assert!(
+                sql.contains(filter),
+                "{filter} is not of the statement: {sql}"
+            );
+            let number = placeholder
+                .strip_prefix('$')
+                .and_then(|n| n.parse::<usize>().ok())
+                .expect("a numbered placeholder");
+            assert_eq!(
+                bound(&binds[number - 1]),
+                expected,
+                "{placeholder} filters {filter}"
+            );
+        }
+        // The desk's "any language" is the null `$3`, which is what the statement's
+        // `($3::text is null or …)` reads as no filter at all.
+        let any = condition_binds(&products, "Near Mint", None, "2026-11-01", "2026-12-01");
+        assert!(matches!(any[2], Bind::NullText), "any language: {any:?}");
+    }
+
+    /// The statuses the leg can fail into, and which of them keep the response out
+    /// of the cache: only a database that could not be asked is an outage.
+    #[test]
+    fn a_condition_failure_names_its_status() {
+        for (failure, expected) in [
+            (TcgConditionFailure::NotAsked, "not_asked"),
+            (TcgConditionFailure::UnsupportedGame, "unsupported_game"),
+            (
+                TcgConditionFailure::UnsupportedLanguage,
+                "unsupported_language",
+            ),
+            (
+                TcgConditionFailure::UnsupportedCondition,
+                "unsupported_condition",
+            ),
+            (TcgConditionFailure::Unconfigured, "unconfigured"),
+            (TcgConditionFailure::NoProduct, "empty"),
+            (TcgConditionFailure::MissingTable, "empty"),
+            (TcgConditionFailure::ProbeFailed, "unavailable"),
+        ] {
+            assert_eq!(failure.status(), expected, "{expected}");
+        }
+    }
+
+    /// A game that is not Pokémon and a chip the table has no name for are each a
+    /// status, and none of them reaches the pool: the leg answers the same way with
+    /// no database to ask, which is why it needs no `TCGCSV_DATABASE_URL` here. The
+    /// third argument is the picked `pkCondition` these asks all carry: without one
+    /// the leg would answer `not_asked` before it looked at the facet.
+    #[tokio::test]
+    async fn the_leg_refuses_a_facet_it_cannot_plot() {
+        for ((game, condition, language), expected) in [
+            (("magic", "NM", "EN"), "unsupported_game"),
+            (("pokemon", "NM", "DE"), "unsupported_language"),
+            (("pokemon", "Mint", "EN"), "unsupported_condition"),
+        ] {
+            let rows = read_tcgplayer_conditions(
+                game,
+                "662185",
+                Some("NM"),
+                condition,
+                language,
+                "2026-11-01",
+                "2026-12-01",
+            )
+            .await;
+            let failure = rows.expect_err("a facet the leg cannot answer is a status");
+            assert_eq!(failure.status(), expected, "{game}/{condition}/{language}");
+        }
+    }
+
+    /// The pick the leg waits for: `cmCondition` is on every web request (it
+    /// defaults to NM), so it is `pkCondition` — which the desk sends only while a
+    /// grade is held — that says whether the leg was asked at all. A released chip
+    /// is empty or blank, the same reading `pokoin_facet` gives the same parameter.
+    #[test]
+    fn only_a_picked_chip_asks_the_condition_leg() {
+        for (pk_condition, asked) in [
+            (None, false),
+            (Some(""), false),
+            (Some(" "), false),
+            (Some("\t "), false),
+            (Some("NM"), true),
+            (Some("Poor"), true),
+            (Some(" NM "), true),
+        ] {
+            assert_eq!(
+                condition_asked(pk_condition),
+                asked,
+                "pkCondition {pk_condition:?}"
+            );
+        }
+    }
+
+    /// An unpicked chip is answered before the facet is looked at and before any
+    /// pool is built, so the leg runs no statement of any kind for it — the game,
+    /// the grade and the language it is handed cannot matter.
+    #[tokio::test]
+    async fn the_leg_reads_nothing_before_a_chip_is_picked() {
+        for (game, condition, language) in [
+            ("pokemon", "NM", "EN"),
+            ("magic", "NM", "EN"),
+            ("pokemon", "NM", "DE"),
+            ("pokemon", "Mint", "EN"),
+        ] {
+            let rows = read_tcgplayer_conditions(
+                game,
+                "662185",
+                None,
+                condition,
+                language,
+                "2026-11-01",
+                "2026-12-01",
+            )
+            .await;
+            let failure = rows.expect_err("a chip nobody picked reads nothing");
+            assert_eq!(
+                failure.status(),
+                "not_asked",
+                "{game}/{condition}/{language}"
+            );
+        }
+    }
 }
 
 #[cfg(test)]

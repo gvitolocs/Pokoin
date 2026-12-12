@@ -907,7 +907,7 @@ pub async fn card_price_history(State(state): State<RouteState>, method: Method,
         finish: if reverse { "Y" } else { "N" },
         first_edition: "N",
     };
-    let (cardtrader, tcg, cardmarket, cardmarket_offers, pokoin, rates) = tokio::join!(
+    let (cardtrader, tcg, cardmarket, cardmarket_offers, pokoin, conditions, rates) = tokio::join!(
         cardtrader_history(&pool, ct.as_deref(), &from, &to),
         tcg_history(graph, &game_id, &card_id, &from, &to),
         history_sources::cardmarket_history(&pool, &game_id, ct.as_deref(), &from, &to),
@@ -920,6 +920,18 @@ pub async fn card_price_history(State(state): State<RouteState>, method: Method,
             offers_printing,
         ),
         history_sources::pokoin_history(&pool, &card_id, &selection, &from, &to),
+        // The leg's third argument is the desk's grade pick, said only when there is
+        // one: it is what the leg waits for before it reads anything, while
+        // `cm_condition` stays the grade the line is plotted for.
+        tcgcsv::read_tcgplayer_conditions(
+            &game_id,
+            &card_id,
+            q.search_param("pkCondition"),
+            &cm_condition,
+            &cm_language,
+            &from,
+            &to,
+        ),
         history_sources::read_fx_rates(fx_pool, &to),
     );
     let tcgplayer = match &tcg {
@@ -927,18 +939,37 @@ pub async fn card_price_history(State(state): State<RouteState>, method: Method,
         Err(TcgError::Unconfigured) => tcgplayer_source(&[], &rates, Some(unconfigured_status())),
         Err(TcgError::Db(_)) => tcgplayer_source(&[], &rates, Some("unavailable")),
     };
+    // The condition leg is the same distinction the `tcgplayer` one makes: a pool
+    // that was never configured says so, a facet the table cannot plot says which
+    // and a grade chip nobody picked says `not_asked`. Its rows are read only when
+    // the leg reached the table, so an `ok` block always comes with a printing it
+    // actually chose.
+    let conditions_status = conditions.as_ref().err().map(|failure| match failure {
+        tcgcsv::TcgConditionFailure::Unconfigured => unconfigured_status(),
+        failure => failure.status(),
+    });
+    let tcgplayer_conditions = history_sources::tcgplayer_conditions_source(
+        conditions.as_deref().unwrap_or(&[]),
+        conditions_status,
+        &cm_condition,
+        &cm_language,
+        reverse,
+        &to,
+        &rates,
+    );
     let blocks = [
         &cardtrader,
         &tcgplayer,
         &cardmarket,
         &cardmarket_offers,
+        &tcgplayer_conditions,
         &pokoin,
     ];
     let degraded = blocks.iter().copied().any(status_failed);
     let body = json!({
         "game": game_id, "cardId": js::js_string(&card["card_id"]), "ctId": ct, "from": from, "to": to,
         "printing": { "name": card["name"], "setName": card["expansion_name"], "number": card["card_number"] },
-        "cardtrader": cardtrader, "tcgplayer": tcgplayer, "cardmarket": cardmarket, "cardmarketOffers": cardmarket_offers, "pokoin": pokoin, "fx": history_sources::fx_json(&rates),
+        "cardtrader": cardtrader, "tcgplayer": tcgplayer, "cardmarket": cardmarket, "cardmarketOffers": cardmarket_offers, "tcgplayerConditions": tcgplayer_conditions, "pokoin": pokoin, "fx": history_sources::fx_json(&rates),
     });
     // `fields=graph` answers the same blocks thinned to what the desk graph draws
     // (PH-06); without it the response is the full one above.
@@ -1236,5 +1267,43 @@ mod tests {
             serde_json::to_string(&tcgplayer_source(&[view], &rates, None)).expect("json"),
             "null subtype parity"
         );
+    }
+}
+
+#[cfg(test)]
+mod condition_tests {
+    use super::*;
+
+    /// Which `tcgplayerConditions` status makes the whole answer undeployable to the
+    /// cache: a facet the table cannot plot, a grade chip nobody picked, a card with
+    /// no product and a table that is not migrated yet are facts about the data, and
+    /// only a database that could not be asked is an outage the next request may not
+    /// repeat.
+    #[test]
+    fn only_an_unreachable_condition_source_degrades_the_answer() {
+        let rates = history_sources::FxRates::default();
+        for (status, failed) in [
+            ("ok", false),
+            ("not_asked", false),
+            ("no_condition_data", false),
+            ("empty", false),
+            ("unsupported_game", false),
+            ("unsupported_language", false),
+            ("unsupported_condition", false),
+            ("unavailable", true),
+            ("unconfigured", true),
+        ] {
+            let block = history_sources::tcgplayer_conditions_source(
+                &[],
+                Some(status),
+                "NM",
+                "EN",
+                false,
+                "2026-11-30",
+                &rates,
+            );
+            assert_eq!(block["status"], json!(status), "{status}");
+            assert_eq!(status_failed(&block), failed, "{status}");
+        }
     }
 }
