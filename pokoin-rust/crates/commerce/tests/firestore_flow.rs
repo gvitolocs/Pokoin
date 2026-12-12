@@ -5477,8 +5477,8 @@ async fn a_paid_webhook_still_consumes_the_discount_held_before_the_pause() {
 
 #[tokio::test]
 async fn the_seller_settings_answer_carries_the_pause_switches() {
-    let pause = json!({ "purchases": true, "payouts": false, "topUps": false });
-    let open = json!({ "purchases": false, "payouts": false, "topUps": false });
+    let pause = json!({ "purchases": true, "payouts": false, "topUps": false, "cardSales": false });
+    let open = json!({ "purchases": false, "payouts": false, "topUps": false, "cardSales": false });
     for (purchases, expected) in [(PknSwitch::Open, open.clone()), (PknSwitch::Paused, pause)] {
         let (app, firestore, _mock) = harness_with_store(move |config| {
             config.pkn_purchases = purchases;
@@ -5615,7 +5615,7 @@ async fn only_purchases_paused_refuses_the_orders_and_leaves_the_other_switches_
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(
         body["pknPaused"],
-        json!({ "purchases": true, "payouts": false, "topUps": false }),
+        json!({ "purchases": true, "payouts": false, "topUps": false, "cardSales": false }),
         "{body}"
     );
 }
@@ -5888,7 +5888,7 @@ async fn a_transfer_between_users_still_works_while_top_ups_are_paused() {
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(
         body["pknPaused"],
-        json!({ "purchases": false, "payouts": false, "topUps": true }),
+        json!({ "purchases": false, "payouts": false, "topUps": true, "cardSales": false }),
         "{body}"
     );
 }
@@ -6582,7 +6582,7 @@ async fn only_payouts_paused_refuses_the_withdrawal_and_leaves_the_other_switche
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(
         body["pknPaused"],
-        json!({ "purchases": false, "payouts": true, "topUps": false }),
+        json!({ "purchases": false, "payouts": true, "topUps": false, "cardSales": false }),
         "{body}"
     );
 }
@@ -6686,12 +6686,212 @@ async fn a_post_of_the_seller_settings_with_pkn_paused_in_it_changes_nothing_abo
         assert_eq!(body["error"], json!(message), "{body}");
     }
     assert_eq!(store_snapshot(&mock), before);
-    // The GET answer still says all three are paused: the switch is the config.
+    // The GET answer still says the three are paused and card sales are open: the
+    // switch is the config.
     let (status, body) = call(&app, "GET", "/api/marketplace-seller-settings", None).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(
         body["pknPaused"],
-        json!({ "purchases": true, "payouts": true, "topUps": true }),
+        json!({ "purchases": true, "payouts": true, "topUps": true, "cardSales": false }),
         "{body}"
     );
+}
+
+// ---------------------------------------------------------------------------
+// PKN card sales paused (PKN_CARD_SALES)
+// ---------------------------------------------------------------------------
+
+/// The Stripe stand-in for a card purchase of PKN: every path it receives is
+/// recorded, and it answers with a session that is paid and belongs to the
+/// harness user, so the new-session part and the return from Stripe can both
+/// be followed through the handler.
+async fn start_mock_stripe_pkn_checkout() -> (String, Arc<Mutex<Vec<String>>>) {
+    #[derive(Clone)]
+    struct MockPknStripe {
+        calls: Arc<Mutex<Vec<String>>>,
+    }
+
+    async fn mock_pkn_stripe(
+        State(mock): State<MockPknStripe>,
+        uri: axum::http::Uri,
+    ) -> Json<Value> {
+        mock.calls.lock().unwrap().push(uri.path().to_string());
+        Json(json!({
+            "id": "cs_test_card_sales",
+            "url": "https://stripe.example.test/pay",
+            "payment_status": "paid",
+            "currency": "eur",
+            "amount_total": 500,
+            "metadata": { "uid": "buyer-1", "pknAmount": "1000", "fiatCents": "500" },
+        }))
+    }
+
+    let mock = MockPknStripe {
+        calls: Arc::new(Mutex::new(Vec::new())),
+    };
+    let calls = mock.calls.clone();
+    let app = Router::new().fallback(mock_pkn_stripe).with_state(mock);
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let address = listener.local_addr().expect("addr");
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    (format!("http://{address}"), calls)
+}
+
+/// One package of the site: €5.00 for 1 000 PKN at the reference price the
+/// packages use. The price is set on the config so no other test's process env
+/// moves the amount this request is checked against.
+fn card_sale_package(config: &mut CommerceConfig, stripe_base: String) {
+    config.pkn_checkout_usdt_price = Some(0.005);
+    config.stripe_secret_key = Some("sk_test_card_sales".into());
+    config.stripe_api_base = stripe_base;
+}
+
+/// The new-session body of the buy page.
+fn new_card_sale_request() -> Value {
+    json!({
+        "pknAmount": 1_000,
+        "fiatCents": 500,
+        "lookupKey": "pkn_starter_1000_pkn_500_eur",
+    })
+}
+
+#[tokio::test]
+async fn a_paused_pkn_card_sale_refuses_a_new_checkout_session_before_any_stripe_call() {
+    let (stripe_base, stripe_calls) = start_mock_stripe_pkn_checkout().await;
+    let (app, firestore, mock) = harness_with_store(move |config| {
+        config.pkn_card_sales = PknSwitch::Paused;
+        card_sale_package(config, stripe_base);
+    })
+    .await;
+    let before = store_snapshot(&mock);
+    let (status, body) = call(
+        &app,
+        "POST",
+        "/api/create-pkn-checkout-session",
+        Some(new_card_sale_request()),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["code"], json!("pkn_card_sales_paused"), "{body}");
+    assert_eq!(
+        body["error"],
+        json!("Buying PKN is paused at the moment. Your balance is unchanged. If you've just paid, your PKN will still be added."),
+        "{body}"
+    );
+    // The stand-in records every path it receives, so an empty list is the proof
+    // that nothing reached Stripe: neither the price lookup nor the session
+    // create. Nothing was written either.
+    assert!(stripe_calls.lock().unwrap().is_empty());
+    assert_eq!(store_snapshot(&mock), before);
+    let balance = store::balance(&firestore, "buyer-1").await.unwrap();
+    assert_eq!(balance.available_pkn, 0);
+    assert_eq!(balance.locked_pkn, 0);
+    // The settings answer carries the fourth field and leaves the three others.
+    let (status, body) = call(&app, "GET", "/api/marketplace-seller-settings", None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["pknPaused"]["cardSales"], json!(true), "{body}");
+    assert_eq!(body["pknPaused"]["purchases"], json!(false), "{body}");
+    assert_eq!(body["pknPaused"]["payouts"], json!(false), "{body}");
+    assert_eq!(body["pknPaused"]["topUps"], json!(false), "{body}");
+}
+
+#[tokio::test]
+async fn a_new_pkn_checkout_session_starts_while_card_sales_are_open() {
+    let (stripe_base, stripe_calls) = start_mock_stripe_pkn_checkout().await;
+    let (app, firestore, mock) = harness_with_store(move |config| {
+        config.pkn_card_sales = PknSwitch::Open;
+        card_sale_package(config, stripe_base);
+    })
+    .await;
+    let before = store_snapshot(&mock);
+    let (status, body) = call(
+        &app,
+        "POST",
+        "/api/create-pkn-checkout-session",
+        Some(new_card_sale_request()),
+    )
+    .await;
+    // Not refused: the page gets its checkout URL back and Stripe was asked.
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        body["url"],
+        json!("https://stripe.example.test/pay"),
+        "{body}"
+    );
+    assert!(
+        stripe_calls
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|path| path == "/v1/checkout/sessions"),
+        "{stripe_calls:?}"
+    );
+    // A started checkout writes nothing of its own.
+    assert_eq!(store_snapshot(&mock), before);
+    let balance = store::balance(&firestore, "buyer-1").await.unwrap();
+    assert_eq!(balance.available_pkn, 0);
+}
+
+#[tokio::test]
+async fn the_return_from_stripe_credits_while_card_sales_are_paused() {
+    let (stripe_base, stripe_calls) = start_mock_stripe_pkn_checkout().await;
+    let (app, firestore, _mock) = harness_with_store(move |config| {
+        config.pkn_card_sales = PknSwitch::Paused;
+        card_sale_package(config, stripe_base);
+    })
+    .await;
+    // The buyer is back from Stripe with the session they paid: that part of the
+    // route answers as it did before the pause and credits the PKN.
+    let (status, body) = call(
+        &app,
+        "POST",
+        "/api/create-pkn-checkout-session",
+        Some(json!({ "checkoutSessionId": "cs_test_card_sales" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["ok"], json!(true), "{body}");
+    assert_eq!(body["credited"], json!(true), "{body}");
+    assert_eq!(body["amountPkn"], json!(1_000), "{body}");
+    assert_eq!(available_pkn(&firestore, "buyer-1").await, 1_000);
+    // The session was read from Stripe, which is what the return part does.
+    assert_eq!(stripe_calls.lock().unwrap().len(), 1);
+    assert_eq!(
+        stripe_calls.lock().unwrap()[0],
+        "/v1/checkout/sessions/cs_test_card_sales"
+    );
+}
+
+#[tokio::test]
+async fn a_paid_pkn_card_session_is_credited_under_a_paused_card_sale_setting() {
+    use pokoin_commerce::handlers::stripe::handle_completed_checkout;
+    let (state, firestore, _mock) = state_harness_with_store(|config| {
+        config.pkn_card_sales = PknSwitch::Paused;
+    })
+    .await;
+    let session = json!({
+        "id": "cs_test_card_sales_credit",
+        "payment_status": "paid",
+        "currency": "eur",
+        "amount_total": 500,
+        "metadata": { "uid": "topup-buyer", "pknAmount": "1000", "fiatCents": "500" },
+    });
+    let result = handle_completed_checkout(&state, &session).await.unwrap();
+    assert_eq!(result["credited"], json!(true), "{result}");
+    assert_eq!(available_pkn(&firestore, "topup-buyer").await, 1_000);
+}
+
+#[tokio::test]
+async fn the_stripe_report_credits_a_paid_pkn_card_session_while_card_sales_are_paused() {
+    use pokoin_commerce::handlers::stripe::process_verified_event;
+    let (state, firestore, _mock) = state_harness_with_store(|config| {
+        config.pkn_card_sales = PknSwitch::Paused;
+    })
+    .await;
+    let event = pkn_top_up_event("evt_card_paid", "checkout.session.completed", Some("paid"));
+    let response = process_verified_event(&state, &event).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(available_pkn(&firestore, "topup-buyer").await, 1_000);
 }

@@ -225,14 +225,14 @@ sync_secret() {
   apply_secret
 }
 
-# Name-only lines comparing the three PKN settings the manifests pin with the
+# Name-only lines comparing the four PKN settings the manifests pin with the
 # settings file. A value is never printed: only names and fixed wording.
 pkn_setting_notices() {
   local manifest="$1"
   ( env_rows || true ) | python3 -c '
 import re, sys
 
-names = ("PKN_PURCHASES", "PKN_PAYOUTS", "PKN_TOP_UPS")
+names = ("PKN_PURCHASES", "PKN_PAYOUTS", "PKN_TOP_UPS", "PKN_CARD_SALES")
 try:
     text = open(sys.argv[1], encoding="utf-8").read()
 except (OSError, UnicodeDecodeError):
@@ -289,7 +289,7 @@ skip = {
     "POKOIN_CDN_FALLBACK_ORIGIN", "POKOIN_SEO_DIR", "CT_DEALS_ROOT", "POKOIN_LISTING_SYNC_WORKER",
     # Pinned by the manifests: infra/k3s/pokoin-overflow.yaml,
     # infra/k3s/pokoin-listing-sync.yaml.
-    "PKN_PURCHASES", "PKN_PAYOUTS", "PKN_TOP_UPS",
+    "PKN_PURCHASES", "PKN_PAYOUTS", "PKN_TOP_UPS", "PKN_CARD_SALES",
     # POKOIN_API_SERVICE_NAME stays: pods are the same public API as the Pi
     # (pokoin-oracle-api), which keeps e.g. the non-Pokemon game ingest guard on.
     "POKOIN_RUST_RELEASE", "MEILI_HOST",
@@ -409,7 +409,7 @@ print(digest)
 print(json.dumps({"apiVersion": "v1", "kind": "List",
                   "items": [secret("pokoin-api-env", api), secret("pokoin-jobs-env", jobs)]}))
 ' "$WRITER_NET_IP" "$TCGCSV_NET_IP" "$HERMES_BRIDGE_IP:$HERMES_PORT" "$PG_ROLES_DIR")" || die "env secret not built ($ENV_SOURCE)"
-  # The three PKN settings the manifests pin: the secret holds none of them, and a
+  # The four PKN settings the manifests pin: the secret holds none of them, and a
   # difference between the settings file and the manifest is said by name only.
   local notices notice
   notices="$(pkn_setting_notices "$MANIFEST")" || notices=""
