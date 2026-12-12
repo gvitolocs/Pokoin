@@ -57,7 +57,7 @@ pub const MISSING_TITLES: [&str; 2] = ["page not found", "404"];
 /// The document codes that mean TCGplayer refused this visit rather than failing it.
 pub const REFUSAL_CODES: [u16; 3] = [403, 429, 503];
 
-/// How long one page gets for each of its three waits (item 8).
+/// How long one page gets for each of its three waits.
 pub struct Limits {
     /// The document itself.
     pub load: Duration,
@@ -107,7 +107,7 @@ impl Status {
         }
     }
 
-    /// Item 10: only these two stop the walk at once.
+    /// Only these two stop the walk at once.
     pub fn halts(self) -> bool {
         matches!(self, Status::Refused | Status::CheckPage)
     }
@@ -138,7 +138,7 @@ pub struct Desk<'a> {
     pub stop: &'a AtomicBool,
 }
 
-/// Where the walk puts the day's lines (item 9).
+/// Where the walk puts the day's lines.
 pub struct RawWriter {
     pub dir: PathBuf,
 }
@@ -148,7 +148,7 @@ impl RawWriter {
         RawWriter { dir }
     }
 
-    /// Item 9: `<raw-dir>/<UTC date of observedAt>.jsonl`, one `write` per line so
+    /// The file is `<raw-dir>/<UTC date of observedAt>.jsonl`, one `write` per line so
     /// a reader never sees half of one.
     pub fn append(&self, line: &str, at: Time) -> anyhow::Result<()> {
         use std::io::Write;
@@ -163,7 +163,7 @@ impl RawWriter {
     }
 }
 
-/// Item 9: the line itself. `history` is the parsed body, and only ever present
+/// The line itself. `history` is the parsed body, and only ever present
 /// on an `ok` line: a page that did not answer has nothing to record.
 pub fn raw_line(
     product: &Product,
@@ -187,7 +187,7 @@ pub fn raw_line(
     .to_string()
 }
 
-/// Item 8: what the document already says. The status of the document outranks
+/// What the document already says. The status of the document outranks
 /// the title, because a 403 with a friendly title is still a refusal.
 pub fn classify(title: &str, document: Option<u16>) -> Option<Status> {
     if let Some(code) = document {
@@ -226,7 +226,7 @@ pub fn history_prefix(product: i64) -> String {
 
 /// Is this URL the page asking for one range of this product's history?
 ///
-/// Item 16: the range is read as the query's own pair, not searched for as text.
+/// The range is read as the query's own pair, not searched for as text.
 /// `xrange=month` is another parameter and `range=months` is another value; both used
 /// to pass for the month ask, and a year's buckets would have been written down as
 /// thirty daily ones.
@@ -237,8 +237,7 @@ pub fn is_history_url(url: &str, product: i64, range: &str) -> bool {
     parsed.as_str().starts_with(&history_prefix(product))
         && parsed
             .query_pairs()
-            .get("range")
-            .is_some_and(|given| &*given == range)
+            .any(|(key, value)| key == "range" && value == range)
 }
 
 /// The events to wait for: one range's response, oldest of the page's own asks.
@@ -253,7 +252,7 @@ pub fn history_matcher(product: i64, range: &str) -> Matcher {
     })
 }
 
-/// Item 5: the document the walk's own navigation brought back, and not the one an
+/// The document the walk's own navigation brought back, and not the one an
 /// ad frame or an embed answered beside it. A frame's `Document` response is of the
 /// same type and arrives on the same load: its 403 would halt the walk over a page
 /// that answered fine, and its 200 would hide a refusal on the page itself.
@@ -264,13 +263,13 @@ pub fn is_page_document(event: &Value, target: &LoadTarget) -> bool {
         && ids_agree(params, "loaderId", &target.loader_id)
 }
 
-/// Item 5: the document's own response, which carries the status the walk classifies.
+/// The document's own response, which carries the status the walk classifies.
 pub fn document_matcher(target: &LoadTarget) -> Matcher {
     let target = target.clone();
     Arc::new(move |event: &Value| is_page_document(event, &target))
 }
 
-/// Item 6: the events that say a request the page made is over, one way or the
+/// The events that say a request the page made is over, one way or the
 /// other, and only for the request the walk is reading. An ad's own request
 /// finished under a different id and says nothing about this one.
 pub fn settle_matcher(request_id: &str) -> Matcher {
@@ -280,7 +279,7 @@ pub fn settle_matcher(request_id: &str) -> Matcher {
     })
 }
 
-/// Item 6: is this the page saying a request of its own ended?
+/// Is this the page saying a request of its own ended?
 pub fn is_settle_event(event: &Value) -> bool {
     matches!(
         event["method"].as_str(),
@@ -288,7 +287,7 @@ pub fn is_settle_event(event: &Value) -> bool {
     )
 }
 
-/// Item 6: what the page said about its request after the response head. The
+/// What the page said about its request after the response head. The
 /// response arrives before the body is readable, so asking for it straight away
 /// can fail on a page that answered perfectly well.
 #[derive(Debug, PartialEq, Eq)]
@@ -301,7 +300,7 @@ pub enum Settled {
     Silent,
 }
 
-/// Item 6: the answer out of what the page reported, oldest first because that is
+/// The answer out of what the page reported, oldest first because that is
 /// the order the page said them in.
 pub fn settled(events: &[Value]) -> Settled {
     for event in events {
@@ -327,17 +326,17 @@ fn request_id(event: &Value) -> Option<&str> {
     event["params"]["requestId"].as_str()
 }
 
-/// Item 4: the page's own range request, refused, is an answer about the browser
+/// The page's own range request, refused, is an answer about the browser
 /// and not a page the walk failed to read. It needs no body to say so.
 fn refusal(http: Option<u16>) -> bool {
     http.is_some_and(|code| REFUSAL_CODES.contains(&code))
 }
 
-/// Item 8: the answer to a range request. A 200 whose `result` is an array is
+/// The answer to a range request. A 200 whose `result` is an array is
 /// history, an empty array says the product has none, and anything else is a
 /// page the walk could not read.
 ///
-/// Item 4: a 403, 429 or 503 on the page's own request is the site refusing the
+/// A 403, 429 or 503 on the page's own request is the site refusing the
 /// visit, which is what a refusal means everywhere else in the walk. Any other
 /// code stays an error: a 500 is not the site saying no, it is the site failing.
 pub fn capture_status(
@@ -371,7 +370,7 @@ pub fn capture_status(
     }
 }
 
-/// Item 6: the Cardmarket collector's activity file. A run that asked for a page
+/// The Cardmarket collector's activity file. A run that asked for a page
 /// within the last five minutes, and has not said it stopped since, still holds
 /// the browser.
 pub fn cm_busy(doc: &Value, at: Time) -> bool {
@@ -387,7 +386,7 @@ pub fn cm_busy(doc: &Value, at: Time) -> bool {
     }
 }
 
-/// Item 6: the yield endpoint's answer. Any non-null `cmRunning` is a scan in
+/// The yield endpoint's answer. Any non-null `cmRunning` is a scan in
 /// progress, and an answer the walk cannot read is no answer at all: not running.
 pub fn healthz_running(body: &Value) -> bool {
     body.get("cmRunning").is_some_and(|value| !value.is_null())
@@ -471,7 +470,7 @@ fn probe_of(value: &Value) -> Probe {
     }
 }
 
-/// Item 3: what the walk makes of the page once the button wait is over, from what
+/// What the walk makes of the page once the button wait is over, from what
 /// the page itself reported. `None` means there is a button to press.
 ///
 /// The two ways a page has no pressable button are different answers: a section
@@ -491,19 +490,19 @@ fn probe_verdict(probe: &Probe, document: Option<u16>) -> Option<(Status, String
     None
 }
 
-/// Item 7: how far apart in time two looks at one button have to be to count as two
+/// How far apart in time two looks at one button have to be to count as two
 /// looks, and how far apart in CSS pixels they may differ.
 const STABLE_AFTER: Duration = Duration::from_millis(200);
 const STABLE_PX: f64 = 2.0;
 
-/// Item 7: did the page report this button in the same place as it did last look? A
+/// Did the page report this button in the same place as it did last look? A
 /// chart still sizing itself, a header still sliding in, gives the walk a point the
 /// button is about to leave, and pressing that point is pressing the page.
 fn same_point(previous: &Probe, current: &Probe) -> bool {
     (previous.x - current.x).abs() < STABLE_PX && (previous.y - current.y).abs() < STABLE_PX
 }
 
-/// Item 7: a button the walk saw once and never confirmed is one it may not press, so
+/// A button the walk saw once and never confirmed is one it may not press, so
 /// it is reported as a section whose button cannot be reached: `probe_verdict` turns
 /// that into a page the walk failed to read, and no click follows.
 fn unconfirmed(mut probe: Probe) -> Probe {
@@ -520,11 +519,11 @@ fn unconfirmed(mut probe: Probe) -> Probe {
 /// there and the button can be reached, the wait is over, or the page turns out
 /// to be a check page.
 ///
-/// Item 3: when the wait runs out the last probe is handed back rather than turned
+/// When the wait runs out the last probe is handed back rather than turned
 /// into an error, because `probe_verdict` is what says which of the two answers it
 /// was. Only a failed evaluate, and a stop, are errors of the walk's own.
 ///
-/// Item 7: both buttons are waited on the same way, and neither is handed back on the
+/// Both buttons are waited on the same way, and neither is handed back on the
 /// first look that found it: the walk presses a point the page reported twice in a
 /// row, at least `STABLE_AFTER` apart and less than `STABLE_PX` apart.
 async fn find_button(desk: &Desk<'_>, label: &str, timeout: Duration) -> anyhow::Result<Probe> {
@@ -606,7 +605,7 @@ async fn press(
     };
     let http = response_status(event);
     if refusal(http) {
-        // Item 4: the page's own request was refused, which the walk reads off the
+        // The page's own request was refused, which the walk reads off the
         // response without waiting for a body it will not need.
         let (status, buckets, note) = capture_status(http, None);
         return Ok(Capture {
@@ -623,7 +622,7 @@ async fn press(
             format!("the {range} response named no request"),
         ));
     };
-    // Item 6: the response head arrives before the body can be read, so the walk
+    // The response head arrives before the body can be read, so the walk
     // waits for the page to say the request is over — with what is left of the
     // capture wait, since the response itself already used part of it. The events
     // the page sent in the meantime stayed queued, so a request that finished
@@ -691,12 +690,12 @@ fn finish(
     }
 }
 
-/// Item 8: the whole visit. Returns the outcome; the raw lines were written on
+/// The whole visit. Returns the outcome; the raw lines were written on
 /// the way, one per capture and one for a page that never got that far.
 pub async fn visit(desk: &Desk<'_>, product: &Product, want_annual: bool) -> Visit {
     let started = Instant::now();
     let url = format!("{}/{}", PRODUCT_BASE, product.product_id);
-    // Item 5: the navigation says which frame and which loader it owns, and
+    // The navigation says which frame and which loader it owns, and
     // everything the walk reads off the page is limited to those. A `Page.navigate`
     // that answers with an `errorText` never got a page, and that text is the note.
     let target = match desk.cdp.navigate(&url, desk.limits.load, desk.stop).await {
@@ -745,7 +744,7 @@ pub async fn visit(desk: &Desk<'_>, product: &Product, want_annual: bool) -> Vis
         }
     };
     if let Some((status, note)) = probe_verdict(&month_probe, document) {
-        // Item 3: a section that never appeared stops the walk here, and does not
+        // A section that never appeared stops the walk here, and does not
         // cost the walk the four pages that used to follow an error.
         return closed(desk, product, started, status, document, note);
     }
@@ -762,7 +761,7 @@ pub async fn visit(desk: &Desk<'_>, product: &Product, want_annual: bool) -> Vis
             )
         }
     };
-    // Item 9: a line the raw file refused means the capture is not on disk, and a
+    // A line the raw file refused means the capture is not on disk, and a
     // capture that is not on disk has no answer. The product stays due: the month is
     // not claimed, and only a refusal keeps its status, because a lost line must not
     // hide a refusal from the guard.
@@ -794,7 +793,7 @@ pub async fn visit(desk: &Desk<'_>, product: &Product, want_annual: bool) -> Vis
             return annual_missed(desk, product, started, month.buckets, error.to_string())
         }
     };
-    // Item 3: a section that is gone by now is the same wall the walk stops on, and
+    // A section that is gone by now is the same wall the walk stops on, and
     // the month capture stands. A button that cannot be reached only costs the
     // annual sweep, which stays due for the next cycle.
     if let Some((status, note)) = probe_verdict(&annual_probe, document) {
@@ -811,7 +810,7 @@ pub async fn visit(desk: &Desk<'_>, product: &Product, want_annual: bool) -> Vis
         }
     };
     if let Err(error) = wrote(desk, product, &annual, RANGE_ANNUAL) {
-        // Item 9: weekly buckets that never reached the raw file were not recorded, so
+        // Weekly buckets that never reached the raw file were not recorded, so
         // the visit does not claim them and `annualDone` stays false: the next cycle
         // asks for the annual sweep again. The month keeps its answer, because that
         // line is on disk.
@@ -825,7 +824,7 @@ pub async fn visit(desk: &Desk<'_>, product: &Product, want_annual: bool) -> Vis
         );
     }
     if annual.status.halts() {
-        // Item 4: a refusal of the annual request stops the walk the way a refusal
+        // A refusal of the annual request stops the walk the way a refusal
         // of the month one does. The month line stands, and the annual sweep stays
         // due because nothing was captured for it.
         return finish(
@@ -848,7 +847,7 @@ pub async fn visit(desk: &Desk<'_>, product: &Product, want_annual: bool) -> Vis
     )
 }
 
-/// Item 8: a failed annual capture does not undo the month. The product stays
+/// A failed annual capture does not undo the month. The product stays
 /// due for its annual sweep on the next cycle, and the month is already recorded.
 fn annual_missed(
     desk: &Desk<'_>,
@@ -879,7 +878,7 @@ fn annual_missed(
     finish(Status::Ok, month, None, started, Some(note))
 }
 
-/// A page that never reached a capture still gets its one line (item 9).
+/// A page that never reached a capture still gets its one line.
 fn closed(
     desk: &Desk<'_>,
     product: &Product,
@@ -901,7 +900,7 @@ fn closed(
     finish(status, None, None, started, Some(note))
 }
 
-/// Item 9: what a capture whose line the raw file refused is worth. A refusal or a
+/// What a capture whose line the raw file refused is worth. A refusal or a
 /// check page is an answer about the browser and stands on its own — losing a line must
 /// not hide a refusal from the guard. Anything else becomes what the walk cannot prove:
 /// a page it failed to read, so the queue does not believe it was answered.
@@ -913,7 +912,7 @@ fn unfounded(capture: Status, kept: Status) -> Status {
     }
 }
 
-/// Item 9: one line per capture. A line is never written for a capture that did not
+/// One line per capture. A line is never written for a capture that did not
 /// happen, and a write that failed is handed back to the visit rather than only said
 /// out loud: the capture then has nothing on disk, and no line is an answer the queue
 /// may believe.
@@ -1056,7 +1055,7 @@ mod tests {
             capture_status(Some(503), None),
             (Status::Refused, None, Some("http 503".to_string()))
         );
-        // Item 4: a refusal of the page's own request is what a refusal means
+        // A refusal of the page's own request is what a refusal means
         // everywhere else in the walk, and it stops the walk. Anything else is the
         // site failing, which is a page the walk could not read.
         assert!(refusal(Some(403)) && refusal(Some(429)) && refusal(Some(503)));
@@ -1096,7 +1095,7 @@ mod tests {
             662185,
             RANGE_ANNUAL
         ));
-        // Item 16: `range` has to be the query's own pair and its own value, so a
+        // The parameter named `range` has to be the query's own pair and its own value, so a
         // parameter that merely ends with the word, or a value that begins with it,
         // cannot have a year's buckets written down as thirty days.
         assert!(!is_history_url(
@@ -1135,7 +1134,7 @@ mod tests {
 
     #[test]
     fn a_document_response_is_the_pages_own_and_not_a_frames() {
-        // Item 5: the walk navigated under loader L1. A frame on the page answers
+        // The walk navigated under loader L1. A frame on the page answers
         // with a `Document` of its own under another loader, and reading it as the
         // page's status is wrong in both directions.
         let page = LoadTarget {
@@ -1192,7 +1191,7 @@ mod tests {
 
     #[test]
     fn a_request_is_read_only_once_the_page_says_it_is_over() {
-        // Item 6: the response head and the end of a request are two events, and the
+        // The response head and the end of a request are two events, and the
         // walk asks for the body only after the second one, for its own request.
         let done = settle_event(FINISHED, "R1", None);
         let gone = settle_event(FAILED, "R1", Some("net::ERR_TIMED_OUT"));
@@ -1238,7 +1237,7 @@ mod tests {
 
     #[test]
     fn a_lost_raw_line_keeps_a_refusal_and_forgets_the_rest() {
-        // Item 9: the raw file refusing a line says nothing about the site, so the
+        // The raw file refusing a line says nothing about the site, so the
         // answer a refusal carries stands and an answer the walk can no longer prove
         // does not.
         assert_eq!(unfounded(Status::Refused, Status::Error), Status::Refused);
@@ -1333,7 +1332,7 @@ mod tests {
             .expect("the first line of the day");
         desk.append(r#"{"productId":662186,"range":"annual"}"#, noon)
             .expect("the second line of the day");
-        // Item 16: one file per UTC day, and a reader of it sees whole lines only —
+        // One file per UTC day, and a reader of it sees whole lines only —
         // two appends are two lines, the first still there under the second, and no
         // half of a json object that `load` would have to throw away.
         assert_eq!(
@@ -1397,7 +1396,7 @@ mod tests {
         assert!(script.contains("\"Market Price History\""));
         assert!(script.contains("\"1M\""));
         assert!(script.contains("scrollIntoView"));
-        // Item 7: the scroll lands at once, so the box the page reports is the box
+        // The scroll lands at once, so the box the page reports is the box
         // the button is in when the click arrives, and a button something else is
         // painted over is not found at all.
         assert!(script.contains("behavior: 'instant'"));
@@ -1431,7 +1430,7 @@ mod tests {
 
     #[test]
     fn a_button_is_pressed_where_the_page_reported_it_twice() {
-        // Item 7: two looks, `STABLE_AFTER` apart, agreeing to within `STABLE_PX`, are
+        // Two looks, `STABLE_AFTER` apart, agreeing to within `STABLE_PX`, are
         // what a press needs — a page that is still moving reports a point its button
         // is about to leave.
         let here = probe_at(120.0, 340.0);
@@ -1473,7 +1472,7 @@ mod tests {
 
     #[test]
     fn a_page_without_the_section_is_a_check_page_and_not_a_failed_read() {
-        // Item 3: the two ways a page has no pressable button are two answers, and
+        // The two ways a page has no pressable button are two answers, and
         // only one of them stops the walk.
         assert_eq!(
             probe_verdict(&probe("Charizard", true, true, ""), Some(200)),

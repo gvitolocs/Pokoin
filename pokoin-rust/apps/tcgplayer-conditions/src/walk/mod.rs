@@ -49,7 +49,7 @@ const EXIT_HALT: u8 = 3;
 /// No browser answering, or no tab to drive.
 const EXIT_BROWSER: u8 = 4;
 
-/// Item 1: the defaults, and the limits the walk refuses to cross. The pace is a
+/// The defaults, and the limits the walk refuses to cross. The pace is a
 /// promise about traffic, so a wrong number is clamped rather than obeyed.
 const DEFAULT_GAP_S: i64 = 30;
 const MIN_GAP_S: i64 = 10;
@@ -60,17 +60,17 @@ const DEFAULT_RECHECK_MIN: i64 = 30;
 const MIN_RECHECK_MIN: i64 = 10;
 const DEFAULT_HALT_MAX_HOURS: i64 = 6;
 
-/// Item 4: how long to sit when nothing is due, and how often to look again.
+/// How long to sit when nothing is due, and how often to look again.
 const IDLE: Duration = Duration::from_secs(60);
 
-/// Item 6: how often the browser-sharing checks are asked again.
+/// How often the browser-sharing checks are asked again.
 const SHARE: Duration = Duration::from_secs(30);
 
-/// Item 12: no wait here is longer than this, so a signal ends the walk in about
+/// No wait here is longer than this, so a signal ends the walk in about
 /// a second instead of at the end of a long sleep.
 const CHUNK: Duration = Duration::from_secs(1);
 
-/// Item 1: everything the walk was told.
+/// Everything the walk was told.
 #[derive(Debug)]
 pub struct Config {
     list: PathBuf,
@@ -89,7 +89,7 @@ pub struct Config {
 }
 
 impl Config {
-    /// Item 1. Every flag also comes from its environment variable, and the flag
+    /// Every flag also comes from its environment variable, and the flag
     /// wins where both are there.
     fn parse(args: Vec<String>, env: &dyn Fn(&str) -> Option<String>) -> Result<Config, String> {
         let mut flags = Flags { args, env };
@@ -235,7 +235,7 @@ impl Flags<'_> {
     }
 }
 
-/// Item 7 and the whole run: preflight the browser, keep one tab of our own, walk.
+/// Preflight the browser, keep one tab of our own, walk.
 pub async fn main(args: Vec<String>) -> ExitCode {
     let config = match Config::parse(args, &|key| std::env::var(key).ok()) {
         Ok(config) => config,
@@ -295,7 +295,7 @@ pub async fn main(args: Vec<String>) -> ExitCode {
     code
 }
 
-/// Item 14: what the walk knows, from the files alone, as json on stdout. The
+/// What the walk knows, from the files alone, as json on stdout. The
 /// browser is not touched: this is a question about state, not about TCGplayer.
 fn status(config: &Config) -> ExitCode {
     let (value, reason) = status_answer(config, Utc::now());
@@ -403,13 +403,13 @@ fn holder(path: &Path) -> Option<u64> {
 /// The browser is not ours right now, and whether we have said so already.
 #[derive(Default)]
 struct Share {
-    /// The waiting line is printed once per wait, not once per look (item 6).
+    /// The waiting line is printed once per wait, not once per look.
     waiting: bool,
-    /// A yield endpoint that never answers is said once per run (item 6).
+    /// A yield endpoint that never answers is said once per run.
     yield_broken: bool,
 }
 
-/// Items 4, 5, 6, 10, 11, 12 and 13: the loop. One page at a time, and the queue
+/// The loop of a running walk: one page at a time, and the queue
 /// and the guard written again after every single one of them.
 async fn walk(config: &Config, base: &str, client: &Cdp, stop: &AtomicBool) -> ExitCode {
     let queue_path = config.state_dir.join("queue.json");
@@ -439,7 +439,7 @@ async fn walk(config: &Config, base: &str, client: &Cdp, stop: &AtomicBool) -> E
     let mut share = Share::default();
     let mut started: Option<Instant> = None;
     let mut errors: u64 = 0;
-    // Item 2: the first look at the halt is a person having started this process.
+    // The first look at the halt is a person having started this process.
     let mut opening = true;
     guard.roll_day(now());
     loop {
@@ -450,7 +450,7 @@ async fn walk(config: &Config, base: &str, client: &Cdp, stop: &AtomicBool) -> E
         if guard.roll_day(at) && !guard.halted() {
             save(&queue_path, &queue, &guard_path, &guard);
         }
-        // Item 2: the mapping step rewrites the list, and the walk notices between pages.
+        // The mapping step rewrites the list, and the walk notices between pages.
         if let Some((fresh, mtime)) = reread(config, changed) {
             changed = mtime;
             if fresh.products.is_empty() && !list.products.is_empty() {
@@ -467,7 +467,7 @@ async fn walk(config: &Config, base: &str, client: &Cdp, stop: &AtomicBool) -> E
                 list = fresh;
             }
         }
-        // Item 2: a process started into an expired halt gets one test page before
+        // A process started into an expired halt gets one test page before
         // it exits, so the owner who fixed the browser is not answered with a
         // refusal to look. Later looks, in the same process, are the ceiling.
         let mut step = state::start_step(
@@ -479,7 +479,7 @@ async fn walk(config: &Config, base: &str, client: &Cdp, stop: &AtomicBool) -> E
         );
         opening = false;
         if config.once && step != HaltStep::Walking {
-            // Item 13: a one-page walk pokes whatever is on file instead of waiting.
+            // A one-page walk pokes whatever is on file instead of waiting.
             step = HaltStep::Test;
         }
         match step {
@@ -496,14 +496,14 @@ async fn walk(config: &Config, base: &str, client: &Cdp, stop: &AtomicBool) -> E
                 return ExitCode::from(EXIT_HALT);
             }
             HaltStep::Waiting => {
-                // Item 10: wait out the recheck interval, in steps a signal can end.
+                // Wait out the recheck interval, in steps a signal can end.
                 nap(CHUNK, stop).await;
                 continue;
             }
             HaltStep::Walking | HaltStep::Test => {}
         }
         let testing = step == HaltStep::Test;
-        // Item 5: a test page is a page, so the day's cap is the day's cap.
+        // A test page is a page, so the day's cap is the day's cap.
         if guard.cap_used_up(config.daily_cap) {
             eprintln!(
                 "walk: daily cap of {} pages used: pausing until {} UTC midnight",
@@ -533,7 +533,7 @@ async fn walk(config: &Config, base: &str, client: &Cdp, stop: &AtomicBool) -> E
                 save(&queue_path, &queue, &guard_path, &guard);
                 return ExitCode::SUCCESS;
             }
-            // Item 4: nothing to open, so look again shortly.
+            // Nothing to open, so look again shortly.
             nap(IDLE, stop).await;
             continue;
         };
@@ -542,11 +542,11 @@ async fn walk(config: &Config, base: &str, client: &Cdp, stop: &AtomicBool) -> E
             save(&queue_path, &queue, &guard_path, &guard);
             return ExitCode::from(EXIT_BROWSER);
         }
-        // Item 6: whoever is using the browser finishes first, then the pace resumes.
+        // Whoever is using the browser finishes first, then the pace resumes.
         if !free(config, &mut share, stop).await {
             continue;
         }
-        // Item 5: at least --gap-s seconds between the start of two pages.
+        // At least --gap-s seconds between the start of two pages.
         if !keep_gap(config, started, &guard, stop).await {
             continue;
         }
@@ -556,13 +556,13 @@ async fn walk(config: &Config, base: &str, client: &Cdp, stop: &AtomicBool) -> E
         // The page starts here: both the pace and the guard count from this moment.
         let at = now();
         started = Some(Instant::now());
-        // Item 8: the page is counted, and the count is put on disk, before the page
+        // The page is counted, and the count is put on disk, before the page
         // is opened. A walk that died partway through a page used to leave both the
         // day's cap and the gap as if the page had never been asked for, and the
         // pages after a crash were faster and more of them than the day allowed.
         guard.take_page(at);
         if let Err(error) = state::save_guard(&guard_path, &guard) {
-            // Item 14: a day the walk cannot write down is a day it cannot pace. The
+            // A day the walk cannot write down is a day it cannot pace. The
             // page stays closed — opening it would spend the owner's traffic on a
             // count that the next restart will not see — and the unit is told.
             eprintln!("walk: guard.json was not written, so no page was opened: {error}");
@@ -595,7 +595,7 @@ async fn walk(config: &Config, base: &str, client: &Cdp, stop: &AtomicBool) -> E
             return ExitCode::SUCCESS;
         }
         if config.once {
-            // Item 13: one page, what it was, and out.
+            // One page, what it was, and out.
             match visit.note.as_deref() {
                 Some(note) => eprintln!(
                     "walk: one page: {} is {}: {}",
@@ -618,7 +618,7 @@ async fn walk(config: &Config, base: &str, client: &Cdp, stop: &AtomicBool) -> E
     }
 }
 
-/// Item 11: count the run of error pages. Item 10: stop the walk at once on a
+/// Count the run of error pages. Stop the walk at once on a
 /// refusal or a check page, and on the fifth error in a row. A page that halts
 /// the walk ends the run: from here the halt, not the count, decides what happens.
 fn outcome(
@@ -665,13 +665,13 @@ fn outcome(
     0
 }
 
-/// Item 10: only a page that answers ends a halt. An error page says nothing
+/// Only a page that answers ends a halt. An error page says nothing
 /// about whether a person has been to the browser.
 fn ends_halt(status: Status) -> bool {
     !status.halts() && status != Status::Error
 }
 
-/// Item 10: what the test page found, in the one short line that was asked for.
+/// What the test page found, in the one short line that was asked for.
 fn report_test(kind: Option<&str>, guard: &state::Guard, status: Status) {
     let phrase = if guard.halted() {
         if kind == Some(state::STATUS_REFUSED) && status == Status::Refused {
@@ -691,7 +691,7 @@ fn report_test(kind: Option<&str>, guard: &state::Guard, status: Status) {
     eprintln!("walk: {phrase}");
 }
 
-/// Item 10: the page the halt began on. The due list is the fallback, and a bare
+/// The page the halt began on. The due list is the fallback, and a bare
 /// product out of the guard is the last one, so a halt always gets its test.
 fn tested(guard: &state::Guard, list: &[Product], due: &[Product]) -> Option<Product> {
     if let Some(product_id) = guard.halt_product {
@@ -711,7 +711,7 @@ fn tested(guard: &state::Guard, list: &[Product], due: &[Product]) -> Option<Pro
     due.first().cloned()
 }
 
-/// Item 15: one plain line on stderr for every page the walk opened.
+/// One plain line on stderr for every page the walk opened.
 fn log_page(product: &Product, visit: &Visit) {
     eprintln!(
         "{} {} month={} annual={} {}s",
@@ -735,7 +735,7 @@ fn told(which: &str, reason: Option<String>) {
     }
 }
 
-/// Item 12: a signal reached the walk — say so, save, and let `main` close the tab.
+/// A signal reached the walk — say so, save, and let `main` close the tab.
 fn stopped(
     stop: &AtomicBool,
     queue_path: &Path,
@@ -751,7 +751,7 @@ fn stopped(
     true
 }
 
-/// Item 3: both files, after every page. A state file that cannot be written is
+/// Both files, after every page. A state file that cannot be written is
 /// said out loud and does not stop the walk: the raw lines are the record.
 fn save(queue_path: &Path, queue: &state::Queue, guard_path: &Path, guard: &state::Guard) {
     if let Err(error) = state::save_queue(queue_path, queue) {
@@ -762,13 +762,13 @@ fn save(queue_path: &Path, queue: &state::Queue, guard_path: &Path, guard: &stat
     }
 }
 
-/// Item 2: the list file's timestamp moved, so read it again.
+/// The list file's timestamp moved, so read it again.
 fn reread(config: &Config, changed: Time) -> Option<(state::List, Time)> {
     let (list, mtime) = state::read_list(&config.list).ok()?;
     (mtime != changed).then_some((list, mtime))
 }
 
-/// Item 5: wait until `--gap-s` has passed since the last page started. The last
+/// Wait until `--gap-s` has passed since the last page started. The last
 /// page is the one this process opened, or the one the guard remembers from
 /// before a restart. True when the gap held, false when a signal said to stop.
 async fn keep_gap(
@@ -794,7 +794,7 @@ async fn keep_gap(
     nap(left, stop).await
 }
 
-/// Item 6: give the browser back until it is free, then keep the gap before the
+/// Give the browser back until it is free, then keep the gap before the
 /// next page. False when a signal ended the wait.
 async fn free(config: &Config, share: &mut Share, stop: &AtomicBool) -> bool {
     let mut waited = false;
@@ -821,7 +821,7 @@ async fn free(config: &Config, share: &mut Share, stop: &AtomicBool) -> bool {
     nap(Duration::from_secs(config.gap_s as u64), stop).await
 }
 
-/// Item 6: is the browser someone else's? The cardmarket collector says so by its
+/// Is the browser someone else's? The cardmarket collector says so by its
 /// active file, and the sync box by `/healthz`. Anything the walk cannot read is
 /// not a reason to wait.
 async fn busy(config: &Config, share: &mut Share, stop: &AtomicBool) -> Busy {
@@ -857,7 +857,7 @@ async fn busy(config: &Config, share: &mut Share, stop: &AtomicBool) -> Busy {
     Busy::Free
 }
 
-/// Item 6: three seconds, and an answer that is not json is not a running scan.
+/// Three seconds, and an answer that is not json is not a running scan.
 async fn healthz(base: &str) -> anyhow::Result<Option<Value>> {
     let client = cdp::http_client()?;
     let response = client
@@ -894,7 +894,7 @@ fn next_day(at: Time) -> String {
     state::utc_day(state::shift(at, 86_400))
 }
 
-/// Item 12: SIGTERM and SIGINT both mean the same thing — start nothing new,
+/// SIGTERM and SIGINT both mean the same thing — start nothing new,
 /// save the state, close the tab, and be gone within a second or two.
 fn stop_on_signals() -> Arc<AtomicBool> {
     let flag = Arc::new(AtomicBool::new(false));
@@ -1295,7 +1295,7 @@ mod tests {
             began.elapsed() < Duration::from_secs(1),
             "an hour-old page is no gap either"
         );
-        // Item 16: the gap is kept rather than answered. A page that went out
+        // The gap is kept rather than answered. A page that went out
         // twenty-nine seconds ago leaves a second of the default thirty before the
         // next one — a keep_gap that returned at once fails here, and so does one
         // that sleeps the whole gap again.
@@ -1324,7 +1324,7 @@ mod tests {
         let running = AtomicBool::new(false);
         let began = Instant::now();
         assert!(nap(Duration::from_millis(20), &running).await);
-        // Item 16: the wait is the length asked for, not a token return that the
+        // The wait is the length asked for, not a token return that the
         // pace is only in the caller's head.
         assert!(
             began.elapsed() >= Duration::from_millis(15),
@@ -1394,7 +1394,7 @@ mod tests {
 
     #[test]
     fn a_status_report_survives_a_list_it_cannot_read() {
-        // Item 15: the watchlist is one of four files the report is built from, and
+        // The watchlist is one of four files the report is built from, and
         // losing one of them is said rather than answered with a failure to print:
         // the guard, the queue and the raw day are what a person is asking about.
         let dir = scratch("status");

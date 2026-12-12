@@ -31,7 +31,7 @@ const POLL: Duration = Duration::from_millis(200);
 /// Chrome's DevTools HTTP endpoints answer on these hosts only.
 pub const LOOPBACK_HOSTS: [&str; 3] = ["127.0.0.1", "localhost", "::1"];
 
-/// Item 5: the navigation the walk waits on. `Page.navigate` names the frame it
+/// The navigation the walk waits on. `Page.navigate` names the frame it
 /// took and the loader it started, and a load or a document response belonging to
 /// anything else — an ad frame, an embed — is not the page's own answer.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -51,7 +51,7 @@ impl LoadTarget {
     }
 }
 
-/// Item 5: does this event name the frame or loader the walk navigated to? An
+/// Does this event name the frame or loader the walk navigated to? An
 /// event that names none of the field at all cannot be ruled out — the documented
 /// `Page.loadEventFired` carries only a timestamp — and a target whose own id is
 /// empty says nothing about it.
@@ -127,7 +127,7 @@ pub fn ensure_loopback(url: &str) -> anyhow::Result<()> {
 
 /// The one HTTP client the walk uses: no redirects, so a debug endpoint cannot
 /// send it somewhere else. `--yield-url` is checked with it too.
-/// Item 12: and no proxy — a machine with `http_proxy` set would otherwise send the
+/// And no proxy — a machine with `http_proxy` set would otherwise send the
 /// DevTools endpoint, and the yield URL, out through that proxy on the way to a
 /// loopback port that never leaves the box.
 pub fn http_client() -> anyhow::Result<reqwest::Client> {
@@ -137,7 +137,7 @@ pub fn http_client() -> anyhow::Result<reqwest::Client> {
         .build()?)
 }
 
-/// Item 7: is a Chrome answering on this endpoint? Five seconds, no launch.
+/// Is a Chrome answering on this endpoint? Five seconds, no launch.
 pub async fn version_ok(base: &str) -> bool {
     let Ok(client) = http_client() else {
         return false;
@@ -159,7 +159,7 @@ pub struct Tab {
     pub websocket: String,
 }
 
-/// Item 7: the walk opens its own tab and never adopts one someone left open.
+/// The walk opens its own tab and never adopts one someone left open.
 pub async fn open_tab(base: &str) -> anyhow::Result<Tab> {
     let client = http_client()?;
     let response = client
@@ -295,7 +295,7 @@ impl Cdp {
             .unwrap_or(Value::Null))
     }
 
-    /// Item 5: opens the url and hands back what the navigation says it owns, so
+    /// Opens the url and hands back what the navigation says it owns, so
     /// that what the caller reads afterwards can be pinned to this page and to
     /// nothing else. A `Page.navigate` that answers with an `errorText` failed
     /// before anything loaded, and that text is the whole reason.
@@ -330,7 +330,7 @@ impl Cdp {
             })
             .map_err(|_| anyhow::anyhow!("browser connection closed"))?;
         let deadline = tokio::time::Instant::now() + load;
-        // Item 10: the stop flag is looked at on every poll of the wait, not once
+        // The stop flag is looked at on every poll of the wait, not once
         // before it. A walk that was told to stop leaves a page that is still
         // loading within a poll, not when the load timeout happens to expire.
         loop {
@@ -435,7 +435,7 @@ impl Cdp {
     }
 }
 
-/// Item 5: is this the load of the page the walk navigated to? A frame — an ad, an
+/// Is this the load of the page the walk navigated to? A frame — an ad, an
 /// embed — fires the very same events for itself, and its load used to end the
 /// walk's wait while the page was still coming, or a stale document of the main
 /// frame ended it for good.
@@ -517,7 +517,7 @@ async fn session(
                                 let _ = reply.send(Ok(value));
                             }
                         } else if value.get("method").is_some() {
-                            // Item 5: a load answers only for the navigation it
+                            // A load answers only for the navigation it
                             // belongs to. A frame's load stays queued, where no
                             // matcher asks for it, instead of ending the wait.
                             let loaded = load_waiter
@@ -612,7 +612,7 @@ mod tests {
 
     #[test]
     fn a_load_is_the_pages_own_and_not_a_frames() {
-        // Item 5: a page full of ads and embeds reports every one of these events
+        // A page full of ads and embeds reports every one of these events
         // twice over, and the walk may only end its wait on the document it asked
         // for — in either of the two shapes Chrome fires it.
         let target = LoadTarget {
@@ -696,7 +696,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_stop_ends_the_load_wait_on_the_next_poll() {
-        // Item 10: the flag used to be read once, before a wait that could then sit
+        // The flag used to be read once, before a wait that could then sit
         // out the whole load allowance on a page that never finishes. A stop costs a
         // poll, not forty-five seconds, and no test of a pure function can say so.
         let (cdp, _answered_nothing) = inert_handle();

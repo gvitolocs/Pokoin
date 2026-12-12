@@ -48,7 +48,7 @@ pub const STATUS_CHECK_PAGE: &str = "check_page";
 /// How many failed pages park a product before it is set aside for a cycle.
 pub const PARK_AFTER_FAILURES: u32 = 3;
 
-/// How many error pages in a row stop the walk (item 11).
+/// How many error pages in a row stop the walk.
 pub const ERROR_RUN_LIMIT: u64 = 5;
 
 /// One line of the mapping step's list.
@@ -95,12 +95,12 @@ pub struct Guard {
     pub halt_since: Option<String>,
     pub halt_kind: Option<String>,
     pub last_page_at: Option<String>,
-    /// The product the halt began on, so the test page is the same one (item 10)
+    /// The product the halt began on, so the test page is the same one
     /// even after a restart.
     pub halt_product: Option<i64>,
 }
 
-/// Where a halt wait is, from the guard and the clock alone (item 10).
+/// Where a halt wait is, from the guard and the clock alone.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum HaltStep {
     /// Nothing is halted: walk.
@@ -145,7 +145,7 @@ pub fn utc_day(at: Time) -> String {
     at.format(DAY).to_string()
 }
 
-/// Item 2: JSON Lines, `{"productId":662185,"cardId":"713832","reason":"listed","rank":1}`.
+/// The list is JSON Lines: `{"productId":662185,"cardId":"713832","reason":"listed","rank":1}`.
 ///
 /// A line that is not json, carries no productId, or repeats one is counted and
 /// skipped rather than failed: one bad line must not cost the walk the list. A
@@ -196,9 +196,9 @@ fn product_id_of(value: &Value) -> Option<i64> {
 
 impl Guard {
     /// Move to the day of `at`: the counter counts pages, and a page that went
-    /// out yesterday is not today's spend (item 5). True when the day changed.
+    /// out yesterday is not today's spend. True when the day changed.
     ///
-    /// Item 13: the day only moves forward. A stored day that is a real date and
+    /// The day only moves forward. A stored day that is a real date and
     /// later than `at`'s stands with its count, so a clock that steps back — an
     /// ntp correction, a vm resumed with a stale one — cannot hand the walk a
     /// second day of pages. A stored day that is empty or not a date is none, and
@@ -232,13 +232,13 @@ impl Guard {
         self.used >= cap
     }
 
-    /// Item 10: stop walking, and remember what stopped it.
+    /// Stop walking, and remember what stopped it.
     pub fn start_halt(&mut self, kind: &str, at: Time) {
         self.halt_kind = Some(kind.to_string());
         self.halt_since = Some(fmt_time(at));
     }
 
-    /// Item 10: a person fixed the browser, or the answer came back on its own.
+    /// A person fixed the browser, or the answer came back on its own.
     pub fn end_halt(&mut self) {
         self.halt_kind = None;
         self.halt_since = None;
@@ -254,16 +254,16 @@ pub fn halt_at(guard: &Guard) -> Option<Time> {
     time_field(guard.halt_since.as_ref())
 }
 
-/// Item 5: a restart inside the gap does not buy a free page, so the walk reads
+/// A restart inside the gap does not buy a free page, so the walk reads
 /// the last page out of the guard before it opens the next one.
 pub fn last_page_at(guard: &Guard) -> Option<Time> {
     time_field(guard.last_page_at.as_ref())
 }
 
-/// Item 10: the ceiling is weighed before the recheck interval, so a walk that
+/// The ceiling is weighed before the recheck interval, so a walk that
 /// was stopped for hours exits instead of spending one more test page.
 ///
-/// Item 1: the interval is measured from the later of the halt and the last page
+/// The interval is measured from the later of the halt and the last page
 /// the walk opened. A test page is the start of the next wait just as the halt is
 /// the start of the first one, so a halt asks for one page per interval and not
 /// one page per turn of the loop.
@@ -287,7 +287,7 @@ pub fn halt_step(guard: &Guard, at: Time, recheck_min: i64, max_hours: i64) -> H
     HaltStep::Waiting
 }
 
-/// Item 2: the step the walk takes at the start of a process, which is the only
+/// The step the walk takes at the start of a process, which is the only
 /// place a restart is distinguishable from a run that has been going all along.
 ///
 /// An expired halt found on the first look is a person who fixed the browser and
@@ -307,12 +307,12 @@ pub fn start_step(
     }
 }
 
-/// Seconds left in `at`'s UTC day: how long a used-up cap has to sleep (item 5).
+/// Seconds left in `at`'s UTC day: how long a used-up cap has to sleep.
 pub fn seconds_to_midnight(at: Time) -> i64 {
     i64::from(86_400 - at.num_seconds_from_midnight())
 }
 
-/// Item 4: the products openable now, in the order to open them. A product the
+/// The products openable now, in the order to open them. A product the
 /// walk has never got an answer for comes first, in list rank order; then the
 /// ones whose answer is older than the cycle, oldest first.
 pub fn due(
@@ -366,7 +366,7 @@ fn openable(entry: &Entry, at: Time, list_changed: Time) -> bool {
     true
 }
 
-/// Items 3, 4 and 11: fold one page outcome into the queue.
+/// Fold one page outcome into the queue.
 ///
 /// `ok` and `no_history` are both answers, so both clear the failures and start
 /// the next cycle: an empty history is a fact about the product, not a page the
@@ -402,7 +402,7 @@ pub fn record(
     }
 }
 
-/// Products sitting in a park the walk has to wait out (item 14).
+/// Products sitting in a park the walk has to wait out.
 pub fn parked(list: &[Product], queue: &Queue, at: Time) -> usize {
     list.iter()
         .filter(|product| {
@@ -414,7 +414,7 @@ pub fn parked(list: &[Product], queue: &Queue, at: Time) -> usize {
         .count()
 }
 
-/// Products the walk has never got an answer for (item 14).
+/// Products the walk has never got an answer for.
 pub fn never_ok(list: &[Product], queue: &Queue) -> usize {
     list.iter()
         .filter(|product| {
@@ -425,7 +425,7 @@ pub fn never_ok(list: &[Product], queue: &Queue) -> usize {
         .count()
 }
 
-/// Item 14: what the walk would do next, from the files alone. `raw` is the
+/// What the walk would do next, from the files alone. `raw` is the
 /// newest raw file and its line count, which the caller reads off the disk.
 #[allow(clippy::too_many_arguments)] // one argument per input the summary reads
 pub fn status_json(
@@ -460,7 +460,7 @@ pub fn status_json(
     })
 }
 
-/// Item 2: the list file, read, with the timestamp the walk re-reads on. A file
+/// The list file, read, with the timestamp the walk re-reads on. A file
 /// whose timestamp cannot be read counts as the epoch, so the next page looks
 /// again instead of believing the list never changes.
 pub fn read_list(path: &Path) -> anyhow::Result<(List, Time)> {
@@ -477,7 +477,7 @@ pub fn read_list(path: &Path) -> anyhow::Result<(List, Time)> {
     ))
 }
 
-/// Item 3: queue.json. An unreadable file is an empty queue plus the reason, so
+/// queue.json. An unreadable file is an empty queue plus the reason, so
 /// a restart walks the list again rather than trusting a file it cannot read.
 pub fn load_queue(path: &Path) -> (Queue, Option<String>) {
     let loaded = read_json(path).and_then(|value| {
@@ -514,7 +514,7 @@ fn read_json(path: &Path) -> Result<Value, String> {
     serde_json::from_slice(&bytes).map_err(|error| format!("{}: {error}", path.display()))
 }
 
-/// Item 3: temp file plus rename, so a kill mid-write leaves the last good state.
+/// Temp file plus rename, so a kill mid-write leaves the last good state.
 fn write_atomic(path: &Path, body: &str) -> anyhow::Result<()> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
@@ -529,7 +529,7 @@ fn write_atomic(path: &Path, body: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Item 14: the newest raw file and how many lines it holds. The names are UTC
+/// The newest raw file and how many lines it holds. The names are UTC
 /// days, so the newest is simply the greatest.
 pub fn newest_raw(dir: &Path) -> Option<(String, u64)> {
     let mut newest: Option<PathBuf> = None;
@@ -803,7 +803,7 @@ mod tests {
 
     #[test]
     fn a_refusal_and_a_check_page_are_no_failure_and_park_nothing() {
-        // Item 16: a refusal and a check page stop the walk for a person to read. They
+        // A refusal and a check page stop the walk for a person to read. They
         // must not also park the product — a park would spend the cycle in silence and
         // bring the walk back to the same refusal as though nothing had happened.
         for status in [STATUS_REFUSED, STATUS_CHECK_PAGE] {
@@ -874,7 +874,7 @@ mod tests {
 
     #[test]
     fn a_clock_that_steps_back_does_not_start_the_day_again() {
-        // Item 13: a day that rolled forward stands, and its count with it, so an
+        // A day that rolled forward stands, and its count with it, so an
         // ntp correction cannot hand the walk a fresh allowance and a second day of
         // pages on top of the one it already spent.
         let mut guard = Guard {
