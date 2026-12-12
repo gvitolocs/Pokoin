@@ -29,6 +29,7 @@ use pokoin_accounts::http::{
     HttpRequest, HttpResponse, HttpTransport, SharedTransport, TransportError,
 };
 use pokoin_accounts::router;
+use pokoin_accounts::state::Clock;
 use serde_json::{json, Value as Json};
 use tower::ServiceExt;
 
@@ -1062,6 +1063,106 @@ async fn a_save_answers_the_list_it_just_wrote() {
 
 fn card_plain(id: &str) -> Json {
     json!({ "cardId": id, "quantity": 1 })
+}
+
+// ---------------------------------------------------------------------------
+// The order a save answers in
+// ---------------------------------------------------------------------------
+
+/// The instant the clock of these two tests holds still at.
+const FROZEN: &str = "2026-10-08T12:00:00Z";
+
+/// An id that sorts after every id `new_document_id` can mint at that instant: it
+/// writes the instant in base 62 over `A-Za-z0-9`, most significant character first,
+/// and that first character is `A`, the alphabet's zero, for every instant of the next
+/// half century. A list stored under it comes last by the id alone, so the order below
+/// is decided by the stamp a save writes and never by a random suffix.
+const LATEST_ID: &str = "zzzzzzzzzzzzzzzzzzzz";
+
+/// The clock stands still, so a save that follows another save sees one instant and
+/// never a later one: what an answer's order comes from is then the stamp each write
+/// gave its list, and nothing between the writes.
+struct Frozen;
+
+impl Clock for Frozen {
+    fn now(&self) -> chrono::DateTime<chrono::Utc> {
+        chrono::DateTime::parse_from_rfc3339(FROZEN)
+            .expect("the frozen instant is an instant")
+            .with_timezone(&chrono::Utc)
+    }
+}
+
+/// One field of every entry of one array of an answer, in the order the answer lists
+/// them: what the order of `collections` and of `segmentDefs` reads as here.
+fn listed(body: &Json, array: &str, field: &str) -> Vec<String> {
+    body[array]
+        .as_array()
+        .cloned()
+        .unwrap_or_default()
+        .iter()
+        .map(|entry| entry[field].as_str().unwrap_or_default().to_string())
+        .collect()
+}
+
+#[tokio::test]
+async fn a_list_saved_after_one_stored_at_the_same_instant_comes_second() {
+    let (state, _store, _transport) = store_state(vec![stored(LATEST_ID, SELLER, "Vault", FROZEN)]);
+    let app = router(state.with_clock(Arc::new(Frozen)));
+
+    let (status, answer, _) = post(&app, "save", json!({ "name": "Drafts" }), SELLER).await;
+    assert_eq!(status, StatusCode::OK, "answer={answer}");
+    let saved = answer["saved"].as_str().unwrap_or_default().to_string();
+    assert_ne!(saved, LATEST_ID, "the write mints an id of its own");
+
+    // The stored list first and the new one second, in both arrays the answer orders:
+    // the new list was saved later, so it is answered later. The ids say the opposite
+    // of that, which is why the stamp a write gives its list has to decide the order.
+    let order = vec![LATEST_ID.to_string(), saved];
+    assert_eq!(
+        listed(&answer, "collections", "id"),
+        order,
+        "answer={answer}"
+    );
+    let keys: Vec<String> = order.iter().map(|id| format!("collection:{id}")).collect();
+    assert_eq!(
+        listed(&answer, "segmentDefs", "key"),
+        keys,
+        "answer={answer}"
+    );
+
+    // A read after it gives the same order: both documents are stored, and the read
+    // sorts them by the stamps the write gave each.
+    let (status, body, _) = get(&app, Some(SELLER)).await;
+    assert_eq!(status, StatusCode::OK, "body={body}");
+    assert_eq!(listed(&body, "collections", "id"), order, "body={body}");
+    assert_eq!(listed(&body, "segmentDefs", "key"), keys, "body={body}");
+}
+
+#[tokio::test]
+async fn three_lists_saved_one_after_another_come_back_in_the_order_they_were_saved() {
+    let (state, _store, _transport) = store_state(Vec::new());
+    let app = router(state.with_clock(Arc::new(Frozen)));
+
+    let mut saved = Vec::new();
+    let mut last = Json::Null;
+    for name in ["First", "Second", "Third"] {
+        let (status, answer, _) = post(&app, "save", json!({ "name": name }), SELLER).await;
+        assert_eq!(status, StatusCode::OK, "answer={answer}");
+        saved.push(answer["saved"].as_str().unwrap_or_default().to_string());
+        last = answer;
+    }
+
+    // The clock never moved between the three writes, so the order of the last answer
+    // is the order they were saved in and nothing else could have decided it.
+    assert_eq!(listed(&last, "collections", "id"), saved, "answer={last}");
+
+    // Each list is stamped later than the one before it, so no two of them tie and the
+    // id decides nothing here.
+    let created: Vec<String> = listed(&last, "collections", "createdAt");
+    assert_eq!(created.len(), 3, "answer={last}");
+    for pair in created.windows(2) {
+        assert!(pair[0] < pair[1], "the instants rise: {created:?}");
+    }
 }
 
 #[tokio::test]
