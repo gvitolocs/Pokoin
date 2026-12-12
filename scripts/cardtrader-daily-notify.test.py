@@ -89,6 +89,128 @@ class DailySummaryTest(unittest.TestCase):
     def write_catalog(self, **report):
         (self.root / "status.json").write_text(json.dumps(report))
 
+    DRIFT_KINDS = ("missing", "gone", "set", "name", "number", "identity")
+
+    def drift(self, examples=None, **counts):
+        examples = examples or {}
+        return {kind: {"count": counts.get(kind, 0), "examples": examples.get(kind, [])}
+                for kind in self.DRIFT_KINDS}
+
+    def game(self, database, **check):
+        return {"database": database, "check": check}
+
+    def summary_with(self, games, **report):
+        self.write_catalog(games=games, **report)
+        return self.summary()
+
+    def test_import_check_names_the_cards_cardtrader_corrected(self):
+        message = self.summary_with([self.game(
+            "pokoin_marketplace",
+            drift=self.drift(set=2, name=5, number=3, identity=1, examples={"identity": [{"id": 4908}]}))])["message"]
+        self.assertIn("Changed at CardTrader since we imported: 2 sets, 5 names, 3 numbers; "
+                      "1 may now be a different card (4908).", message)
+
+    def test_the_changed_line_is_summed_over_games_and_names_at_most_three_ids(self):
+        message = self.summary_with([
+            self.game("pokoin_digimon", drift=self.drift(name=2, identity=2,
+                     examples={"identity": [{"id": 11}, {"id": 12}]})),
+            self.game("pokoin_magic", drift=self.drift(set=1, identity=2,
+                     examples={"identity": [{"id": 21}, {"id": 22}]}))])["message"]
+        self.assertIn("Changed at CardTrader since we imported: 1 sets, 2 names, 0 numbers; "
+                      "4 may now be a different card (11, 12, 21).", message)
+
+    def test_nothing_changed_adds_no_import_check_line(self):
+        result = self.summary_with([self.game("pokoin_marketplace", drift=self.drift())])
+        self.assertEqual(result["status"], "complete")
+        for phrase in ["Changed at CardTrader", "New set ", "Import check failed"]:
+            self.assertNotIn(phrase, result["message"])
+
+    def test_a_new_set_line_names_what_its_tiles_still_need(self):
+        result = self.summary_with([self.game("pokoin_digimon", coverage=[
+            {"set": "Delta Reign", "cards": 12, "withoutPicture": 3, "withSale": 4, "withChip": 2,
+             "firstChipDay": "2026-11-19", "salesThrough": "2026-12-10"}])])
+        self.assertEqual(result["status"], "complete")
+        self.assertIn("New set Delta Reign (pokoin_digimon): 12 cards, 3 without a picture, 4 with a sale, "
+                      "2 with a price-change chip.", result["message"])
+        self.assertNotIn("First chip possible", result["message"])
+
+    def test_a_set_without_a_chip_says_when_one_is_first_possible(self):
+        row = {"set": "Delta Reign", "cards": 12, "withoutPicture": 3, "withSale": 0, "withChip": 0}
+        dated = self.summary_with([self.game("pokoin_digimon", coverage=[{**row, "firstChipDay": "2027-01-04"}])])["message"]
+        self.assertIn("New set Delta Reign (pokoin_digimon): 12 cards, 3 without a picture, 0 with a sale, "
+                      "0 with a price-change chip. First chip possible 2027-01-04.", dated)
+        bare = self.summary_with([self.game("pokoin_digimon", coverage=[row])])["message"]
+        self.assertIn("0 with a price-change chip. No sale history yet.", bare)
+
+    def test_a_database_without_the_sold_table_reports_no_sale_history(self):
+        message = self.summary_with([self.game("pokoin_yugioh", coverage=[
+            {"set": "Delta Reign", "cards": 12, "withoutPicture": 3, "withSale": None, "withChip": None,
+             "firstChipDay": None, "halfChipDay": None, "salesThrough": None}])])["message"]
+        self.assertIn("New set Delta Reign (pokoin_yugioh): 12 cards, 3 without a picture. No sale history yet.",
+                      message)
+
+    def test_at_most_six_new_sets_are_reported_largest_first(self):
+        coverage = [{"set": f"Set {index}", "cards": index, "withoutPicture": 0,
+                     "withSale": index, "withChip": 1} for index in range(1, 9)]
+        message = self.summary_with([self.game("pokoin_digimon", coverage=coverage)])["message"]
+        reported = [line for line in message.splitlines() if line.startswith("New set ")]
+        self.assertEqual(len(reported), 6)
+        self.assertEqual([int(line.split(":")[1].split()[0]) for line in reported], [8, 7, 6, 5, 4, 3])
+
+    def test_an_import_check_failure_is_named_without_changing_the_status(self):
+        result = self.summary_with([self.game("pokoin_marketplace", drift=self.drift(name=1)),
+                                    self.game("pokoin_magic", error="relation does not exist")])
+        self.assertEqual(result["status"], "complete")
+        self.assertIn("Import check failed for: pokoin_magic.", result["message"])
+        self.assertIn("Changed at CardTrader since we imported: 0 sets, 1 names, 0 numbers.", result["message"])
+
+    def test_malformed_import_checks_are_ignored(self):
+        for check in ["x", None, [], 5, True, {"error": 3}, {"error": ""}, {"drift": "x"}, {"coverage": "x"},
+                      {"drift": {"name": {"count": "5", "examples": [{"id": None}, "x", {"id": True}]}}},
+                      {"coverage": ["x", {"set": "Set"}, {"cards": "12"}, {"cards": -1}, {"cards": True}]}]:
+            with self.subTest(check=check):
+                message = self.summary_with([{"database": "pokoin_digimon", "check": check}])["message"]
+                for phrase in ["Changed at CardTrader", "New set ", "Import check failed"]:
+                    self.assertNotIn(phrase, message)
+
+    def test_a_game_entry_without_a_database_is_still_counted(self):
+        message = self.summary_with([{"check": {"drift": self.drift(name=1)}}, "not-a-game",
+                                     {"database": "pokoin_magic", "check": {"error": "boom"}}])["message"]
+        self.assertIn("Changed at CardTrader since we imported: 0 sets, 1 names, 0 numbers.", message)
+        self.assertIn("Import check failed for: pokoin_magic.", message)
+        unnamed = self.summary_with([{"check": {"coverage": [
+            {"set": "Delta Reign", "cards": 4, "withSale": 0, "withChip": 0}]}}])["message"]
+        self.assertIn("New set Delta Reign (unknown game): 4 cards, 0 without a picture, 0 with a sale, "
+                      "0 with a price-change chip. No sale history yet.", unnamed)
+
+    def test_import_check_lines_follow_the_deferred_line_and_keep_the_run_status(self):
+        deferred = "New expansions deferred to the next run (CardTrader export not ready): pokoin_flesh_and_blood 4908."
+        for report, wanted in [({"deferred": [{"database": "pokoin_flesh_and_blood",
+                                               "expansions": [{"id": 4908}]}]}, "complete"),
+                               ({"expected": ["pokoin_marketplace", "pokoin_vanguard"],
+                                 "games": [{"database": "pokoin_marketplace"}]}, "partial")]:
+            with self.subTest(report=list(report)):
+                self.write_catalog(**report)
+                plain = self.summary()["status"]
+                self.assertEqual(plain, wanted)
+                for check in [{"error": "boom"}, {"drift": self.drift(set=3, name=4, number=5, identity=2)},
+                              {"coverage": [{"set": "Delta Reign", "cards": 12, "withSale": 0, "withChip": 0}]}]:
+                    self.write_catalog(**{**report,
+                                          "games": [{"database": "pokoin_marketplace", "check": check}]})
+                    result = self.summary()
+                    self.assertEqual(result["status"], wanted)
+                    self.assertEqual(result["importExitCode"], 0)
+                    lines = result["message"].splitlines()
+                    if deferred in result["message"]:
+                        self.assertLess(lines.index(deferred),
+                                        next(index for index, line in enumerate(lines)
+                                             if line.startswith(("Changed at CardTrader", "New set ",
+                                                                 "Import check failed"))))
+                    self.assertGreater(lines.index("Daily prices are listing asks; inferred sold prices remain separate."),
+                                    max(index for index, line in enumerate(lines)
+                                        if line.startswith(("Changed at CardTrader", "New set ",
+                                                            "Import check failed"))))
+
     def test_killed_catalogue_names_the_games_it_never_reached(self):
         self.write_catalog(expected=CATALOG_DATABASES, startedAt=START, errors=[],
                            games=[{"database": db, "finishedAt": START} for db in CATALOG_DATABASES[:14]])
