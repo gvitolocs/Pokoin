@@ -5,6 +5,7 @@ import { createAskFlow } from '@market/cart-add.js';
 import { cardHref, deskArtUrl, formatPkn, imageSrc, rememberCardId } from '@market/api.js';
 import { cardReference, writeListingDrag } from '@market/chat-listing.js';
 import { displayName, isSingleKind, printingIdentity } from '@market/identity.js';
+import { conditionChipColors, conditionTone, listingLanguageFlag } from '@market/listing-meta.js';
 import { askHalf, bidFromCard, buyQuery, quoteAmount, sellQuery, trendFromCard } from '@market/tile-quote.js';
 import { tileOfferPricePkn, tilePricePkn } from '@market/pkn.js';
 import { cardImageAlt } from '@market/seo.js';
@@ -20,6 +21,14 @@ import { useCardSelect } from './CardSelectGrid.jsx';
 import PriceStack from './PriceStack.jsx';
 import { gameHref } from '@market/game.js';
 
+const TREND_FACET_WORDS = {
+  NM: 'near mint',
+  ALL: 'all conditions and languages',
+  EN: 'English',
+  JP: 'Japanese',
+  ZH: 'Chinese',
+};
+
 /**
  * Grid / rail / list tile. A plain anchor:
  * the router claims the click and intent-preloads the desk chunk + data on
@@ -28,7 +37,7 @@ import { gameHref } from '@market/game.js';
  * selection. The list layout (set desk list view) zooms the full scan on hover.
  *
  * PH-C051 — a SINGLE card in the grid/rail layout becomes a stock quote: the
- * picture with a compact red Buy pill (label + price + currency on one line) at the
+ * picture with a compact condition-tinted Buy pill (flag + label + price + currency on one line) at the
  * lower left, the Bid half at the right, and a trend chip top-right. Buy is the
  * cheapest listing a buyer can act
  * on, every game: a cart-addable one (native Pokoin + CardTrader seller-import)
@@ -40,7 +49,10 @@ import { gameHref } from '@market/game.js';
  * act on it is static and reads "Last sold" / "No offers". The offer count and the
  * listing facet are not painted on the face; they ride in the accessible name and
  * the tooltip.
- * The trend chip appears only where the producer shipped its evidence (`trendFromCard`).
+ * The trend chip is the near-mint sold median of the card's own language over the last
+ * month, or — where that market is empty — the same month measured over every condition
+ * and language. The facet printed beside the figure says which one it is, and the chip
+ * appears only where the producer shipped that evidence (`trendFromCard`).
  * Bid is a real link to the desk's sell flow carrying the best buy offer's facet.
  * Sealed products, album (cut) tiles, list rows and bundles keep their text
  * footer. The tile uses no router hook, so it renders on the landing island too.
@@ -87,11 +99,41 @@ export default function CardTile(props) {
   }
   const quoteCard = () => (askOverride() ? { ...card(), ...askOverride() } : card());
   const askView = () => askHalf(quoteCard(), opts());
+  // The Buy pill wears the concrete offer's condition colour, exactly like the
+  // listing condition chip. Missing/unknown keeps the safe red (no grade claimed).
+  const askColors = () => conditionChipColors(askView().condition);
+  const askTone = () => conditionTone(askView().condition) || 'fallback';
+  // A real offer (native ask or CardTrader link) carries its own language flag;
+  // a missing language draws none. Static captions stay flag-free.
+  const askFlag = () => {
+    const view = askView();
+    if (view.kind !== 'ask' && view.kind !== 'link') return null;
+    return listingLanguageFlag(view.language);
+  };
   const bidView = () => bidFromCard(card());
   const bidAmount = () => (bidView() ? quoteAmount(bidView().pricePkn, opts()) : null);
   const trend = () => trendFromCard(card());
   // A trend chip is drawn only for a real non-zero move (unknown or 0 → none).
   const showTrend = () => trend() != null;
+  // The chip is the arrow, the figure and the facet it measured; the month and the
+  // sale-day evidence ride in the accessible name and the tooltip.
+  function trendName() {
+    const t = trend();
+    const move = `${t.dir === 'up' ? 'Up' : 'Down'} ${Math.abs(t.pct)}`;
+    // A near-mint chip names the condition AND the language; the pooled fallback has
+    // no language to name, and its own condition already says all of them.
+    const spoken = t.language
+      ? `${TREND_FACET_WORDS[t.condition]} ${TREND_FACET_WORDS[t.language]}`
+      : TREND_FACET_WORDS[t.condition];
+    const written = t.language
+      ? `${TREND_FACET_WORDS[t.condition]}, ${TREND_FACET_WORDS[t.language]}`
+      : TREND_FACET_WORDS[t.condition];
+    const days = `${t.recentDays} sale days against ${t.baselineDays} the month before`;
+    return {
+      label: `${move} percent over the last month, ${spoken}, ${days}`,
+      title: `${move}% over the last month (${written}; ${days})`,
+    };
+  }
   const showBid = () => bidView() != null && bidAmount() != null;
   const deskUrl = () => gameHref(cardHref(card()));
   const sellHref = () => `${deskUrl()}${sellQuery(bidView() || {})}`;
@@ -245,11 +287,12 @@ export default function CardTile(props) {
             <Show when={showTrend()}>
               <span
                 class={['quote-trend', trend().dir === 'up' ? 'is-up' : 'is-down']}
-                aria-label={`${trend().dir === 'up' ? 'Up' : 'Down'} ${Math.abs(trend().pct)} percent over the last week on ${trend().recentDays} sale days against ${trend().baselineDays} the week before, ${trend().facet === 'facet' ? 'this condition' : 'all conditions'}`}
-                title={`${trend().dir === 'up' ? 'Up' : 'Down'} ${Math.abs(trend().pct)}% over the last week (${trend().facet === 'facet' ? 'this condition' : 'all conditions'}, ${trend().recentDays} sale days vs ${trend().baselineDays} before)`}
+                aria-label={trendName().label}
+                title={trendName().title}
               >
                 <span class="quote-trend-arrow" aria-hidden="true">{trend().dir === 'up' ? '▲' : '▼'}</span>
                 <span class="quote-trend-value">{`${Math.abs(trend().pct)}%`}</span>
+                <span class="quote-trend-facet">{trend().label}</span>
               </span>
             </Show>
             <div class={['quote-bar', showBid() ? '' : 'is-full']}>
@@ -273,11 +316,16 @@ export default function CardTile(props) {
                 }>
                   <a
                     class={['quote-ask', 'is-link']}
+                    style={askColors()}
+                    data-condition={askTone()}
                     href={askHref()}
                     onClick={onAskLink}
                     aria-label={askName()}
                     title={askName()}
                   >
+                    <Show when={askFlag()}>
+                      {(flag) => <img class="quote-flag" src={flag().src} alt="" title={flag().label} width="16" height="16" draggable="false" />}
+                    </Show>
                     <span class="quote-tag">Buy</span>
                     <Show when={askView().hasAmount}>
                       <span class="quote-amt">{askView().amount}</span>
@@ -286,18 +334,23 @@ export default function CardTile(props) {
                   </a>
                 </Show>
               }>
-                {/* A compact red Buy pill: label + price + unit on ONE line. The offer
+                {/* A compact condition-tinted Buy pill: flag + label + price + unit on ONE line. The offer
                     count and the listing facet left the face and stay in the
                     accessible name + tooltip (askName), because the button adds THAT
                     one listing by id either way. */}
                 <button
                   type="button"
                   class={['quote-ask', { 'is-busy': busy() }]}
+                  style={askColors()}
+                  data-condition={askTone()}
                   disabled={busy()}
                   onClick={onAsk}
                   aria-label={askName()}
                   title={askName()}
                 >
+                  <Show when={askFlag()}>
+                    {(flag) => <img class="quote-flag" src={flag().src} alt="" title={flag().label} width="16" height="16" draggable="false" />}
+                  </Show>
                   <span class="quote-tag">{note() === 'Added' ? 'Added' : 'Buy'}</span>
                   <Show when={askView().hasAmount}>
                     <span class="quote-amt">{askView().amount}</span>

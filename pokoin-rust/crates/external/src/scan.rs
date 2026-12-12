@@ -18,6 +18,9 @@ use crate::error::{clean_text, ApiError, ApiResult};
 
 const QUERY_KEYS: [&str; 7] = ["catalog", "top_k", "live", "multi", "album", "ids", "wait_ms"];
 
+/// The only public text when no worker answered; the cause goes to the log.
+const UNAVAILABLE: &str = "Card recognition is unavailable right now. Try again in a moment.";
+
 fn now_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -66,11 +69,49 @@ pub fn worker_query(query: &[(String, String)]) -> String {
         .join("&")
 }
 
+/// Which recognition worker answered. Only these labels reach a response.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WorkerRole {
+    Primary,
+    Fallback,
+}
+
+impl WorkerRole {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            WorkerRole::Primary => "primary",
+            WorkerRole::Fallback => "fallback",
+        }
+    }
+}
+
+/// Drop a top-level `host` key from a JSON object reply. Any other body,
+/// including JSON without that key, keeps its exact bytes.
+fn without_host_key(content_type: &str, body: Bytes) -> Bytes {
+    if !content_type
+        .trim_start()
+        .to_ascii_lowercase()
+        .starts_with("application/json")
+    {
+        return body;
+    }
+    let Ok(mut object) = serde_json::from_slice::<serde_json::Map<String, Value>>(&body) else {
+        return body;
+    };
+    if object.shift_remove("host").is_none() {
+        return body;
+    }
+    match serde_json::to_vec(&object) {
+        Ok(bytes) => Bytes::from(bytes),
+        Err(_) => body,
+    }
+}
+
 /// One worker reply, passed through by the route.
 pub struct WorkerReply {
     pub status: u16,
     pub content_type: String,
-    pub worker: &'static str,
+    pub worker: WorkerRole,
     pub body: Bytes,
 }
 
@@ -184,62 +225,67 @@ impl RecognitionClient {
     ) -> ApiResult<WorkerReply> {
         let qs = worker_query(query);
         let path = if qs.is_empty() { route.to_string() } else { format!("{route}?{qs}") };
-        let mut attempts: Vec<(&'static str, String, Duration)> = Vec::new();
+        let mut attempts: Vec<(WorkerRole, String, Duration)> = Vec::new();
         if self.primary_available() {
-            attempts.push(("nezopt", self.primary.clone(), self.primary_timeout));
+            attempts.push((
+                WorkerRole::Primary,
+                self.primary.clone(),
+                self.primary_timeout,
+            ));
         }
         if !self.fallback.is_empty() {
-            attempts.push(("pi", self.fallback.clone(), self.fallback_timeout));
+            attempts.push((
+                WorkerRole::Fallback,
+                self.fallback.clone(),
+                self.fallback_timeout,
+            ));
         }
         if attempts.is_empty() {
-            return Err(ApiError::unavailable(
-                "Card recognition is unavailable right now. Try again in a moment.",
-            ));
+            return Err(ApiError::unavailable(UNAVAILABLE));
         }
         let last_index = attempts.len() - 1;
         let mut last_error = String::from("No recognition worker answered.");
-        for (index, (name, base, timeout)) in attempts.iter().enumerate() {
+        for (index, (role, base, timeout)) in attempts.iter().enumerate() {
             match self
                 .call(base, &path, method, body.clone(), content_type, client_ip, *timeout)
                 .await
             {
                 Ok((status, content_type, bytes)) => {
                     if status >= 500 && index != last_index {
-                        last_error = format!("{name} answered {status}");
-                        if *name == "nezopt" {
+                        last_error = format!("{} answered {status}", role.as_str());
+                        if *role == WorkerRole::Primary {
                             self.primary_down_until
                                 .store(now_ms() + self.cooldown.as_millis() as u64, Ordering::Relaxed);
                         }
                         continue;
                     }
-                    if *name == "nezopt" {
+                    if *role == WorkerRole::Primary {
                         self.primary_down_until.store(0, Ordering::Relaxed);
                     }
+                    let bytes = without_host_key(&content_type, bytes);
                     return Ok(WorkerReply {
                         status,
                         content_type,
-                        worker: name,
+                        worker: *role,
                         body: bytes,
                     });
                 }
                 Err(error) => {
                     last_error = error;
-                    if *name == "nezopt" {
+                    if *role == WorkerRole::Primary {
                         self.primary_down_until
                             .store(now_ms() + self.cooldown.as_millis() as u64, Ordering::Relaxed);
                     }
                 }
             }
         }
-        Err(ApiError::unavailable(format!(
-            "Card recognition is unavailable right now. Try again in a moment. ({})",
-            clean_text(Some(&last_error), 160)
-        )))
+        tracing::warn!(error = %clean_text(Some(&last_error), 160), "scan workers failed");
+        Err(ApiError::unavailable(UNAVAILABLE))
     }
 
     /// `GET /api/scan/health` — probe both workers without falling back.
     pub async fn health(&self) -> (bool, Value) {
-        let probe = |base: String, client: reqwest::Client| async move {
+        let probe = |role: WorkerRole, base: String, client: reqwest::Client| async move {
             let started = now_ms();
             if base.is_empty() {
                 return json!({ "ok": false, "error": "not_configured" });
@@ -247,18 +293,42 @@ impl RecognitionClient {
             let url = format!("{base}/health");
             match client.get(&url).timeout(Duration::from_millis(3000)).send().await {
                 Ok(response) => {
-                    let ok = response.status().as_u16() == 200;
-                    json!({ "ok": ok, "ms": now_ms().saturating_sub(started) })
+                    let status = response.status().as_u16();
+                    let ms = now_ms().saturating_sub(started);
+                    if status == 200 {
+                        json!({ "ok": true, "ms": ms })
+                    } else {
+                        json!({ "ok": false, "ms": ms, "status": status })
+                    }
                 }
-                Err(error) => json!({ "ok": false, "error": clean_text(Some(&error.to_string()), 120) }),
+                Err(error) => {
+                    tracing::warn!(
+                        worker = role.as_str(),
+                        error = %clean_text(Some(&error.to_string()), 160),
+                        "scan worker health probe failed"
+                    );
+                    let code = if error.is_timeout() {
+                        "timeout"
+                    } else {
+                        "unreachable"
+                    };
+                    json!({ "ok": false, "error": code })
+                }
             }
         };
-        let (nezopt, pi) = tokio::join!(
-            probe(self.primary.clone(), self.http.clone()),
-            probe(self.fallback.clone(), self.http.clone())
+        let (primary, fallback) = tokio::join!(
+            probe(WorkerRole::Primary, self.primary.clone(), self.http.clone()),
+            probe(
+                WorkerRole::Fallback,
+                self.fallback.clone(),
+                self.http.clone()
+            )
         );
-        let ok = nezopt["ok"] == json!(true) || pi["ok"] == json!(true);
-        (ok, json!({ "ok": ok, "workers": { "nezopt": nezopt, "pi": pi } }))
+        let ok = primary["ok"] == json!(true) || fallback["ok"] == json!(true);
+        (
+            ok,
+            json!({ "ok": ok, "workers": { "primary": primary, "fallback": fallback } }),
+        )
     }
 }
 
@@ -291,5 +361,185 @@ mod tests {
         let client = RecognitionClient::disabled();
         assert!(!client.primary_available());
         assert!(client.fallback.is_empty());
+    }
+
+    /// A local worker on port 0. Dropping it stops the server, also when a
+    /// test panics.
+    struct FakeWorker {
+        base: String,
+        task: tokio::task::JoinHandle<()>,
+    }
+
+    impl Drop for FakeWorker {
+        fn drop(&mut self) {
+            self.task.abort();
+        }
+    }
+
+    async fn fake_worker(
+        status: u16,
+        content_type: &'static str,
+        body: &'static str,
+    ) -> FakeWorker {
+        let app = axum::Router::new().fallback(move || async move {
+            axum::http::Response::builder()
+                .status(status)
+                .header("Content-Type", content_type)
+                .body(axum::body::Body::from(body))
+                .unwrap()
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let task = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        FakeWorker {
+            base: format!("http://{address}"),
+            task,
+        }
+    }
+
+    /// A base URL whose port refuses connections: bound, then released.
+    async fn refused_base() -> String {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        drop(listener);
+        format!("http://{address}")
+    }
+
+    fn strings_in(value: &Value, out: &mut Vec<String>) {
+        match value {
+            Value::String(text) => out.push(text.clone()),
+            Value::Array(items) => items.iter().for_each(|item| strings_in(item, out)),
+            Value::Object(map) => map.iter().for_each(|(key, item)| {
+                out.push(key.clone());
+                strings_in(item, out);
+            }),
+            _ => {}
+        }
+    }
+
+    #[tokio::test]
+    async fn health_uses_neutral_keys_and_coarse_errors() {
+        let up = fake_worker(200, "application/json", "{\"ok\":true}").await;
+        let client = RecognitionClient::new(up.base.clone(), refused_base().await);
+        let (ok, payload) = client.health().await;
+        println!("health payload: {payload}");
+        assert!(ok);
+        let workers = payload["workers"].as_object().unwrap();
+        let keys: Vec<&str> = workers.keys().map(String::as_str).collect();
+        assert_eq!(keys, ["primary", "fallback"]);
+        assert_eq!(workers["primary"]["ok"], json!(true));
+        assert!(workers["primary"]["ms"].is_u64());
+        assert_eq!(
+            workers["fallback"],
+            json!({ "ok": false, "error": "unreachable" })
+        );
+        let mut texts = Vec::new();
+        strings_in(&payload, &mut texts);
+        for text in texts {
+            assert!(
+                !text.contains("127.0.0.1") && !text.contains("http"),
+                "{text}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn health_reports_a_non_200_status_code() {
+        let down = fake_worker(503, "application/json", "{}").await;
+        let client = RecognitionClient::new(down.base.clone(), String::new());
+        let (ok, payload) = client.health().await;
+        assert!(!ok);
+        let primary = &payload["workers"]["primary"];
+        assert_eq!(primary["ok"], json!(false));
+        assert_eq!(primary["status"], json!(503));
+        assert!(primary["ms"].is_u64());
+        assert_eq!(
+            payload["workers"]["fallback"],
+            json!({ "ok": false, "error": "not_configured" })
+        );
+    }
+
+    #[tokio::test]
+    async fn forward_failure_has_only_the_fixed_message() {
+        let client = RecognitionClient::new(refused_base().await, refused_base().await);
+        let error = client
+            .forward("/catalogs", "GET", &[], None, None, "203.0.113.9")
+            .await
+            .err()
+            .unwrap();
+        assert_eq!(error.status, 503);
+        assert_eq!(
+            error.message,
+            "Card recognition is unavailable right now. Try again in a moment."
+        );
+    }
+
+    #[tokio::test]
+    async fn forward_drops_a_top_level_host_key() {
+        let worker = fake_worker(
+            200,
+            "application/json",
+            "{\"ok\":true,\"host\":\"x\",\"hits\":[]}",
+        )
+        .await;
+        let client = RecognitionClient::new(worker.base.clone(), String::new());
+        let reply = client
+            .forward("/identify", "GET", &[], None, None, "203.0.113.9")
+            .await
+            .unwrap();
+        assert_eq!(reply.status, 200);
+        assert_eq!(reply.content_type, "application/json");
+        let body: Value = serde_json::from_slice(&reply.body).unwrap();
+        assert!(body.get("host").is_none());
+        assert_eq!(body, json!({ "ok": true, "hits": [] }));
+    }
+
+    #[tokio::test]
+    async fn forward_keeps_bytes_without_a_host_key() {
+        const RAW: &str = "{ \"ok\": true,\n  \"hits\": [ {\"host\": \"nested\"} ] }";
+        let worker = fake_worker(200, "application/json; charset=utf-8", RAW).await;
+        let client = RecognitionClient::new(worker.base.clone(), String::new());
+        let reply = client
+            .forward("/identify", "GET", &[], None, None, "203.0.113.9")
+            .await
+            .unwrap();
+        assert_eq!(&reply.body[..], RAW.as_bytes());
+        assert_eq!(reply.content_type, "application/json; charset=utf-8");
+    }
+
+    #[tokio::test]
+    async fn forward_does_not_touch_non_json_bodies() {
+        const RAW: &str = "{\"host\":\"x\"}";
+        let worker = fake_worker(200, "text/plain", RAW).await;
+        let client = RecognitionClient::new(worker.base.clone(), String::new());
+        let reply = client
+            .forward("/identify", "GET", &[], None, None, "203.0.113.9")
+            .await
+            .unwrap();
+        assert_eq!(&reply.body[..], RAW.as_bytes());
+    }
+
+    #[tokio::test]
+    async fn forward_labels_the_answering_worker() {
+        let primary = fake_worker(200, "application/json", "{\"ok\":true}").await;
+        let fallback = fake_worker(200, "application/json", "{\"ok\":true}").await;
+        let client = RecognitionClient::new(primary.base.clone(), fallback.base.clone());
+        let reply = client
+            .forward("/catalogs", "GET", &[], None, None, "203.0.113.9")
+            .await
+            .unwrap();
+        assert_eq!(reply.worker, WorkerRole::Primary);
+        assert_eq!(reply.worker.as_str(), "primary");
+
+        let broken = fake_worker(502, "application/json", "{}").await;
+        let client = RecognitionClient::new(broken.base.clone(), fallback.base.clone());
+        let reply = client
+            .forward("/catalogs", "GET", &[], None, None, "203.0.113.9")
+            .await
+            .unwrap();
+        assert_eq!(reply.worker, WorkerRole::Fallback);
+        assert_eq!(reply.worker.as_str(), "fallback");
     }
 }

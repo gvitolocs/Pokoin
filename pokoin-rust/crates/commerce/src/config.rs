@@ -33,6 +33,10 @@ fn env_bool(name: &str, fallback: bool) -> bool {
     }
 }
 
+/// `stripe_api_base` is the root every Stripe request is built from
+/// (`STRIPE_API_BASE`, default `https://api.stripe.com`). It must be https;
+/// plain http is accepted only for `127.0.0.1` or `localhost`, so tests can
+/// point the client at a local server.
 #[derive(Debug, Clone)]
 pub struct CommerceConfig {
     // --- addresses ---------------------------------------------------------
@@ -41,6 +45,7 @@ pub struct CommerceConfig {
     pub stripe_secret_key: Option<String>,
     pub stripe_webhook_secret: Option<String>,
     pub stripe_api_version: Option<String>,
+    pub stripe_api_base: String,
     pub public_site_url: String,
     // --- PKN checkout ------------------------------------------------------
     pub pkn_checkout_usdt_price: Option<f64>,
@@ -111,6 +116,8 @@ impl CommerceConfig {
             stripe_secret_key: env_first(&["STRIPE_SECRET_KEY"]),
             stripe_webhook_secret: env_first(&["STRIPE_WEBHOOK_SECRET"]),
             stripe_api_version: env_first(&["STRIPE_API_VERSION"]),
+            stripe_api_base: env_first(&["STRIPE_API_BASE"])
+                .unwrap_or_else(|| "https://api.stripe.com".into()),
             public_site_url: env_first(&["PUBLIC_SITE_URL"])
                 .unwrap_or_else(|| "https://pokoin.com".into()),
             pkn_checkout_usdt_price: env_first(&["PKN_CHECKOUT_USDT_PRICE"])

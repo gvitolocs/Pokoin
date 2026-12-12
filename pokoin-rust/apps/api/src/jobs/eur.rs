@@ -247,30 +247,9 @@ impl Backend for Native {
         Ok(session)
     }
     async fn expire(&mut self, id: &str) -> Result<()> {
-        let id = percent_encoding::utf8_percent_encode(id, percent_encoding::NON_ALPHANUMERIC);
-        let mut request = self
-            .state
-            .http()
-            .post(format!(
-                "https://api.stripe.com/v1/checkout/sessions/{id}/expire"
-            ))
-            .bearer_auth(
-                self.state
-                    .config()
-                    .stripe_secret_key
-                    .as_deref()
-                    .context("STRIPE_SECRET_KEY is not configured.")?,
-            )
-            .form(&Vec::<(String, String)>::new());
-        if let Some(version) = &self.state.config().stripe_api_version {
-            request = request.header("Stripe-Version", version);
-        }
-        let response = request.send().await?;
-        let status = response.status();
-        let body: Value = response.json().await?;
-        if !status.is_success() {
-            bail!("{}", text(body.pointer("/error/message")));
-        }
+        let id = percent_encoding::utf8_percent_encode(id, percent_encoding::NON_ALPHANUMERIC)
+            .to_string();
+        self.state.stripe()?.expire_checkout_session(&id).await?;
         Ok(())
     }
     async fn release(&mut self, id: &str, reason: &str) -> Result<Value> {

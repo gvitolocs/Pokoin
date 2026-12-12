@@ -54,7 +54,7 @@ test('mergeHomeRail clears a cached trend when the fresh rail card has none', ()
       trendPct: 12.5,
       trendRecentDays: 7,
       trendBaselineDays: 5,
-      trendFacet: 'blend',
+      trendFacet: '30d:NM:EN',
     })],
   });
   assert.equal(cached.cards.find((card) => card.id === '1').trendPct, 12.5);
@@ -79,19 +79,19 @@ test('mergeHomeRail replaces cached trend evidence with a fresh subset', () => {
       trendPct: 12,
       trendRecentDays: 7,
       trendBaselineDays: 5,
-      trendFacet: 'blend',
+      trendFacet: '30d:NM:EN',
     })],
   });
 
   const fresh = mergeHomeRail(cached, {
     sectionKey: 'bestSellerIds',
     limit: 12,
-    cards: [railCard({ trendPct: -3, trendFacet: 'facet' })],
+    cards: [railCard({ trendPct: -3, trendFacet: '30d:NM:JP' })],
   });
   const card = fresh.cards.find((row) => row.id === '1');
   assert.equal(card.name, 'A');
   assert.equal(card.trendPct, -3);
-  assert.equal(card.trendFacet, 'facet');
+  assert.equal(card.trendFacet, '30d:NM:JP');
   assert.equal('trendRecentDays' in card, false);
   assert.equal('trendBaselineDays' in card, false);
 });
