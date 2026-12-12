@@ -24,7 +24,7 @@ use crate::firestore::{
 
 use super::collection::iso_timestamp;
 use super::marketplace_game::{is_pokemon_ingest_game, normalize_ingest_game};
-use super::poko_market_math::{normalize_language, CONDITIONS};
+use super::poko_market_math::{normalize_language, parse_iso_millis, CONDITIONS};
 use super::portfolio_history::{
     add_utc_days, condition_key, holding_slices, language_key, last_sold_for, num, round2,
     sold_slice_key, value_holdings_on, Holding, PricePoint, HISTORY_DAYS, PRICE_BASIS,
@@ -875,6 +875,14 @@ fn sorted_collections(items: impl Iterator<Item = Collection>) -> Vec<Collection
     collections
 }
 
+/// Oldest first by creation instant, and by document id where two lists carry one
+/// instant between them.
+///
+/// The order holds because `new_list_created_at` stamps a new list with the current
+/// instant, or with one millisecond past the newest of the lists the save read when the
+/// current instant is not later than that newest: a new list is always later than every
+/// stored list of that seller whose creation instant can be read, and the id decides
+/// only between stored lists that already share one.
 fn sort_collections(collections: &mut [Collection]) {
     collections.sort_by(|a, b| {
         a.created_at
@@ -962,9 +970,36 @@ fn place_written(collections: &mut Vec<Collection>, written: Collection) {
     }
 }
 
+/// The creation instant a **new** list is written with, out of the lists the
+/// transaction read and the current instant: the current instant, or one millisecond
+/// past the newest creation instant of those lists when that is the same or later.
+///
+/// Two lists that carry one instant are ordered by their document id alone, and the
+/// last characters of an auto id are random, so two saves of one millisecond would come
+/// back in either order. A list whose `created_at` is empty or reads as no instant is
+/// left out of the newest, and the step past it saturates rather than overflows.
+fn new_list_created_at(collections: &[Collection], now_ms: i64) -> i64 {
+    let newest = collections
+        .iter()
+        .filter_map(|collection| parse_iso_millis(&collection.created_at))
+        .max();
+    match newest {
+        Some(newest) => now_ms.max(newest.saturating_add(1)),
+        None => now_ms,
+    }
+}
+
 /// Write one collection and answer the seller's lists as they are *after* it, with
 /// the id written. `id` replaces in place, keeping the creation time it was written
 /// with.
+///
+/// A new list is stamped with the current instant, or with one millisecond past the
+/// newest creation instant of the lists that same attempt read when the current instant
+/// is not later than that newest, and its last change is that same instant: the order an
+/// answer gives is the order the lists were saved in, and no list is older than its last
+/// change. The stamp is worked out inside the closure from the lists that attempt read,
+/// so a transaction the store aborted works it out again from what that attempt saw
+/// rather than reusing an instant of one that never landed.
 ///
 /// The reads (the list being replaced and every other list of this seller), the
 /// checks (ownership, the name, the cap) and the write are **one transaction**, so
@@ -1022,11 +1057,19 @@ pub async fn apply_save(
                         .map(collection_from_document),
                 );
                 check_save(&collections, existing.as_ref(), &save).map_err(|error| *error)?;
-                let created_at_ms = existing
-                    .as_ref()
-                    .and_then(|document| document.get_timestamp_millis("createdAt"))
-                    .unwrap_or(now_ms);
-                let data = doc_data(&uid, &save.name, &save.items, created_at_ms, now_ms);
+                let (created_at_ms, updated_at_ms) = match existing.as_ref() {
+                    // A replace keeps the creation instant it was stored with, and the
+                    // instant now when that document carries none.
+                    Some(document) => (
+                        document.get_timestamp_millis("createdAt").unwrap_or(now_ms),
+                        now_ms,
+                    ),
+                    None => {
+                        let created_at_ms = new_list_created_at(&collections, now_ms);
+                        (created_at_ms, created_at_ms)
+                    }
+                };
+                let data = doc_data(&uid, &save.name, &save.items, created_at_ms, updated_at_ms);
                 let id = match &existing {
                     Some(document) => {
                         let id = document.id();
@@ -1043,7 +1086,14 @@ pub async fn apply_save(
                 };
                 place_written(
                     &mut collections,
-                    written_collection(&id, &uid, &save.name, &save.items, created_at_ms, now_ms),
+                    written_collection(
+                        &id,
+                        &uid,
+                        &save.name,
+                        &save.items,
+                        created_at_ms,
+                        updated_at_ms,
+                    ),
                 );
                 Ok((collections, id))
             })
@@ -2568,6 +2618,47 @@ mod tests {
             limits(),
             json!({ "collections": 20, "items": 300, "quantity": 999, "name": 40 })
         );
+    }
+
+    #[test]
+    fn a_new_list_is_stamped_at_now_or_one_millisecond_past_the_newest() {
+        // 2026-10-08T12:00:00Z, the instant the frozen clock of the router tests holds.
+        let now = 1_791_460_800_000;
+        assert_eq!(new_list_created_at(&[], now), now);
+
+        // A newest earlier than now leaves the stamp at now.
+        let older = collection("a", "A", "2026-10-08T11:00:00.000Z", Vec::new());
+        assert_eq!(new_list_created_at(&[older], now), now);
+
+        // A newest of one instant with now steps past it, so the two never tie.
+        let same = collection("a", "A", "2026-10-08T12:00:00.000Z", Vec::new());
+        assert_eq!(new_list_created_at(&[same], now), now + 1);
+
+        // A newest later than now steps past that instant, not past now.
+        let later_ms = 1_791_464_400_000; // 2026-10-08T13:00:00Z
+        let later = collection("a", "A", "2026-10-08T13:00:00.000Z", Vec::new());
+        assert_eq!(new_list_created_at(&[later], now), later_ms + 1);
+
+        // The newest of the lists read, whichever order they came in.
+        let two = vec![
+            collection("a", "A", "2026-10-08T11:00:00.000Z", Vec::new()),
+            collection("b", "B", "2026-10-08T13:00:00.000Z", Vec::new()),
+        ];
+        assert_eq!(new_list_created_at(&two, now), later_ms + 1);
+
+        // An empty and an unreadable `created_at` are left out, never the newest.
+        let undated = vec![
+            collection("a", "A", "", Vec::new()),
+            collection("b", "B", "not a time", Vec::new()),
+        ];
+        assert_eq!(new_list_created_at(&undated, now), now);
+
+        // A list that carries no instant does not hold the next one back.
+        let mixed = vec![
+            collection("a", "A", "", Vec::new()),
+            collection("b", "B", "2026-10-08T12:00:00.000Z", Vec::new()),
+        ];
+        assert_eq!(new_list_created_at(&mixed, now), now + 1);
     }
 
     // -- the series ---------------------------------------------------------
