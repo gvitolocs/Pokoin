@@ -5426,6 +5426,7 @@ html:root:root .card-page.flutter-page .card-desk .desk-cell {
   transform: translate(-50%, calc(-100% - 10px));
   pointer-events: none;
   white-space: nowrap;
+  width: max-content;
   padding: 0.32rem 0.5rem 0.28rem;
   border-radius: 8px;
   background: #1a1822;
@@ -14014,9 +14015,18 @@ button.sold-graph-key.is-source:hover { color: var(--text); }
   gap: 0.02rem;
   padding: 0.28rem 0.42rem;
   white-space: nowrap;
+  /* Its width is its widest row, never what the panel leaves over beside the guide: an
+     auto box anchored on a percentage `left` is laid out inside the space between that
+     left and the panel's own edge, so near the right edge ~210 px was all it got and
+     every row broke in two. The plot's width is the widest box that has to fit. */
+  width: max-content;
+  max-width: var(--sold-graph-tip-span, none);
 }
-.sold-graph-tip.is-rows.is-start { transform: translate(0.55rem, 2px); margin-left: 0; }
-.sold-graph-tip.is-rows.is-end { transform: translate(calc(-100% - 0.55rem), 2px); margin-left: 0; }
+/* soldGraphTipBox turns the side it picked into a px `left` kept inside the plot box,
+   so the side says nothing more about the box: it is no longer shifted by its own
+   width, and no margin stands in for the gap that helper already kept. */
+.sold-graph-tip.is-rows.is-start,
+.sold-graph-tip.is-rows.is-end { transform: translateY(2px); margin-left: 0; }
 .sold-graph-tip.is-rows strong {
   margin: 0;
   color: var(--muted);
@@ -14024,10 +14034,13 @@ button.sold-graph-key.is-source:hover { color: var(--text); }
   font-weight: 700;
 }
 .sold-graph-tip.is-rows .sold-graph-tip-row {
-  display: flex;
+  /* swatch | name | price: one line per series, the price against the box's own right
+     edge. A wrappable flex row is what put a price under its name and a colour bar on
+     a line of its own, so the row cannot wrap; the name column is the one that gives. */
+  display: grid;
+  grid-template-columns: 0.7rem minmax(0, 1fr) auto;
   align-items: center;
-  flex-wrap: wrap;
-  gap: 0.34rem;
+  column-gap: 0.34rem;
   margin-top: 0.1rem;
   color: var(--muted);
   font-size: 11px;
@@ -14035,7 +14048,6 @@ button.sold-graph-key.is-source:hover { color: var(--text); }
 }
 .sold-graph-tip.is-rows .sold-graph-tip-row.is-picked { color: var(--text); }
 .sold-graph-tip.is-rows .sold-graph-tip-swatch {
-  flex: none;
   width: 0.7rem;
   height: 3px;
   border-radius: 2px;
@@ -14045,14 +14057,18 @@ button.sold-graph-key.is-source:hover { color: var(--text); }
   background: repeating-linear-gradient(90deg, var(--row-line, var(--muted)) 0 4px, transparent 4px 7px);
 }
 .sold-graph-tip.is-rows .sold-graph-tip-label {
-  display: inline;
+  /* Cut with an ellipsis only once the box is as wide as the plot, and never the
+     price: it is an `auto` column, and one line is what it needs. */
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
   margin: 0;
   color: inherit;
   font-size: 11px;
   font-weight: 700;
 }
 .sold-graph-tip.is-rows .sold-graph-tip-value {
-  margin: 0 0 0 auto;
+  margin: 0;
   max-width: none;
   padding-left: 0.5rem;
   color: var(--text);
@@ -14063,8 +14079,10 @@ button.sold-graph-key.is-source:hover { color: var(--text); }
 /* A row's own second line, under its price column: what the source has for a day
    it priced no more. */
 .sold-graph-tip.is-rows .sold-graph-tip-sub {
-  flex: 0 0 100%;
-  padding-left: 0.5rem;
+  grid-column: 2 / -1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
   text-align: right;
   color: var(--muted);
   font-size: 11px;
