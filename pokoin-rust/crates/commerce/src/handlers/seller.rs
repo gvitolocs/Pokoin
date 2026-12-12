@@ -1640,7 +1640,10 @@ mod book_tests {
         let sql = catalog_rarity_expr("c", "b");
         let words: Vec<&str> = sql.split_whitespace().collect();
         for keyword in ["when", "and", "then", "else", "end,"] {
-            assert!(words.contains(&keyword), "{keyword} is not a word of its own in: {sql}");
+            assert!(
+                words.contains(&keyword),
+                "{keyword} is not a word of its own in: {sql}"
+            );
         }
         assert!(!sql.contains("casewhen") && !sql.contains("nullthen") && !sql.contains("nullend"));
         assert!(book_rarity_sql(true).contains("c.card_id = any($1::bigint[])"));
