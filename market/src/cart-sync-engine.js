@@ -127,9 +127,9 @@ export function createAccountCartSync({ state, apply, normalize, bearer, refresh
     saving = true;
     try {
       const token = await bearer();
+      if (!token || turnId !== mine || readyFor !== owner) return;
       // A full or blocked storage does not hold the cart back: rows and record on
       // disk are then both old, and still fit each other.
-      if (!token || turnId !== mine || readyFor !== owner) return;
       if (refresh) refresh();
       const current = state();
       const sig = cartSignature(current);

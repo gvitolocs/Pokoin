@@ -17,7 +17,7 @@
 //
 // Start it (this script starts Vite and its own throwaway API; nothing else has to run):
 //   node scripts/cart-checkout-walk-e2e.mjs
-//   E2E_SHOTS=/tmp/shots node scripts/cart-checkout-walk-e2e.mjs   # one picture per step
+//   E2E_SHOTS=$HOME/scratch/shots node scripts/cart-checkout-walk-e2e.mjs   # one picture per step
 //
 // Env: PLAYWRIGHT_CORE (playwright-core module directory, same default as the other
 // scripts/*-e2e.mjs), E2E_CHROME (chromium executable; else /usr/bin/google-chrome when it
